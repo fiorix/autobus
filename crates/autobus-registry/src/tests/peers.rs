@@ -457,8 +457,36 @@ fn a_refused_boot_does_not_come_back_through_a_voter_that_restarted() {
     assert_eq!(network.view(OTHER).nodes[&OTHER].boot, first);
 }
 
+/// The first voter takes longer than the new process waits, so that one asks
+/// the next as well.
 #[test]
-fn a_boot_that_can_still_be_decided_is_not_called_refused() {
+fn a_boot_is_refused_although_more_than_one_voter_has_it() {
+    let (mut network, first) = cluster_to_boot_again(3);
+    network.twins.insert(OTHER);
+    let (tell, voters) = mpsc::channel();
+    network.delay_by(move |to, _, message, _| {
+        if !matches!(message, RegistryMessage::Relay { .. }) {
+            return None;
+        }
+        let is_first = tell.send(to).is_ok_and(|()| to == NodeId(1));
+        is_first.then_some(3 * SECOND / 2)
+    });
+    let command = network.boot_command(OTHER, 9);
+    let (asked, request) = (network.now(), network.send(OTHER, command));
+    let answer = network.answer(OTHER, request);
+    assert!(is_running(answer.as_ref()), "{answer:?}");
+    let took = network.now().saturating_since(asked);
+    assert!(took >= SECOND && took < 2 * SECOND, "{took:?}");
+    assert!(voters.try_iter().count() > 1, "it asked only one");
+    network.pass(LONG);
+    assert_eq!(network.view(OTHER).nodes[&OTHER].boot, first);
+}
+
+/// One voter did not find the old process and another did. The new one ends,
+/// and with it nobody runs as the node: the old one ends when it reads of the
+/// boot. If both had to be sure first, a copy of a node could take over.
+#[test]
+fn a_boot_that_was_refused_can_still_be_decided() {
     let (mut network, first) = cluster_to_boot_again(3);
     network.set_weather(Weather {
         repeated: 100,
@@ -493,10 +521,7 @@ fn a_boot_that_can_still_be_decided_is_not_called_refused() {
     network.catch_up(OTHER);
     let boot = network.view(OTHER).nodes[&OTHER].boot;
     assert!(boot > first, "nothing was left to decide");
-    assert!(
-        !is_running(answer.as_ref()),
-        "{answer:?}, and then {boot:?}"
-    );
+    assert!(is_running(answer.as_ref()), "{answer:?}, and then {boot:?}");
 }
 
 /// Boots the voters, and leaves the first boot of the last node for later.
@@ -841,7 +866,7 @@ fn a_refused_boot_stays_refused_when_a_copy_comes_later() {
 }
 
 #[test]
-fn a_refusal_that_cannot_be_kept_is_not_told_as_one() {
+fn a_boot_is_refused_also_if_that_cannot_be_kept() {
     let mut desk = Desk::new();
     let (second, _) = boot_second(&mut desk);
     let (first, now) = (second.boot_slot, MonoTime::ZERO);
@@ -864,12 +889,7 @@ fn a_refusal_that_cannot_be_kept_is_not_told_as_one() {
         let probe = probe_in(&events).expect("somebody may still run");
         desk.voter.probed(now, probe, Some(runs));
         let answer = results(&desk.sent.take(NodeId(2)));
-        let expected = if process < 256 {
-            running
-        } else {
-            RelayRefusal::Unknown
-        };
-        assert_eq!(answer, [Err(expected)], "{process}");
+        assert_eq!(answer, [Err(running)], "{process}");
     }
 }
 
