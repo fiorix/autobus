@@ -32,9 +32,20 @@
 //! the registry through the reported highest slot before using copies,
 //! and obtain new receipts on the current boot.
 //!
-//! A live checksum error withdraws the affected seal. A repeated Seal
-//! returns Corrupt until a restart has checked the whole prefix and
-//! reconstructed the unavailable ranges. Stop serving on
+//! A block has the records of an epoch in one stretch, but the blocks of a
+//! member need not be in the order of the offsets. A later one can have
+//! offsets that earlier ones have or skipped, also in part and beyond their
+//! end. That is how records are written again whose block is damaged. Of
+//! blocks with the same offset the last one counts that has it undamaged,
+//! and if none has, the offset is lost. They cannot differ in more than
+//! that, since an offset is given out once in an epoch. Once there are
+//! copies of an epoch, the member writes no more of its own.
+//!
+//! Records count as damaged if they do not verify twice in a row. That does
+//! not stop an epoch that is open, since they were synced: it takes more,
+//! and tells how far those are durable. A seal that said that the damaged
+//! ones are here is withdrawn, and the next one names them as unavailable,
+//! as after a start. Stop serving on
 //! [`autobus_core::store::StoreEvent::Halted`]. This is the last event,
 //! even when reads are in flight. [`Store::is_halted`] stays true.
 //!

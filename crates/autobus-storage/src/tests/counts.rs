@@ -566,9 +566,9 @@ fn damage_is_named_from_the_next_start_on_and_as_soon_as_a_count_meets_it() {
     // This one has to go through the records of the second block.
     let bad = [range(7, 7), range(9, 9)];
     check(&mut s, &stretch(0, 10, all()), &bad);
-    assert!(matches!(call(&mut s, seal()), Err(StoreError::Corrupt(_))));
-    let mut s = again(s, &d, 60);
     let bad = [range(7, 7), range(9, 9), range(11, 11)];
+    assert_eq!(super::lacks(&mut s), bad);
+    let mut s = again(s, &d, 60);
     check(&mut s, &op, &bad);
     check(
         &mut s,

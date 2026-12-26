@@ -18,7 +18,7 @@ pub(super) fn page(s: &Store) -> BTreeMap<String, f64> {
     numbers.collect()
 }
 
-fn shown(s: &Store, name: &str) -> f64 {
+pub(super) fn shown(s: &Store, name: &str) -> f64 {
     let name = format!("autobus_store_{name}");
     *page(s).get(&name).unwrap_or_else(|| panic!("no {name}"))
 }

@@ -22,7 +22,7 @@ fn member_of(shard: u32) -> Member {
 }
 
 // One queue has one record in `apart`, the other one the rest.
-fn queue_of(shard: u32, rare: bool) -> QueueName {
+pub(super) fn queue_of(shard: u32, rare: bool) -> QueueName {
     let names = (0..).map(|n| QueueName::new(&format!("q{n}")).unwrap());
     let mut names = names.filter(|name| shard_of(name, SHARDS).0 == shard);
     names.nth(rare as usize).unwrap()
@@ -371,8 +371,16 @@ fn what_an_early_part_of_a_page_finds_broken_is_not_forgotten() {
             records: vec![record_of(shard, 11, 4)],
         })
     };
-    call(&mut s, more(0)).unwrap();
-    assert_eq!(call(&mut s, more(1)), Err(StoreError::Dirty));
+    for (shard, lost) in [(0, vec![]), (1, vec![range(1, 1)])] {
+        // It goes on all the same, and says so at the end.
+        call(&mut s, more(shard)).unwrap();
+        let (member, applied) = (member_of(shard), Slot(30));
+        call(&mut s, StoreOp::Fence { member, applied }).unwrap();
+        let Ok(StoreReply::Sealed(said)) = call(&mut s, StoreOp::Seal { member }) else {
+            panic!()
+        };
+        assert_eq!((said.clean, said.unavailable), (lost.is_empty(), lost));
+    }
 }
 
 #[test]

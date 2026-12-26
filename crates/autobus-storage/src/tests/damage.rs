@@ -2,7 +2,7 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-fn verify(first: u64, last: u64) -> StoreOp {
+pub(super) fn verify(first: u64, last: u64) -> StoreOp {
     StoreOp::Verify {
         key: member().key,
         decided_at: Slot(35),
@@ -14,6 +14,7 @@ fn verify(first: u64, last: u64) -> StoreOp {
 pub(super) struct Written {
     pub(super) path: String,
     pub(super) at: usize,
+    pub(super) len: usize,
     // The offsets of each chunk, and where its bytes begin.
     pub(super) chunks: Vec<(usize, Vec<u64>)>,
     // The epoch that each of them is of.
@@ -54,6 +55,7 @@ pub(super) fn written(d: &Memory) -> Vec<Written> {
             blocks.push(Written {
                 path: path.clone(),
                 at,
+                len: header.address.len as usize,
                 chunks,
                 keys: header.chunks.iter().map(|chunk| chunk.key).collect(),
             });
@@ -110,6 +112,9 @@ struct Rig {
     // whether it has named some of what the member had.
     doubted: bool,
     told: BTreeSet<u64>,
+    // All that it can have found by now, and what its last report lacks.
+    suspect: BTreeSet<u64>,
+    lacks: BTreeSet<u64>,
     // Everything through here is trimmed, in the schedules that do that.
     floor: u64,
     trims: bool,
@@ -164,6 +169,8 @@ impl Rig {
             live: BTreeSet::new(),
             doubted: false,
             told: BTreeSet::new(),
+            suspect: BTreeSet::new(),
+            lacks: BTreeSet::new(),
             floor: 0,
             trims: seed % 2 == 1,
             removed: BTreeSet::new(),
@@ -228,6 +235,8 @@ impl Rig {
         self.live.clear();
         self.doubted = false;
         self.told.clear();
+        self.suspect.clear();
+        self.lacks.clear();
         let found = self.s.startup().epochs[0].clone();
         let floor = found.floor.get();
         assert!(self.on_record <= floor && floor <= self.floor);
@@ -238,7 +247,7 @@ impl Rig {
         self.found |= !self.holes.is_empty();
         assert!(!(self.found && found.clean));
         let there = (found.durable, found.beyond, found.unavailable);
-        assert_eq!(there, self.there(floor));
+        assert_eq!(there, self.there(floor, &self.holes));
         self.raise(self.floor);
         self
     }
@@ -372,6 +381,7 @@ impl Rig {
         let new: Vec<u64> = self.gone.difference(&before).copied().collect();
         if live {
             self.live.extend(&new);
+            self.suspect.extend(&new);
             self.doubted |= !new.is_empty();
         }
         new
@@ -424,9 +434,20 @@ impl Rig {
         if !self.is_good(hit) || hit <= self.floor {
             return;
         }
-        let at = self.blocks[self.owner[&hit]].at as u64;
-        self.d.inject(Fault::ReadError(at));
-        self.doubted = true;
+        let at = self.blocks[self.owner[&hit]].at;
+        // Once is nothing, and a wrong byte is as good as an error.
+        self.d.inject(match self.dice.roll(4) {
+            0 => Fault::ReadGlitch(at as u64),
+            1 => Fault::ReadFlip(at as u64),
+            _ => {
+                self.doubted = true;
+                // It is any file that does not read there.
+                let has = |of: &Written| (of.at..of.at + of.len).contains(&at);
+                let hit = self.owner.iter().filter(|(_, of)| has(&self.blocks[**of]));
+                self.suspect.extend(hit.map(|(n, _)| *n));
+                Fault::ReadError(at as u64)
+            }
+        });
         match self.dice.roll(3) {
             0 => self.make(first, last),
             1 => drop(call(&mut self.s, verify(first, last))),
@@ -450,21 +471,32 @@ impl Rig {
         );
         let report = match call(&mut self.s, seal()) {
             Ok(StoreReply::Sealed(report)) => report,
-            Err(StoreError::Corrupt(named)) => {
-                assert!(self.doubted && named.first().get() > self.floor);
-                return self.note("no seal");
-            }
             other => panic!("{other:?}"),
         };
-        let told = self.told.range(self.floor + 1..);
-        assert_eq!(told.count(), 0, "{:?} over {}", self.told, self.floor);
         assert_eq!(report.floor, off(self.floor));
+        // It lacks what it knows to be damaged, and nothing that nobody ever
+        // had a doubt about. What it lacked before it lacks again.
+        let lost = report.unavailable.iter();
+        let lost = lost.flat_map(|of| of.first().get()..=of.last().get());
+        let lost: BTreeSet<u64> = lost.collect();
+        let known = self.holes.iter().chain(&self.told).chain(&self.lacks);
+        for n in known.filter(|n| **n > self.floor) {
+            assert!(lost.contains(n), "{n} is not in {lost:?}");
+        }
+        let new: Vec<u64> = lost.difference(&self.holes).copied().collect();
+        for n in &new {
+            assert!(self.suspect.contains(n), "{n} is in {lost:?}");
+        }
+        if !new.is_empty() {
+            self.note("damage since the start is named");
+        }
+        self.lacks = lost;
         let there = (
             report.tail,
             report.beyond.clone(),
             report.unavailable.clone(),
         );
-        assert_eq!(there, self.there(self.floor));
+        assert_eq!(there, self.there(self.floor, &self.lacks));
         // The first start finds a member that was not closed.
         let before = self.evidence.tail.as_ref().is_none_or(|tail| !tail.clean);
         assert!(report.clean || before || self.doubted || self.found);
@@ -483,8 +515,12 @@ impl Rig {
 
     // How far the blocks of the member reach from `floor` on, and what is
     // there and what is not behind the first hole.
-    fn there(&self, floor: u64) -> (Offset, Vec<OffsetRange>, Vec<OffsetRange>) {
-        let above = (floor + 1..=self.end).map(|n| (n, self.holes.contains(&n)));
+    fn there(
+        &self,
+        floor: u64,
+        holes: &BTreeSet<u64>,
+    ) -> (Offset, Vec<OffsetRange>, Vec<OffsetRange>) {
+        let above = (floor + 1..=self.end).map(|n| (n, holes.contains(&n)));
         let mut runs: Vec<(bool, OffsetRange)> = Vec::new();
         for (n, hole) in above {
             match runs.last_mut() {
@@ -908,7 +944,7 @@ fn damage_behind_a_page_that_was_served_is_remembered() {
     assert_eq!(results[&page], Ok(StoreReply::Page(front.clone())));
     let second = StoreError::Corrupt(range(2, 2));
     assert_eq!(results[&check], Err(second));
-    assert_eq!(call(&mut s, seal()), Err(second));
+    assert_eq!(lacks(&mut s), [range(2, 2), range(4, 4)]);
     // It is known now, and the next read is not sent into it.
     assert_eq!(
         call(&mut s, StoreOp::Read(read(4))),
@@ -968,7 +1004,7 @@ fn a_sector_that_does_not_read_is_damage_while_the_store_runs() {
     d.inject(Fault::ReadError(4096 + 512));
     let block = StoreError::Corrupt(range(5, 8));
     assert_eq!(call(&mut s, verify(1, 12)), Err(block));
-    assert_eq!(call(&mut s, seal()), Err(block));
+    assert_eq!(lacks(&mut s), [range(5, 8)]);
     // What is not in it stands, and a copy takes its place.
     call(&mut s, verify(1, 4)).unwrap();
     call(&mut s, verify(9, 12)).unwrap();
@@ -1146,7 +1182,7 @@ fn a_page_takes_back_checks_of_all_that_its_block_has_lost() {
                 scanned_through: off(1),
             }))
         );
-        assert_eq!(call(&mut s, seal()), Err(StoreError::Corrupt(range(2, 2))));
+        assert_eq!(lacks(&mut s), [range(2, 2), range(4, 4)]);
     }
 }
 
@@ -1179,7 +1215,10 @@ fn a_broken_block_takes_back_checks_of_other_epochs() {
     assert_eq!(both, lost.map(|bad| Err(StoreError::Corrupt(bad))));
     // Nor does its report stand.
     let sealed = call(&mut s, StoreOp::Seal { member: second() });
-    assert_eq!(sealed, Err(StoreError::Corrupt(range(1, 3))));
+    let Ok(StoreReply::Sealed(said)) = sealed else {
+        panic!("{sealed:?}")
+    };
+    assert_eq!((said.clean, said.unavailable), (false, vec![range(1, 3)]));
 }
 
 // The writer finds the damage, while the check reads on elsewhere.
@@ -1337,10 +1376,12 @@ fn what_is_vouched_for_after_an_error_that_passed_is_handed_out() {
         assert_eq!(call(&mut s, install::copy(1, 10)), lost);
         assert!(matches!(call(&mut s, vouch), Ok(StoreReply::Verified(_))));
         assert_eq!(call(&mut s, install::copy(1, 10)), handed(1, 10));
-        // The tail is a matter for the next start.
-        assert_eq!(call(&mut s, seal()), lost);
+        // Nobody looks at the tail again before the next start, and what it
+        // has said once is not clean after that.
+        assert_eq!(lacks(&mut s), [range(1, 10)]);
         let mut s = restart(s, &d);
-        assert!(report(&mut s).clean);
+        assert_eq!(lacks(&mut s), []);
+        assert_eq!(report(&mut s).tail, off(10));
     }
 }
 
@@ -1436,16 +1477,21 @@ fn a_copy_over_damage_withdraws_the_seal_as_a_read_does() {
                 panic!()
             };
             assert_eq!(receipt.ranges, [range(4, 6)]);
-            let Err(StoreError::Corrupt(bad)) = call(&mut s, seal()) else {
-                panic!("sealed over damage")
+            let lost = lacks(&mut s);
+            assert_eq!(block.chunks[0].1, [5]);
+            let gone = if whole_block {
+                range(4, 6)
+            } else {
+                range(5, 5)
             };
-            assert!(bad.first() >= off(4) && bad.last() <= off(6));
+            assert_eq!(lost, [gone]);
             // The copy is good for all else.
             call(&mut s, verify(1, 6)).unwrap();
 
             let s = restart(s, &d);
             let found = &s.startup().epochs[0];
             assert!(!found.clean && found.durable < off(6), "{found:?}");
+            assert_eq!(found.unavailable, lost);
             assert_eq!(s.startup().copies.len(), 1);
         }
     }

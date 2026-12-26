@@ -84,6 +84,8 @@ pub struct Replica {
     pending: BTreeMap<Ticket, Pending>,
     commits: BTreeMap<ShardId, (EpochKey, Offset)>,
     stored: BTreeMap<ShardId, (EpochKey, Offset)>,
+    // Epochs that the store takes no more of. Damage alone is no reason for
+    // that: the store names what is gone, and has the rest.
     faults: BTreeSet<EpochKey>,
     range_count: usize,
     // At most one waiting retry per active verification. It occupies
@@ -422,19 +424,6 @@ impl Replica {
         result: Result<StoreReply, StoreError>,
         out: &mut Vec<Output>,
     ) {
-        // A live checksum failure invalidates the contiguous tail until
-        // a restart reconstructs it. Keep the precise error for the
-        // caller that discovered it.
-        let damage = if matches!(result, Err(StoreError::Corrupt(_))) {
-            Some(match &pending {
-                Pending::Store { member, .. } | Pending::Fence { member, .. } => member.key,
-                Pending::Commit(commit) => commit.member.key,
-                Pending::Seal { fence, .. } => fence.key,
-                Pending::Range(work) => work.call.key,
-            })
-        } else {
-            None
-        };
         match (pending, result) {
             (Pending::Range(work), result) => self.finish_range(store, now, work, result, out),
             (Pending::Commit(commit), result) => {
@@ -484,9 +473,6 @@ impl Replica {
             // answer. It asks again, and a repeat returns what the journal
             // holds.
             (Pending::Fence { .. } | Pending::Seal { .. }, _) => {}
-        }
-        if let Some(key) = damage {
-            self.faults.insert(key);
         }
     }
 

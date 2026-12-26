@@ -40,7 +40,6 @@ const COUNT_ENVELOPE: usize = PAGE_ENVELOPE + 1 + 17 + 4 + 16 * CountPage::MAX_M
 enum Step {
     Fence,
     Seal,
-    Flush,
     Verify,
     Copy,
     Install {
@@ -484,12 +483,7 @@ impl Replica {
                 };
                 (StoreOp::Seal { member }, Step::Seal)
             }
-            // Live damage can prevent a seal of the whole member. A
-            // different, intact stretch can still be proven on disk.
-            (Step::Seal, Err(StoreError::Corrupt(_))) => (StoreOp::Flush, Step::Flush),
-            (Step::Seal, Ok(StoreReply::Sealed(_))) | (Step::Flush, Ok(StoreReply::Done)) => {
-                (work.verify(), Step::Verify)
-            }
+            (Step::Seal, Ok(StoreReply::Sealed(_))) => (work.verify(), Step::Verify),
             (Step::Verify, Ok(StoreReply::Verified(receipt)))
                 if work.proves(&receipt, call.range) =>
             {
