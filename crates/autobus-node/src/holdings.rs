@@ -490,6 +490,7 @@ mod tests {
     fn view(epochs: Vec<EpochView>) -> RegistryView {
         let node = NodeView {
             replica: ReplicaId(3),
+            rebind: None,
             key: NodeKey([3; 32]),
             url: String::new(),
             zone: None,
