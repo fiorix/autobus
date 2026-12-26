@@ -2921,10 +2921,10 @@ fn check_served(seed: u64, history: &History) {
             let Some(Seen::Acked(ack, told)) = seen.get(&second) else {
                 unreachable!("taken publishes were acknowledged");
             };
-            // Its epoch can be gone. All have the same window here.
+            // Its epoch can be gone.
             let epoch = view.epoch(ack.position.epoch_key(ack.shard));
-            let window = view.cluster.settings.dedup_window_ms;
-            assert!(epoch.is_none_or(|epoch| epoch.dedup_window_ms == window));
+            let of_now = view.cluster.settings.dedup_window_ms;
+            let window = epoch.map_or(of_now, |epoch| epoch.dedup_window_ms);
             assert!(
                 told - sent[&first].at >= window,
                 "seed {seed}: message ID {id} was taken twice in one window, for publishes {first} and {second}"

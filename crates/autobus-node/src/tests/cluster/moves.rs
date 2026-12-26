@@ -12,7 +12,7 @@ use super::*;
 use crate::host::{Dial, Reached, reach_all_but};
 
 // A queue in each shard.
-fn one_queue_per_shard() -> Vec<String> {
+pub(super) fn one_queue_per_shard() -> Vec<String> {
     let in_shard = |shard| {
         let names = (0..).map(|number| format!("queue-{number}"));
         let mut names = names.filter(|name| shard_of(&queue(name), SHARDS) == ShardId(shard));
@@ -33,7 +33,7 @@ fn timers(every: u64) -> SettingsChange {
 }
 
 impl Cluster {
-    fn configure(&mut self, change: SettingsChange) {
+    pub(super) fn configure(&mut self, change: SettingsChange) {
         let command = Command::SetConfig {
             by: ADMIN,
             expect: self.view().cluster.configured,
@@ -220,9 +220,10 @@ impl Cluster {
 
     // Has an operator ask for the same until it is done, through a node that
     // is in.
-    fn insist(&mut self, command: impl Fn(&Self) -> Command) {
+    pub(super) fn insist(&mut self, command: impl Fn(&Self) -> Command) {
         let blocked = self.blocked();
-        let through = self.nodes().find(|node| !blocked.contains(node));
+        let mut running = self.running_nodes().into_iter();
+        let through = running.find(|node| !blocked.contains(node));
         let through = through.expect("a majority of the voters is in");
         let mut told = Vec::new();
         for _ in 0..10 {
