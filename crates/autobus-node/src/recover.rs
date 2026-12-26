@@ -665,13 +665,22 @@ impl Stopped {
 
 #[cfg(test)]
 mod tests {
+    use std::task::Waker;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
     use autobus_core::id::{ClientKey, ClusterId, Roles};
-    use autobus_core::registry::{Bootstrap, Settings, VoterChange};
+    use autobus_core::registry::{
+        Applied, Bootstrap, Command, RegistryClient as _, RegistryEvent, Settings, VoterChange,
+    };
     use autobus_core::store::Startup;
-    use autobus_registry::{ScriptedRegistry, TestNode};
+    use autobus_registry::{SCHEMA_VERSION, ScriptedRegistry, TestNode};
     use autobus_storage::inspect::Checked;
 
     use super::*;
+    use crate::core::Start;
+    use crate::local::export;
+    use crate::scratch::Scratch;
 
     const GENERATION: GenerationId = GenerationId([1; 16]);
 
@@ -839,6 +848,77 @@ mod tests {
             let refusal = late(last, found).expect_err("set back");
             assert!(refusal.contains("set back"), "{refusal}");
         }
+    }
+
+    // Has the registry of the node below `data` know of a start that its store
+    // does not know of.
+    fn boot(data: &Path, nonce: [u8; 16]) {
+        let stopped = Stopped::open(data, "start").expect("it does not run");
+        let itself = &stopped.itself;
+        let file = itself.file.as_ref().expect("a node");
+        let genesis = file.genesis().expect("a generation");
+        let boot = Command::Boot {
+            generation: genesis.generation,
+            node: itself.node,
+            expected_prev: None,
+            nonce,
+            binary_version: "0.1.0".to_owned(),
+            max_cluster_version: SCHEMA_VERSION,
+        };
+        let (dir, replica) = (file.registry_dir(&itself.meta), ReplicaId(file.replica));
+        let waker = Waker::noop().clone();
+        let registry = LocalRegistry::open(&dir, genesis, replica, Box::new(()), waker);
+        let mut registry = registry.expect("it opens");
+        registry.submit(vec![boot]);
+        let until = Instant::now() + Duration::from_secs(60);
+        let outcomes = loop {
+            match registry.poll() {
+                Some(RegistryEvent::Completed { outcomes, .. }) => break outcomes,
+                Some(_) => {}
+                None => thread::sleep(Duration::from_millis(1)),
+            }
+            assert!(Instant::now() < until, "no answer");
+        };
+        let applied = matches!(&outcomes[..], [Ok(Applied::Boot { .. })]);
+        assert!(applied, "{outcomes:?}");
+    }
+
+    #[test]
+    fn only_a_start_of_the_store_that_is_there_excuses_that_it_lacks_the_last_boot() {
+        let place = Scratch::with_a_node("recover-late");
+        let (data, nonce) = (place.data(), [7; 16]);
+        boot(&data, nonce);
+        let [snapshot, bundle] = ["snapshot", "bundle"].map(|name| place.0.join(name));
+        export(&data, &snapshot, false).expect("exported");
+        let only_its_own = |attempt: &dyn Fn() -> Result<(), Error>| {
+            for left in [
+                None,
+                // Of another start, and of a store that knew of an earlier boot.
+                Some((None, [8; 16])),
+                Some((Some(Slot(1)), nonce)),
+            ] {
+                starts::forget(&data).expect("removed");
+                if let Some((after, nonce)) = left {
+                    starts::note(&data, Start { after, nonce }).expect("written");
+                }
+                let why = attempt().expect_err("a store that was set back");
+                let why = why.to_string();
+                assert!(why.contains("it was set back"), "{left:?}: {why}");
+            }
+            let after = None;
+            starts::note(&data, Start { after, nonce }).expect("written");
+            attempt().expect("a start of this node");
+        };
+        let options = Preparation {
+            data: data.clone(),
+            snapshot,
+            out: bundle.clone(),
+            voters: vec![NodeId(1)],
+            destroyed: Vec::new(),
+            force: false,
+        };
+        only_its_own(&|| prepare(&options).map(drop));
+        only_its_own(&|| install(&data, &bundle, false).map(drop));
     }
 
     #[test]

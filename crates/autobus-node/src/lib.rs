@@ -18,6 +18,8 @@ mod peers;
 mod rebind;
 mod recover;
 mod remote;
+#[cfg(test)]
+mod scratch;
 mod starts;
 mod trim;
 

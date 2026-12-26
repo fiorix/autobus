@@ -410,42 +410,13 @@ fn rebound(meta: &Path, node: &NodeFile, previous: u32) -> Rebound {
 mod tests {
     use std::cell::RefCell;
 
-    use autobus_core::id::{GenerationId, Roles};
+    use autobus_core::id::GenerationId;
 
     use super::*;
     use crate::core::Start;
-    use crate::daemon::{InitOptions, init};
-
-    struct Scratch(PathBuf);
+    use crate::scratch::Scratch;
 
     impl Scratch {
-        // A directory with a node that never ran.
-        fn with_a_node(name: &str) -> Self {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
-            let dir = root.join(format!("autobus-rebind-{name}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).expect("a directory");
-            let made = init(&InitOptions {
-                data: dir.join("data"),
-                meta: None,
-                advertise: "ws://127.0.0.1:7422".to_owned(),
-                admin_key_out: dir.join("admin.nk"),
-                listen: "127.0.0.1:7422".parse().expect("an address"),
-                shards: 1,
-                replication: 1,
-                zone: None,
-                roles: Roles::ALL,
-                max_dedup_window_ms: None,
-                allow_unsafe_fs: true,
-            });
-            made.expect("a node");
-            Self(dir)
-        }
-
-        fn data(&self) -> PathBuf {
-            self.0.join("data")
-        }
-
         fn node_id(&self) -> NodeId {
             let lock = StoreLock::open(&self.data(), None, true).expect("a store");
             lock.node_id()
@@ -463,15 +434,9 @@ mod tests {
         }
     }
 
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[tokio::test]
     async fn an_operation_is_on_the_disk_before_it_is_asked_for_and_until_there_is_an_answer() {
-        let place = Scratch::with_a_node("claim");
+        let place = Scratch::with_a_node("rebind-claim");
         let asked = RefCell::new(Vec::new());
         let rebind = async |denied: Denied| {
             let ask = async |_: &NodeSigner, request: RebindRequest| {
@@ -509,7 +474,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_boot_that_the_store_does_not_know_of_is_taken_from_a_start_of_this_node() {
-        let place = Scratch::with_a_node("late");
+        let place = Scratch::with_a_node("rebind-late");
         let late = Incarnation {
             generation: GenerationId([9; 16]),
             node: place.node_id(),
@@ -562,7 +527,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_answer_that_was_taken_in_ends_the_operation_wherever_it_was_cut_off() {
-        let place = Scratch::with_a_node("taken");
+        let place = Scratch::with_a_node("rebind-taken");
         let begin = || {
             let mut node = place.node();
             Claim::begin(&place.data(), &node).expect("written");
