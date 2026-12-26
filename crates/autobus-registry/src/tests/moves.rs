@@ -115,15 +115,21 @@ impl Rig {
                 },
             },
             _ => {
+                let view = self.view();
+                let is_cut_off = epoch.is_cut_off(view.active_generation());
+                let destroyed = &view.cluster.destroyed;
                 let members = epoch.replicas.iter().map(|member| member.node.0);
                 let is_heard = |id: &u64| self.is_heard(self.incarnation(*id));
                 let members: Vec<_> = members.filter(is_heard).collect();
-                if members.is_empty() && epoch.phase == Phase::Closing {
+                // Those that were destroyed are given up without a word.
+                let silent = epoch.replicas.iter().map(|member| member.node);
+                let silent = silent.filter(|id| !destroyed.contains(id)).map(|id| id.0);
+                let silent: Vec<_> = silent.filter(|id| !members.contains(id)).collect();
+                let is_over = is_cut_off && silent.is_empty();
+                if members.is_empty() && epoch.phase == Phase::Closing && !is_over {
                     return self.given_up(key);
                 }
-                let silent = epoch.replicas.iter().map(|member| member.node.0);
-                let silent: Vec<_> = silent.filter(|id| !members.contains(id)).collect();
-                if epoch.is_cut_off(self.view().active_generation()) && !silent.is_empty() {
+                if is_cut_off && !silent.is_empty() {
                     // Each of them could know of a later commit, so somebody
                     // has to say that they are gone.
                     let is_new = |id: &&u64| {
@@ -139,8 +145,9 @@ impl Rig {
                     return Command::Fenced { key, answers };
                 }
                 // Without the word of all members only a clean tail tells
-                // that nothing is missing.
-                let clean = members.len() < epoch.replicas.len();
+                // that nothing is missing. For an epoch that was cut off it
+                // makes no difference, and some can have said so before.
+                let clean = members.len() < epoch.replicas.len() && !is_cut_off;
                 let members = members.into_iter();
                 let tails: Vec<_> = members.map(|node| (node, tail(clean, 0, 0))).collect();
                 self.decided(key, &tails)

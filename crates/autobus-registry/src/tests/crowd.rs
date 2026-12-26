@@ -747,7 +747,7 @@ impl Crowd {
         } else if before.cluster.voters.contains(&present) {
             Err(Rejected::StillVotes)
         } else if last_boot != Some(current) {
-            Err(Rejected::StaleBoot { current: node.boot })
+            Err(self.rig.stale_boot(id))
         } else if node.up {
             Err(Rejected::StillRuns)
         } else {
@@ -1122,6 +1122,11 @@ impl Crowd {
             if node.state.is_member() {
                 self.rig.boot(id);
                 self.rig.capacity(id, false).expect("noted");
+            } else if self.rig.view().cluster.destroyed.contains(&NodeId(id)) {
+                let command = signed(by, unblock(id, node.changed));
+                let refused = self.rig.apply(self.rig.speaker(), command);
+                let state = node.state;
+                assert_eq!(refused, Err(Rejected::NodeIs { state }));
             } else if node.state == NodeState::Blocked && self.random.below(2) == 0 {
                 run(&mut self.rig, unblock(id, node.changed));
                 self.rig.boot(id);

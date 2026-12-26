@@ -35,9 +35,10 @@ fn without_open(mut rig: Rig) -> Rig {
 }
 
 /// Ends `key`, of an earlier generation. Its members 1 to 3 have everything
-/// through `end`, and know that it is committed.
+/// through `end`, and know that it is committed. One of them can have had
+/// more.
 fn recover(rig: &mut Rig, key: EpochKey, end: u64) {
-    let tails = [1, 2, 3].map(|node| (node, tail(true, end, end)));
+    let tails = [1, 2, 3].map(|node| (node, tail(node != 1, end, end)));
     let command = rig.decided(key, &tails);
     rig.run(command).expect("decided");
     let command = rig.recovered(key, &[]);
@@ -73,16 +74,14 @@ fn a_new_generation_counts_its_epochs_from_the_start() {
 }
 
 /// A decision on it can be lost, and with it the word of a member that knew
-/// more. So what lies beyond the last proven commit is lost, although every
-/// member has it.
+/// more. So if one may have lost what it had, everything beyond the last
+/// proven commit is lost, although every member has it.
 #[test]
 fn an_epoch_without_a_decision_keeps_what_was_committed() {
     let rig = Rig::new(3, 1, 3);
     let old = rig.current();
     let mut rig = begun(rig, 0x22);
-    let tails = [1, 2, 3].map(|node| (node, tail(true, 9, 7)));
-    let clean = rig.seal_clean(old, &tails);
-    assert_eq!(rig.run(clean), Err(Rejected::Invalid));
+    let tails = [1, 2, 3].map(|node| (node, tail(node != 2, 9, 7)));
     let command = rig.decided(old, &tails);
     rig.run(command).expect("decided");
     let decided_at = rig.applied();
@@ -98,6 +97,48 @@ fn an_epoch_without_a_decision_keeps_what_was_committed() {
     // Everything that was accepted may have been lost with the snapshot.
     let window_ms = rig.view().cluster.max_dedup_window_ms;
     assert_eq!(shard.id_hold.map(|hold| hold.window_ms), Some(window_ms));
+}
+
+/// All that it began with are there and clean. Nobody who knew of an end is
+/// among them, so there was none.
+#[test]
+fn an_epoch_that_was_open_keeps_what_all_its_members_hold() {
+    let rig = Rig::new(3, 1, 3);
+    let old = rig.current();
+    let mut rig = begun(rig, 0x22);
+    let ends = [(1, 9), (2, 8), (3, 9)];
+    let tails = ends.map(|(node, end)| (node, tail(true, end, 7)));
+    // One way is enough, and that one has the copies verified.
+    let clean = rig.seal_clean(old, &tails);
+    assert_eq!(rig.run(clean), Err(Rejected::Invalid));
+    let command = rig.decided(old, &tails);
+    rig.run(command).expect("decided");
+    let decision = rig.epoch(old).decision.expect("decided");
+    assert_eq!((decision.end, &decision.losses[..]), (offset(8), &[][..]));
+}
+
+/// Somebody can have ended it further on, by the word of one that has more,
+/// and that has been read.
+#[test]
+fn an_epoch_that_was_superseded_in_the_last_slot_tells_of_a_gap() {
+    let mut rig = Rig::new(3, 1, 3);
+    let old = rig.current();
+    rig.reseat(&[], 0).expect("reseat");
+    assert_eq!(rig.epoch(old).superseded, Some(rig.applied()));
+    let next = rig.current();
+    let mut rig = begun(rig, 0x22);
+    let was_open = |key| rig.epoch(key).was_open();
+    assert_eq!([old, next].map(was_open), [false, true]);
+    let ends = [(1, 9), (2, 8), (3, 9)];
+    let tails = ends.map(|(node, end)| (node, tail(true, end, 7)));
+    let command = rig.decided(old, &tails);
+    rig.run(command).expect("decided");
+    let decision = rig.epoch(old).decision.expect("decided");
+    let lost = LossRange::unknown_tail(offset(9)).expect("tail");
+    assert_eq!(
+        (decision.end, &decision.losses[..]),
+        (offset(8), &[lost][..])
+    );
 }
 
 /// The end lies within every tail, so nobody has said how much the epoch
@@ -149,7 +190,10 @@ fn a_dirty_end_of_the_generation_before_is_repaired_in_the_next_one() {
     // The recovery itself has stopped the sequencer.
     let epoch = rig.epoch(old);
     let generation = rig.view().active_generation().expect("bootstrapped");
-    let recovery = StopEvidence::Recovery { generation };
+    let recovery = StopEvidence::Recovery {
+        generation,
+        was_open: true,
+    };
     assert_eq!(
         (epoch.sequencer, epoch.evidence.stop.clone()),
         (sequencer, Some(recovery))
@@ -457,7 +501,7 @@ fn an_impossible_history_is_not_restored() {
     let id = rig.view().active_generation().expect("bootstrapped");
     assert_eq!(restore_with(&rig, |_| {}), Ok(()));
     type Edit = fn(&mut State);
-    let edits: [(Edit, &str); 21] = [
+    let edits: [(Edit, &str); 22] = [
         (
             |s| s.cluster.generations.reverse(),
             "generations that do not follow each other",
@@ -567,12 +611,21 @@ fn an_impossible_history_is_not_restored() {
             },
             "a destroyed node that nobody knows",
         ),
+        (
+            |s| {
+                s.cluster.generations[1].destroyed.insert(NodeId(1));
+            },
+            "a destroyed node that takes part",
+        ),
         // A recovery stops what ran before it.
         (
             |s| {
                 let epoch = Arc::make_mut(&mut s.shards[0].epochs[2]);
                 let generation = GenerationId([0x22; 16]);
-                epoch.stop = Some(StopEvidence::Recovery { generation });
+                epoch.stop = Some(StopEvidence::Recovery {
+                    generation,
+                    was_open: false,
+                });
             },
             "a sequencer that a recovery cannot have stopped",
         ),
@@ -580,7 +633,10 @@ fn an_impossible_history_is_not_restored() {
             |s| {
                 let epoch = Arc::make_mut(&mut s.shards[0].epochs[1]);
                 let generation = GenerationId([9; 16]);
-                epoch.stop = Some(StopEvidence::Recovery { generation });
+                epoch.stop = Some(StopEvidence::Recovery {
+                    generation,
+                    was_open: false,
+                });
             },
             "a sequencer that a recovery cannot have stopped",
         ),

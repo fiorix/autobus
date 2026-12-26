@@ -303,6 +303,7 @@ pub(crate) fn apply(
         }
         Command::Demote { by, expect, node } => state.demote(slot, by, *expect, *node, changes),
         Command::CancelVoters { by, requested } => state.cancel_voters(by, *requested, changes),
+        Command::AdmitClients { by, generation } => state.admit_clients(by, *generation, changes),
         Command::UpdateNode {
             by,
             node,
@@ -430,6 +431,7 @@ fn bootstrap(slot: Slot, version: u32, request: &Bootstrap) -> Result<State, Rej
             elected: slot,
             change: None,
             rebalance: None,
+            admins_only: false,
         },
         clock: Clock::default(),
         nodes: BTreeMap::from([(FIRST_NODE, node)]),
@@ -597,7 +599,7 @@ impl State {
         // have seen the slot being applied, so the later one is stale.
         let current = node.boot_slot();
         if boot.expected_prev != current || current >= Some(slot) {
-            return Err(Rejected::StaleBoot { current });
+            return Err(node.stale_boot());
         }
         if node.used_nonces.contains(&boot.nonce) {
             return Err(Rejected::NonceConflict);

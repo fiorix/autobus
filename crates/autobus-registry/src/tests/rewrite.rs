@@ -290,7 +290,11 @@ fn whatever_was_under_way_is_over() {
         let last = shard.epochs.last().expect("assigned once");
         assert_eq!((last.phase, last.superseded), (Phase::Closing, Some(slot)));
         let generation = NEXT;
-        let recovery = StopEvidence::Recovery { generation };
+        let was_open = true;
+        let recovery = StopEvidence::Recovery {
+            generation,
+            was_open,
+        };
         assert_eq!(last.evidence.stop, Some(recovery));
         assert!(last.stopped);
     }
@@ -307,7 +311,10 @@ fn whatever_was_under_way_is_over() {
     let mut expected = was.clone();
     let mut evidence = (*was.evidence).clone();
     assert_eq!((was.stopped, &evidence.stop), (false, &None));
-    evidence.stop = Some(StopEvidence::Recovery { generation: NEXT });
+    evidence.stop = Some(StopEvidence::Recovery {
+        generation: NEXT,
+        was_open: false,
+    });
     (expected.stopped, expected.evidence) = (true, Arc::new(evidence));
     let is = now.epoch(closed).expect("on record");
     assert_eq!(format!("{is:?}"), format!("{expected:?}"));
@@ -349,7 +356,11 @@ fn nobody_reports_a_recovery() {
     let sequencer = rig.epoch(key).sequencer;
     rig.reseat(&[], 0).expect("reseat");
     let generation = GENERATION;
-    let evidence = StopEvidence::Recovery { generation };
+    let was_open = false;
+    let evidence = StopEvidence::Recovery {
+        generation,
+        was_open,
+    };
     let stop = Command::StopSequencer {
         key,
         sequencer,
@@ -370,7 +381,7 @@ fn a_destroyed_node_is_blocked_with_the_last_process_that_ran_there() {
     rig.remove(5, true).expect("removed");
     let before = rig.view();
     let last = rig.incarnation(2);
-    let (mut rig, _) = recovered(&rig, &plan(&[1], &[2, 5, 6]));
+    let (rig, _) = recovered(&rig, &plan(&[1], &[2, 5, 6]));
     let slot = rig.applied();
     let now = rig.view();
     let begun = rig.registry.state().expect("a cluster").cluster.active();
@@ -386,14 +397,6 @@ fn a_destroyed_node_is_blocked_with_the_last_process_that_ran_there() {
     let banned = |id| node(&now, id).banned.clone();
     assert!(banned(2).contains(&last) && banned(3).is_empty());
     assert!(banned(6).contains(&rig.incarnation(6)));
-
-    // Whoever finds it after all lets it in as any other that is blocked.
-    let boot = rig.boot_command(2);
-    assert_eq!(rig.apply(None, boot), Err(Rejected::NotPermitted));
-    rig.boot(1);
-    rig.unblock(2).expect("let in");
-    rig.boot(2);
-    assert!(rig.is_up(2) && rig.view().is_banned(last));
 }
 
 /// The members did not hear of a commit that was told of when it was to be
@@ -461,8 +464,7 @@ fn an_end_that_is_known_stays() {
     assert_eq!(rig.unresolved(), [S0]);
 }
 
-/// A clean end needs no word that the sequencer has stopped, but a loss does,
-/// and the last copy can go with the nodes that are destroyed.
+/// A clean end needs no word that the sequencer has stopped, but a loss does.
 #[test]
 fn what_was_handed_over_can_be_declared_lost_later() {
     let mut rig = Rig::new(3, 1, 6);
@@ -473,8 +475,9 @@ fn what_was_handed_over_can_be_declared_lost_later() {
     let lost = super::retention::force(&rig, key, all);
     assert_eq!(rig.clone().run(lost), Err(Rejected::StopRequired));
 
+    // Their disks fail only after the recovery.
     let left: Vec<_> = (1..=6).filter(|node| !holders.contains(node)).collect();
-    let (mut rig, _) = recovered(&rig, &plan(&left, &holders));
+    let (mut rig, _) = recovered(&rig, &plan(&left, &[]));
     boot_all(&mut rig, left);
     let mut lost = super::retention::force(&rig, key, all);
     if let Command::ForceEnd { gone, .. } = &mut lost {
@@ -499,9 +502,15 @@ fn a_second_recovery_leaves_the_first_one_as_it_is() {
         generation: last,
         ..plan(&[2, 3], &[1])
     };
-    let (mut rig, made) = recovered(&rig, &again);
+    let (rig, made) = recovered(&rig, &again);
     let stop = |rig: &Rig, key| rig.epoch(key).evidence.stop.clone();
-    let by = |generation| Some(StopEvidence::Recovery { generation });
+    let was_open = true;
+    let by = |generation| {
+        Some(StopEvidence::Recovery {
+            generation,
+            was_open,
+        })
+    };
     assert_eq!((stop(&rig, old), stop(&rig, current)), (by(NEXT), by(last)));
     assert_eq!(made.view.cluster.generations, [GENERATION, NEXT, last]);
     let known = Plan {
@@ -512,23 +521,6 @@ fn a_second_recovery_leaves_the_first_one_as_it_is() {
         refusal(&rig, &known),
         RewriteError::KnownGeneration(NEXT)
     ));
-    // Both are gone with the node, as far as nobody else has them.
-    for node in [2, 3] {
-        rig.boot(node);
-    }
-    for key in [old, current] {
-        let tails = [2, 3].map(|node| (node, tail(true, 4, 4)));
-        let answers = rig.answers(key, &tails);
-        let missing = vec![NodeId(1)];
-        let command = rig.decided(key, &tails);
-        let refused = Err(Rejected::IncompleteEvidence { missing });
-        assert_eq!(rig.by(2, command), refused);
-        rig.by(2, Command::Fenced { key, answers }).expect("fenced");
-        let command = rig.without(key, &[1], Vec::new());
-        rig.by(2, command).expect("forced");
-        let decision = rig.epoch(key).decision.expect("decided");
-        assert_eq!(decision.end, offset(4));
-    }
 }
 
 /// Real registries stop, one of them is copied, and others go on from that.
@@ -815,13 +807,17 @@ fn a_survivor_gets_another_registry_before_its_first_boot() {
         last_boot,
     };
     let current = last_boot.map(|boot| boot.boot_slot);
+    // It is the one that the node ran as before the recovery.
+    let mut nonce = [0xb0; 16];
+    nonce[..8].copy_from_slice(&node.0.to_le_bytes());
+    let nonce = Some(nonce);
     let same_slot = last_boot.map(|boot| Incarnation {
         generation: NEXT,
         ..boot
     });
     for wrong in [None, same_slot] {
         let refused = network.submit(seed, ask(NEXT, wrong));
-        assert_eq!(refused, Err(Rejected::StaleBoot { current }));
+        assert_eq!(refused, Err(Rejected::StaleBoot { current, nonce }));
     }
     let replica = ReplicaId(6);
     let rebound = network.submit(seed, ask(NEXT, last_boot));

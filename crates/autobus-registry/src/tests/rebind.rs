@@ -158,8 +158,7 @@ fn a_member_id_is_not_given_to_just_anybody() {
     hold(&mut rig, lost(4, 5, 1, last), present(4));
     // The first reason that there is, of three.
     hold(&mut rig, lost(2, 2, 1, last), Rejected::StillVotes);
-    let current = rig.view().nodes[&NodeId(4)].boot;
-    let stale = Rejected::StaleBoot { current };
+    let stale = rig.stale_boot(4);
     hold(&mut rig, lost(4, 4, 1, None), stale.clone());
     hold(&mut rig, lost(4, 4, 1, last), Rejected::StillRuns);
     assert_eq!(rig.state_bytes(), before);
@@ -181,8 +180,7 @@ fn a_member_id_is_not_given_to_just_anybody() {
     // from elsewhere another node or generation.
     rig.boot(4);
     rig.down(4).expect("down");
-    let current = rig.view().nodes[&NodeId(4)].boot;
-    let stale = Rejected::StaleBoot { current };
+    let stale = rig.stale_boot(4);
     let boot = rig.incarnation(4);
     let generation = GenerationId([9; 16]);
     let strange = Incarnation { generation, ..boot };
@@ -226,6 +224,22 @@ fn a_member_id_is_not_given_to_just_anybody() {
     assert_eq!(rig.last_rebind(4), None);
 }
 
+/// Its sender can ask again what became of the request. So the outcome is
+/// part of the state, and what it is made of belongs to the format.
+#[test]
+fn a_refusal_is_in_the_snapshot() {
+    let mut rig = super::voters::rig(3, 4);
+    let stale = rig.stale_boot(4);
+    let kept = stale.to_bytes();
+    let is_kept = |rig: &Rig| {
+        let snapshot = rig.registry.snapshot();
+        snapshot.windows(kept.len()).any(|part| part == kept)
+    };
+    assert!(!is_kept(&rig));
+    assert_eq!(rig.run(lost(4, 4, 1, None)), Err(stale));
+    assert!(is_kept(&rig));
+}
+
 #[test]
 fn a_node_that_never_ran_can_ask_too() {
     let mut rig = Rig::cold(bootstrap(1, 1), vec![plain_node(), plain_node()]);
@@ -233,7 +247,7 @@ fn a_node_that_never_ran_can_ask_too() {
     rig.hand_votes(&[1]);
     let boot = Some(rig.incarnation(1));
     let refused = rig.run(lost(2, 2, 1, boot));
-    assert_eq!(refused, Err(Rejected::StaleBoot { current: None }));
+    assert_eq!(refused, Err(rig.stale_boot(2)));
     assert_eq!(rig.run(lost(2, 2, 1, None)), has(4));
     assert_eq!(rig.boot(2).node, NodeId(2));
 }

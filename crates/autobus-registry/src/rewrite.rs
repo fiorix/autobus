@@ -3,14 +3,14 @@
 //!
 //! What the old voters decided after the snapshot is lost, and nobody knows
 //! how much that was. So nothing that was open stays open, and an epoch
-//! without an end on record keeps only what is proven to be committed. What
-//! is known of the history stays.
+//! without an end on record keeps only what cannot have been given up since.
+//! What is known of the history stays.
 
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
-use autobus_core::id::{GenerationId, NodeId, Offset, ReplicaId, ShardId, Slot};
+use autobus_core::id::{EpochKey, GenerationId, NodeId, Offset, ReplicaId, ShardId, Slot};
 use autobus_core::registry::{Genesis, NodeState, RegistryView, StopEvidence};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::Digest;
@@ -34,8 +34,9 @@ pub struct Plan {
     pub generation: GenerationId,
     /// Its voters, in the order in which they lead.
     pub voters: Vec<NodeId>,
-    /// The nodes that never come back. They are blocked, and so are the last
-    /// processes that ran there. Any other node can take part again.
+    /// The nodes that never come back. They are blocked for good, and so are
+    /// the last processes that ran there. No epoch waits for them, and what
+    /// only they have on record is lost. Any other node can take part again.
     pub destroyed: BTreeSet<NodeId>,
 }
 
@@ -136,9 +137,10 @@ impl From<OpenError> for RewriteError {
 /// Before that every process of the old generation has to be stopped, also
 /// where nobody can reach it: this puts on record that none of them runs.
 ///
-/// Tokens, client keys and the states of nodes stay as they are in the
-/// snapshot. What admins changed after it is lost, so they have to look at
-/// all of that again.
+/// Client keys and the states of nodes stay as they are in the snapshot. What
+/// admins changed after it is lost, so they have to look at all of that again,
+/// and only admins are served until one of them lets the clients in. All join
+/// tokens are gone.
 pub fn rewrite(
     snapshot: &Bytes,
     genesis: &Genesis,
@@ -287,14 +289,20 @@ impl State {
     ) -> Result<Vec<ReplicaId>, RewriteError> {
         let leader_order = self.voters_of(plan)?;
         let generation = plan.generation;
+        // One that was superseded in this very slot is none of them: somebody
+        // can have ended it further on.
+        let opened = self.shards.iter().filter_map(Shard::open);
+        let opened: BTreeSet<EpochKey> = opened.map(|epoch| epoch.key).collect();
         for shard in (0..self.cluster.shard_count).map(ShardId) {
             self.supersede(slot, shard);
         }
         // What was accepted after the snapshot is lost, with its IDs, also in
         // a shard that seems to have been idle.
         let window_ms = self.cluster.max_dedup_window_ms;
+        let mut destroyed = self.cluster.destroyed();
+        destroyed.extend(&plan.destroyed);
         for shard in self.shards.iter_mut() {
-            shard.go_on_in(generation);
+            shard.go_on_in(generation, &opened, &destroyed)?;
             shard.owe_id_hold(window_ms);
             shard.settle(slot);
         }
@@ -309,12 +317,13 @@ impl State {
                 continue;
             };
             node.banned.extend(last);
-            // It is not removed: an epoch that waits for it needs a node that
-            // an admin can give up.
+            // It is not removed: an epoch without an end can still name it.
             if node.state != NodeState::Blocked {
                 (node.state, node.changed) = (NodeState::Blocked, slot);
             }
         }
+        // One that was used up or expired since would admit nodes again.
+        self.tokens.clear();
         // The first boot begins the wait for the others.
         self.cold_since_ms = None;
 
@@ -322,6 +331,7 @@ impl State {
         cluster.voters.clone_from(&leader_order);
         cluster.voters.sort_unstable();
         (cluster.elected, cluster.change) = (slot, None);
+        cluster.admins_only = true;
         if let Some(rebalance) = &mut cluster.rebalance {
             rebalance.left = None;
         }
@@ -368,8 +378,13 @@ impl State {
 
 impl Shard {
     /// Leaves the generation before, in which nothing is open any more, for
-    /// `generation`.
-    fn go_on_in(&mut self, generation: GenerationId) {
+    /// `generation`. Those in `opened` were open until now.
+    fn go_on_in(
+        &mut self,
+        generation: GenerationId,
+        opened: &BTreeSet<EpochKey>,
+        destroyed: &BTreeSet<NodeId>,
+    ) -> Result<(), RewriteError> {
         self.high_water = None;
         self.exclusions.clear();
         self.reseats.clear();
@@ -380,11 +395,15 @@ impl Shard {
             let marked = marks.filter(|through| epoch.point(through.offset) == *through);
             let marked = marked.map(|through| through.offset).max();
             let epoch = Arc::make_mut(epoch);
-            epoch
-                .stop
-                .get_or_insert(StopEvidence::Recovery { generation });
+            epoch.stop.get_or_insert(StopEvidence::Recovery {
+                generation,
+                was_open: opened.contains(&epoch.key),
+            });
             epoch.count_mark(marked.unwrap_or(Offset::ZERO));
+            let given_up = epoch.give_up(destroyed);
+            given_up.map_err(|_| RewriteError::Broken("an end has no version left"))?;
         }
+        Ok(())
     }
 }
 

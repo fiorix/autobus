@@ -16,8 +16,8 @@ use autobus_core::id::{
 use autobus_core::position::Cursor;
 use autobus_core::range::{LossRange, OffsetRange, retained};
 use autobus_core::registry::{
-    Applied, KeyAuthor, Mark, NodeState, Phase, Rebind, Settings, StopEvidence, TailReport,
-    keeps_seat,
+    Applied, KeyAuthor, Mark, NodeState, Phase, Rebind, Rejected, Settings, StopEvidence,
+    TailReport, keeps_seat,
 };
 
 use crate::moves::counts_still;
@@ -142,7 +142,7 @@ pub(crate) struct Generation {
     /// before is of an earlier one, so a slot tells the generation.
     pub begins: Slot,
     /// The nodes of which an operator said then that they never come back.
-    /// An epoch that waits for one waits until somebody gives it up there.
+    /// No epoch waits for one, and what only they held is lost.
     pub destroyed: BTreeSet<NodeId>,
 }
 
@@ -172,6 +172,16 @@ pub(crate) struct Cluster {
     pub change: Option<Change>,
     /// The last one that an operator asked for.
     pub rebalance: Option<Rebalance>,
+    /// Whether an admin has still to let the clients in after a recovery.
+    pub admins_only: bool,
+}
+
+impl Cluster {
+    /// The nodes that were named as destroyed, in any recovery.
+    pub fn destroyed(&self) -> BTreeSet<NodeId> {
+        let named = self.generations.iter().flat_map(|known| &known.destroyed);
+        named.copied().collect()
+    }
 }
 
 codec_struct!(Cluster {
@@ -186,7 +196,8 @@ codec_struct!(Cluster {
     voters,
     elected,
     change,
-    rebalance
+    rebalance,
+    admins_only
 });
 
 /// A pass through all shards that moves each to where a placement from
@@ -347,6 +358,15 @@ impl Node {
 
     pub fn boot_slot(&self) -> Option<Slot> {
         self.boot.as_ref().map(|boot| boot.slot)
+    }
+
+    /// Refuses whoever takes another boot for the last one, and says whose
+    /// that is.
+    pub fn stale_boot(&self) -> Rejected {
+        Rejected::StaleBoot {
+            current: self.boot_slot(),
+            nonce: self.boot.as_ref().map(|boot| boot.nonce),
+        }
     }
 
     /// Whether the current boot is banned. Only a later one brings the node
@@ -903,13 +923,23 @@ impl State {
                 && self.cluster.active().begins.0 <= applied.0.saturating_add(1),
             "generations that do not follow each other",
         )?;
-        let mut destroyed = generations.iter().flat_map(|known| &known.destroyed);
+        let destroyed = self.cluster.destroyed();
         ensure(
             generations
                 .first()
                 .is_some_and(|first| first.destroyed.is_empty())
-                && destroyed.all(|id| self.nodes.contains_key(id)),
+                && destroyed.iter().all(|id| self.nodes.contains_key(id)),
             "a destroyed node that nobody knows",
+        )?;
+        // Every epoch counts it as gone. So it can hold nothing of a later
+        // one, and nothing that it says may be missed.
+        ensure(
+            destroyed.iter().all(|id| !self.nodes[id].is_member()),
+            "a destroyed node that takes part",
+        )?;
+        ensure(
+            !self.cluster.admins_only || generations.len() > 1,
+            "clients kept out without a recovery",
         )?;
         ensure(
             self.shards.len() as u64 == u64::from(self.cluster.shard_count),
@@ -1163,7 +1193,7 @@ impl State {
                     "an abandoned epoch that is not given up",
                 )?;
                 let stopped_by = match &epoch.stop {
-                    Some(StopEvidence::Recovery { generation }) => Some(*generation),
+                    Some(StopEvidence::Recovery { generation, .. }) => Some(*generation),
                     _ => None,
                 };
                 let place = |generation| self.cluster.place(generation);

@@ -1,0 +1,325 @@
+//! What an operator names as destroyed when the cluster is recovered is given
+//! up everywhere and for good, and only admins are served to begin with.
+
+use autobus_core::id::Permissions;
+use autobus_core::registry::{Decision, Phase, TailReport};
+
+use super::moves::undrain;
+use super::retention::{hand_over, members};
+use super::rewrite::{plan, recovered};
+use super::voters::promote;
+use super::*;
+use crate::{Plan, SnapshotError};
+
+const THIRD: GenerationId = GenerationId([0x33; 16]);
+
+/// `rig` in the next generation, with all nodes up that are left.
+fn begun(rig: &Rig, plan: &Plan) -> Rig {
+    let (mut rig, _) = recovered(rig, plan);
+    let view = rig.view();
+    let left = view.nodes.iter().filter(|(_, node)| node.state.is_member());
+    for (id, _) in left {
+        rig.boot(id.0);
+    }
+    rig
+}
+
+/// Those of `rig` that are not in `destroyed`, and vote.
+fn others(rig: &Rig, destroyed: &[u64]) -> Vec<u64> {
+    let view = rig.view();
+    let left = view.nodes.keys().map(|id| id.0);
+    left.filter(|id| !destroyed.contains(id)).collect()
+}
+
+fn without_nodes(rig: &Rig, destroyed: &[u64]) -> Rig {
+    begun(rig, &plan(&others(rig, destroyed), destroyed))
+}
+
+fn decision(rig: &Rig, key: EpochKey) -> Decision {
+    rig.epoch(key).decision.expect("decided")
+}
+
+fn lost_after(end: u64) -> LossRange {
+    LossRange::unknown_tail(offset(end + 1)).expect("a tail")
+}
+
+#[test]
+fn nobody_waits_for_a_destroyed_member() {
+    let rig = Rig::new(3, 1, 6);
+    let old = rig.current();
+    let nodes = members(&rig, old);
+    let mut rig = without_nodes(&rig, &nodes[..1]);
+    // The others have to report all the same.
+    let clean = |at: usize, end| (nodes[at], tail(true, end, 4));
+    let command = rig.decided(old, &[clean(1, 9)]);
+    let missing = vec![NodeId(nodes[2])];
+    let refused = Err(Rejected::IncompleteEvidence { missing });
+    assert_eq!(rig.run(command), refused);
+    // It can have been the one that had less, and that ended the epoch.
+    let command = rig.decided(old, &[clean(1, 9), clean(2, 8)]);
+    rig.run(command).expect("decided");
+    let decision = decision(&rig, old);
+    assert_eq!(
+        (decision.end, decision.losses),
+        (offset(4), vec![lost_after(4)])
+    );
+    assert!(rig.epoch(old).evidence.forced.is_empty());
+}
+
+#[test]
+fn an_epoch_of_which_nobody_is_left_ends_without_a_word() {
+    let mut rig = Rig::new(3, 1, 6);
+    let old = rig.current();
+    let nodes = members(&rig, old);
+    super::retention::release(&mut rig, old, 6).expect("noted");
+    let proved = rig.epoch(old).committed_prefix;
+    let mut rig = without_nodes(&rig, &nodes);
+    let command = rig.decided(old, &[]);
+    rig.run(command).expect("decided");
+    let decision = decision(&rig, old);
+    assert_eq!((decision.end, decision.losses.len()), (proved, 1));
+}
+
+/// An admin who gives up one more node need not name those again.
+#[test]
+fn a_forced_end_counts_the_destroyed_nodes_as_gone() {
+    let rig = Rig::new(3, 1, 6);
+    let old = rig.current();
+    let nodes = members(&rig, old);
+    let mut rig = without_nodes(&rig, &nodes[..1]);
+    let answers = rig.answers(old, &[(nodes[2], tail(true, 8, 4))]);
+    rig.run(Command::Fenced { key: old, answers })
+        .expect("fenced");
+    let command = rig.without(old, &nodes[1..2], Vec::new());
+    rig.run(command).expect("forced");
+    assert_eq!(decision(&rig, old).end, offset(4));
+    let forced = &rig.epoch(old).evidence.forced[0];
+    assert_eq!(forced.gone, [rig.incarnation(nodes[1])]);
+}
+
+/// `prepare` tells by the version which shards lose something.
+#[test]
+fn what_only_destroyed_nodes_have_on_record_is_lost_with_them() {
+    let mut rig = Rig::new(3, 1, 6);
+    let key = rig.current();
+    let nodes = members(&rig, key);
+    rig.reseat(&[], 0).expect("reseat");
+    let short = TailReport {
+        beyond: vec![range(6, 6)],
+        ..tail(false, 3, 2)
+    };
+    let tails = [
+        (nodes[0], tail(false, 9, 2)),
+        (nodes[1], short),
+        (nodes[2], tail(false, 3, 2)),
+    ];
+    let command = rig.decided(key, &tails);
+    rig.run(command).expect("decided");
+    let before = decision(&rig, key);
+    assert_eq!((before.version, before.end), (0, offset(9)));
+
+    // Two ranges, and still one new version.
+    let without = without_nodes(&rig, &nodes[..1]);
+    let after = decision(&without, key);
+    let lost = [range(4, 5), range(7, 9)].map(LossRange::bounded);
+    let lost = [&lost[..], &before.losses].concat();
+    assert_eq!((after.version, after.losses.clone()), (1, lost));
+    assert_eq!(after.end, before.end);
+    // Nobody has to say it again, and nothing is lost twice.
+    let again = Plan {
+        generation: THIRD,
+        ..plan(&others(&without, &nodes[..1]), &[])
+    };
+    assert_eq!(decision(&begun(&without, &again), key), after);
+
+    // Somebody else has all that these two hold.
+    let without = without_nodes(&rig, &nodes[1..]);
+    assert_eq!(decision(&without, key), before);
+}
+
+#[test]
+fn an_epoch_that_was_handed_over_can_be_lost_as_well() {
+    let mut rig = Rig::new(3, 1, 6);
+    let key = hand_over(&mut rig, 5);
+    let holders = members(&rig, key);
+    let before = decision(&rig, key);
+    let without = without_nodes(&rig, &holders[1..]);
+    assert_eq!(decision(&without, key), before);
+    let without = without_nodes(&rig, &holders);
+    let after = decision(&without, key);
+    let lost = [LossRange::bounded(range(1, 5))];
+    assert_eq!((after.version, &after.losses[..]), (1, &lost[..]));
+    assert_eq!(without.epoch(key).phase, Phase::Recovered);
+}
+
+/// A member that lost it since took it back. The operator has said nothing of
+/// that, and somebody can still find a copy.
+#[test]
+fn what_nobody_has_on_record_is_left_alone() {
+    let mut rig = Rig::new(3, 1, 6);
+    let key = rig.current();
+    let nodes = members(&rig, key);
+    rig.reseat(&[], 0).expect("reseat");
+    let ends = [9, 5, 5];
+    let tails: Vec<_> = (0..3)
+        .map(|at| (nodes[at], tail(false, ends[at], 2)))
+        .collect();
+    let command = rig.decided(key, &tails);
+    rig.run(command).expect("decided");
+    rig.boot(nodes[0]);
+    let answers = rig.answers(key, &[(nodes[0], tail(false, 5, 2))]);
+    rig.run(Command::Fenced { key, answers }).expect("noted");
+    let before = decision(&rig, key);
+    let without = without_nodes(&rig, &nodes[..1]);
+    assert_eq!(decision(&without, key), before);
+}
+
+/// Epochs of both generations are without an end, and each loses another one
+/// of its members.
+#[test]
+fn a_second_disaster_ends_what_the_first_one_left() {
+    let rig = Rig::new(3, 1, 7);
+    let first = rig.current();
+    let gone = members(&rig, first)[0];
+    let rig = without_nodes(&rig, &[gone]);
+    let second = rig.current();
+    let both = members(&rig, second);
+    let next = both
+        .iter()
+        .find(|node| !members(&rig, first).contains(node));
+    let next = *next.expect("another node");
+    let left = others(&rig, &[gone, next]);
+    let again = Plan {
+        generation: THIRD,
+        ..plan(&left, &[next])
+    };
+    let mut rig = begun(&rig, &again);
+    assert_eq!(
+        rig.view().cluster.destroyed,
+        [gone, next].map(NodeId).into()
+    );
+    for key in [first, second] {
+        assert!(rig.epoch(key).was_open());
+        let names = members(&rig, key).into_iter();
+        let tails = names.filter(|node| left.contains(node));
+        let tails: Vec<_> = tails.map(|node| (node, tail(true, 8, 4))).collect();
+        assert_eq!(tails.len(), 2);
+        let command = rig.decided(key, &tails);
+        rig.run(command).expect("decided");
+        assert_eq!(decision(&rig, key).losses, [lost_after(4)]);
+    }
+}
+
+/// Every epoch has given it up. If it came back, what it holds would
+/// contradict what was told of it.
+#[test]
+fn a_destroyed_node_never_comes_back() {
+    let mut rig = Rig::new(1, 1, 6);
+    rig.hand_votes(&[1]);
+    rig.block(4, true).expect("blocked");
+    rig.block(5, true).expect("blocked");
+    rig.finish_all();
+    rig.remove(5, true).expect("removed");
+    let last = [2, 5].map(|node| rig.incarnation(node));
+    let rig = begun(&rig, &plan(&[1, 3], &[2, 5]));
+    // The next one names another.
+    let again = Plan {
+        generation: THIRD,
+        ..plan(&[1], &[3])
+    };
+    let later = begun(&rig, &again);
+    for mut rig in [rig, later] {
+        let now = rig.view().time_ms;
+        let elected = rig.view().cluster.elected;
+        let generation = rig.view().active_generation().expect("bootstrapped");
+        rig.run(super::admission::token(now + 60_000, 9, Roles::ALL))
+            .expect("a token");
+        for (node, last) in [2, 5].into_iter().zip(last) {
+            let id = NodeId(node);
+            let known = rig.view().nodes[&id].clone();
+            let mut admit = super::admission::admit_until(now + 60_000, 0, Roles::ALL);
+            if let Command::Admit { key, .. } = &mut admit {
+                *key = known.key;
+            }
+            let commands = [
+                super::shut_out::unblock(node, known.changed),
+                undrain(node, known.changed),
+                promote(elected.0, &[node]),
+                rig.boot_command(node),
+                admit,
+                Command::Rebind {
+                    generation,
+                    node: id,
+                    expect: known.replica,
+                    operation: [1; 16],
+                    last_boot: Some(last),
+                },
+                Command::NodeGrant {
+                    from: last,
+                    grant: [1; 16],
+                    key: ClientKey([0xab; 32]),
+                    seen: rig.applied(),
+                },
+            ];
+            for command in commands {
+                rig.run(command.clone()).expect_err("it is out for good");
+                let state = rig.view().nodes[&id].state;
+                assert_eq!(state, known.state, "{command:?}");
+            }
+            assert!(!known.state.is_member() && rig.view().is_shut_out(last));
+        }
+        // That is not so of one that an admin has blocked before.
+        rig.unblock(4).expect("let in");
+        rig.boot(4);
+    }
+}
+
+/// The state can be older than what admins changed last. So one of them looks
+/// at it before anybody else is served.
+#[test]
+fn only_an_admin_lets_the_clients_in() {
+    let mut rig = Rig::new(3, 1, 3);
+    let user = ClientKey([0xae; 32]);
+    rig.set_key(ADMIN, user, Permissions::READ).expect("set");
+    let now = rig.view().time_ms;
+    rig.run(super::admission::token(now + 60_000, 9, Roles::ALL))
+        .expect("a token");
+    let admit = |by, generation| Command::AdmitClients { by, generation };
+    // In a cluster that was never recovered they are in.
+    assert!(!rig.view().cluster.admins_only);
+    let before = rig.view().cluster.clone();
+    assert_eq!(rig.run(admit(ADMIN, GENERATION)), Ok(Applied::AdmitClients));
+    assert!(Arc::ptr_eq(&rig.view().cluster, &before));
+    let mut never = rig.registry.clone();
+    never.edit(|state| state.cluster.admins_only = true);
+    let refused = Registry::from_snapshot(&never.snapshot()).err();
+    let what = "clients kept out without a recovery";
+    assert_eq!(refused, Some(SnapshotError::Inconsistent(what)));
+
+    let mut rig = begun(&rig, &plan(&[1, 2, 3], &[]));
+    let next = rig.view().active_generation().expect("bootstrapped");
+    let is_shut = |rig: &Rig| rig.view().cluster.admins_only;
+    assert!(is_shut(&rig) && rig.view().tokens.is_empty());
+    assert_eq!(rig.run(admit(user, next)), Err(Rejected::NotPermitted));
+    assert_eq!(rig.run(admit(ADMIN, GENERATION)), Err(Rejected::Invalid));
+    assert!(is_shut(&rig));
+    let mut open = rig.clone();
+    for _ in 0..2 {
+        assert_eq!(open.run(admit(ADMIN, next)), Ok(Applied::AdmitClients));
+        assert!(!is_shut(&open));
+    }
+
+    // Whether that was lost with the next disaster or not, an admin has to
+    // look again, and what was sent before does not count.
+    for rig in [rig, open] {
+        let again = Plan {
+            generation: THIRD,
+            ..plan(&[1, 2, 3], &[])
+        };
+        let mut rig = begun(&rig, &again);
+        assert_eq!(rig.run(admit(ADMIN, next)), Err(Rejected::Invalid));
+        assert!(is_shut(&rig));
+        rig.run(admit(ADMIN, THIRD)).expect("let in");
+        assert!(!is_shut(&rig));
+    }
+}
