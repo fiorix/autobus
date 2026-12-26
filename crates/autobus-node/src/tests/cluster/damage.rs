@@ -48,23 +48,30 @@ impl Cluster {
         lacks.collect()
     }
 
-    // The node says that it lacks `ranges`, and some time later that it lacks
-    // nothing. Then its own disk has all of the epoch, also for a process
-    // that starts on it.
+    fn copied(&mut self, node: u64) -> u64 {
+        let page = self.core(node).metrics().into_text();
+        let mut lines = page.lines();
+        let copied = lines.find_map(|line| line.strip_prefix("autobus_node_copied_records_total "));
+        copied.expect("a number").parse().expect("a number")
+    }
+
+    // The node copies as many records as it lost since it started. It does not
+    // wait until it has told anybody. Then its own disk has all of the epoch,
+    // also for a process that starts on it.
     #[track_caller]
-    fn is_mended(&mut self, node: u64, ranges: &[(u64, u64)]) {
-        self.pass_until(100, 10_000, "the node says what it lacks", |cluster| {
-            !cluster.lacks(node).is_empty()
-        });
-        assert_eq!(self.lacks(node), ranges);
-        self.pass_until(100, 30_000, "it lacks nothing any more", |cluster| {
-            cluster.lacks(node).is_empty()
-        });
+    fn is_mended(&mut self, node: u64, lost: u64) {
+        for _ in 0..100 {
+            if self.copied(node) == lost {
+                break;
+            }
+            self.pass(100);
+        }
+        assert_eq!(self.copied(node), lost);
         self.pass_until(100, 10_000, "it has compared", |cluster| {
             cluster.view().nodes[&NodeId(node)].compared
         });
+        assert_eq!(self.lacks(node), []);
         let said = self.first_epoch().lacks_said(NodeId(node));
-        assert!(said > Slot(0));
         self.stop(node);
         self.start(node);
         for _ in 0..10 {
@@ -73,6 +80,7 @@ impl Cluster {
         let first = self.first_epoch();
         assert_eq!(first.lacks(NodeId(node)), []);
         assert_eq!(first.lacks_said(NodeId(node)), said, "it had more to say");
+        assert_eq!(self.copied(node), 0);
         let all: Vec<u64> = self.nodes().filter(|other| *other != node).collect();
         for other in all {
             self.crash(other);
@@ -90,7 +98,7 @@ fn a_record_that_a_start_finds_damaged_is_told_and_copied_again() {
     cluster.stop(1);
     assert!(cluster.damage_nth(1, 1));
     cluster.start(1);
-    cluster.is_mended(1, &[(2, 2)]);
+    cluster.is_mended(1, 1);
 }
 
 /// It got damaged while the node ran, and nobody knew until it was read.
@@ -102,7 +110,7 @@ fn a_record_that_a_read_finds_damaged_is_told_and_copied_again() {
     disk.corrupt(&file, at, 1).expect("a bit flips");
     let read = cluster.read(1, NAME);
     assert_eq!(read, ["1:1", "1:2", "1:3"], "another node has it");
-    cluster.is_mended(1, &[(2, 2)]);
+    cluster.is_mended(1, 1);
 }
 
 /// It got damaged while the node ran, and nobody wants it. The node looks
@@ -118,7 +126,7 @@ fn a_record_that_nobody_reads_is_found_damaged_and_copied_again() {
     }
     assert_eq!(cluster.lacks(1), [], "nobody has looked yet");
     cluster.pass(24 * 3_600_000);
-    cluster.is_mended(1, &[(2, 2)]);
+    cluster.is_mended(1, 1);
 }
 
 /// Its disk is one that was copied before the records came, and nothing on it
@@ -134,7 +142,7 @@ fn a_disk_that_was_set_back_is_given_what_it_lacks() {
     cluster.crash(1);
     cluster.set_back(1, copy);
     cluster.start(1);
-    cluster.is_mended(1, &[(1, 3)]);
+    cluster.is_mended(1, 3);
 }
 
 /// The two that have a record take turns in losing it. As long as one has it
@@ -147,12 +155,8 @@ fn a_record_survives_as_long_as_one_node_has_it() {
         cluster.stop(node);
         assert!(cluster.damage_nth(node, 0));
         cluster.start(node);
-        cluster.pass_until(100, 10_000, "the node says what it lacks", |cluster| {
-            !cluster.lacks(node).is_empty()
-        });
-        cluster.pass_until(100, 30_000, "it lacks nothing any more", |cluster| {
-            cluster.lacks(node).is_empty() && cluster.all_compared()
-        });
+        cluster.pass_until(100, 30_000, "all have compared", Cluster::all_compared);
+        assert_eq!((cluster.copied(node), cluster.lacks(node)), (1, vec![]));
     }
     for node in 1..=3 {
         assert_eq!(cluster.read(node, NAME), ["1:1", "1:2", "1:3"]);
@@ -211,9 +215,10 @@ fn every_node_says_what_it_has_of_a_stretch() {
     };
     let all = Some(Vec::from_iter(range(1, 3)));
     let some = Some(Vec::from_iter(range(1, 1).into_iter().chain(range(3, 3))));
-    let wanted = vec![(1, some.clone()), (2, all.clone()), (3, all.clone())];
+    let wanted = vec![(1, some), (2, all.clone()), (3, all.clone())];
     assert_eq!(said(&mut cluster, 1), wanted);
+    // The first one has copied it since, because it was asked.
     cluster.crash(2);
-    let wanted = vec![(1, some), (2, None), (3, all)];
+    let wanted = vec![(1, all.clone()), (2, None), (3, all)];
     assert_eq!(said(&mut cluster, 30_000), wanted);
 }

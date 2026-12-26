@@ -4171,12 +4171,18 @@ fn a_read_ends_early_only_in_front_of_what_no_disk_has() {
             assert_eq!(epoch.phase, Phase::Recovered);
             epoch.locations.iter().map(|copy| copy.node.0).collect()
         };
+        // All of it goes bad at once, or one gets back from another what that
+        // one loses only later.
         let mut left = BTreeSet::new();
+        let down: Vec<u64> = holders
+            .iter()
+            .copied()
+            .filter(|_| dice.roll(2) > 0)
+            .collect();
+        for node in &down {
+            cluster.crash(*node);
+        }
         for node in holders {
-            let runs = dice.roll(2) == 0;
-            if !runs {
-                cluster.crash(node);
-            }
             let records = cluster.on_its_disk(node);
             assert_eq!(records.len(), RECORDS);
             for (nth, (file, at)) in records.iter().enumerate() {
@@ -4187,11 +4193,11 @@ fn a_read_ends_early_only_in_front_of_what_no_disk_has() {
                 let disk = &cluster.members[node as usize - 1].disk;
                 disk.corrupt(file, *at, 1).expect("a byte that is there");
             }
-            if !runs {
-                cluster.start(node);
-                cluster.pass(10_000);
-            }
         }
+        for node in down {
+            cluster.start(node);
+        }
+        cluster.pass(10_000);
         let whole = (0..RECORDS).take_while(|nth| left.contains(nth)).count();
         for node in 1..=4 {
             for max_items in [100, 1 + dice.roll(4) as usize] {
