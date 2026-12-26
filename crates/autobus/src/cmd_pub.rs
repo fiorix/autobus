@@ -685,6 +685,7 @@ async fn fetch_pub_info_with_retry(
     loop {
         let client = shared_client.get();
         let mut need_reconnect = false;
+        let mut shard_warming = false;
         match client.publish_info(queue).await {
             Ok(info) => {
                 if verbose {
@@ -716,9 +717,14 @@ async fn fetch_pub_info_with_retry(
                     eprintln!("autobus pub: {}", env.error.description);
                     return Err(EXIT_ERR);
                 }
-                consecutive_503 += 1;
-                if consecutive_503 >= 2 {
-                    need_reconnect = true;
+                if autobus_nats::is_shard_warming_reason(&env.error.reason) {
+                    consecutive_503 = 0;
+                    shard_warming = true;
+                } else {
+                    consecutive_503 += 1;
+                    if consecutive_503 >= 2 {
+                        need_reconnect = true;
+                    }
                 }
                 if start.elapsed() >= retry_timeout {
                     eprintln!(
@@ -749,7 +755,16 @@ async fn fetch_pub_info_with_retry(
         }
 
         attempt = attempt.saturating_add(1);
-        let delay = backoff_ms(attempt);
+        let delay = if shard_warming {
+            let exp = backoff_ms(attempt).min(autobus_nats::FAST_READY_MAX_BACKOFF_MS);
+            let half = exp / 2;
+            let remaining =
+                u64::try_from(retry_timeout.saturating_sub(start.elapsed()).as_millis())
+                    .unwrap_or(u64::MAX);
+            (half + ((exp - half) * random_permille()) / 1000).min(remaining)
+        } else {
+            backoff_ms(attempt)
+        };
         if verbose {
             eprintln!(
                 "autobus pub: retrying PUB.INFO in {delay}ms (elapsed={}ms reconnect={need_reconnect})",
@@ -908,8 +923,13 @@ async fn publish_one_with_retry(
                         env.error.code, env.error.reason, env.error.description
                     );
                     let rotate = if env.error.retryable {
-                        consecutive_503 += 1;
-                        consecutive_503 >= 2
+                        if autobus_nats::is_shard_warming_reason(&env.error.reason) {
+                            consecutive_503 = 0;
+                            false
+                        } else {
+                            consecutive_503 += 1;
+                            consecutive_503 >= 2
+                        }
                     } else {
                         consecutive_503 = 0;
                         false

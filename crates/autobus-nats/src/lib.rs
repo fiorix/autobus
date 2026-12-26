@@ -72,5 +72,8 @@ pub use proto::{
     ClientOp, ClientParser, ConnectInfo, EdgeLimits, ProtoError, ServerOp, ServerParser,
     WireServerInfo,
 };
-pub use retry::{AttemptOutcome, PublishRetryState, RetryAction, RetryPolicy};
+pub use retry::{
+    AttemptOutcome, FAST_READY_MAX_BACKOFF_MS, PublishRetryState, RetryAction, RetryPolicy,
+    is_shard_warming_reason,
+};
 pub use server::{HealthCheck, IngressHandle, Server, ServerConfig};

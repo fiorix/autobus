@@ -10577,3 +10577,109 @@ async fn cli_node_update_roles_keys_tokens_rebalance_and_multipage_lists() {
     handle.shutdown();
     task.await.expect("stopped");
 }
+
+#[tokio::test]
+async fn pub_recovery_and_id_not_ready_cap_backoff_without_rotating_nodes() {
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x84; 16]);
+    let gen_id = GenerationId([0x85; 16]);
+    let seed = NKeySeed::generate_user();
+    let key_path = write_seed_file(dir.path(), "rw.nk", &seed);
+    let key = key_path.to_str().expect("utf8");
+
+    let b1 = StubBackend::new(cluster, gen_id);
+    let b2 = StubBackend::new(cluster, gen_id);
+    b1.grant_key(seed.client_key(), Permissions::ALL);
+    b2.grant_key(seed.client_key(), Permissions::ALL);
+
+    let (addr1, h1, t1) = spawn_server(Arc::clone(&b1)).await;
+    let (addr2, h2, t2) = spawn_server(Arc::clone(&b2)).await;
+    let url1 = format!("ws://{addr1}");
+    let url2 = format!("ws://{addr2}");
+    b1.set_connect_urls(vec![addr2.to_string()]);
+
+    // 1. Six consecutive recovery_in_progress / id_not_ready refusals on node 1
+    //    must stay on node 1 (zero writes on node 2, zero reconnects in verbose
+    //    stderr) and cap every retry pause at <= 200 ms.
+    for i in 0..6 {
+        let err = if i % 2 == 0 {
+            PublishError::RecoveryInProgress
+        } else {
+            PublishError::IdNotReady
+        };
+        b1.script_publish(Err(err));
+    }
+    let out = run_cli(
+        &[
+            "-v",
+            "--server",
+            &url1,
+            "--key",
+            key,
+            "pub",
+            "orders",
+            "warm-ok",
+            "--retry-timeout",
+            "10s",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(b1.record_count("orders"), 1);
+    assert_eq!(b2.record_count("orders"), 0);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains(&format!("connecting to {url2}")),
+        "must not rotate nodes for recovery_in_progress/id_not_ready: {stderr}"
+    );
+    assert!(
+        !stderr.contains("reconnect=true"),
+        "reconnect must stay false: {stderr}"
+    );
+    for line in stderr.lines() {
+        if let Some(rest) = line.split("retry in ").nth(1)
+            && let Some(ms_str) = rest.split("ms").next()
+            && let Ok(ms) = ms_str.parse::<u64>()
+        {
+            assert!(ms <= 200, "backoff exceeded 200ms: {line}");
+        }
+    }
+
+    // 2. Two consecutive shard_unavailable refusals still rotate to node 2.
+    b1.script_publish(Err(PublishError::ShardUnavailable));
+    b1.script_publish(Err(PublishError::ShardUnavailable));
+    let rotated = run_cli(
+        &[
+            "-v",
+            "--server",
+            &url1,
+            "--key",
+            key,
+            "pub",
+            "orders",
+            "rotate-ok",
+            "--retry-timeout",
+            "10s",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        rotated.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&rotated.stderr)
+    );
+    assert_eq!(b2.record_count("orders"), 1);
+
+    h1.shutdown();
+    h2.shutdown();
+    t1.await.expect("t1");
+    t2.await.expect("t2");
+}
