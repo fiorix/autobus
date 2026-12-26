@@ -8,7 +8,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
-use crate::id::{NodeId, Offset};
+use crate::id::{GenerationId, NodeId, Offset};
 use crate::range::{LossRange, OffsetRange, intersect, union, without};
 use crate::registry::{
     EpochView, Location, MemberEvidence, Phase, Rejected, ReviewedEnd, SealAnswer, TailReport,
@@ -27,16 +27,25 @@ use crate::registry::{
 /// What is trimmed, through `floor`, is neither held nor lost: the end is
 /// never below it, and a loss begins after it.
 ///
+/// `proven` is the highest commit that anything proves of an epoch that is
+/// [cut off](EpochView::is_cut_off), and `None` for any other. The end that
+/// was decided for such an epoch can be lost, and can have been lower than
+/// what the members hold. Everything after `proven` counts as lost then,
+/// whoever has it. Any member can know of a later commit than the others, so
+/// a clean tail does not stand for those that have not reported.
+///
 /// # Errors
 ///
-/// The members without a report, in the order given, if no tail is clean.
+/// The members without a report, in the order given, if no tail is clean or
+/// if the epoch is cut off.
 pub fn end_of(
     floor: Offset,
+    proven: Option<Offset>,
     tails: &[(NodeId, Option<&TailReport>)],
 ) -> Result<ReviewedEnd, Vec<NodeId>> {
     let reports = || tails.iter().filter_map(|(_, tail)| *tail);
     let clean = reports().filter(|tail| tail.clean).map(|tail| tail.tail);
-    if let Some(end) = clean.min() {
+    if let (Some(end), None) = (clean.min(), proven) {
         return Ok(ReviewedEnd {
             end: end.max(floor),
             losses: Vec::new(),
@@ -50,8 +59,9 @@ pub fn end_of(
     if !missing.is_empty() {
         return Err(missing);
     }
+    let kept = OffsetRange::after(floor, proven.unwrap_or(Offset::MAX));
     let held = reports().flat_map(TailReport::held);
-    let held = union(held.filter_map(|held| above(floor, held)).collect());
+    let held = union(held.filter_map(|held| intersect(held, kept?)).collect());
     let end = held.last().map_or(floor, OffsetRange::last);
     let all: Vec<OffsetRange> = OffsetRange::after(floor, end).into_iter().collect();
     let holes = without(&all, &held).into_iter().map(LossRange::bounded);
@@ -60,11 +70,6 @@ pub fn end_of(
         end,
         losses: holes.chain(rest).collect(),
     })
-}
-
-// What of `range` lies above `floor`.
-fn above(floor: Offset, range: OffsetRange) -> Option<OffsetRange> {
-    OffsetRange::after(floor, Offset::MAX).and_then(|kept| intersect(range, kept))
 }
 
 impl TailReport {
@@ -177,9 +182,17 @@ impl EpochView {
         Ok(merged != known || raised)
     }
 
-    /// The end that a forced end would fix from the evidence on record,
-    /// with the members in `gone` given up. No losses means that a member
-    /// that is left holds everything.
+    /// Whether the generation of this epoch was over before an end of it was
+    /// on record, where `active` is the present one. The next generation goes
+    /// on from a snapshot, and what the old voters decided after that is
+    /// lost. An end of this epoch can be among it.
+    pub fn is_cut_off(&self, active: Option<GenerationId>) -> bool {
+        self.decision.is_none() && active.is_some_and(|active| active != self.key.generation)
+    }
+
+    /// The end that a forced end would fix from the evidence on record in the
+    /// generation `active`, with the members in `gone` given up. No losses
+    /// means that a member that is left holds everything.
     ///
     /// An operator who names the lost members vouches for the rest, so
     /// even beside a clean tail each of those has to have reported.
@@ -189,7 +202,11 @@ impl EpochView {
     /// [`Rejected::WrongState`] unless the epoch is fenced and has no end
     /// yet. [`Rejected::IncompleteEvidence`] with the members that are
     /// neither in `gone` nor have reported their tail.
-    pub fn review(&self, gone: &BTreeSet<NodeId>) -> Result<ReviewedEnd, Rejected> {
+    pub fn review(
+        &self,
+        gone: &BTreeSet<NodeId>,
+        active: Option<GenerationId>,
+    ) -> Result<ReviewedEnd, Rejected> {
         if self.phase != Phase::Fenced {
             return Err(Rejected::WrongState {
                 phase: self.phase,
@@ -213,7 +230,9 @@ impl EpochView {
         if !missing.is_empty() {
             return Err(Rejected::IncompleteEvidence { missing });
         }
-        end_of(self.floor, &tails).map_err(|missing| Rejected::IncompleteEvidence { missing })
+        let proven = self.is_cut_off(active).then_some(self.committed_prefix);
+        end_of(self.floor, proven, &tails)
+            .map_err(|missing| Rejected::IncompleteEvidence { missing })
     }
 
     /// The copies that are on record of an epoch whose end is fixed. Any
@@ -311,7 +330,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::id::{Epoch, EpochKey, GenerationId, Incarnation, ShardId, Slot};
+    use crate::id::{Epoch, EpochKey, Incarnation, ShardId, Slot};
     use crate::registry::{Decision, EpochEvidence, FenceReceipt};
 
     fn offset(value: u64) -> Offset {
@@ -418,7 +437,7 @@ mod tests {
         let (dirty4, dirty9) = (report(false, 4), report(false, 9));
         let nodes = |tails: [Option<&TailReport>; 3]| {
             let numbered = (1..).map(NodeId).zip(tails);
-            end_of(Offset::ZERO, &numbered.collect::<Vec<_>>())
+            end_of(Offset::ZERO, None, &numbered.collect::<Vec<_>>())
         };
         // A clean tail holds everything that was accepted, so nothing is
         // lost, whatever the others hold or do not say.
@@ -435,7 +454,7 @@ mod tests {
             nodes([None, Some(&dirty9), None]),
             Err(vec![NodeId(1), NodeId(3)])
         );
-        assert_eq!(end_of(Offset::ZERO, &[]), Ok(lost_after(0)));
+        assert_eq!(end_of(Offset::ZERO, None, &[]), Ok(lost_after(0)));
     }
 
     #[test]
@@ -449,7 +468,7 @@ mod tests {
         };
         let end = |reports: [TailReport; 3]| {
             let numbered = (1..).map(NodeId).zip(reports.iter().map(Some));
-            end_of(Offset::ZERO, &numbered.collect::<Vec<_>>()).expect("all have reported")
+            end_of(Offset::ZERO, None, &numbered.collect::<Vec<_>>()).expect("all have reported")
         };
         let without = |lost: &[(u64, u64)], last: u64| {
             let rest = LossRange::unknown_tail(offset(last + 1)).expect("tail");
@@ -636,7 +655,7 @@ mod tests {
         };
         let end = |reports: &[TailReport]| {
             let numbered = (1..).map(NodeId).zip(reports.iter().map(Some));
-            end_of(floor, &numbered.collect::<Vec<_>>()).expect("all have reported")
+            end_of(floor, None, &numbered.collect::<Vec<_>>()).expect("all have reported")
         };
         // Damage below the floor, seen by a member that did not know of the
         // floor, is no hole. Neither is what the one that knew does not tell.
@@ -790,20 +809,93 @@ mod tests {
                 missing: nodes.iter().copied().map(NodeId).collect(),
             })
         };
+        let active = Some(key().generation);
         let epoch = fenced(&[answer(1, Some(report(false, 4))), answer(2, None)]);
-        assert_eq!(epoch.review(&gone(&[])), missing(&[2, 3]));
-        assert_eq!(epoch.review(&gone(&[3])), missing(&[2]));
-        assert_eq!(epoch.review(&gone(&[2, 3])), Ok(lost_after(4)));
-        assert_eq!(epoch.review(&gone(&[1, 2, 3])), Ok(lost_after(0)));
+        assert_eq!(epoch.review(&gone(&[]), active), missing(&[2, 3]));
+        assert_eq!(epoch.review(&gone(&[3]), active), missing(&[2]));
+        assert_eq!(epoch.review(&gone(&[2, 3]), active), Ok(lost_after(4)));
+        assert_eq!(epoch.review(&gone(&[1, 2, 3]), active), Ok(lost_after(0)));
         // A clean tail does not excuse a member that says nothing.
         let mut epoch = fenced(&[answer(1, Some(report(true, 4)))]);
-        assert_eq!(epoch.review(&gone(&[3])), missing(&[2]));
+        assert_eq!(epoch.review(&gone(&[3]), active), missing(&[2]));
         epoch.phase = Phase::Closing;
         let refused = Err(Rejected::WrongState {
             phase: Phase::Closing,
             version: None,
         });
-        assert_eq!(epoch.review(&gone(&[2, 3])), refused);
+        assert_eq!(epoch.review(&gone(&[2, 3]), active), refused);
+    }
+
+    /// The end that it had can be lost, so nobody can tell whether what comes
+    /// after the last proven commit was kept.
+    #[test]
+    fn an_epoch_that_was_cut_off_ends_at_its_last_proven_commit() {
+        let clean = [report(true, 9), report(true, 7), report(true, 8)];
+        let mut dirty = [report(false, 5), report(false, 3), report(false, 4)];
+        dirty[1].beyond = vec![range(6, 9)];
+        let end = |floor, proven, reports: &[TailReport]| {
+            let numbered = (1..).map(NodeId).zip(reports.iter().map(Some));
+            let numbered: Vec<_> = numbered.collect();
+            end_of(offset(floor), Some(offset(proven)), &numbered).expect("all have reported")
+        };
+        for reports in [&clean, &dirty] {
+            assert_eq!(end(0, 4, reports), lost_after(4));
+            assert_eq!(end(3, 4, reports), lost_after(4));
+            // Nothing was ever proven, or all of it is trimmed.
+            assert_eq!(end(0, 0, reports), lost_after(0));
+            assert_eq!(end(4, 2, reports), lost_after(4));
+        }
+        // What is lost below that is lost, and so is what nobody holds at the
+        // end of it.
+        assert_eq!(end(0, 7, &dirty[..1]), lost_after(5));
+        let hole = LossRange::bounded(range(5, 5));
+        let rest = LossRange::unknown_tail(offset(9)).expect("tail");
+        let expected = ReviewedEnd {
+            end: offset(8),
+            losses: vec![hole, rest],
+        };
+        assert_eq!(end(0, 8, &dirty[1..]), expected);
+        // Whoever has not reported can know of a later commit.
+        let tails = [(NodeId(1), Some(&clean[0])), (NodeId(2), None)];
+        assert_eq!(
+            end_of(Offset::ZERO, Some(offset(4)), &tails),
+            Err(vec![NodeId(2)])
+        );
+        assert_eq!(
+            end_of(Offset::ZERO, Some(offset(4)), &[]),
+            Ok(lost_after(0))
+        );
+    }
+
+    #[test]
+    fn a_review_knows_whether_the_generation_is_over() {
+        let next = Some(GenerationId([2; 16]));
+        let tails = [9, 7, 8].map(|tail| report(true, tail));
+        let answers: Vec<_> = (1..)
+            .zip(tails)
+            .map(|(node, tail)| answer(node, Some(tail)))
+            .collect();
+        let mut epoch = fenced(&answers);
+        epoch.committed_prefix = offset(6);
+        let kept = ReviewedEnd {
+            end: offset(7),
+            losses: Vec::new(),
+        };
+        let nobody = BTreeSet::new();
+        assert_eq!(epoch.review(&nobody, Some(key().generation)), Ok(kept));
+        assert_eq!(epoch.review(&nobody, next), Ok(lost_after(6)));
+        assert!(epoch.is_cut_off(next));
+        assert!(!epoch.is_cut_off(Some(key().generation)) && !epoch.is_cut_off(None));
+        // An end that is on record stands.
+        epoch.decision = Some(Decision {
+            decided_at: Slot(30),
+            version: 0,
+            end: offset(7),
+            losses: Vec::new(),
+            sources: Vec::new(),
+            retained_bytes: None,
+        });
+        assert!(!epoch.is_cut_off(next));
     }
 
     #[test]
