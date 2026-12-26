@@ -68,7 +68,7 @@ impl Clock for TestClock {
 
 // How a test has the registry answer its next submission.
 enum Answer {
-    Refuse,
+    Refuse(SubmitError),
     Lose,
 }
 
@@ -169,10 +169,10 @@ impl RegistryClient for Handle {
             answer = Some(Answer::Lose);
         }
         match answer {
-            Some(Answer::Refuse) => self.events.push_back(RegistryEvent::Refused {
-                request,
-                reason: SubmitError::Busy,
-            }),
+            Some(Answer::Refuse(reason)) => {
+                let refused = RegistryEvent::Refused { request, reason };
+                self.events.push_back(refused);
+            }
             Some(Answer::Lose) => self.events.push_back(RegistryEvent::Unknown { request }),
             None => self.pending.push_back((request, commands)),
         }
@@ -1131,7 +1131,7 @@ fn a_proposal_that_was_lost_or_refused_says_which() {
     let mut machine = Machine::init();
     machine.durable.borrow_mut().answer_next = Some(Answer::Lose);
     machine.core().propose(1, token(ADMIN));
-    machine.durable.borrow_mut().answer_next = Some(Answer::Refuse);
+    machine.durable.borrow_mut().answer_next = Some(Answer::Refuse(SubmitError::Busy));
     machine.core().propose(2, token(ADMIN));
     machine.poll();
     assert_eq!(
@@ -1654,7 +1654,7 @@ fn a_stop_does_not_wait_for_ever_for_the_journal_of_a_boot() {
 
 #[test]
 fn a_boot_that_is_refused_or_lost_is_asked_again() {
-    for answer in [Answer::Refuse, Answer::Lose] {
+    for answer in [Answer::Refuse(SubmitError::Busy), Answer::Lose] {
         let mut machine = Machine::created();
         machine.durable.borrow_mut().answer_next = Some(answer);
         machine.start();
@@ -1672,7 +1672,7 @@ fn a_boot_that_is_refused_or_lost_is_asked_again() {
     }
     // With a stop already asked for there is nothing to retry for.
     let mut machine = Machine::created();
-    machine.durable.borrow_mut().answer_next = Some(Answer::Refuse);
+    machine.durable.borrow_mut().answer_next = Some(Answer::Refuse(SubmitError::Busy));
     machine.durable.borrow_mut().hold = true;
     machine.start();
     machine.core().stop();
@@ -1722,7 +1722,7 @@ fn the_store_stays_open_until_the_stop_is_applied_and_its_seals_answered() {
 fn a_stop_whose_report_is_refused_still_closes_the_store() {
     let mut machine = Machine::init();
     machine.publish(1, "orders", None).expect("acknowledged");
-    machine.durable.borrow_mut().answer_next = Some(Answer::Refuse);
+    machine.durable.borrow_mut().answer_next = Some(Answer::Refuse(SubmitError::Busy));
     machine.core().stop();
     machine.poll();
     // Nothing is unresolved, since the stop never applied: no wait.
@@ -1916,6 +1916,21 @@ fn a_stop_answers_unfinished_reads_as_unavailable() {
         ),
         "{reads:?}"
     );
+}
+
+#[test]
+fn a_copy_does_not_wait_for_the_original_to_go() {
+    let mut machine = Machine::created();
+    let boot = Slot(7);
+    let refusal = Answer::Refuse(SubmitError::Running { boot });
+    machine.durable.borrow_mut().answer_next = Some(refusal);
+    machine.start();
+    let ended = Status::Halted(HaltReason::RunsElsewhere { boot });
+    assert_eq!(machine.core().status(), ended);
+    // Not even once nobody answers there any more.
+    machine.pass(60_000);
+    assert_eq!(machine.core().status(), ended);
+    assert!(machine.commands().is_empty());
 }
 
 #[test]

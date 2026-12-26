@@ -34,9 +34,9 @@ use crate::core::Probe;
 use crate::daemon::Notice;
 use crate::host::{Dial, Handle, LinkEvent, LinkEvents, Links, Reached, SystemClock};
 
-/// How long a probe of another node's address may take at most. A voter
-/// holds a boot back for the answer, so it is short.
-const PROBE_WAIT: Duration = Duration::from_secs(3);
+/// How long a probe of a node's address may take at most. A boot waits for
+/// the answer, so it is short.
+pub(crate) const PROBE_WAIT: Duration = Duration::from_secs(3);
 
 /// How long the admission of one node may take, from its request to its
 /// answer. The newcomer waits on the same connection and asks again.
