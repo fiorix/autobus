@@ -16,9 +16,9 @@ use super::voters::{ids, promote};
 use super::*;
 use crate::consensus::{Checkpoint, genesis_of};
 use crate::engine::{Engine, Seat};
+use crate::log::Log;
 use crate::testing::disk::Memory;
 use crate::testing::network::decided_through;
-use crate::log::Log;
 use crate::transfer::Snapshot;
 use crate::{
     Admitted, LocalRegistry, Network, OpenError, Plan, RewriteError, Rewritten, rewrite, view_of,
@@ -58,7 +58,7 @@ pub(super) fn recovered(rig: &Rig, plan: &Plan) -> (Rig, Rewritten) {
         .expect("decodes")
         .state;
     let registry = Registry::from_snapshot(&state).expect("decodes");
-    (Rig::of(registry), made)
+    (rig.followed_by(registry), made)
 }
 
 fn boot_all(rig: &mut Rig, nodes: impl IntoIterator<Item = u64>) {
@@ -615,6 +615,11 @@ fn a_recovery_leaves_a_whole_registry_or_none() {
         let expected = whole(&recover(&memory).expect("begins"));
         assert_eq!(expected.0, made.state.through);
         assert!(matches!(recover(&memory), Err(OpenError::Exists)));
+        // Consensus goes on in the new group from the first byte on.
+        let (_, contents) = Log::open(memory.clone()).expect("opens");
+        let written = Checkpoint::from_bytes(&contents.snapshot).expect("decodes");
+        assert_eq!(written.state, expected.1);
+        assert_eq!(written.core, expected.2);
         for _ in 0..2 {
             let engine = open_as_seen(&memory, seat()).expect("opens");
             assert_eq!(whole(&engine), expected);
@@ -622,11 +627,6 @@ fn a_recovery_leaves_a_whole_registry_or_none() {
 
         let mut left = 0;
         for memory in interrupted(&Memory::default(), recover, seat, &expected) {
-        // Consensus goes on in the new group from the first byte on.
-        let (_, contents) = Log::open(memory.clone()).expect("opens");
-        let written = Checkpoint::from_bytes(&contents.snapshot).expect("decodes");
-        assert_eq!(written.state, expected.1);
-        assert_eq!(written.core, expected.2);
             for memory in interrupted(&memory, recover, seat, &expected) {
                 left += 1;
                 drop(recover(&memory).expect("begins at last"));

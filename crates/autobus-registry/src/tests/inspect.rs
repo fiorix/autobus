@@ -70,7 +70,7 @@ fn applied(seen: &Inspection) -> Option<Slot> {
     seen.view.as_ref().map(|view| view.applied)
 }
 
-fn look_at(disk: Disk) -> Inspection {
+pub(super) fn look_at(disk: Disk) -> Inspection {
     let seat = seat(1);
     look(
         Memory::new(disk),
@@ -82,7 +82,7 @@ fn look_at(disk: Disk) -> Inspection {
 
 /// A registry that stopped with a checkpoint of slot 4 and seven more slots
 /// in the log, and the state after each slot.
-fn stopped() -> (Disk, Vec<Vec<u8>>) {
+pub(super) fn stopped() -> (Disk, Vec<Vec<u8>>) {
     let proposals = proposals();
     let memory = Memory::default();
     let mut engine = create(&memory, bootstrap(1, 2)).expect("created");
@@ -101,7 +101,7 @@ fn stopped() -> (Disk, Vec<Vec<u8>>) {
 }
 
 /// The state that was found, as a snapshot of it.
-fn state_in(seen: &Inspection, slot: Slot) -> Bytes {
+pub(super) fn state_in(seen: &Inspection, slot: Slot) -> Bytes {
     let export = seen.export().expect("can be exported");
     let snapshot = Snapshot::from_bytes(slot, &export.bytes);
     snapshot.expect("decodes").state

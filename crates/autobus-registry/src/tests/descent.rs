@@ -1,0 +1,268 @@
+//! Which states are known to be of another history.
+
+use autobus_core::id::Permissions;
+use bytes::Bytes;
+
+use super::durable::seat;
+use super::inspect::{look_at, stopped};
+use super::moves::limits;
+use super::nodes::weight;
+use super::retention::members;
+use super::rewrite::{plan, recovered};
+use super::voters::ids;
+use super::*;
+use crate::{Departure, Inspection, OpenError, Plan, descends};
+
+/// Why `older` is no earlier state of `newer`, if anything shows that.
+fn departure(older: &Rig, newer: &Rig) -> Option<Departure> {
+    newer.registry.comes_from(&older.registry).err()
+}
+
+/// Lets some slots go by in which nothing happens.
+fn idle(rig: &mut Rig, slots: u64) {
+    (0..slots).for_each(|_| drop(rig.tick(100).expect("the present base")));
+}
+
+/// Starts `node` as a process that draws `nonce`.
+fn start(rig: &mut Rig, node: u64, nonce: u8) {
+    let mut command = rig.boot_command(node);
+    if let Command::Boot { nonce: drawn, .. } = &mut command {
+        *drawn = [nonce; 16];
+    }
+    rig.apply(None, command).expect("starts");
+}
+
+/// A cluster was set back to an earlier state and went on from there.
+#[test]
+fn two_branches_differ_from_the_first_start_on() {
+    let fork = Rig::new(3, 1, 5);
+    let (mut one, mut other) = (fork.clone(), fork);
+    start(&mut one, 5, 1);
+    start(&mut other, 5, 2);
+    let is_told = |older: &Rig, newer: &Rig| {
+        matches!(departure(older, newer), Some(Departure::Boot(NodeId(5))))
+    };
+    assert!(is_told(&one, &other) && is_told(&other, &one));
+    // However much happens afterwards, a nonce is never forgotten.
+    idle(&mut other, 5);
+    assert!(is_told(&one, &other));
+    for nonce in 3..6 {
+        start(&mut other, 5, nonce);
+        idle(&mut other, 5);
+    }
+    assert!(is_told(&one, &other));
+}
+
+/// Only what was set back has started again. The others ran all the time.
+#[test]
+fn a_start_that_only_the_newer_branch_has_is_told_as_long_as_it_is_the_last() {
+    let fork = Rig::new(3, 1, 5);
+    let (mut one, mut other) = (fork.clone(), fork);
+    idle(&mut one, 10);
+    start(&mut other, 5, 2);
+    idle(&mut other, 20);
+    let told = departure(&one, &other);
+    assert!(matches!(told, Some(Departure::Boot(NodeId(5)))), "{told:?}");
+}
+
+/// Without a start on the older branch, all that contradicts it can have been
+/// replaced on the newer one. A digest of the same slot still tells.
+#[test]
+fn a_branch_on_which_nobody_has_started_is_not_always_told_apart() {
+    let fork = Rig::new(3, 1, 5);
+    let (mut one, mut other) = (fork.clone(), fork);
+    one.tick(200).expect("the present base");
+    one.update(5, weight(7), false).expect("changed");
+    other.tick(300).expect("the present base");
+    other.tick(300).expect("the present base");
+    assert_eq!(one.applied(), other.applied());
+    assert_ne!(one.registry.digest(), other.registry.digest());
+    assert!(departure(&one, &other).is_some());
+    idle(&mut other, 5);
+    assert!(departure(&one, &other).is_some());
+
+    other.update(5, weight(9), false).expect("changed");
+    let told = departure(&one, &other);
+    assert!(told.is_none(), "{told:?}");
+}
+
+/// Both had seen the slot, so both have to know of the change.
+#[test]
+fn whatever_changed_last_in_a_slot_that_both_have_is_the_same() {
+    type Change = fn(&mut Rig);
+    let changes: [(&str, Change); 8] = [
+        ("the settings", |rig| {
+            rig.configure(limits(3, 3), false).expect("changed");
+        }),
+        ("the client keys", |rig| {
+            let key = ClientKey([0xae; 32]);
+            rig.set_key(ADMIN, key, Permissions::ALL).expect("set");
+        }),
+        ("node 4 on record", |rig| {
+            rig.update(4, weight(7), true).expect("changed");
+        }),
+        ("node 5 on record", |rig| {
+            rig.drain(5, true).expect("drains");
+        }),
+        ("node 6 on record", |rig| {
+            let now = rig.view().time_ms;
+            for command in [
+                super::admission::token(now + 60_000, 1, Roles::ALL),
+                super::admission::admit_until(now + 60_000, 6, Roles::ALL),
+            ] {
+                rig.run(command).expect("let in");
+            }
+        }),
+        ("different starts of node 3", |rig| {
+            rig.boot(3);
+        }),
+        ("epoch", |rig| {
+            rig.reseat(&[], 0).expect("reseat");
+        }),
+        ("the voters", |rig| {
+            let slot = rig.applied();
+            rig.edit(|state| {
+                state.cluster.voters = ids(&[1, 2, 3]);
+                state.cluster.elected = slot;
+            });
+        }),
+    ];
+    for (what, change) in changes {
+        let fork = Rig::new(3, 1, 5);
+        let (mut with, mut without) = (fork.clone(), fork);
+        change(&mut with);
+        idle(&mut without, 10);
+        for (older, newer) in [(&with, &without), (&without, &with)] {
+            let (older, mut newer) = (older.clone(), newer.clone());
+            idle(&mut newer, 20);
+            let told = departure(&older, &newer).map(|told| told.to_string());
+            assert!(
+                told.as_ref().is_some_and(|told| told.contains(what)),
+                "{what}: {told:?}"
+            );
+        }
+        // On one branch it is no contradiction.
+        let mut later = with.clone();
+        idle(&mut later, 20);
+        assert!(departure(&with, &later).is_none(), "{what}");
+    }
+}
+
+/// A destroyed node is out for good, and it has forgotten its starts.
+#[test]
+fn a_removed_node_stays_removed_and_its_starts_prove_nothing() {
+    let mut rig = Rig::new(1, 1, 5);
+    rig.hand_votes(&[1]);
+    let before = rig.clone();
+    idle(&mut rig, 1);
+    let holders = members(&rig, rig.current());
+    let node = (2..=5).find(|node| !holders.contains(node)).expect("one");
+    rig.set_state(node, NodeState::Removed);
+    let slot = rig.applied();
+    rig.edit_node(node, |node| node.changed = slot);
+    let removed = rig.clone();
+    idle(&mut rig, 5);
+    assert!(departure(&removed, &rig).is_none());
+    assert!(departure(&before, &rig).is_none());
+
+    // Somebody has it take part again, later than the older state ends.
+    let mut back = before.clone();
+    idle(&mut back, 5);
+    back.update(node, weight(7), true).expect("changed");
+    let told = departure(&removed, &back);
+    assert!(
+        matches!(told, Some(Departure::Node(id)) if id.0 == node),
+        "{told:?}"
+    );
+}
+
+/// The recovery began with an earlier state than what the node knows, or it
+/// was another recovery.
+#[test]
+fn what_a_new_generation_left_behind_is_no_part_of_it() {
+    let mut rig = Rig::new(3, 1, 5);
+    let (next, _) = recovered(&rig, &plan(&[1, 2, 3], &[4]));
+    let mut next = next;
+    let before = rig.clone();
+    next.boot(1);
+    idle(&mut next, 30);
+    assert!(departure(&before, &next).is_none());
+
+    rig.tick(100).expect("the present base");
+    let told = departure(&rig, &next);
+    assert!(
+        matches!(told, Some(Departure::Generation(GENERATION))),
+        "{told:?}"
+    );
+    let generation = GenerationId([0x77; 16]);
+    let another = Plan {
+        generation,
+        ..plan(&[1, 2, 3], &[4])
+    };
+    let (another, _) = recovered(&before, &another);
+    let told = departure(&another, &next);
+    assert!(
+        matches!(told, Some(Departure::Generation(id)) if id == generation),
+        "{told:?}"
+    );
+    // The first one is no part of the generation before it either.
+    let mut old = before;
+    idle(&mut old, 50);
+    assert!(matches!(
+        departure(&next, &old),
+        Some(Departure::Generation(_))
+    ));
+}
+
+#[test]
+fn a_later_state_and_another_cluster_are_told_as_such() {
+    let mut rig = Rig::new(3, 1, 5);
+    let before = rig.clone();
+    idle(&mut rig, 3);
+    let told = departure(&rig, &before);
+    let slots = (rig.applied(), before.applied());
+    assert!(
+        matches!(told, Some(Departure::Later { applied, through }) if (applied, through) == slots),
+        "{told:?}"
+    );
+    rig.edit(|state| state.cluster.id.0 = [9; 16]);
+    assert!(matches!(departure(&before, &rig), Some(Departure::Cluster)));
+}
+
+#[test]
+fn nothing_that_only_grows_gets_less() {
+    let mut rig = Rig::new(3, 1, 5);
+    idle(&mut rig, 2);
+    let edits: [fn(&mut State); 5] = [
+        |state| state.clock.seq -= 1,
+        |state| state.clock.time_ms -= 1,
+        |state| state.next_node.0 -= 1,
+        |state| state.next_replica.0 -= 1,
+        |state| state.cluster.version -= 1,
+    ];
+    for (index, edit) in edits.into_iter().enumerate() {
+        let mut less = rig.clone();
+        less.edit(edit);
+        let told = departure(&rig, &less).map(|told| told.to_string());
+        let is_told = told.is_some_and(|told| told.contains("never goes back"));
+        assert!(is_told, "edit {index}");
+    }
+}
+
+/// The same between the directory of a node and what another one exported.
+#[test]
+fn a_node_that_was_away_is_compared_with_a_snapshot() {
+    let (disk, _) = stopped();
+    let genesis = seat(1).genesis;
+    let seen = look_at(disk);
+    let export = seen.export().expect("it opens");
+    descends(&seen, &export.bytes, &genesis).expect("the same state");
+
+    let garbled = descends(&seen, &Bytes::from_static(b"nothing"), &genesis);
+    assert!(matches!(garbled, Err(Departure::Unreadable(_))));
+    let nothing = descends(&Inspection::default(), &export.bytes, &genesis);
+    assert!(matches!(
+        nothing,
+        Err(Departure::Unreadable(OpenError::Missing))
+    ));
+}

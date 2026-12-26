@@ -17,6 +17,7 @@ mod admission;
 mod apply;
 mod client;
 mod consensus;
+mod descent;
 mod dials;
 mod digests;
 mod engine;
@@ -51,6 +52,7 @@ mod voters;
 pub use admission::{Admitted, token_hash};
 pub use client::LocalRegistry;
 pub use consensus::genesis;
+pub use descent::{Departure, descends};
 pub use inspect::{Export, Inspection, inspect, inspect_at};
 pub use log::{OpenError, Place, Refusal, Torn};
 pub use machine::{
