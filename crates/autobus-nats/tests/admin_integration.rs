@@ -8964,8 +8964,66 @@ async fn node_list_shard_info_and_uncompared_remove_block_refusals_at_edge() {
         ));
     }
 
-    // 5. Once node 2 is down, remove refusal leaves uncompared_nodes empty
-    //    and adds no note.
+    // 4b. Once node 2 has compared, it is still up and lacks offsets in shard 0 ->
+    //     uncompared_nodes is empty, lacking_nodes names node 2, and description notes it.
+    Arc::make_mut(&mut view.nodes)
+        .get_mut(&NodeId(2))
+        .expect("n2")
+        .compared = true;
+    Arc::make_mut(&mut Arc::make_mut(&mut view.shards[0]).epochs[0])
+        .lacking
+        .push(Lacking {
+            node: NodeId(2),
+            ranges: vec![range(45, 50)],
+            at: Slot(12),
+        });
+    backend.set_registry_view(Some(Arc::new(view.clone())));
+    backend.script_admin(Ok(Err(Rejected::Unsafe {
+        concerns: vec![Concern::TakesLastCopy { shards: 1 }],
+    })));
+    let lacking_remove = admin_client
+        .remove_node(&NodeRemoveRequest {
+            node: 1,
+            expect: Some(1),
+            force: false,
+            dry_run: false,
+        })
+        .await
+        .expect_err("lacking remove");
+    let ClientError::Server(env) = lacking_remove else {
+        panic!("expected server error");
+    };
+    let concerns = env.error.concerns.as_ref().expect("concerns");
+    assert_eq!(concerns[0].kind, "takes_last_copy");
+    assert!(concerns[0].uncompared_nodes.is_empty());
+    assert_eq!(concerns[0].lacking_nodes, vec![2]);
+    assert!(
+        concerns[0]
+            .description
+            .contains("node 2 lacks some of it and is getting it again from others")
+    );
+
+    backend.script_admin(Ok(Err(Rejected::Unsafe {
+        concerns: vec![Concern::HidesLastCopy { shards: 1 }],
+    })));
+    let lacking_block = admin_client
+        .block_node(&NodeBlockRequest {
+            node: 1,
+            expect: Some(1),
+            force: false,
+            dry_run: false,
+        })
+        .await
+        .expect_err("lacking block");
+    let ClientError::Server(env) = lacking_block else {
+        panic!("expected server error");
+    };
+    let concerns = env.error.concerns.as_ref().expect("concerns");
+    assert_eq!(concerns[0].kind, "hides_last_copy");
+    assert!(concerns[0].uncompared_nodes.is_empty());
+    assert_eq!(concerns[0].lacking_nodes, vec![2]);
+
+    // 5. Once node 2 is down, remove refusal leaves both lists empty and adds no note.
     Arc::make_mut(&mut view.nodes)
         .get_mut(&NodeId(2))
         .expect("n2")
@@ -8989,8 +9047,10 @@ async fn node_list_shard_info_and_uncompared_remove_block_refusals_at_edge() {
     let concerns = env.error.concerns.as_ref().expect("concerns");
     assert_eq!(concerns[0].kind, "takes_last_copy");
     assert!(concerns[0].uncompared_nodes.is_empty());
+    assert!(concerns[0].lacking_nodes.is_empty());
     assert!(concerns[0].description.contains("only copy"));
     assert!(!concerns[0].description.contains("not compared"));
+    assert!(!concerns[0].description.contains("lacks some of it"));
 
     admin_client.close().await;
     read_client.close().await;

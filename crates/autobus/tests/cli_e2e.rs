@@ -84,13 +84,28 @@ fn grant_in_view(backend: &StubBackend, key: autobus_core::id::ClientKey, perms:
 }
 
 async fn run_cli(args: &[&str], stdin_data: Option<&[u8]>) -> Output {
+    run_cli_with_env(args, stdin_data, &[]).await
+}
+
+async fn run_cli_with_env(
+    args: &[&str],
+    stdin_data: Option<&[u8]>,
+    envs: &[(&str, &str)],
+) -> Output {
     let owned_args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
     let owned_stdin = stdin_data.map(|b| b.to_vec());
+    let owned_envs: Vec<(String, String)> = envs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
     tokio::task::spawn_blocking(move || {
         let mut cmd = Command::new(BIN);
         cmd.args(&owned_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for (k, v) in &owned_envs {
+            cmd.env(k, v);
+        }
         if owned_stdin.is_some() {
             cmd.stdin(Stdio::piped());
         } else {
@@ -4731,10 +4746,11 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
     assert_eq!(id1, id2, "retry must reuse exact same request_id");
 
     // 8. Decided form on shard 1 epoch 1 (version 1, range 10:20, live node 2):
-    //    omitting live node 2 refuses saying up / surviving copy without offering g2;
-    //    review naming live node 2 prints WARNING and token with `2:12=up`;
-    //    apply with token -> exit 0, version 2.
-    let dec_missing_live2 = run_cli(
+    //    preview without --gone asks who_has, shows holders, names g2 to pass in
+    //    --gone, and prints the token with `2:12=up`; apply with --gone and token
+    //    asks who_has again and succeeds with exit 0, version 2.
+    let dec_token = format!("shard-1/{gen_str}/e1:decided:v1:range=10:20:gone=2:12=up");
+    let dec_preview_no_gone = run_cli(
         &[
             "--server",
             &url,
@@ -4758,16 +4774,21 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
         None,
     )
     .await;
-    assert_eq!(dec_missing_live2.status.code(), Some(2));
-    let dml_err = String::from_utf8_lossy(&dec_missing_live2.stderr);
-    assert!(dml_err.contains("node 2 is up"), "stderr={dml_err}");
-    assert!(dml_err.contains("surviving copy"), "stderr={dml_err}");
+    assert_eq!(dec_preview_no_gone.status.code(), Some(2));
+    let dpng_err = String::from_utf8_lossy(&dec_preview_no_gone.stderr);
     assert!(
-        !dml_err.contains(&g2),
-        "live node boot must not be offered in range form: {dml_err}"
+        dpng_err.contains("asking nodes on record to read"),
+        "stderr={dpng_err}"
+    );
+    assert!(
+        dpng_err.contains(&format!("node 2 ({g2}, up): has nothing")),
+        "stderr={dpng_err}"
+    );
+    assert!(
+        dpng_err.contains(&format!("--gone {g2} --confirm-force-end {dec_token}")),
+        "stderr={dpng_err}"
     );
 
-    let dec_token = format!("shard-1/{gen_str}/e1:decided:v1:range=10:20:gone=2:12=up");
     let dec_review = run_cli(
         &[
             "--server",
@@ -4797,11 +4818,7 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
     assert_eq!(dec_review.status.code(), Some(2));
     let dec_rev_err = String::from_utf8_lossy(&dec_review.stderr);
     assert!(
-        dec_rev_err.contains("WARNING: node 2"),
-        "stderr={dec_rev_err}"
-    );
-    assert!(
-        dec_rev_err.contains("surviving copy"),
+        dec_rev_err.contains(&format!("node 2 ({g2}, up): has nothing")),
         "stderr={dec_rev_err}"
     );
     assert!(
@@ -6380,12 +6397,17 @@ async fn cli_shard_force_end_against_real_node() {
         }
     };
 
-    // Start 1: publish 5 records into shard 0 epoch 1, then stop cleanly.
+    // Start 1: publish 5 records into shard 0 epoch 1 across 3 blocks
+    // (msg-1 alone, msg-2 and msg-3 together, msg-4 and msg-5 together),
+    // then stop cleanly.
     let node1 = spawn_real_node(&data);
     let info1 = wait_shard_info(url.clone(), admin_key.to_owned()).await;
     let gen_str = info1.epochs[0].generation.clone();
     let seq1 = info1.epochs[0].sequencer.clone();
     for i in 1..=5 {
+        if i == 2 || i == 4 {
+            tokio::time::sleep(Duration::from_millis(1_300)).await;
+        }
         let pub_out = run_cli(
             &[
                 "--server",
@@ -6499,7 +6521,8 @@ async fn cli_shard_force_end_against_real_node() {
         String::from_utf8_lossy(&unstopped_out.stderr)
     );
 
-    // 3. Record sequencer stop on real node, then verify missing --gone names node 1 + boot2.
+    // 3. Record sequencer stop on real node, then verify who_has refuses giving
+    //    up 2:3 while node 1 still holds those records intact on disk.
     let stop_ok = run_cli(
         &[
             "--server",
@@ -6524,7 +6547,7 @@ async fn cli_shard_force_end_against_real_node() {
     .await;
     assert_eq!(stop_ok.status.code(), Some(0));
 
-    let missing_gone = run_cli(
+    let intact_refused = run_cli(
         &[
             "--server",
             &url,
@@ -6548,13 +6571,15 @@ async fn cli_shard_force_end_against_real_node() {
         None,
     )
     .await;
-    assert_eq!(missing_gone.status.code(), Some(2));
-    let mg_real = String::from_utf8_lossy(&missing_gone.stderr);
-    assert!(mg_real.contains("node 1 is up"), "stderr={mg_real}");
-    assert!(mg_real.contains("surviving copy"), "stderr={mg_real}");
+    assert_eq!(intact_refused.status.code(), Some(1));
+    let ir_real = String::from_utf8_lossy(&intact_refused.stderr);
     assert!(
-        !mg_real.contains(&gone_boot2),
-        "live node boot must not be offered: {mg_real}"
+        ir_real.contains("node 1 still has all of 2:3"),
+        "stderr={ir_real}"
+    );
+    assert!(
+        ir_real.contains(&format!("node 1 ({gone_boot2}, up): has all")),
+        "stderr={ir_real}"
     );
 
     // 4. Using stale epoch boot seq1 instead of current last boot gone_boot2 -> StaleIncarnation.
@@ -6586,8 +6611,111 @@ async fn cli_shard_force_end_against_real_node() {
     .await;
     assert_eq!(stale_boot.status.code(), Some(1));
 
-    // 5. Preflight review prints end 5, range 2:3, live-node WARNING, and exact token with `=up`, exiting 2.
+    // 5. Damage records 2 and 3 in node 1's partition data file:
+    //    - range 1:3 is refused as still_held naming 1:1 held and 2:3 unheld;
+    //    - preview without --gone for 2:3 succeeds with exit 2, shows node 1 has
+    //      nothing, and prints --gone + --confirm-force-end token;
+    //    - preview with --gone for 2:3 prints end 5 and exact token.
+    let corrupt_needle = |needle: &[u8]| {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut hits = 0usize;
+        for entry in fs::read_dir(data.join("log")).expect("read log dir") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("data") {
+                continue;
+            }
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .expect("open data file");
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf).expect("read data file");
+            let mut pos = 0usize;
+            while let Some(rel) = buf[pos..].windows(needle.len()).position(|w| w == needle) {
+                let at = pos + rel;
+                file.seek(SeekFrom::Start(at as u64)).expect("seek");
+                file.write_all(b"#").expect("corrupt byte");
+                hits += 1;
+                pos = at + needle.len();
+            }
+            if hits > 0 {
+                file.sync_all().expect("sync data file");
+            }
+        }
+        assert!(hits > 0, "did not find {needle:?} in log data files");
+    };
+    corrupt_needle(b"msg-2");
+    corrupt_needle(b"msg-3");
+
+    let partial_refused = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "force-end",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--expected-state",
+            "recovered",
+            "--decision-version",
+            "0",
+            "--loss-range",
+            "1:3",
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(partial_refused.status.code(), Some(1));
+    let pr_err = String::from_utf8_lossy(&partial_refused.stderr);
+    assert!(pr_err.contains("node 1 still has 1:1"), "stderr={pr_err}");
+    assert!(pr_err.contains("2:3"), "stderr={pr_err}");
+
     let expected_token = format!("shard-0/{gen_str}/e1:recovered:v0:range=2:3:gone=1:{boot2}=up");
+    let preview_no_gone = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "force-end",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--expected-state",
+            "recovered",
+            "--decision-version",
+            "0",
+            "--loss-range",
+            "2:3",
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(preview_no_gone.status.code(), Some(2));
+    let png_err = String::from_utf8_lossy(&preview_no_gone.stderr);
+    assert!(png_err.contains("end: 5"), "stderr={png_err}");
+    assert!(
+        png_err.contains(&format!("node 1 ({gone_boot2}, up): has nothing")),
+        "stderr={png_err}"
+    );
+    assert!(
+        png_err.contains(&format!(
+            "--gone {gone_boot2} --confirm-force-end {expected_token}"
+        )),
+        "stderr={png_err}"
+    );
+
     let review = run_cli(
         &[
             "--server",
@@ -6617,7 +6745,10 @@ async fn cli_shard_force_end_against_real_node() {
     assert_eq!(review.status.code(), Some(2));
     let rev_err = String::from_utf8_lossy(&review.stderr);
     assert!(rev_err.contains("end: 5"), "stderr={rev_err}");
-    assert!(rev_err.contains("WARNING: node 1"), "stderr={rev_err}");
+    assert!(
+        rev_err.contains(&format!("node 1 ({gone_boot2}, up): has nothing")),
+        "stderr={rev_err}"
+    );
     assert!(rev_err.contains(&expected_token), "stderr={rev_err}");
 
     // 6. Apply with exact confirmation token and omitted --reason against real registry.
@@ -13468,6 +13599,1117 @@ async fn cli_read_and_follow_defaults_handle_max_payload_with_max_headers() {
     assert_eq!(follow_val["headers"][0][1], big_hdr_val);
 
     client.close().await;
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn cli_node_info_and_shard_info_show_compared_and_lacking() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use autobus_core::id::{EpochKey, Incarnation, NodeId, ReplicaId, ShardId, Slot};
+    use autobus_core::range::OffsetRange;
+    use autobus_core::registry::{
+        ClusterView, Decision, EpochView, Lacking, Location, NodeView, Phase, RegistryView,
+        Settings, ShardView,
+    };
+
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x81; 16]);
+    let gen_id = GenerationId([0x82; 16]);
+    let backend = StubBackend::new(cluster, gen_id);
+    let admin_seed = NKeySeed::generate_user();
+    let admin_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
+    let admin = admin_path.to_str().expect("utf8");
+
+    let off = |v: u64| Offset::new(v).expect("offset");
+    let range = |a: u64, b: u64| OffsetRange::new(off(a), off(b)).expect("range");
+    let inc = |node: u64, slot: u64| Incarnation {
+        generation: gen_id,
+        node: NodeId(node),
+        boot_slot: Slot(slot),
+    };
+
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        NodeView {
+            compared: true,
+            boot: Some(Slot(11)),
+            ..plain_node(1)
+        },
+    );
+    nodes.insert(
+        NodeId(2),
+        NodeView {
+            compared: false,
+            boot: Some(Slot(12)),
+            ..plain_node(2)
+        },
+    );
+    nodes.insert(
+        NodeId(3),
+        NodeView {
+            compared: true,
+            boot: Some(Slot(13)),
+            ..plain_node(3)
+        },
+    );
+
+    let k1 = EpochKey {
+        generation: gen_id,
+        shard: ShardId(0),
+        epoch: Epoch::FIRST,
+    };
+    let k2 = EpochKey {
+        generation: gen_id,
+        shard: ShardId(0),
+        epoch: Epoch::new(2).expect("e2"),
+    };
+    let locs = vec![
+        Location {
+            node: NodeId(1),
+            range: range(1, 50),
+        },
+        Location {
+            node: NodeId(2),
+            range: range(1, 50),
+        },
+        Location {
+            node: NodeId(3),
+            range: range(1, 50),
+        },
+    ];
+    let s0 = Arc::new(ShardView {
+        shard: ShardId(0),
+        current: Some(k2),
+        epochs: vec![
+            Arc::new(EpochView {
+                phase: Phase::Recovered,
+                superseded: Some(Slot(15)),
+                recovered: Some(Slot(20)),
+                stopped: true,
+                committed_prefix: off(50),
+                durable: vec![off(50); 3],
+                decision: Some(Decision {
+                    decided_at: Slot(18),
+                    version: 0,
+                    end: off(50),
+                    losses: Vec::new(),
+                    sources: locs.clone(),
+                    retained_bytes: Some(500),
+                }),
+                locations: locs,
+                lacking: vec![
+                    Lacking {
+                        node: NodeId(2),
+                        ranges: vec![range(10, 20), range(35, 40)],
+                        at: Slot(21),
+                    },
+                    Lacking {
+                        node: NodeId(3),
+                        ranges: vec![range(5, 8)],
+                        at: Slot(22),
+                    },
+                ],
+                ..plain_epoch(k1, inc(1, 11), vec![inc(1, 11), inc(2, 12), inc(3, 13)])
+            }),
+            Arc::new(EpochView {
+                committed_prefix: off(10),
+                durable: vec![off(10); 3],
+                lacking: vec![Lacking {
+                    node: NodeId(2),
+                    ranges: vec![range(1, 4)],
+                    at: Slot(23),
+                }],
+                ..plain_epoch(k2, inc(1, 11), vec![inc(1, 11), inc(2, 12), inc(3, 13)])
+            }),
+        ],
+        high_water: Epoch::new(2),
+        trim: None,
+        earlier_trims: Vec::new(),
+        trim_ms: 0,
+        marks: Vec::new(),
+        store_gate: Some(Slot(20)),
+        write_cap: None,
+        id_hold: None,
+    });
+
+    backend.set_registry_view(Some(Arc::new(RegistryView {
+        applied: Slot(30),
+        time_ms: 10_000,
+        tick_seq: 2,
+        cluster: Arc::new(ClusterView {
+            cluster_id: cluster,
+            cluster_version: 1,
+            generations: vec![gen_id],
+            begins: vec![Slot(1)],
+            destroyed: BTreeSet::new(),
+            admins_only: false,
+            shard_count: 1,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            settings: Settings::default(),
+            configured: Slot(1),
+            voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+            elected: Slot(1),
+            change: None,
+            rebalance: None,
+        }),
+        nodes: Arc::new(nodes),
+        keys: Arc::new(BTreeMap::new()),
+        tokens: Arc::new(BTreeMap::new()),
+        shards: vec![s0],
+    })));
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // 1. node info text and JSON show compared and lacking_epochs.
+    let n1_txt = run_cli(
+        &["--server", &url, "--key", admin, "node", "info", "1"],
+        None,
+    )
+    .await;
+    assert_eq!(n1_txt.status.code(), Some(0));
+    let n1_out = String::from_utf8(n1_txt.stdout).expect("utf8");
+    assert!(n1_out.contains("compared: yes\n"), "out={n1_out}");
+    assert!(n1_out.contains("lacking_epochs: 0\n"), "out={n1_out}");
+
+    let n2_txt = run_cli(
+        &["--server", &url, "--key", admin, "node", "info", "2"],
+        None,
+    )
+    .await;
+    assert_eq!(n2_txt.status.code(), Some(0));
+    let n2_out = String::from_utf8(n2_txt.stdout).expect("utf8");
+    assert!(n2_out.contains("compared: no\n"), "out={n2_out}");
+    assert!(n2_out.contains("lacking_epochs: 2\n"), "out={n2_out}");
+
+    let n2_json = run_cli(
+        &[
+            "--server", &url, "--key", admin, "--json", "node", "info", "2",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(n2_json.status.code(), Some(0));
+    let n2_v: serde_json::Value = serde_json::from_slice(&n2_json.stdout).expect("json");
+    assert_eq!(n2_v["compared"], false);
+    assert_eq!(n2_v["lacking_epochs"], 2);
+
+    // 2. shard info text and JSON show copies and lacking beside each other.
+    let si_txt = run_cli(
+        &["--server", &url, "--key", admin, "shard", "info", "0"],
+        None,
+    )
+    .await;
+    assert_eq!(si_txt.status.code(), Some(0));
+    let si_out = String::from_utf8(si_txt.stdout).expect("utf8");
+    assert!(
+        si_out.contains("  copies: node 1 (1:50), node 2 (1:50), node 3 (1:50)\n"),
+        "out={si_out}"
+    );
+    assert!(
+        si_out.contains("  lacking: node 2 (10:20,35:40), node 3 (5:8)\n"),
+        "out={si_out}"
+    );
+    assert!(si_out.contains("  lacking: node 2 (1:4)\n"), "out={si_out}");
+
+    let si_json = run_cli(
+        &[
+            "--server", &url, "--key", admin, "--json", "shard", "info", "0",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(si_json.status.code(), Some(0));
+    let si_v: serde_json::Value = serde_json::from_slice(&si_json.stdout).expect("json");
+    assert_eq!(si_v["epochs"][0]["lacking"][0]["node_id"], 2);
+    assert_eq!(si_v["epochs"][0]["lacking"][0]["ranges"][0]["first"], 10);
+    assert_eq!(si_v["epochs"][0]["lacking"][0]["ranges"][0]["last"], 20);
+    assert_eq!(si_v["epochs"][0]["lacking"][1]["node_id"], 3);
+    assert_eq!(si_v["epochs"][1]["lacking"][0]["node_id"], 2);
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn cli_shard_force_end_range_who_has_preview_refusals_and_plan_apply() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use autobus_core::id::{EpochKey, Incarnation, NodeId, ReplicaId, ShardId, Slot};
+    use autobus_core::ingress::Holding;
+    use autobus_core::range::OffsetRange;
+    use autobus_core::registry::{
+        ClusterView, Decision, EpochView, Location, NodeView, Phase, RegistryView, Settings,
+        ShardView,
+    };
+    use autobus_nats::ShardForceEndResponse;
+
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x83; 16]);
+    let gen_id = GenerationId([0x84; 16]);
+    let gen_str = gen_id.to_string();
+    let backend = StubBackend::new(cluster, gen_id);
+    let admin_seed = NKeySeed::generate_user();
+    let admin_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
+    let admin = admin_path.to_str().expect("utf8");
+
+    let off = |v: u64| Offset::new(v).expect("offset");
+    let range = |a: u64, b: u64| OffsetRange::new(off(a), off(b)).expect("range");
+    let inc = |node: u64, slot: u64| Incarnation {
+        generation: gen_id,
+        node: NodeId(node),
+        boot_slot: Slot(slot),
+    };
+
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        NodeView {
+            up: true,
+            boot: Some(Slot(11)),
+            ..plain_node(1)
+        },
+    );
+    nodes.insert(
+        NodeId(2),
+        NodeView {
+            up: true,
+            boot: Some(Slot(12)),
+            ..plain_node(2)
+        },
+    );
+    nodes.insert(
+        NodeId(3),
+        NodeView {
+            up: false,
+            boot: Some(Slot(13)),
+            ..plain_node(3)
+        },
+    );
+
+    let n1 = inc(1, 11).to_string();
+    let n2 = inc(2, 12).to_string();
+    let n3 = inc(3, 13).to_string();
+    let all_gone = format!("{n1},{n2},{n3}");
+
+    // Shard 0: recovered epoch held by up nodes 1, 2 and down node 3 (1..=50).
+    let k0 = EpochKey {
+        generation: gen_id,
+        shard: ShardId(0),
+        epoch: Epoch::FIRST,
+    };
+    let locs0 = vec![
+        Location {
+            node: NodeId(1),
+            range: range(1, 50),
+        },
+        Location {
+            node: NodeId(2),
+            range: range(1, 50),
+        },
+        Location {
+            node: NodeId(3),
+            range: range(1, 50),
+        },
+    ];
+    let s0 = Arc::new(ShardView {
+        shard: ShardId(0),
+        current: None,
+        epochs: vec![Arc::new(EpochView {
+            phase: Phase::Recovered,
+            superseded: Some(Slot(15)),
+            recovered: Some(Slot(20)),
+            stopped: true,
+            committed_prefix: off(50),
+            durable: vec![off(50); 3],
+            decision: Some(Decision {
+                decided_at: Slot(18),
+                version: 0,
+                end: off(50),
+                losses: Vec::new(),
+                sources: locs0.clone(),
+                retained_bytes: Some(500),
+            }),
+            locations: locs0,
+            ..plain_epoch(k0, inc(1, 11), vec![inc(1, 11), inc(2, 12), inc(3, 13)])
+        })],
+        high_water: Some(Epoch::FIRST),
+        trim: None,
+        earlier_trims: Vec::new(),
+        trim_ms: 0,
+        marks: Vec::new(),
+        store_gate: None,
+        write_cap: None,
+        id_hold: None,
+    });
+
+    // Shards 1 and 2: recovered epochs where down node 3 is sole holder of 41..=60
+    // (for plan-apply testing with one refused entry and one succeeding entry).
+    let mk_plan_shard = |shard: u32| {
+        let key = EpochKey {
+            generation: gen_id,
+            shard: ShardId(shard),
+            epoch: Epoch::FIRST,
+        };
+        let locs = vec![
+            Location {
+                node: NodeId(1),
+                range: range(1, 40),
+            },
+            Location {
+                node: NodeId(2),
+                range: range(1, 40),
+            },
+            Location {
+                node: NodeId(3),
+                range: range(1, 60),
+            },
+        ];
+        Arc::new(ShardView {
+            shard: ShardId(shard),
+            current: None,
+            epochs: vec![Arc::new(EpochView {
+                phase: Phase::Recovered,
+                superseded: Some(Slot(15)),
+                recovered: Some(Slot(20)),
+                stopped: true,
+                committed_prefix: off(60),
+                durable: vec![off(40), off(40), off(60)],
+                decision: Some(Decision {
+                    decided_at: Slot(18),
+                    version: 0,
+                    end: off(60),
+                    losses: Vec::new(),
+                    sources: locs.clone(),
+                    retained_bytes: Some(600),
+                }),
+                locations: locs,
+                ..plain_epoch(key, inc(1, 11), vec![inc(1, 11), inc(2, 12), inc(3, 13)])
+            })],
+            high_water: Some(Epoch::FIRST),
+            trim: None,
+            earlier_trims: Vec::new(),
+            trim_ms: 0,
+            marks: Vec::new(),
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        })
+    };
+
+    backend.set_registry_view(Some(Arc::new(RegistryView {
+        applied: Slot(30),
+        time_ms: 20_000,
+        tick_seq: 2,
+        cluster: Arc::new(ClusterView {
+            cluster_id: cluster,
+            cluster_version: 1,
+            generations: vec![gen_id],
+            begins: vec![Slot(1)],
+            destroyed: BTreeSet::new(),
+            admins_only: false,
+            shard_count: 3,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            settings: Settings::default(),
+            configured: Slot(1),
+            voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+            elected: Slot(1),
+            change: None,
+            rebalance: None,
+        }),
+        nodes: Arc::new(nodes),
+        keys: Arc::new(BTreeMap::new()),
+        tokens: Arc::new(BTreeMap::new()),
+        shards: vec![s0, mk_plan_shard(1), mk_plan_shard(2)],
+    })));
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // 1. Preview without --gone: prints reading line on stderr, shows all holders
+    //    and down-holder warning, and prints --gone + --confirm-force-end to re-run.
+    backend.script_who_has(Ok(vec![
+        Holding {
+            node: NodeId(1),
+            has: Some(Vec::new()),
+        },
+        Holding {
+            node: NodeId(2),
+            has: Some(Vec::new()),
+        },
+        Holding {
+            node: NodeId(3),
+            has: None,
+        },
+    ]));
+    let preview = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "shard",
+            "force-end",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--expected-state",
+            "recovered",
+            "--decision-version",
+            "0",
+            "--loss-range",
+            "20:30",
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(preview.status.code(), Some(2));
+    let p_err = String::from_utf8_lossy(&preview.stderr);
+    let expected_token =
+        format!("shard-0/{gen_str}/e1:recovered:v0:range=20:30:gone=1:11=up,2:12=up,3:13");
+    assert!(
+        p_err.contains("asking nodes on record to read shard 0 epoch 1 range 20:30"),
+        "stderr={p_err}"
+    );
+    assert!(
+        p_err.contains(&format!("node 1 ({n1}, up): has nothing")),
+        "stderr={p_err}"
+    );
+    assert!(
+        p_err.contains(&format!("node 2 ({n2}, up): has nothing")),
+        "stderr={p_err}"
+    );
+    assert!(
+        p_err.contains(&format!("node 3 ({n3}, down): did not say")),
+        "stderr={p_err}"
+    );
+    assert!(
+        p_err.contains("nobody knows what it has of 20:30")
+            && p_err.contains("given up with the rest if it comes back"),
+        "stderr={p_err}"
+    );
+    assert!(
+        p_err.contains(&format!(
+            "--gone {all_gone} --confirm-force-end {expected_token}"
+        )),
+        "stderr={p_err}"
+    );
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // 2. Partial holding refuses with exit 1, showing held parts, unheld sub-ranges,
+    //    and per-holder status.
+    backend.script_who_has(Ok(vec![
+        Holding {
+            node: NodeId(1),
+            has: Some(vec![range(22, 25)]),
+        },
+        Holding {
+            node: NodeId(2),
+            has: Some(Vec::new()),
+        },
+        Holding {
+            node: NodeId(3),
+            has: None,
+        },
+    ]));
+    let still_held = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "shard",
+            "force-end",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--expected-state",
+            "recovered",
+            "--decision-version",
+            "0",
+            "--loss-range",
+            "20:30",
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(still_held.status.code(), Some(1));
+    let sh_err = String::from_utf8_lossy(&still_held.stderr);
+    assert!(sh_err.contains("node 1 still has 22:25"), "stderr={sh_err}");
+    assert!(sh_err.contains("20:21, 26:30"), "stderr={sh_err}");
+    assert!(
+        sh_err.contains(&format!("node 1 ({n1}, up): has parts 22:25")),
+        "stderr={sh_err}"
+    );
+
+    // 3. Up silent holder refuses with exit 3 (retryable) asking operator to ask again later.
+    backend.script_who_has(Ok(vec![
+        Holding {
+            node: NodeId(1),
+            has: Some(Vec::new()),
+        },
+        Holding {
+            node: NodeId(2),
+            has: None,
+        },
+        Holding {
+            node: NodeId(3),
+            has: None,
+        },
+    ]));
+    let no_ans = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "shard",
+            "force-end",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--expected-state",
+            "recovered",
+            "--decision-version",
+            "0",
+            "--loss-range",
+            "20:30",
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(no_ans.status.code(), Some(3));
+    let na_err = String::from_utf8_lossy(&no_ans.stderr);
+    assert!(
+        na_err.contains("node 2 is up and did not say")
+            && na_err.contains("ask again later")
+            && na_err.contains(&format!("node 2 ({n2}, up): did not say")),
+        "stderr={na_err}"
+    );
+
+    // 4. Apply with exact --gone and --confirm-force-end from preview:
+    //    first fails if who_has changed (proposes nothing), then succeeds once empty.
+    backend.script_who_has(Ok(vec![
+        Holding {
+            node: NodeId(1),
+            has: Some(vec![range(24, 26)]),
+        },
+        Holding {
+            node: NodeId(2),
+            has: Some(Vec::new()),
+        },
+        Holding {
+            node: NodeId(3),
+            has: None,
+        },
+    ]));
+    let apply_raced = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "shard",
+            "force-end",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--expected-state",
+            "recovered",
+            "--decision-version",
+            "0",
+            "--loss-range",
+            "20:30",
+            "--gone",
+            &all_gone,
+            "--accept-loss",
+            "--confirm-force-end",
+            &expected_token,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(apply_raced.status.code(), Some(1));
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    backend.script_who_has(Ok(vec![
+        Holding {
+            node: NodeId(1),
+            has: Some(Vec::new()),
+        },
+        Holding {
+            node: NodeId(2),
+            has: Some(Vec::new()),
+        },
+        Holding {
+            node: NodeId(3),
+            has: None,
+        },
+    ]));
+    let apply_ok = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--json",
+            "shard",
+            "force-end",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--expected-state",
+            "recovered",
+            "--decision-version",
+            "0",
+            "--loss-range",
+            "20:30",
+            "--gone",
+            &all_gone,
+            "--accept-loss",
+            "--confirm-force-end",
+            &expected_token,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        apply_ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&apply_ok.stderr)
+    );
+    let ao_err = String::from_utf8_lossy(&apply_ok.stderr);
+    assert!(
+        ao_err.contains("asking nodes on record to read shard 0 epoch 1 range 20:30"),
+        "stderr={ao_err}"
+    );
+    let ao_resp: ShardForceEndResponse =
+        serde_json::from_slice(&apply_ok.stdout).expect("apply json");
+    assert_eq!(ao_resp.phase, "recovered");
+    assert_eq!(ao_resp.decision_version, Some(1));
+
+    // 5. Plan apply asks who_has on every range entry; a refused entry (still_held)
+    //    is reported as failed and the remaining entry still applies.
+    let plan_path = dir.path().join("plan-who-has.json");
+    let plan_str = plan_path.to_str().expect("plan path");
+    let gen_plan = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "shard",
+            "force-end",
+            "--destroyed-node",
+            &n3,
+            "--dry-run",
+            "--plan-out",
+            plan_str,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        gen_plan.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&gen_plan.stderr)
+    );
+
+    // Shard 1 entry: node 1 unexpectedly holds 41:50 -> refused (still_held).
+    // Shard 2 entry: down node 3 silent -> succeeds!
+    backend.script_who_has(Ok(vec![
+        Holding {
+            node: NodeId(1),
+            has: Some(vec![range(41, 50)]),
+        },
+        Holding {
+            node: NodeId(3),
+            has: None,
+        },
+    ]));
+    backend.script_who_has(Ok(vec![Holding {
+        node: NodeId(3),
+        has: None,
+    }]));
+    let plan_apply = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--json",
+            "shard",
+            "force-end",
+            "--plan",
+            plan_str,
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(plan_apply.status.code(), Some(1));
+    let pa_err = String::from_utf8_lossy(&plan_apply.stderr);
+    assert!(
+        pa_err.contains("asking nodes on record to read shard 1 epoch 1 range 41:60")
+            && pa_err.contains("asking nodes on record to read shard 2 epoch 1 range 41:60"),
+        "stderr={pa_err}"
+    );
+    let pa_v: serde_json::Value = serde_json::from_slice(&plan_apply.stdout).expect("plan json");
+    assert_eq!(pa_v["total"], 2);
+    assert_eq!(pa_v["applied"], 1);
+    assert_eq!(pa_v["failed"], 1);
+    assert_eq!(pa_v["outcomes"][0]["shard"], 1);
+    assert_eq!(pa_v["outcomes"][0]["status"], "failed");
+    assert!(
+        pa_v["outcomes"][0]["detail"]
+            .as_str()
+            .expect("detail")
+            .contains("node 1 still has 41:50")
+    );
+    assert_eq!(pa_v["outcomes"][1]["shard"], 2);
+    assert_eq!(pa_v["outcomes"][1]["status"], "applied");
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn cli_node_block_and_remove_wait_for_compare_and_report_lacking() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use autobus_core::id::{EpochKey, Incarnation, NodeId, ReplicaId, ShardId, Slot};
+    use autobus_core::range::OffsetRange;
+    use autobus_core::registry::{
+        Applied, ClusterView, Concern, EpochView, Lacking, NodeView, RegistryView, Rejected,
+        Settings, ShardView,
+    };
+
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x85; 16]);
+    let gen_id = GenerationId([0x86; 16]);
+    let backend = StubBackend::new(cluster, gen_id);
+    let admin_seed = NKeySeed::generate_user();
+    let admin_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
+    let admin = admin_path.to_str().expect("utf8");
+
+    let off = |v: u64| Offset::new(v).expect("offset");
+    let range = |a: u64, b: u64| OffsetRange::new(off(a), off(b)).expect("range");
+    let inc = |node: u64, slot: u64| Incarnation {
+        generation: gen_id,
+        node: NodeId(node),
+        boot_slot: Slot(slot),
+    };
+
+    let build_view = |n2_up: bool, n2_compared: bool, n2_lacking: bool| {
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            NodeId(1),
+            NodeView {
+                boot: Some(Slot(11)),
+                ..plain_node(1)
+            },
+        );
+        nodes.insert(
+            NodeId(2),
+            NodeView {
+                up: n2_up,
+                compared: n2_compared,
+                boot: Some(Slot(12)),
+                ..plain_node(2)
+            },
+        );
+        let k0 = EpochKey {
+            generation: gen_id,
+            shard: ShardId(0),
+            epoch: Epoch::FIRST,
+        };
+        let lacking = if n2_lacking {
+            vec![Lacking {
+                node: NodeId(2),
+                ranges: vec![range(5, 10)],
+                at: Slot(20),
+            }]
+        } else {
+            Vec::new()
+        };
+        let s0 = Arc::new(ShardView {
+            shard: ShardId(0),
+            current: Some(k0),
+            epochs: vec![Arc::new(EpochView {
+                committed_prefix: off(20),
+                durable: vec![off(20), off(20)],
+                lacking,
+                ..plain_epoch(k0, inc(1, 11), vec![inc(1, 11), inc(2, 12)])
+            })],
+            high_water: Some(Epoch::FIRST),
+            trim: None,
+            earlier_trims: Vec::new(),
+            trim_ms: 0,
+            marks: Vec::new(),
+            store_gate: Some(Slot(10)),
+            write_cap: None,
+            id_hold: None,
+        });
+        Arc::new(RegistryView {
+            applied: Slot(30),
+            time_ms: 10_000,
+            tick_seq: 2,
+            cluster: Arc::new(ClusterView {
+                cluster_id: cluster,
+                cluster_version: 1,
+                generations: vec![gen_id],
+                begins: vec![Slot(1)],
+                destroyed: BTreeSet::new(),
+                admins_only: false,
+                shard_count: 1,
+                max_payload: 1 << 20,
+                max_dedup_window_ms: 120_000,
+                settings: Settings::default(),
+                configured: Slot(1),
+                voters: vec![ReplicaId(1), ReplicaId(2)],
+                elected: Slot(1),
+                change: None,
+                rebalance: None,
+            }),
+            nodes: Arc::new(nodes),
+            keys: Arc::new(BTreeMap::new()),
+            tokens: Arc::new(BTreeMap::new()),
+            shards: vec![s0],
+        })
+    };
+
+    backend.set_registry_view(Some(build_view(true, false, false)));
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+    let fast_wait = &[
+        ("AUTOBUS_COMPARE_WAIT", "5s"),
+        ("AUTOBUS_COMPARE_POLL", "40ms"),
+    ];
+    let short_timeout = &[
+        ("AUTOBUS_COMPARE_WAIT", "200ms"),
+        ("AUTOBUS_COMPARE_POLL", "40ms"),
+    ];
+
+    // 1. node block: uncompared refusal clears on retry (no mention of --force,
+    //    exactly one waiting line on stderr). Works in text AND --json.
+    for json_mode in [false, true] {
+        backend.clear_scripts();
+        backend.script_admin(Ok(Err(Rejected::Unsafe {
+            concerns: vec![Concern::HidesLastCopy { shards: 1 }],
+        })));
+        backend.script_admin(Ok(Err(Rejected::Unsafe {
+            concerns: vec![Concern::HidesLastCopy { shards: 1 }],
+        })));
+        backend.script_admin(Ok(Ok(Applied::Block { changed: Slot(31) })));
+        let mut args = vec!["--server", &url, "--key", admin];
+        if json_mode {
+            args.push("--json");
+        }
+        args.extend_from_slice(&["node", "block", "1"]);
+        let out = run_cli_with_env(&args, None, fast_wait).await;
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "json={json_mode} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            err.lines()
+                .filter(|l| l.contains("waiting for node 2"))
+                .count(),
+            1,
+            "expected one waiting line, stderr={err}"
+        );
+        assert!(
+            !err.contains("--force"),
+            "must not mention --force while waiting: {err}"
+        );
+        if json_mode {
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+            assert_eq!(v["node"], 1);
+            assert_eq!(v["changed_slot"], 31);
+        }
+    }
+
+    // 2. node remove: uncompared refusal clears on retry (both text and --json).
+    for json_mode in [false, true] {
+        backend.clear_scripts();
+        backend.script_admin(Ok(Err(Rejected::Unsafe {
+            concerns: vec![Concern::TakesLastCopy { shards: 1 }],
+        })));
+        backend.script_admin(Ok(Ok(Applied::Remove { changed: Slot(32) })));
+        let mut args = vec!["--server", &url, "--key", admin];
+        if json_mode {
+            args.push("--json");
+        }
+        args.extend_from_slice(&["node", "remove", "1"]);
+        let out = run_cli_with_env(&args, None, fast_wait).await;
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "json={json_mode} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            err.lines()
+                .filter(|l| l.contains("waiting for node 2"))
+                .count(),
+            1,
+            "expected one waiting line, stderr={err}"
+        );
+        if json_mode {
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+            assert_eq!(v["node"], 1);
+            assert_eq!(v["changed_slot"], 32);
+        }
+    }
+
+    // 3. Refusal still there after the wait expires (shortened wait via env):
+    //    prints one waiting line, then the refusal; node block mentions --force
+    //    only after waiting; node remove does not suggest shard force-end.
+    backend.clear_scripts();
+    for _ in 0..20 {
+        backend.script_admin(Ok(Err(Rejected::Unsafe {
+            concerns: vec![Concern::HidesLastCopy { shards: 1 }],
+        })));
+    }
+    let block_timeout = run_cli_with_env(
+        &["--server", &url, "--key", admin, "node", "block", "1"],
+        None,
+        short_timeout,
+    )
+    .await;
+    assert_eq!(block_timeout.status.code(), Some(1));
+    let bt_err = String::from_utf8_lossy(&block_timeout.stderr);
+    assert_eq!(
+        bt_err
+            .lines()
+            .filter(|l| l.contains("waiting for node 2"))
+            .count(),
+        1,
+        "stderr={bt_err}"
+    );
+    let wait_pos = bt_err.find("waiting for node 2").expect("wait line");
+    let force_pos = bt_err.find("--force").expect("force after wait");
+    assert!(wait_pos < force_pos, "stderr={bt_err}");
+
+    backend.clear_scripts();
+    for _ in 0..20 {
+        backend.script_admin(Ok(Err(Rejected::Unsafe {
+            concerns: vec![Concern::TakesLastCopy { shards: 1 }],
+        })));
+    }
+    let remove_timeout = run_cli_with_env(
+        &[
+            "--server", &url, "--key", admin, "--json", "node", "remove", "1",
+        ],
+        None,
+        short_timeout,
+    )
+    .await;
+    assert_eq!(remove_timeout.status.code(), Some(1));
+    let rt_err = String::from_utf8_lossy(&remove_timeout.stderr);
+    assert_eq!(
+        rt_err
+            .lines()
+            .filter(|l| l.contains("waiting for node 2"))
+            .count(),
+        1,
+        "stderr={rt_err}"
+    );
+    assert!(rt_err.contains("still has not compared"), "stderr={rt_err}");
+    assert!(
+        !rt_err.contains("shard force-end"),
+        "must not suggest shard force-end while uncompared: {rt_err}"
+    );
+
+    // 4. Up node has compared but lacks some of the epoch -> returns at once
+    //    without waiting, names node 2 getting records again from others.
+    backend.set_registry_view(Some(build_view(true, true, true)));
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+    backend.clear_scripts();
+    backend.script_admin(Ok(Err(Rejected::Unsafe {
+        concerns: vec![Concern::TakesLastCopy { shards: 1 }],
+    })));
+    let lacking_remove = run_cli(
+        &["--server", &url, "--key", admin, "node", "remove", "1"],
+        None,
+    )
+    .await;
+    assert_eq!(lacking_remove.status.code(), Some(1));
+    let lr_err = String::from_utf8_lossy(&lacking_remove.stderr);
+    assert!(!lr_err.contains("waiting for"), "stderr={lr_err}");
+    assert!(
+        lr_err.contains("node 2")
+            && lr_err.contains("getting them again from others")
+            && lr_err.contains("takes a moment"),
+        "stderr={lr_err}"
+    );
+    assert!(
+        !lr_err.contains("shard force-end"),
+        "must not suggest shard force-end while another up node is copying: {lr_err}"
+    );
+
+    backend.script_admin(Ok(Err(Rejected::Unsafe {
+        concerns: vec![Concern::HidesLastCopy { shards: 1 }],
+    })));
+    let lacking_block = run_cli(
+        &["--server", &url, "--key", admin, "node", "block", "1"],
+        None,
+    )
+    .await;
+    assert_eq!(lacking_block.status.code(), Some(1));
+    let lb_err = String::from_utf8_lossy(&lacking_block.stderr);
+    assert!(!lb_err.contains("waiting for"), "stderr={lb_err}");
+    assert!(
+        lb_err.contains("node 2") && lb_err.contains("getting them again from others"),
+        "stderr={lb_err}"
+    );
+
+    // 5. Genuine last copy (node 2 is down): keeps today's text and shard force-end hint.
+    backend.set_registry_view(Some(build_view(false, true, false)));
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+    backend.clear_scripts();
+    backend.script_admin(Ok(Err(Rejected::Unsafe {
+        concerns: vec![Concern::TakesLastCopy { shards: 1 }],
+    })));
+    let genuine_remove = run_cli(
+        &["--server", &url, "--key", admin, "node", "remove", "1"],
+        None,
+    )
+    .await;
+    assert_eq!(genuine_remove.status.code(), Some(1));
+    let gr_err = String::from_utf8_lossy(&genuine_remove.stderr);
+    assert!(
+        gr_err.contains("holds the only copy") && gr_err.contains("autobus shard force-end"),
+        "stderr={gr_err}"
+    );
+
     handle.shutdown();
     task.await.expect("stopped");
 }
