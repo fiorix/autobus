@@ -9,7 +9,7 @@ use autobus_core::id::{ClusterId, GenerationId, NodeId, NodeKey, Slot};
 use autobus_core::peer::{
     ENVELOPE_RESERVE, FRAME_BYTES, LinkClass, MAX_CHUNKED, MAX_UNCHUNKED, PeerId, PeerMessage,
 };
-use autobus_core::wire::JoinRequest;
+use autobus_core::wire::SeedRequest;
 use autobus_core::{codec_enum, codec_struct};
 use bytes::Bytes;
 
@@ -121,13 +121,13 @@ codec_enum!(JoinServerHello {
     1 => Reject(reject),
 });
 
-/// Join handshake step 3 (Joiner -> Seed): delivers the [`JoinRequest`] bound
-/// to the joiner's Ed25519 signature.
+/// Join handshake step 3 (Node -> Seed): delivers the [`SeedRequest`] (`Join`
+/// or `Rebind`) bound to the requesting node's Ed25519 signature.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JoinSubmit {
-    /// Token secret and advertised node metadata.
-    pub request: JoinRequest,
-    /// Joiner's Ed25519 signature over [`build_join_submit_transcript`].
+    /// Join or rebind request payload.
+    pub request: SeedRequest,
+    /// Requesting node's Ed25519 signature over [`build_join_submit_transcript`].
     pub signature: [u8; 64],
 }
 
@@ -157,8 +157,9 @@ pub fn build_join_challenge_transcript(
     out
 }
 
-/// Builds the canonical transcript signed by the joiner in [`JoinSubmit`],
-/// cryptographically binding `request` to the joiner's key and both nonces.
+/// Builds the canonical transcript signed by the requesting node in
+/// [`JoinSubmit`], cryptographically binding both the [`SeedRequest`] kind and
+/// every field of `request` to the node's key and both nonces.
 #[allow(clippy::too_many_arguments)]
 pub fn build_join_submit_transcript(
     cluster_id: ClusterId,
@@ -168,7 +169,7 @@ pub fn build_join_submit_transcript(
     joiner_nonce: &[u8; 32],
     seed_nonce: &[u8; 32],
     dialed_url: &str,
-    request: &JoinRequest,
+    request: &SeedRequest,
 ) -> Vec<u8> {
     let req_bytes = request.to_bytes();
     let mut out = Vec::with_capacity(192 + dialed_url.len() + req_bytes.len());
@@ -1444,5 +1445,178 @@ mod tests {
             ),
             Err(FrameError::InvalidChunkBounds)
         );
+    }
+
+    #[test]
+    fn join_submit_transcript_binds_seed_request_kind_and_fields() {
+        use autobus_core::id::{ReplicaId, Roles, TokenId};
+        use autobus_core::wire::{JoinRequest, RebindRequest};
+
+        let cluster = ClusterId([0xaa; 16]);
+        let gen_id = GenerationId([0xbb; 16]);
+        let joiner_key = NodeKey([0x11; 32]);
+        let seed_key = NodeKey([0x22; 32]);
+        let jn = [0x33u8; 32];
+        let sn = [0x44u8; 32];
+        let url = "wss://seed.example.com:7422/_autobus/peer";
+
+        let base_join = JoinRequest {
+            cluster,
+            token: TokenId([0x55; 16]),
+            secret: [0x66; 32],
+            url: "wss://node.example.com:7422".into(),
+            zone: Some("us-east-1a".into()),
+            roles: Roles::ALL,
+        };
+        let base_rebind = RebindRequest {
+            cluster,
+            generation: gen_id,
+            node: NodeId(7),
+            previous: ReplicaId(7),
+            operation: [0x77; 16],
+            last_boot: Some(Incarnation {
+                generation: gen_id,
+                node: NodeId(7),
+                boot_slot: Slot(12),
+            }),
+        };
+
+        let join_req = SeedRequest::Join(base_join.clone());
+        let rebind_req = SeedRequest::Rebind(base_rebind.clone());
+
+        // Round-trip both JoinSubmit variants on the wire.
+        for req in [&join_req, &rebind_req] {
+            let submit = JoinSubmit {
+                request: req.clone(),
+                signature: [0x99; 64],
+            };
+            let decoded = JoinSubmit::from_slice(&submit.to_bytes()).expect("decode JoinSubmit");
+            assert_eq!(decoded, submit);
+        }
+
+        let t_join = build_join_submit_transcript(
+            cluster,
+            WIRE_VERSION_MAX,
+            joiner_key,
+            seed_key,
+            &jn,
+            &sn,
+            url,
+            &join_req,
+        );
+        let t_rebind = build_join_submit_transcript(
+            cluster,
+            WIRE_VERSION_MAX,
+            joiner_key,
+            seed_key,
+            &jn,
+            &sn,
+            url,
+            &rebind_req,
+        );
+        assert_ne!(
+            t_join, t_rebind,
+            "Join vs Rebind kind must change transcript"
+        );
+
+        // Every mutated JoinRequest field must change the signed transcript.
+        let join_mutations = [
+            ("cluster", {
+                let mut r = base_join.clone();
+                r.cluster = ClusterId([0xa0; 16]);
+                r
+            }),
+            ("token", {
+                let mut r = base_join.clone();
+                r.token = TokenId([0x56; 16]);
+                r
+            }),
+            ("secret", {
+                let mut r = base_join.clone();
+                r.secret[0] ^= 1;
+                r
+            }),
+            ("url", {
+                let mut r = base_join.clone();
+                r.url = "wss://other.example.com:7422".into();
+                r
+            }),
+            ("zone", {
+                let mut r = base_join.clone();
+                r.zone = None;
+                r
+            }),
+            ("roles", {
+                let mut r = base_join;
+                r.roles = Roles::STORAGE;
+                r
+            }),
+        ];
+        for (field, mutated) in join_mutations {
+            let t = build_join_submit_transcript(
+                cluster,
+                WIRE_VERSION_MAX,
+                joiner_key,
+                seed_key,
+                &jn,
+                &sn,
+                url,
+                &SeedRequest::Join(mutated),
+            );
+            assert_ne!(
+                t, t_join,
+                "mutating JoinRequest.{field} must change transcript"
+            );
+        }
+
+        // Every mutated RebindRequest field must change the signed transcript.
+        let rebind_mutations = [
+            ("cluster", {
+                let mut r = base_rebind.clone();
+                r.cluster = ClusterId([0xa0; 16]);
+                r
+            }),
+            ("generation", {
+                let mut r = base_rebind.clone();
+                r.generation = GenerationId([0xb0; 16]);
+                r
+            }),
+            ("node", {
+                let mut r = base_rebind.clone();
+                r.node = NodeId(8);
+                r
+            }),
+            ("previous", {
+                let mut r = base_rebind.clone();
+                r.previous = ReplicaId(8);
+                r
+            }),
+            ("operation", {
+                let mut r = base_rebind.clone();
+                r.operation[15] ^= 1;
+                r
+            }),
+            ("last_boot", {
+                let mut r = base_rebind;
+                r.last_boot = None;
+                r
+            }),
+        ];
+        for (field, mutated) in rebind_mutations {
+            let t = build_join_submit_transcript(
+                cluster,
+                WIRE_VERSION_MAX,
+                joiner_key,
+                seed_key,
+                &jn,
+                &sn,
+                url,
+                &SeedRequest::Rebind(mutated),
+            );
+            assert_ne!(
+                t, t_rebind,
+                "mutating RebindRequest.{field} must change transcript"
+            );
+        }
     }
 }

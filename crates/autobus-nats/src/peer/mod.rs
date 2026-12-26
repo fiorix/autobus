@@ -20,7 +20,7 @@ use std::time::Duration;
 use autobus_core::id::{NodeId, NodeKey, Slot};
 use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::RegistryView;
-use autobus_core::wire::{JoinAnswer, JoinRequest};
+use autobus_core::wire::{JoinAnswer, SeedRequest};
 use hyper_util::rt::TokioIo;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::WebSocketStream;
@@ -297,16 +297,17 @@ pub enum PeerEvent {
         /// frame was decoded, before waiting for space in the receiver queue.
         arrived: std::time::Instant,
     },
-    /// An unadmitted node proved ownership of `key` on `/_autobus/peer` and
-    /// asked to join the cluster. Delivered on [`PeerReceivers::control`];
-    /// answer via [`PeerHandle::answer_join`].
+    /// A node proved ownership of `key` on `/_autobus/peer` and sent a
+    /// [`SeedRequest`] (either to join the cluster or to rebind a lost
+    /// registry). Delivered on [`PeerReceivers::control`]; answer via
+    /// [`PeerHandle::answer_join`].
     Join {
         /// Connection identifier to pass to [`PeerHandle::answer_join`].
         link: u64,
-        /// Verified Ed25519 public key of the joining node.
+        /// Verified Ed25519 public key of the requesting node.
         key: NodeKey,
-        /// Signed join request carrying the token secret and node metadata.
-        request: JoinRequest,
+        /// Signed seed request (`Join` or `Rebind`).
+        request: SeedRequest,
     },
     /// A peer link handshake failed before reaching [`PeerEvent::Up`].
     ///
@@ -316,14 +317,15 @@ pub enum PeerEvent {
     /// - Ordinary failures are deduplicated per `(node, class, dialed)` while
     ///   the failure kind stays unchanged and are best-effort if the control
     ///   queue is full.
-    /// - A verified outbound removal (`dialed == true` and
-    ///   `HandshakeError::Rejected(HandshakeReject::NodeRemoved { slot, .. })`)
-    ///   is emitted only after verifying the acceptor's Ed25519 signature over
+    /// - Outbound removal (`dialed == true` and
+    ///   `HandshakeError::Rejected(HandshakeReject::NodeRemoved { slot, .. })`,
+    ///   emitted only after verifying the acceptor's Ed25519 signature over
     ///   [`build_node_removed_transcript`] against the acceptor's pinned key
-    ///   in the local registry view, and is retried on every subsequent
-    ///   refusal until [`PeerReceivers::control`] accepts it. A full control
-    ///   queue therefore delays delivery until the next refusal after space
-    ///   opens rather than losing the removal event.
+    ///   in the local registry view) and outbound block (`dialed == true` and
+    ///   `HandshakeError::Rejected(HandshakeReject::NodeBlocked)`) are retried
+    ///   on every subsequent refusal until [`PeerReceivers::control`] accepts
+    ///   them. A full control queue therefore delays delivery until the next
+    ///   refusal after space opens rather than losing the event.
     HandshakeFailed {
         /// Remote node ID when known.
         node: Option<NodeId>,
@@ -444,14 +446,14 @@ impl PeerHandle {
     }
 }
 
-/// Connects to `seed_url` (`/_autobus/peer`) with an unadmitted [`NodeSigner`],
-/// verifies the seed's cluster ID and signature, sends `request` bound to
+/// Connects to `seed_url` (`/_autobus/peer`) with `signer`, verifies the seed's
+/// cluster ID and signature, sends `request` (`Join` or `Rebind`) bound to
 /// `signer`'s Ed25519 signature, receives [`JoinAnswer`], and on admission
 /// returns a live [`JoinLink`] over the exact same WebSocket connection.
 pub async fn dial_join(
     seed_url: &str,
     signer: &NodeSigner,
-    request: JoinRequest,
+    request: SeedRequest,
     ca_pem: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<JoinOutcome, JoinError> {
@@ -734,6 +736,7 @@ mod tests {
             dialed_url: Some(peer_endpoint_url("ws://127.0.0.1:2").expect("url")),
             catch_up_view: None,
             from_join: false,
+            admitted_through: None,
         };
         handle
             .state
@@ -767,6 +770,7 @@ mod tests {
             dialed_url: None,
             catch_up_view: None,
             from_join: true,
+            admitted_through: Some(Slot(10)),
         };
         handle
             .state
@@ -834,6 +838,7 @@ mod tests {
                 dialed_url: dialed.then(|| dialed_url.clone()),
                 catch_up_view: None,
                 from_join: false,
+                admitted_through: None,
             };
             handle
                 .state
@@ -927,6 +932,7 @@ mod tests {
             dialed_url: Some(dialed_url),
             catch_up_view: None,
             from_join: false,
+            admitted_through: None,
         };
         handle
             .state
