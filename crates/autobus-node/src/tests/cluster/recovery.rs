@@ -450,6 +450,51 @@ fn what_only_a_destroyed_node_had_is_told_to_be_lost_with_it() {
 }
 
 #[test]
+fn what_only_a_blocked_node_has_is_there_again_once_it_is_unblocked() {
+    let settings = Settings {
+        replication: 1,
+        ..Settings::default()
+    };
+    let mut cluster = Cluster::mortal(6, settings);
+    let mut seen = BTreeMap::new();
+    let view = cluster.view();
+    let mut found = one_queue_per_shard().into_iter().zip(&view.shards);
+    let (name, shard, holder) = found
+        .find_map(|(name, shard)| {
+            let holder = shard.epochs.last()?.replicas[0].node.0;
+            (holder > 3).then_some((name, shard.shard, holder))
+        })
+        .expect("a shard on a node that does not vote");
+    for _ in 0..2 {
+        let acked = cluster.publish(1, &name, None);
+        assert!(matches!(acked, Ok((_, _, false))), "{acked:?}");
+    }
+    cluster.insist(|cluster| cluster.block_of(holder));
+    let doomed = set(&[1, 2]);
+    let left = left_by(&cluster, &doomed);
+    let others: Vec<u64> = left.iter().copied().filter(|id| *id != holder).collect();
+    let told = cluster.strike(&doomed, &others, &set(&[]), false, &mut seen);
+    assert!(!told.losing.contains(&shard));
+    // Nobody gives it up for the node, and what it has is not told to be lost.
+    assert!(!cluster.mend_for(30, &mut seen));
+    let view = cluster.view();
+    assert_eq!(view.nodes[&NodeId(holder)].state, NodeState::Blocked);
+    let owed = |cluster: &Cluster| {
+        let view = cluster.view();
+        let mut epochs = view.shards[shard.0 as usize].unresolved();
+        epochs.next().is_some()
+    };
+    assert!(owed(&cluster));
+    let before = delivered(&cluster.read_whole(others[0], &name));
+    assert_eq!(before, Vec::<String>::new());
+    cluster.insist(|cluster| cluster.unblock_of(holder));
+    cluster.mend(&mut seen);
+    assert!(!owed(&cluster));
+    let served = delivered(&cluster.read_whole(others[0], &name));
+    assert_eq!(served[..2], ["1:1", "1:2"], "{served:?}");
+}
+
+#[test]
 fn what_was_acknowledged_after_the_latest_state_that_is_left_is_told_to_be_lost() {
     let mut cluster = Cluster::mortal(6, Settings::default());
     let mut seen = BTreeMap::new();

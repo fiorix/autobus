@@ -5,7 +5,7 @@
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use autobus_core::id::{ClientKey, NodeId, ReplicaId, Roles, ShardId};
+use autobus_core::id::{ClientKey, NodeId, Permissions, ReplicaId, Roles, ShardId};
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::{KeyView, NodeState, RegistryView, Trimmed, keeps_seat};
 use autobus_core::store::{Marker, Survivor};
@@ -350,8 +350,9 @@ fn run_prepare(global: &GlobalOpts, args: PrepareArgs) -> u8 {
             "autobus: {store} of the nodes that are left take new records, and there are {copies} \
              copies of each: no shard accepts anything before more nodes have joined, and what \
              was not on {copies} disks before is not repaired either. With a lower `replication` \
-             shards accept records again, but until that is repaired only for {} s and {} bytes \
-             each (`unrecovered_write_cap_age_ms`, `unrecovered_write_cap_bytes`)",
+             (autobus config set --replication) shards accept records again, but only for {} s \
+             and {} bytes each until there are {copies} nodes to repair the old ones \
+             (`unrecovered_write_cap_age_ms`, `unrecovered_write_cap_bytes`)",
             settings.unrecovered_write_cap_age_ms / 1000,
             settings.unrecovered_write_cap_bytes
         );
@@ -366,6 +367,16 @@ fn run_prepare(global: &GlobalOpts, args: PrepareArgs) -> u8 {
         eprintln!(
             "autobus: node {node} is neither destroyed nor to vote: it goes on once it has this \
              installed, and nobody may prepare another new generation from it"
+        );
+    }
+    let waiting = blocked
+        .iter()
+        .filter(|node| !view.cluster.destroyed.contains(node));
+    for node in waiting {
+        eprintln!(
+            "autobus: node {node} is blocked, and not named as destroyed: with this installed it \
+             waits until it is unblocked, and epochs can wait for what it holds. If it is not to \
+             come back, name it as destroyed"
         );
     }
     EXIT_OK
@@ -489,7 +500,11 @@ fn key_json((key, known): (&ClientKey, &KeyView)) -> Value {
 }
 
 fn key_line((key, known): (&ClientKey, &KeyView)) -> String {
-    let permissions = join(&permissions_to_strings(known.permissions));
+    // It stays on record, and nobody may think that it is let in.
+    let permissions = match known.permissions == Permissions::NONE {
+        true => "revoked".to_owned(),
+        false => join(&permissions_to_strings(known.permissions)),
+    };
     let name = known.name.as_deref().unwrap_or("-").escape_debug();
     let key = encode_user_public_key(*key);
     format!("\nkey: {key} {permissions} {name}")

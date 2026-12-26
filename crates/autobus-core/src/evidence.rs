@@ -69,8 +69,10 @@ impl CutOff {
     /// If all that it began with are there and clean, it ends as any other,
     /// at the lowest of them. An end takes the word of a member, given after
     /// the epoch was superseded. If it was still open, a member that gave
-    /// one knows of more than the next generation, and is kept out of it.
-    /// So none of these did, and nothing is lost. If it was superseded, an
+    /// one in that generation knows of more than the next, and is kept out
+    /// of it. So none of these did, and nothing is lost. A word given in a
+    /// later generation, whose end is lost as well, is the same again: it
+    /// goes by this rule, and by the same tails. If it was superseded, an
     /// end can have been fixed, but not below the lowest clean tail. It can
     /// have been above, and read up to there, so what followed is lost.
     ///

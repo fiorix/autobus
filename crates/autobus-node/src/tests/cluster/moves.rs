@@ -71,7 +71,7 @@ impl Cluster {
         }
     }
 
-    fn block_of(&self, node: u64) -> Command {
+    pub(super) fn block_of(&self, node: u64) -> Command {
         Command::Block {
             by: ADMIN,
             node: NodeId(node),
@@ -88,7 +88,7 @@ impl Cluster {
         }
     }
 
-    fn unblock_of(&self, node: u64) -> Command {
+    pub(super) fn unblock_of(&self, node: u64) -> Command {
         Command::Unblock {
             by: ADMIN,
             node: NodeId(node),

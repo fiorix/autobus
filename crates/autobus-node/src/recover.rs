@@ -18,9 +18,9 @@ use std::sync::Arc;
 
 use autobus_core::codec_struct;
 use autobus_core::id::{GenerationId, Incarnation, NodeId, NodeKey, ReplicaId, ShardId, Slot};
-use autobus_core::registry::{EpochView, Genesis, RegistryView};
+use autobus_core::registry::{EpochView, Genesis, NodeState, RegistryView};
 use autobus_core::wire::Digest;
-use autobus_registry::{LocalRegistry, Plan, descends, rewrite, view_of};
+use autobus_registry::{LocalRegistry, Plan, descends, last_start, rewrite, view_of};
 use autobus_storage::inspect::{Look, Report};
 use autobus_storage::{Config, StoreLock};
 use bytes::Bytes;
@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::daemon::{Error, failed, is_initialised, random, replace, sync_dir, write_private};
 use crate::identity::{NodeFile, read_signer};
 use crate::local::{Export, Itself, Registry, STRANGE, UNUSED, open_file, refusal_text, seal_file};
+use crate::starts;
 
 const BUNDLE_MAGIC: &[u8; 8] = b"ABNEWGEN";
 
@@ -208,8 +209,7 @@ pub fn prepare(options: &Preparation) -> Result<Prepared, Error> {
     let made = rewrite(&export.snapshot, &export.genesis, &plan);
     let made = made.map_err(|error| unfit(error.to_string()))?;
     let node = stopped.itself.node;
-    let known = made.view.nodes.get(&node);
-    if known.is_none_or(|known| !known.state.is_member()) {
+    if goes_on_as(&made.view, node, stopped.key).is_none() {
         return Err(refused(OUT.to_owned()));
     }
     let (old_voters, others) = source.beside(&plan);
@@ -307,17 +307,24 @@ pub fn install(data: &Path, bundle: &Path, force: bool) -> Result<Installed, Err
             mark.generation, mark.bundle
         )));
     }
-    let known = view.nodes.get(&node);
-    let known = known.filter(|known| known.state.is_member() && known.key == stopped.key);
-    let known = known.ok_or_else(|| refused(OUT.to_owned()))?;
-    file.move_to(&meta, &made.genesis, known.replica, |dir| {
-        let recovered = LocalRegistry::recover(dir, &made.genesis, &made.snapshot, known.replica);
+    let replica = goes_on_as(&view, node, stopped.key).ok_or_else(|| refused(OUT.to_owned()))?;
+    file.move_to(&meta, &made.genesis, replica, |dir| {
+        let recovered = LocalRegistry::recover(dir, &made.genesis, &made.snapshot, replica);
         recovered.map_err(|error| error.to_string())
     })?;
     Ok(installed(&file, false))
 }
 
-const OUT: &str = "the node takes no part in the new generation: it is blocked or destroyed";
+const OUT: &str = "the node takes no part in the new generation: it was destroyed or removed";
+
+// Who `node` is in the state `view` that a new generation begins with, if it
+// has a place there. One that is only blocked has: it waits until an admin
+// lets it in again, as in any generation, and epochs can need what it holds.
+fn goes_on_as(view: &RegistryView, node: NodeId, key: NodeKey) -> Option<ReplicaId> {
+    let known = view.nodes.get(&node).filter(|known| known.key == key)?;
+    let is_out = known.state == NodeState::Removed || view.cluster.destroyed.contains(&node);
+    (!is_out).then_some(known.replica)
+}
 
 const MARK_FILE: &str = "recovery.json";
 const MARK_FILE_TMP: &str = "recovery.json.tmp";
@@ -389,7 +396,11 @@ pub(crate) fn losses(before: &RegistryView, after: &RegistryView) -> (Vec<ShardI
     let is_doubtful = |epoch: &Arc<EpochView>| {
         let mut members = epoch.replicas.iter().map(|member| member.node);
         let lacks_one = members.any(|node| after.cluster.destroyed.contains(&node));
-        epoch.decision.is_none() && (lacks_one || !epoch.was_open())
+        // One that may have lost something said so already.
+        let answers = &mut epoch.evidence.members.iter();
+        let tails = &mut answers.filter_map(|member| member.tail.as_ref());
+        let is_damaged = tails.any(|tail| !tail.clean);
+        epoch.decision.is_none() && (lacks_one || is_damaged || !epoch.was_open())
     };
     let losing = before.shards.iter().zip(&after.shards);
     let losing = losing.filter(|(was, is)| {
@@ -423,7 +434,7 @@ impl<'a> Source<'a> {
     }
 
     // The nodes that the plan does not name: those that can have voted, and the
-    // others that are in the cluster.
+    // others that have a place in the cluster, also if they are blocked.
     fn beside(&self, plan: &Plan) -> (Vec<NodeId>, Vec<NodeId>) {
         let cluster = &self.view.cluster;
         let next = cluster.change.iter().flat_map(|change| &change.voters);
@@ -434,7 +445,7 @@ impl<'a> Source<'a> {
             left.partition(|(_, node)| voters.contains(&node.replica));
         let others = others
             .into_iter()
-            .filter(|(_, node)| node.state.is_member());
+            .filter(|(id, node)| goes_on_as(&self.view, **id, node.key).is_some());
         (
             old.into_iter().map(|(id, _)| *id).collect(),
             others.map(|(id, _)| *id).collect(),
@@ -442,12 +453,14 @@ impl<'a> Source<'a> {
     }
 
     // Whether what a node has comes from the history that ends in this state,
-    // and is not later than it. The error says why not.
+    // and is not later than it. The error says why not. `late` is a boot of the
+    // node that its store need not know of.
     fn covers(
         &self,
         node: NodeId,
         key: NodeKey,
         store: &Report,
+        late: Option<Slot>,
         registry: Option<&Registry>,
     ) -> Result<(), String> {
         let through = self.state.through;
@@ -476,7 +489,9 @@ impl<'a> Source<'a> {
         }
         // It can have taken part in this generation without a start in it.
         let known = self.view.incarnation(node);
-        if last != known {
+        let slot = |boot: Option<Incarnation>| boot.map(|boot| boot.boot_slot);
+        let is_late = late.is_some() && late == slot(known) && slot(last) < late;
+        if last != known && !is_late {
             return Err(format!(
                 "its store ran last in {}, and the last start that the cluster knows is {}: it \
                  was set back, or it is of another history",
@@ -582,7 +597,14 @@ impl Stopped {
                 refusal_text(refusal)
             ));
         }
-        source.covers(self.itself.node, self.key, &self.store, Some(&registry))?;
+        let late = self.late_boot(old).map_err(|error| error.to_string())?;
+        source.covers(
+            self.itself.node,
+            self.key,
+            &self.store,
+            late,
+            Some(&registry),
+        )?;
         // It can have been away for so long that no digest tells. If it never
         // applied anything, it contradicts nothing.
         if registry.view.is_none() {
@@ -594,6 +616,17 @@ impl Stopped {
                  or they are of two histories"
             )
         })
+    }
+
+    // The last boot of this node in the state of `old`, if a process of its own
+    // asked for that and was cut off before the store knew of it.
+    fn late_boot(&self, old: (&Bytes, &Genesis)) -> Result<Option<Slot>, Error> {
+        let unsettled = starts::read(&self.itself.meta)?;
+        let last = last_start(old.0, old.1, self.itself.node);
+        // What cannot be read is refused elsewhere, and excuses nothing.
+        let last = last.ok().flatten();
+        let last = last.filter(|(_, nonce)| unsettled.contains(nonce));
+        Ok(last.map(|(slot, _)| slot))
     }
 
     // Whether this node, which is in the generation of `made`, got it from
@@ -728,7 +761,7 @@ mod tests {
             digests: &[],
             view: Arc::clone(&view),
         };
-        let covers = |node, key, store: Report| source.covers(node, key, &store, None);
+        let covers = |node, key, store: Report| source.covers(node, key, &store, None, None);
         for highest in [boot, end] {
             assert_eq!(covers(node, key, store(node, Some(boot), highest)), Ok(()));
         }
@@ -753,13 +786,13 @@ mod tests {
             view: Arc::new(second),
         };
         let old = store(node, Some(boot), end);
-        assert_eq!(second.covers(node, key, &old, None), Ok(()));
+        assert_eq!(second.covers(node, key, &old, None, None), Ok(()));
         let mut other = old;
         other.last_boot = other.last_boot.map(|boot| Incarnation {
             generation: next,
             ..boot
         });
-        let refusal = second.covers(node, key, &other, None);
+        let refusal = second.covers(node, key, &other, None, None);
         assert!(refusal.expect_err("another history").contains("set back"));
         let later = Slot(end.0 + 1);
         for (why, node, key, store) in [
@@ -790,6 +823,19 @@ mod tests {
         ] {
             let refusal = covers(node, key, store).expect_err(why);
             assert!(refusal.contains(why), "{refusal}");
+        }
+        // The node asked for that boot itself and was cut off before its store
+        // knew of it. That excuses an older store, and no other.
+        let late = |last, late| {
+            let store = store(node, last, end);
+            source.covers(node, key, &store, Some(late), None)
+        };
+        let before = Slot(boot.0 - 1);
+        assert_eq!(late(None, boot), Ok(()));
+        assert_eq!(late(Some(before), boot), Ok(()));
+        for (last, found) in [(Some(before), before), (Some(Slot(boot.0 + 1)), boot)] {
+            let refusal = late(last, found).expect_err("set back");
+            assert!(refusal.contains("set back"), "{refusal}");
         }
     }
 
@@ -857,6 +903,45 @@ mod tests {
             destroyed: [NodeId(2), NodeId(3)].into(),
         };
         assert_eq!(source.beside(&plan), (nodes(&[4]), nodes(&[])));
+    }
+
+    #[test]
+    fn a_node_that_is_only_blocked_has_a_place_in_the_new_generation() {
+        let (node, key) = (NodeId(4), view().nodes[&NodeId(4)].key);
+        let with = |state, destroyed: &[NodeId]| {
+            let mut view = view();
+            let state_of = Arc::make_mut(&mut view);
+            let nodes = Arc::make_mut(&mut state_of.nodes);
+            nodes.get_mut(&node).expect("node 4").state = state;
+            let cluster = Arc::make_mut(&mut state_of.cluster);
+            cluster.destroyed = destroyed.iter().copied().collect();
+            view
+        };
+        let replica = view().nodes[&node].replica;
+        for state in [NodeState::Active, NodeState::Draining, NodeState::Blocked] {
+            let found = goes_on_as(&with(state, &[NodeId(2)]), node, key);
+            assert_eq!(found, Some(replica), "{state:?}");
+            // An operator has to know of it.
+            let source = Source {
+                state: digest(Slot(100), 0),
+                digests: &[],
+                view: with(state, &[]),
+            };
+            let plan = Plan {
+                generation: GenerationId([9; 16]),
+                voters: vec![NodeId(1)],
+                destroyed: [NodeId(2), NodeId(3)].into(),
+            };
+            assert_eq!(source.beside(&plan), (Vec::new(), vec![node]), "{state:?}");
+        }
+        // It is blocked as well, and that is for good.
+        let destroyed = with(NodeState::Blocked, &[node]);
+        assert_eq!(goes_on_as(&destroyed, node, key), None);
+        assert_eq!(goes_on_as(&with(NodeState::Removed, &[]), node, key), None);
+        // Another node that got the same number, and one that came later.
+        let active = with(NodeState::Active, &[]);
+        assert_eq!(goes_on_as(&active, node, NodeKey([7; 32])), None);
+        assert_eq!(goes_on_as(&active, NodeId(9), key), None);
     }
 
     #[test]
