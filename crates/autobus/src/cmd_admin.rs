@@ -3757,7 +3757,7 @@ async fn run_queue_list(global: &GlobalOpts, _args: QueueListArgs) -> u8 {
     });
     if code == EXIT_OK && combined.uncounted > 0 {
         eprintln!(
-            "warning: {} offset(s) across shards could not be counted because no holder answered; some queues may be missing and record counts may be too low",
+            "warning: {} offset(s) across shards could not be counted (no holder answered or an ended epoch is not recovered yet); some queues may be missing and record counts may be too low; this may pass, ask again",
             combined.uncounted
         );
     }
@@ -3812,7 +3812,7 @@ async fn run_queue_info(global: &GlobalOpts, args: QueueInfoArgs) -> u8 {
     });
     if code == EXIT_OK && resp.uncounted > 0 {
         eprintln!(
-            "warning: {} shard offset(s) could not be counted because no holder answered; the record count may be too low and records may exist before first or after last",
+            "warning: {} shard offset(s) could not be counted (no holder answered or an ended epoch is not recovered yet); the record count may be too low and records may exist before first or after last; this may pass, ask again",
             resp.uncounted
         );
     }

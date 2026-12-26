@@ -10886,7 +10886,11 @@ async fn cli_queue_list_and_info_text_json_paging_uncounted_errors_and_retries()
         assert_eq!(out.status.code(), Some(0));
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("7") && stderr.contains("too low") && stderr.contains("no holder"),
+            stderr.contains("7")
+                && stderr.contains("too low")
+                && stderr.contains("no holder")
+                && stderr.contains("not recovered")
+                && stderr.contains("ask again"),
             "missing uncounted warning: {stderr}"
         );
         if is_json {
@@ -10945,7 +10949,9 @@ async fn cli_queue_list_and_info_text_json_paging_uncounted_errors_and_retries()
     assert!(
         lt_stderr.contains("warning: 7 offset(s)")
             && lt_stderr.contains("too low")
-            && lt_stderr.contains("no holder"),
+            && lt_stderr.contains("no holder")
+            && lt_stderr.contains("not recovered")
+            && lt_stderr.contains("ask again"),
         "stderr={lt_stderr}"
     );
     assert_eq!(
