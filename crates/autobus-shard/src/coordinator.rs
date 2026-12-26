@@ -402,16 +402,22 @@ impl Coordinator {
     }
 
     // Whether `answer` counts for nothing beside what the registry has on
-    // record of the epoch, for one of two reasons. A later boot of the
-    // member has reported, and its word is the one that holds. Or apply
-    // would refuse it, and with it all that is proposed at once. While such
+    // record of the epoch, for one of three reasons. A later boot of the
+    // member has reported, and its word is the one that holds. Or the same
+    // boot has reported since that it is not clean any more. Or apply would
+    // refuse the answer, and with it all that is proposed at once. While such
     // an answer is kept its member is not asked for one that counts.
     fn overruled(view: &RegistryView, answer: &SealAnswer) -> bool {
         let fence = &answer.fence;
         view.epoch(fence.key).is_some_and(|epoch| {
             let known = epoch.evidence_of(fence.member.node);
             let by = known.and_then(|known| known.reported_by);
-            by > Some(fence.answered_by.boot_slot) || epoch.would_learn(answer).is_err()
+            let boot = Some(fence.answered_by.boot_slot);
+            let is_clean = |tail: Option<&TailReport>| tail.is_some_and(|tail| tail.clean);
+            let is_dirty_since = by == boot
+                && is_clean(answer.tail.as_ref())
+                && !is_clean(known.and_then(|known| known.tail.as_ref()));
+            by > boot || is_dirty_since || epoch.would_learn(answer).is_err()
         })
     }
 
@@ -2325,6 +2331,34 @@ mod tests {
         };
         assert_eq!(ends(100, 50), "decided");
         assert_eq!(ends(100, 100), "in one step");
+    }
+
+    #[test]
+    fn a_clean_answer_that_comes_late_is_not_held_against_the_record() {
+        // The member found damage since, and said so to another coordinator.
+        let known = on_record(vec![answer(1, false, 100)]);
+        let view = handoff(3, Phase::Fenced, 24, known);
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        for node in 1..=3 {
+            let late = Reply::Sealed(answer(node, true, 100));
+            coordinator.on_reply(at(10), late, &mut out);
+        }
+        // Apply would refuse the step in one, whoever asks for it.
+        let commands: Vec<Command> = proposals(&out).into_iter().flatten().collect();
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, Command::SealClean { .. })),
+            "{commands:?}"
+        );
+        coordinator.on_timeout(at(510), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(
+            matches!(&commands[..], [Command::Decided { .. }]),
+            "{commands:?}"
+        );
     }
 
     #[test]
