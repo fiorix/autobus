@@ -16,24 +16,24 @@ use autobus_core::registry::{Rejected, ReviewedEnd, Settings, SettingsChange};
 use autobus_nats::{
     Client, ClientError, ClusterAdmitClientsRequest, ClusterAdmitClientsResponse,
     ClusterCancelVotersRequest, ClusterCancelVotersResponse, ClusterInfoResponse,
-    ClusterSettingsInfo, ConcernInfo, ConfigSetRequest, ConfigSetResponse,
-    DEFAULT_QUEUE_LIST_TIMEOUT, ErrorEnvelope, ForceEndPlanEntry, ForceEndPlanExcluded,
-    KeyAddRequest, KeyAddResponse, KeyInfo, KeyListRequest, KeyListResponse, KeyRevokeRequest,
-    KeyRevokeResponse, LossRangeInfo, MAX_OPERATOR_REASON_BYTES, MAX_QUEUE_LIST_LIMIT, NKeySeed,
-    NodeBlockRequest, NodeBlockResponse, NodeDemoteRequest, NodeDemoteResponse, NodeDrainRequest,
-    NodeDrainResponse, NodeInfo, NodeListRequest, NodeListResponse, NodePromoteRequest,
-    NodePromoteResponse, NodeRemoveRequest, NodeRemoveResponse, NodeRolesRequest,
-    NodeRolesResponse, NodeUnblockRequest, NodeUnblockResponse, NodeUndrainRequest,
-    NodeUndrainResponse, NodeUpdateRequest, NodeUpdateResponse, OffsetRangeInfo, QueueEntryInfo,
-    QueueInfoRequest, QueueInfoResponse, QueueListRequest, QueueListResponse, ReviewedEndInfo,
-    ShardAbandonEpochRequest, ShardAbandonEpochResponse, ShardConfirmStopRequest,
-    ShardConfirmStopResponse, ShardForceEndPlanRequest, ShardForceEndRequest,
-    ShardForceEndResponse, ShardInfoResponse, ShardListRequest, ShardListResponse,
-    ShardRebalanceRequest, ShardRebalanceResponse, ShardSummary, SuspicionInfo, TokenCreateRequest,
-    TokenInfo, TokenListRequest, TokenListResponse, TokenRevokeRequest, TokenRevokeResponse,
-    decode_user_public_key, encode_lower_hex, explain_invalid_settings,
-    format_unheld_down_nodes_warning, parse_canonical_u32, parse_canonical_u64, parse_lower_hex,
-    parse_roles, roles_to_strings,
+    ClusterSettingsInfo, ClusterUpgradeFinalizeRequest, ClusterUpgradeFinalizeResponse,
+    ConcernInfo, ConfigSetRequest, ConfigSetResponse, DEFAULT_QUEUE_LIST_TIMEOUT, ErrorEnvelope,
+    ForceEndPlanEntry, ForceEndPlanExcluded, KeyAddRequest, KeyAddResponse, KeyInfo,
+    KeyListRequest, KeyListResponse, KeyRevokeRequest, KeyRevokeResponse, LossRangeInfo,
+    MAX_OPERATOR_REASON_BYTES, MAX_QUEUE_LIST_LIMIT, NKeySeed, NodeBlockRequest, NodeBlockResponse,
+    NodeDemoteRequest, NodeDemoteResponse, NodeDrainRequest, NodeDrainResponse, NodeInfo,
+    NodeListRequest, NodeListResponse, NodePromoteRequest, NodePromoteResponse, NodeRemoveRequest,
+    NodeRemoveResponse, NodeRolesRequest, NodeRolesResponse, NodeUnblockRequest,
+    NodeUnblockResponse, NodeUndrainRequest, NodeUndrainResponse, NodeUpdateRequest,
+    NodeUpdateResponse, OffsetRangeInfo, QueueEntryInfo, QueueInfoRequest, QueueInfoResponse,
+    QueueListRequest, QueueListResponse, ReviewedEndInfo, ShardAbandonEpochRequest,
+    ShardAbandonEpochResponse, ShardConfirmStopRequest, ShardConfirmStopResponse,
+    ShardForceEndPlanRequest, ShardForceEndRequest, ShardForceEndResponse, ShardInfoResponse,
+    ShardListRequest, ShardListResponse, ShardRebalanceRequest, ShardRebalanceResponse,
+    ShardSummary, SuspicionInfo, TokenCreateRequest, TokenInfo, TokenListRequest,
+    TokenListResponse, TokenRevokeRequest, TokenRevokeResponse, decode_user_public_key,
+    encode_lower_hex, explain_invalid_settings, format_unheld_down_nodes_warning,
+    parse_canonical_u32, parse_canonical_u64, parse_lower_hex, parse_roles, roles_to_strings,
 };
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -174,6 +174,16 @@ enum ClusterCommand {
     CancelVoters(ClusterCancelVotersArgs),
     /// Let non-admin clients back into the cluster after recovery.
     AdmitClients(ClusterAdmitClientsArgs),
+    /// Activate the highest cluster version all active and draining nodes can follow.
+    UpgradeFinalize(ClusterUpgradeFinalizeArgs),
+}
+
+/// Arguments for `autobus cluster upgrade-finalize`.
+#[derive(Args, Debug)]
+pub struct ClusterUpgradeFinalizeArgs {
+    /// Rehearse the upgrade without proposing anything.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// Arguments for `autobus cluster cancel-voters`.
@@ -804,6 +814,52 @@ struct NodeInfoJsonOutput {
     replica_shards: usize,
 }
 
+#[derive(Serialize)]
+struct UpgradeNodeJsonOutput {
+    node: u64,
+    state: String,
+    up: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    binary_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_cluster_version: Option<u32>,
+    counts: bool,
+    blocking: bool,
+}
+
+#[derive(Serialize)]
+struct ClusterUpgradeFinalizeJsonOutput {
+    dry_run: bool,
+    current_version: u32,
+    target_version: u32,
+    changed: bool,
+    nodes: Vec<UpgradeNodeJsonOutput>,
+}
+
+impl From<&ClusterUpgradeFinalizeResponse> for ClusterUpgradeFinalizeJsonOutput {
+    fn from(resp: &ClusterUpgradeFinalizeResponse) -> Self {
+        Self {
+            dry_run: resp.dry_run,
+            current_version: resp.current_version,
+            target_version: resp.target_version,
+            changed: resp.changed,
+            nodes: resp
+                .nodes
+                .iter()
+                .map(|n| UpgradeNodeJsonOutput {
+                    node: n.node_id,
+                    state: n.state.clone(),
+                    up: n.up,
+                    binary_version: n.binary_version.clone(),
+                    max_cluster_version: n.max_cluster_version,
+                    counts: n.counts,
+                    blocking: n.blocking,
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Runs `autobus info` and returns the process exit code.
 pub async fn run_info(global: &GlobalOpts, _args: InfoArgs) -> u8 {
     let (mut client, op_timeout) = match connect_admin_client(global, "info").await {
@@ -1034,7 +1090,48 @@ pub async fn run_cluster(global: &GlobalOpts, args: ClusterArgs) -> u8 {
         ClusterCommand::Info(info) => run_info(global, info).await,
         ClusterCommand::CancelVoters(cancel) => run_cluster_cancel_voters(global, cancel).await,
         ClusterCommand::AdmitClients(admit) => run_cluster_admit_clients(global, admit).await,
+        ClusterCommand::UpgradeFinalize(upgrade) => {
+            run_cluster_upgrade_finalize(global, upgrade).await
+        }
     }
+}
+
+async fn run_cluster_upgrade_finalize(global: &GlobalOpts, args: ClusterUpgradeFinalizeArgs) -> u8 {
+    let (mut client, op_timeout) =
+        match connect_admin_client(global, "cluster upgrade-finalize").await {
+            Ok(pair) => pair,
+            Err(code) => return code,
+        };
+
+    let req = ClusterUpgradeFinalizeRequest {
+        dry_run: args.dry_run,
+    };
+    let resp = match retry_admin(
+        &mut client,
+        global,
+        "cluster upgrade-finalize",
+        op_timeout,
+        write_retry_policy(args.dry_run),
+        async |c| c.upgrade_finalize(&req).await,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    client.close().await;
+
+    write_stdout("cluster upgrade-finalize", |out| {
+        if global.json {
+            let payload = ClusterUpgradeFinalizeJsonOutput::from(&resp);
+            write_json_line(out, &payload)
+        } else {
+            write_cluster_upgrade_finalize_text(out, &resp)
+        }
+    })
 }
 
 async fn run_cluster_admit_clients(global: &GlobalOpts, args: ClusterAdmitClientsArgs) -> u8 {
@@ -5562,6 +5659,73 @@ fn write_cluster_admit_clients_text(
     }
 }
 
+fn write_cluster_upgrade_finalize_text(
+    out: &mut impl Write,
+    resp: &ClusterUpgradeFinalizeResponse,
+) -> io::Result<()> {
+    if resp.dry_run {
+        writeln!(out, "dry run: nothing was changed")?;
+        if resp.target_version > resp.current_version {
+            writeln!(
+                out,
+                "cluster_version: {} -> {} (would advance; once finalized there is no way back and older binaries will stop)",
+                resp.current_version, resp.target_version
+            )?;
+        } else {
+            writeln!(
+                out,
+                "cluster_version: {} -> {} (nothing to do)",
+                resp.current_version, resp.target_version
+            )?;
+        }
+    } else if resp.changed {
+        writeln!(
+            out,
+            "cluster_version: {} -> {} (finalized; there is no way back and older binaries will stop)",
+            resp.current_version, resp.target_version
+        )?;
+    } else {
+        writeln!(
+            out,
+            "cluster_version: {} -> {} (nothing to do)",
+            resp.current_version, resp.target_version
+        )?;
+    }
+
+    let blockers: Vec<String> = resp
+        .nodes
+        .iter()
+        .filter(|n| n.blocking)
+        .map(|n| match n.max_cluster_version {
+            Some(v) => format!("node {} (max_cluster_version={v})", n.node_id),
+            None => format!("node {} (not booted)", n.node_id),
+        })
+        .collect();
+    if !blockers.is_empty() {
+        writeln!(out, "blocking_nodes: {}", blockers.join(", "))?;
+    }
+
+    writeln!(
+        out,
+        "NODE\tSTATE\tUP\tBINARY\tMAX_VERSION\tCOUNTS\tBLOCKING"
+    )?;
+    for n in &resp.nodes {
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            n.node_id,
+            n.state,
+            if n.up { "yes" } else { "no" },
+            n.binary_version.as_deref().unwrap_or("-"),
+            n.max_cluster_version
+                .map_or_else(|| "-".to_owned(), |v| v.to_string()),
+            if n.counts { "yes" } else { "no" },
+            if n.blocking { "yes" } else { "no" },
+        )?;
+    }
+    Ok(())
+}
+
 fn write_stdout(cmd: &str, f: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Result<()>) -> u8 {
     let mut stdout = io::stdout().lock();
     if let Err(err) = f(&mut stdout).and_then(|()| stdout.flush()) {
@@ -5674,7 +5838,7 @@ fn format_suspects_cell(suspected_by: &[SuspicionInfo]) -> String {
 fn write_node_list_text(out: &mut impl Write, resp: &NodeListResponse) -> io::Result<()> {
     writeln!(
         out,
-        "NODE\tREPLICA\tSTATE\tUP\tVOTER\tROLES\tWEIGHT\tZONE\tBOOT\tSUSPECTS\tBANNED\tURL\tFULL\tTO_LEAVE"
+        "NODE\tREPLICA\tSTATE\tUP\tVOTER\tROLES\tWEIGHT\tZONE\tBOOT\tSUSPECTS\tBANNED\tURL\tFULL\tTO_LEAVE\tBINARY\tMAX_VERSION"
     )?;
     for n in &resp.nodes {
         let state_cell = if n.destroyed {
@@ -5685,7 +5849,7 @@ fn write_node_list_text(out: &mut impl Write, resp: &NodeListResponse) -> io::Re
         let suspects_cell = format_suspects_cell(&n.suspected_by);
         writeln!(
             out,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             n.node_id,
             n.replica_id,
             state_cell,
@@ -5705,6 +5869,9 @@ fn write_node_list_text(out: &mut impl Write, resp: &NodeListResponse) -> io::Re
             n.url,
             if n.full { "yes" } else { "no" },
             n.shards_to_give_up,
+            n.binary_version.as_deref().unwrap_or("-"),
+            n.max_cluster_version
+                .map_or_else(|| "-".to_owned(), |v| v.to_string()),
         )?;
     }
     if let Some(cursor) = &resp.next_cursor {
@@ -5752,6 +5919,17 @@ fn write_node_info_text(
         "boot_slot: {}",
         node.boot_slot
             .map_or_else(|| "-".to_owned(), |s| s.to_string())
+    )?;
+    writeln!(
+        out,
+        "binary_version: {}",
+        node.binary_version.as_deref().unwrap_or("-")
+    )?;
+    writeln!(
+        out,
+        "max_cluster_version: {}",
+        node.max_cluster_version
+            .map_or_else(|| "-".to_owned(), |v| v.to_string())
     )?;
     writeln!(out, "stopped: {}", if node.stopped { "yes" } else { "no" })?;
     writeln!(out, "full: {}", if node.full { "yes" } else { "no" })?;
@@ -6448,6 +6626,8 @@ mod tests {
             shards_to_give_up: 0,
             up,
             boot_slot,
+            binary_version: None,
+            max_cluster_version: None,
             stopped: false,
             voter,
             suspected_by: Vec::new(),
@@ -7875,9 +8055,12 @@ mod tests {
         let mut buf = Vec::new();
         write_node_list_text(&mut buf, &nl).expect("node list text");
         let nl_text = String::from_utf8(buf).expect("utf8");
-        assert!(nl_text.contains("URL\tFULL\tTO_LEAVE"), "text={nl_text}");
         assert!(
-            nl_text.contains("3\t3\tdraining\tyes\tyes") && nl_text.contains("\tyes\t5\n"),
+            nl_text.contains("URL\tFULL\tTO_LEAVE\tBINARY\tMAX_VERSION"),
+            "text={nl_text}"
+        );
+        assert!(
+            nl_text.contains("3\t3\tdraining\tyes\tyes") && nl_text.contains("\tyes\t5\t-\t-\n"),
             "text={nl_text}"
         );
     }
@@ -8757,9 +8940,9 @@ mod tests {
         let nlines: Vec<&str> = ntext.lines().collect();
         assert_eq!(
             nlines[0],
-            "NODE\tREPLICA\tSTATE\tUP\tVOTER\tROLES\tWEIGHT\tZONE\tBOOT\tSUSPECTS\tBANNED\tURL\tFULL\tTO_LEAVE"
+            "NODE\tREPLICA\tSTATE\tUP\tVOTER\tROLES\tWEIGHT\tZONE\tBOOT\tSUSPECTS\tBANNED\tURL\tFULL\tTO_LEAVE\tBINARY\tMAX_VERSION"
         );
-        assert_eq!(nlines[1].split('\t').count(), 14);
+        assert_eq!(nlines[1].split('\t').count(), 16);
         assert!(
             nlines[1].starts_with("4\t9\tactive\t"),
             "line={}",
@@ -9003,7 +9186,7 @@ mod tests {
             "closed text={closed_text}"
         );
 
-        // Node list marks destroyed nodes in column 3 while keeping 14 TSV columns.
+        // Node list marks destroyed nodes in column 3 while keeping 16 TSV columns.
         let mut n_destroyed = mk_node(2, false, Some(12), false);
         n_destroyed.state = "blocked".into();
         n_destroyed.destroyed = true;
@@ -9021,9 +9204,9 @@ mod tests {
         .expect("node list text");
         let ntext = String::from_utf8(nbuf).expect("utf8");
         let nlines: Vec<&str> = ntext.lines().collect();
-        assert_eq!(nlines[1].split('\t').count(), 14);
+        assert_eq!(nlines[1].split('\t').count(), 16);
         assert_eq!(nlines[1].split('\t').nth(2), Some("blocked(destroyed)"));
-        assert_eq!(nlines[2].split('\t').count(), 14);
+        assert_eq!(nlines[2].split('\t').count(), 16);
         assert_eq!(nlines[2].split('\t').nth(2), Some("blocked"));
 
         // Admit-clients review shows generation, revoked-key warning, keys, blocked/destroyed nodes.
@@ -9101,7 +9284,7 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 5);
         for line in &lines[1..] {
-            assert_eq!(line.split('\t').count(), 14, "line={line}");
+            assert_eq!(line.split('\t').count(), 16, "line={line}");
         }
         assert_eq!(lines[1].split('\t').nth(9), Some("0"));
         assert_eq!(lines[2].split('\t').nth(9), Some("3 fresh_dial"));
@@ -9165,6 +9348,8 @@ mod tests {
         node.stopped = true;
         node.shards_to_give_up = 3;
         node.zone = Some("az-b".into());
+        node.binary_version = Some("0.2.0".into());
+        node.max_cluster_version = Some(2);
         node.banned = vec![format!("{gen_id}:2:4")];
         node.suspected_by = vec![SuspicionInfo {
             reporter_node_id: 1,
@@ -9188,6 +9373,8 @@ mod tests {
             "zone: az-b\n",
             "url: ws://127.0.0.1:7402\n",
             "boot_slot: 11\n",
+            "binary_version: 0.2.0\n",
+            "max_cluster_version: 2\n",
             "stopped: yes\n",
             "full: yes\n",
             "draining: yes\n",
@@ -9200,5 +9387,125 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
         }
+    }
+
+    #[test]
+    fn cluster_upgrade_finalize_text_and_json_cover_dry_run_real_and_blockers() {
+        use autobus_nats::UpgradeNodeInfo;
+
+        let blocked_resp = ClusterUpgradeFinalizeResponse {
+            dry_run: true,
+            current_version: 1,
+            target_version: 1,
+            changed: false,
+            nodes: vec![
+                UpgradeNodeInfo {
+                    node_id: 1,
+                    state: "active".into(),
+                    up: true,
+                    binary_version: Some("0.2.0".into()),
+                    max_cluster_version: Some(2),
+                    counts: true,
+                    blocking: false,
+                },
+                UpgradeNodeInfo {
+                    node_id: 2,
+                    state: "active".into(),
+                    up: false,
+                    binary_version: Some("0.1.0".into()),
+                    max_cluster_version: Some(1),
+                    counts: true,
+                    blocking: true,
+                },
+                UpgradeNodeInfo {
+                    node_id: 3,
+                    state: "draining".into(),
+                    up: false,
+                    binary_version: None,
+                    max_cluster_version: None,
+                    counts: true,
+                    blocking: true,
+                },
+                UpgradeNodeInfo {
+                    node_id: 4,
+                    state: "blocked".into(),
+                    up: false,
+                    binary_version: Some("0.1.0".into()),
+                    max_cluster_version: Some(1),
+                    counts: false,
+                    blocking: false,
+                },
+            ],
+        };
+        let mut buf = Vec::new();
+        write_cluster_upgrade_finalize_text(&mut buf, &blocked_resp).expect("write dry blocked");
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(
+            text.contains("dry run: nothing was changed\n"),
+            "text={text}"
+        );
+        assert!(
+            text.contains("cluster_version: 1 -> 1 (nothing to do)\n"),
+            "text={text}"
+        );
+        assert!(
+            text.contains("blocking_nodes: node 2 (max_cluster_version=1), node 3 (not booted)\n"),
+            "text={text}"
+        );
+        assert!(
+            text.contains("NODE\tSTATE\tUP\tBINARY\tMAX_VERSION\tCOUNTS\tBLOCKING\n"),
+            "text={text}"
+        );
+        assert!(
+            text.contains("3\tdraining\tno\t-\t-\tyes\tyes\n"),
+            "text={text}"
+        );
+        assert!(
+            text.contains("4\tblocked\tno\t0.1.0\t1\tno\tno\n"),
+            "text={text}"
+        );
+
+        let json_val = serde_json::to_value(ClusterUpgradeFinalizeJsonOutput::from(&blocked_resp))
+            .expect("json");
+        assert_eq!(json_val["dry_run"], true);
+        assert_eq!(json_val["changed"], false);
+        assert_eq!(json_val["current_version"], 1);
+        assert_eq!(json_val["target_version"], 1);
+        let nodes = json_val["nodes"].as_array().expect("nodes");
+        assert_eq!(nodes.len(), 4);
+        assert_eq!(nodes[0]["node"], 1);
+        assert_eq!(nodes[0]["blocking"], false);
+        assert_eq!(nodes[1]["node"], 2);
+        assert_eq!(nodes[1]["blocking"], true);
+        assert_eq!(nodes[2]["node"], 3);
+        assert_eq!(nodes[2]["blocking"], true);
+        assert!(nodes[2].get("binary_version").is_none());
+        assert_eq!(nodes[3]["node"], 4);
+        assert_eq!(nodes[3]["counts"], false);
+        assert_eq!(nodes[3]["blocking"], false);
+
+        let finalized_resp = ClusterUpgradeFinalizeResponse {
+            dry_run: false,
+            current_version: 1,
+            target_version: 2,
+            changed: true,
+            nodes: vec![UpgradeNodeInfo {
+                node_id: 1,
+                state: "active".into(),
+                up: true,
+                binary_version: Some("0.2.0".into()),
+                max_cluster_version: Some(2),
+                counts: true,
+                blocking: false,
+            }],
+        };
+        let mut fbuf = Vec::new();
+        write_cluster_upgrade_finalize_text(&mut fbuf, &finalized_resp).expect("write finalized");
+        let ftext = String::from_utf8(fbuf).expect("utf8");
+        assert!(
+            ftext.contains("cluster_version: 1 -> 2 (finalized; there is no way back"),
+            "ftext={ftext}"
+        );
+        assert!(!ftext.contains("blocking_nodes:"), "ftext={ftext}");
     }
 }

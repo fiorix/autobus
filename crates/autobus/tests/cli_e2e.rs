@@ -1475,6 +1475,7 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
                 full: false,
                 up: true,
                 boot: Some(Slot(5 + id)),
+                binary: None,
                 stopped: false,
                 suspected_by: BTreeMap::new(),
                 banned: Vec::new(),
@@ -2456,6 +2457,7 @@ async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
                 full: false,
                 up: true,
                 boot: Some(Slot(10 + id)),
+                binary: None,
                 stopped: false,
                 suspected_by: BTreeMap::new(),
                 banned: Vec::new(),
@@ -3114,6 +3116,7 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
                 full: false,
                 up: true,
                 boot: Some(Slot(10 + id)),
+                binary: None,
                 stopped: false,
                 suspected_by: BTreeMap::new(),
                 banned: Vec::new(),
@@ -4242,6 +4245,7 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
                 full: false,
                 up: id != 3,
                 boot: Some(Slot(10 + id)),
+                binary: None,
                 stopped: false,
                 suspected_by: BTreeMap::new(),
                 banned: Vec::new(),
@@ -5036,6 +5040,7 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
                 full: false,
                 up: true,
                 boot: Some(Slot(10 + id)),
+                binary: None,
                 stopped: false,
                 suspected_by: BTreeMap::new(),
                 banned: Vec::new(),
@@ -5057,6 +5062,7 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
             full: false,
             up: true,
             boot: Some(Slot(14)),
+            binary: None,
             stopped: false,
             suspected_by: BTreeMap::new(),
             banned: Vec::new(),
@@ -5077,6 +5083,7 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
             full: false,
             up: true,
             boot: Some(Slot(15)),
+            binary: None,
             stopped: false,
             suspected_by: BTreeMap::new(),
             banned: Vec::new(),
@@ -5097,6 +5104,7 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
             full: false,
             up: true,
             boot: Some(Slot(16)),
+            binary: None,
             stopped: false,
             suspected_by: BTreeMap::new(),
             banned: Vec::new(),
@@ -5668,6 +5676,7 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
                 full: false,
                 up: id != 3,
                 boot: Some(Slot(10 + id)),
+                binary: None,
                 stopped: false,
                 suspected_by: BTreeMap::new(),
                 banned: Vec::new(),
@@ -8156,6 +8165,7 @@ fn build_cli_ops_view(
                 full: id == 4,
                 up: true,
                 boot: Some(Slot(5 + id)),
+                binary: None,
                 stopped: false,
                 suspected_by: BTreeMap::new(),
                 banned: Vec::new(),
@@ -8593,15 +8603,18 @@ async fn ops_cli_commands_text_json_dry_run_concerns_force_listings_and_exit_cod
     let nl_text = run_cli(&["--server", &url, "--key", reader, "node", "list"], None).await;
     assert_eq!(nl_text.status.code(), Some(0));
     let nl_out = String::from_utf8(nl_text.stdout).expect("utf8");
-    assert!(nl_out.contains("URL\tFULL\tTO_LEAVE"), "out={nl_out}");
+    assert!(
+        nl_out.contains("URL\tFULL\tTO_LEAVE\tBINARY\tMAX_VERSION"),
+        "out={nl_out}"
+    );
     assert!(
         nl_out.contains("3\t3\tdraining\tyes\tyes")
-            && nl_out.contains("node-3.example:7422\tno\t2\n"),
+            && nl_out.contains("node-3.example:7422\tno\t2\t-\t-\n"),
         "out={nl_out}"
     );
     assert!(
         nl_out.contains("4\t4\tactive\tyes\tno")
-            && nl_out.contains("node-4.example:7422\tyes\t0\n"),
+            && nl_out.contains("node-4.example:7422\tyes\t0\t-\t-\n"),
         "out={nl_out}"
     );
 
@@ -10084,6 +10097,7 @@ async fn cli_node_update_roles_keys_tokens_rebalance_and_multipage_lists() {
                 full: false,
                 up: false,
                 boot: None,
+                binary: None,
                 stopped: false,
                 suspected_by: BTreeMap::new(),
                 banned: Vec::new(),
@@ -11776,6 +11790,7 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
                 full: false,
                 up,
                 boot: Some(Slot(boot_slot)),
+                binary: None,
                 stopped: !up,
                 suspected_by: BTreeMap::new(),
                 banned: Vec::new(),
@@ -12301,6 +12316,7 @@ async fn cli_force_end_plan_handles_recovered_epochs_and_confirm_stop_prerequisi
                 full: false,
                 up,
                 boot: Some(Slot(boot_slot)),
+                binary: None,
                 stopped: !up,
                 suspected_by: BTreeMap::new(),
                 banned: Vec::new(),
@@ -12655,6 +12671,7 @@ async fn cli_cluster_admit_clients_info_admins_only_and_destroyed_node_list() {
                 full: false,
                 up,
                 boot: Some(Slot(boot_slot)),
+                binary: None,
                 stopped: !up,
                 suspected_by: BTreeMap::new(),
                 banned: Vec::new(),
@@ -12911,8 +12928,8 @@ async fn cli_node_info_shows_node_fields_shard_counts_pagination_and_unknown_err
         EpochKey, Incarnation, NodeId, NodeKey, Paths, ReplicaId, Roles, ShardId, Slot,
     };
     use autobus_core::registry::{
-        ClusterView, EpochEvidence, EpochView, NodeState, NodeView, Phase, Rebind, RegistryView,
-        Settings, ShardView, Suspicion,
+        BinaryVersion, ClusterView, EpochEvidence, EpochView, NodeState, NodeView, Phase, Rebind,
+        RegistryView, Settings, ShardView, Suspicion,
     };
 
     let dir = tempdir().expect("tempdir");
@@ -12975,6 +12992,10 @@ async fn cli_node_info_shows_node_fields_shard_counts_pagination_and_unknown_err
             full: false,
             up: true,
             boot: Some(Slot(11)),
+            binary: Some(BinaryVersion {
+                name: "0.1.0".into(),
+                max_cluster: 1,
+            }),
             stopped: false,
             suspected_by: BTreeMap::new(),
             banned: vec![inc(1, 2)],
@@ -13004,6 +13025,10 @@ async fn cli_node_info_shows_node_fields_shard_counts_pagination_and_unknown_err
             full: true,
             up: true,
             boot: Some(Slot(12)),
+            binary: Some(BinaryVersion {
+                name: "0.2.0".into(),
+                max_cluster: 2,
+            }),
             stopped: false,
             suspected_by: n2_susp,
             banned: Vec::new(),
@@ -13024,6 +13049,7 @@ async fn cli_node_info_shows_node_fields_shard_counts_pagination_and_unknown_err
             full: false,
             up: false,
             boot: None,
+            binary: None,
             stopped: true,
             suspected_by: BTreeMap::new(),
             banned: Vec::new(),
@@ -13151,6 +13177,8 @@ async fn cli_node_info_shows_node_fields_shard_counts_pagination_and_unknown_err
         "zone: az-a\n",
         "url: ws://127.0.0.1:9101\n",
         "boot_slot: 11\n",
+        "binary_version: 0.1.0\n",
+        "max_cluster_version: 1\n",
         "sequencer_shards: 2\n",
         "replica_shards: 2\n",
         &format!("banned: {gen_id}:1:2\n"),
@@ -13176,6 +13204,8 @@ async fn cli_node_info_shows_node_fields_shard_counts_pagination_and_unknown_err
     assert_eq!(v1["voter"], true);
     assert_eq!(v1["weight"], 2);
     assert_eq!(v1["zone"], "az-a");
+    assert_eq!(v1["binary_version"], "0.1.0");
+    assert_eq!(v1["max_cluster_version"], 1);
     assert_eq!(v1["sequencer_shards"], 2);
     assert_eq!(v1["replica_shards"], 2);
 
@@ -13192,6 +13222,8 @@ async fn cli_node_info_shows_node_fields_shard_counts_pagination_and_unknown_err
     assert_eq!(v2["node_id"], 2);
     assert_eq!(v2["draining"], true);
     assert_eq!(v2["full"], true);
+    assert_eq!(v2["binary_version"], "0.2.0");
+    assert_eq!(v2["max_cluster_version"], 2);
     assert_eq!(v2["shards_to_give_up"], 3);
     assert_eq!(v2["sequencer_shards"], 0);
     assert_eq!(v2["replica_shards"], 3);
@@ -13207,6 +13239,8 @@ async fn cli_node_info_shows_node_fields_shard_counts_pagination_and_unknown_err
     let txt3 = String::from_utf8(out3_txt.stdout).expect("utf8");
     assert!(
         txt3.contains("state: blocked(destroyed)\n")
+            && txt3.contains("binary_version: -\n")
+            && txt3.contains("max_cluster_version: -\n")
             && txt3.contains("stopped: yes\n")
             && txt3.contains("sequencer_shards: 1\n")
             && txt3.contains("replica_shards: 1\n"),
@@ -13225,6 +13259,340 @@ async fn cli_node_info_shows_node_fields_shard_counts_pagination_and_unknown_err
     assert!(
         missing_err.contains("node 999") && missing_err.contains("not found"),
         "stderr={missing_err}"
+    );
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn cli_cluster_upgrade_finalize_and_node_binary_versions() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use autobus_core::id::{NodeId, NodeKey, ReplicaId, Roles, Slot};
+    use autobus_core::ingress::AdminError;
+    use autobus_core::registry::{
+        BinaryVersion, ClusterView, NodeState, NodeView, RegistryView, Settings,
+    };
+
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x66; 16]);
+    let gen_id: GenerationId = "6f91aa3f8e6d4920b65a741ac5500cef".parse().expect("gen");
+    let backend = StubBackend::new(cluster, gen_id);
+    let admin_seed = NKeySeed::generate_user();
+    let read_seed = NKeySeed::generate_user();
+    let admin_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
+    let read_path = write_seed_file(dir.path(), "read.nk", &read_seed);
+    let admin = admin_path.to_str().expect("utf8");
+    let reader = read_path.to_str().expect("utf8");
+
+    let mk_node = |id: u64, state: NodeState, up: bool, binary: Option<(&str, u32)>| NodeView {
+        replica: ReplicaId(id as u32),
+        rebind: None,
+        key: NodeKey([id as u8; 32]),
+        url: format!("ws://127.0.0.1:{}", 19_800 + id),
+        zone: None,
+        roles: Roles::ALL,
+        weight: 10,
+        state,
+        changed: Slot(1),
+        full: false,
+        up,
+        boot: binary.map(|_| Slot(10 + id)),
+        binary: binary.map(|(name, max_cluster)| BinaryVersion {
+            name: name.into(),
+            max_cluster,
+        }),
+        stopped: !up,
+        suspected_by: BTreeMap::new(),
+        banned: Vec::new(),
+    };
+
+    let set_view = |cluster_version: u32, nodes: Vec<(u64, NodeView)>| {
+        let map: BTreeMap<NodeId, NodeView> =
+            nodes.into_iter().map(|(id, n)| (NodeId(id), n)).collect();
+        let view = Arc::new(RegistryView {
+            applied: Slot(30),
+            time_ms: 5_000,
+            tick_seq: 4,
+            cluster: Arc::new(ClusterView {
+                cluster_id: cluster,
+                cluster_version,
+                generations: vec![gen_id],
+                begins: vec![Slot(0)],
+                destroyed: BTreeSet::new(),
+                admins_only: false,
+                shard_count: 1,
+                max_payload: 1 << 20,
+                max_dedup_window_ms: 120_000,
+                settings: Settings::default(),
+                configured: Slot(1),
+                voters: vec![ReplicaId(1)],
+                elected: Slot(1),
+                change: None,
+                rebalance: None,
+            }),
+            nodes: Arc::new(map),
+            keys: Arc::new(BTreeMap::new()),
+            tokens: Arc::new(BTreeMap::new()),
+            shards: Vec::new(),
+        });
+        backend.set_registry_view(Some(view));
+        grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+        grant_in_view(&backend, read_seed.client_key(), Permissions::READ);
+    };
+
+    // Scenario 1: node 1 supports 2, node 2 (down active) only supports 1,
+    // node 3 (draining, never booted) blocks, while blocked node 4 (v1) and
+    // removed node 5 (never booted) are excluded.
+    set_view(
+        1,
+        vec![
+            (1, mk_node(1, NodeState::Active, true, Some(("0.2.0", 2)))),
+            (2, mk_node(2, NodeState::Active, false, Some(("0.1.0", 1)))),
+            (3, mk_node(3, NodeState::Draining, false, None)),
+            (4, mk_node(4, NodeState::Blocked, false, Some(("0.1.0", 1)))),
+            (5, mk_node(5, NodeState::Removed, false, None)),
+        ],
+    );
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // Read-only key is refused with exit 4.
+    let no_admin = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            reader,
+            "cluster",
+            "upgrade-finalize",
+            "--dry-run",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(no_admin.status.code(), Some(4));
+
+    // `node list` shows binary version and max_cluster_version in text and JSON.
+    let nl_txt = run_cli(&["--server", &url, "--key", reader, "node", "list"], None).await;
+    assert_eq!(nl_txt.status.code(), Some(0));
+    let nl_out = String::from_utf8(nl_txt.stdout).expect("utf8");
+    assert!(
+        nl_out.contains("TO_LEAVE\tBINARY\tMAX_VERSION\n")
+            && nl_out.contains("\t0.2.0\t2\n")
+            && nl_out.contains("\t0.1.0\t1\n")
+            && nl_out.contains("\t-\t-\n"),
+        "nl_out={nl_out}"
+    );
+    let nl_json = run_cli(
+        &["--server", &url, "--key", reader, "--json", "node", "list"],
+        None,
+    )
+    .await;
+    assert_eq!(nl_json.status.code(), Some(0));
+    let nlv: serde_json::Value = serde_json::from_slice(&nl_json.stdout).expect("nl json");
+    let narr = nlv["nodes"].as_array().expect("nodes");
+    assert_eq!(narr[0]["binary_version"], "0.2.0");
+    assert_eq!(narr[0]["max_cluster_version"], 2);
+    assert!(narr[2].get("binary_version").is_none());
+
+    // Blocked dry-run and real call both exit 0, report nothing to do, and name nodes 2 and 3.
+    let dry_blocked = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "cluster",
+            "upgrade-finalize",
+            "--dry-run",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(dry_blocked.status.code(), Some(0));
+    let db_txt = String::from_utf8(dry_blocked.stdout).expect("utf8");
+    assert!(
+        db_txt.contains("dry run: nothing was changed\n")
+            && db_txt.contains("cluster_version: 1 -> 1 (nothing to do)\n")
+            && db_txt
+                .contains("blocking_nodes: node 2 (max_cluster_version=1), node 3 (not booted)\n"),
+        "db_txt={db_txt}"
+    );
+
+    let real_blocked_json = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--json",
+            "cluster",
+            "upgrade-finalize",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(real_blocked_json.status.code(), Some(0));
+    let rbv: serde_json::Value = serde_json::from_slice(&real_blocked_json.stdout).expect("json");
+    assert_eq!(rbv["changed"], false);
+    assert_eq!(rbv["current_version"], 1);
+    assert_eq!(rbv["target_version"], 1);
+    let rbn = rbv["nodes"].as_array().expect("nodes");
+    assert_eq!(rbn[0]["node"], 1);
+    assert_eq!(rbn[0]["blocking"], false);
+    assert_eq!(rbn[1]["node"], 2);
+    assert_eq!(rbn[1]["blocking"], true);
+    assert_eq!(rbn[2]["node"], 3);
+    assert_eq!(rbn[2]["blocking"], true);
+    assert_eq!(rbn[3]["node"], 4);
+    assert_eq!(rbn[3]["blocking"], false);
+    assert_eq!(rbn[4]["node"], 5);
+    assert_eq!(rbn[4]["blocking"], false);
+
+    // Scenario 2: all counting nodes support 2 (blocked/removed stay on v1 / unbooted).
+    set_view(
+        1,
+        vec![
+            (1, mk_node(1, NodeState::Active, true, Some(("0.2.0", 2)))),
+            (
+                2,
+                mk_node(2, NodeState::Draining, false, Some(("0.2.0", 2))),
+            ),
+            (4, mk_node(4, NodeState::Blocked, false, Some(("0.1.0", 1)))),
+            (5, mk_node(5, NodeState::Removed, false, None)),
+        ],
+    );
+
+    let dry_ready = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--json",
+            "cluster",
+            "upgrade-finalize",
+            "--dry-run",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(dry_ready.status.code(), Some(0));
+    let drv: serde_json::Value = serde_json::from_slice(&dry_ready.stdout).expect("json");
+    assert_eq!(drv["dry_run"], true);
+    assert_eq!(drv["changed"], false);
+    assert_eq!(drv["current_version"], 1);
+    assert_eq!(drv["target_version"], 2);
+    assert!(
+        drv["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .all(|n| n["blocking"] == false)
+    );
+    assert_eq!(
+        backend
+            .registry_view_snapshot()
+            .expect("view")
+            .cluster
+            .cluster_version,
+        1
+    );
+
+    // Real finalize advances 1 -> 2, states there is no way back, and repeat is a no-op.
+    let real_ok = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "cluster",
+            "upgrade-finalize",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        real_ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&real_ok.stderr)
+    );
+    let ro_txt = String::from_utf8(real_ok.stdout).expect("utf8");
+    assert!(
+        ro_txt.contains("cluster_version: 1 -> 2 (finalized; there is no way back"),
+        "ro_txt={ro_txt}"
+    );
+    assert_eq!(
+        backend
+            .registry_view_snapshot()
+            .expect("view")
+            .cluster
+            .cluster_version,
+        2
+    );
+
+    let repeat_json = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--json",
+            "cluster",
+            "upgrade-finalize",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(repeat_json.status.code(), Some(0));
+    let rpv: serde_json::Value = serde_json::from_slice(&repeat_json.stdout).expect("json");
+    assert_eq!(rpv["changed"], false);
+    assert_eq!(rpv["current_version"], 2);
+    assert_eq!(rpv["target_version"], 2);
+
+    // Scenario 3: lost reply (UnknownOutcome after apply) is retried safely by the CLI.
+    set_view(
+        1,
+        vec![
+            (1, mk_node(1, NodeState::Active, true, Some(("0.2.0", 2)))),
+            (2, mk_node(2, NodeState::Active, true, Some(("0.2.0", 2)))),
+        ],
+    );
+    backend.script_admin_apply_then_err(AdminError::UnknownOutcome);
+    let retry_ok = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--json",
+            "cluster",
+            "upgrade-finalize",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        retry_ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&retry_ok.stderr)
+    );
+    let rtv: serde_json::Value = serde_json::from_slice(&retry_ok.stdout).expect("json");
+    assert_eq!(rtv["current_version"], 2);
+    assert_eq!(rtv["target_version"], 2);
+    assert_eq!(rtv["changed"], false);
+    assert_eq!(
+        backend
+            .registry_view_snapshot()
+            .expect("view")
+            .cluster
+            .cluster_version,
+        2
     );
 
     handle.shutdown();
