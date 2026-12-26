@@ -31,17 +31,19 @@ fn hurt(disk: &Memory, block: usize, hit: Hit) {
         let places = (0..bytes.len()).step_by(4096);
         let is_block = |at: &usize| {
             let start = &bytes[*at..];
-            start.starts_with(b"ABDATA02") || start.starts_with(b"ABCOPY03")
+            start.starts_with(b"ABDATA03") || start.starts_with(b"ABCOPY04")
         };
         let payload = |at: usize| bytes[at..].windows(64).position(|of| of == [1; 64]);
-        let hits = places.filter(is_block).map(|at| match hit {
-            Hit::Header => (path.clone(), at),
-            Hit::Payload => (path.clone(), at + payload(at).unwrap()),
-        });
+        let hits = places.filter(is_block);
+        let hits = hits.map(|at| (path.clone(), at, at + payload(at).unwrap()));
         hits.collect::<Vec<_>>()
     });
-    let (path, at) = blocks.nth(block).unwrap();
-    disk.corrupt(&path, at, 0x80).unwrap();
+    let (path, header, payload) = blocks.nth(block).unwrap();
+    disk.corrupt(&path, payload, 0x80).unwrap();
+    // A store that runs can still find a record without that.
+    if hit == Hit::Header {
+        disk.corrupt(&path, header, 0x80).unwrap();
+    }
 }
 
 fn lacks(host: &Host) -> Vec<OffsetRange> {

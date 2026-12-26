@@ -472,7 +472,11 @@ fn an_open_epoch_goes_on_beside_a_damaged_record() {
         };
         Ok(page.scanned_through)
     };
-    image.corrupt("log/p-00000001.data", 4096, 1).unwrap();
+    let path = "log/p-00000001.data";
+    let block = image.bytes(path).unwrap().split_off(4096);
+    let payload = block.windows(64).position(|of| of == [1; 64]);
+    let payload = payload.expect("the second record is there");
+    image.corrupt(path, 4096 + payload, 1).unwrap();
     let lost = Err(RangeError::Corrupt(span(2, 2)));
     assert_eq!(reads(&mut host, 2, 3), lost);
     // Nothing else changes: what is committed is served, and it takes more.

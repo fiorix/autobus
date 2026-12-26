@@ -527,7 +527,7 @@ fn how_far_all_is_trimmed_is_on_record_as_the_holes_are() {
     let (d, s) = two_files();
     let blocks = damage::written(&d);
     for block in [&blocks[0], &blocks[2]] {
-        d.corrupt(&block.path, block.chunks[0].0 + 6, 0x80).unwrap();
+        d.corrupt(&block.path, block.chunks[0].0 + 8, 0x80).unwrap();
     }
     let mut s = restart(s, &d);
     let found = &s.startup().epochs[0];

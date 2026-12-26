@@ -288,7 +288,7 @@ fn a_file_ends_before_its_index_is_larger_than_it_may_be() {
         call(&mut s, StoreOp::Shutdown).unwrap();
         let files = (1..).map_while(|part| d.bytes(&index::path(part)));
         let files = files.map(|file| {
-            let is_whole = file.windows(8).any(|bytes| bytes == b"ABFILE01");
+            let is_whole = file.windows(8).any(|bytes| bytes == b"ABFILE02");
             (file.len(), is_whole)
         });
         let files: Vec<_> = files.collect();

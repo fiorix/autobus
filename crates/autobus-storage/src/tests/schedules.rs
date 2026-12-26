@@ -236,7 +236,7 @@ fn damage_any(
     };
     let chunk = dice.roll(block.chunks.len() as u64 + 1) as usize;
     let ((at, bits), gone) = match block.chunks.get(chunk) {
-        Some((start, _)) => ((start + 6, 0x80), chunk..chunk + 1),
+        Some((start, _)) => ((start + 8, 0x80), chunk..chunk + 1),
         None => (spoil(d, &block, dice), 0..block.chunks.len()),
     };
     // Twice would make it good again.

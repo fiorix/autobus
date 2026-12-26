@@ -14,7 +14,7 @@ use autobus_core::id::{EpochKey, Offset};
 use autobus_core::time::MonoTime;
 use crc32c::crc32c_append;
 
-use crate::block::{self, Chunk};
+use crate::block::{self, Chunk, Own};
 use crate::io::{Device, ReadSlot, step};
 use crate::partition::{Block, data_path};
 use crate::read::Broken;
@@ -188,6 +188,34 @@ impl Checks {
     }
 }
 
+// What comes next in a block.
+enum Next {
+    List(EpochKey, Own),
+    Chunk(EpochKey, Chunk),
+    // Chunks of which the list is damaged.
+    Lost(usize),
+}
+
+impl Next {
+    fn len(&self) -> usize {
+        match self {
+            Self::List(_, own) => own.list as usize,
+            Self::Chunk(_, chunk) => chunk.len as usize,
+            Self::Lost(len) => *len,
+        }
+    }
+
+    // How much of it has to be in memory at once. It can come in several
+    // pieces.
+    fn holds(&self) -> usize {
+        match self {
+            Self::List(..) => self.len(),
+            Self::Chunk(..) => block::FRAME,
+            Self::Lost(_) => 0,
+        }
+    }
+}
+
 /// A block that is read piece by piece.
 pub(crate) struct Check {
     pub block: Arc<Block>,
@@ -197,8 +225,9 @@ pub(crate) struct Check {
     // The head, until there is all of it.
     head: Vec<u8>,
     // What is still to come behind the head, and how far the first of it is.
-    chunks: Option<VecDeque<Chunk>>,
+    parts: Option<VecDeque<Next>>,
     len: usize,
+    held: Vec<u8>,
     crc: u32,
     bad: Vec<(EpochKey, Offset)>,
     // What was wrong the first time. Only what is so twice counts.
@@ -238,8 +267,9 @@ impl Check {
             piece,
             read: 0,
             head: Vec::new(),
-            chunks: None,
+            parts: None,
             len: 0,
+            held: Vec::new(),
             crc: 0,
             bad: Vec::new(),
             first: None,
@@ -291,11 +321,8 @@ impl Check {
         let all = self.block.addr.len as usize;
         self.read += bytes.len();
         let is_last = self.read == all;
-        if is_last && !bytes.ends_with(&block::END) {
-            return None;
-        }
         let mut rest = bytes;
-        if self.chunks.is_none() {
+        if self.parts.is_none() {
             self.head.extend_from_slice(bytes);
             let len = block::header_len(&self.head).filter(|len| *len <= all)?;
             if self.head.len() < len {
@@ -307,23 +334,54 @@ impl Check {
             }
             rest = &bytes[bytes.len() - (self.head.len() - len)..];
             self.head = Vec::new();
-            self.chunks = Some(header.chunks.into());
+            let stretches = header.stretches(0);
+            let lists = stretches.map(|(key, _, own)| Next::List(key, own.clone()));
+            self.parts = Some(lists.collect());
         }
-        let chunks = self.chunks.as_mut().expect("the head is there");
-        while let Some(chunk) = chunks.front() {
-            let left = chunk.len as usize - self.len;
+        let parts = self.parts.as_mut().expect("the head is there");
+        while let Some(part) = parts.front() {
+            let left = part.len() - self.len;
             let (own, others) = rest.split_at(left.min(rest.len()));
-            self.crc = crc32c_append(self.crc, own);
             self.len += own.len();
-            if own.len() < left {
+            rest = others;
+            let missing = part.holds().saturating_sub(self.held.len());
+            let (held, own) = own.split_at(missing.min(own.len()));
+            self.held.extend_from_slice(held);
+            if let Next::Chunk(key, _) = part
+                && !held.is_empty()
+                && self.held.len() == block::FRAME
+            {
+                let seed = block::seed(self.block.addr, self.block.stamp, *key);
+                self.crc = crc32c_append(seed, &self.held[..4]);
+            }
+            self.crc = crc32c_append(self.crc, own);
+            if self.len < part.len() {
                 return (!is_last).then_some(());
             }
-            if self.crc != chunk.crc {
-                let bad = chunk.offsets.iter().map(|at| (chunk.key, *at));
-                self.bad.extend(bad);
+            let (len, crc) = (self.len, self.crc);
+            (self.len, self.crc) = (0, 0);
+            let held = std::mem::take(&mut self.held);
+            match parts.pop_front().expect("it was the first") {
+                Next::List(key, own) => match own.runs(&held) {
+                    Some(runs) => {
+                        let chunks = runs.into_iter().flatten().rev();
+                        chunks.for_each(|chunk| parts.push_front(Next::Chunk(key, chunk)));
+                    }
+                    None => {
+                        let lost = block::each(std::slice::from_ref(&own.span))
+                            .map(|offset| (key, offset));
+                        self.bad.extend(lost);
+                        parts.push_front(Next::Lost((own.len - own.list) as usize));
+                    }
+                },
+                Next::Chunk(key, chunk) => {
+                    if block::frame(&held) != Some((len, crc)) {
+                        let lost = block::each(&chunk.offsets).map(|offset| (key, offset));
+                        self.bad.extend(lost);
+                    }
+                }
+                Next::Lost(_) => {}
             }
-            (self.crc, self.len, rest) = (0, 0, others);
-            chunks.pop_front();
         }
         Some(())
     }

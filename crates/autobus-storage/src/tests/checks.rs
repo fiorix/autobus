@@ -274,7 +274,7 @@ fn what_it_finds_counts_as_what_a_client_runs_into() {
     // The epoch goes on, and says at the end what is gone.
     write(10, 10, &mut s);
     // The next round finds the same again, and what a client found first.
-    d.corrupt(FILE, blocks[2].at, 0x80).unwrap();
+    damage::ruin(&d, &blocks[2]);
     let read = StoreOp::Read(ReadOp {
         after: off(6),
         select: Select::Copy,
@@ -299,11 +299,11 @@ fn one_read_that_fails_costs_nothing_that_was_seen_to_be_good() {
     {
         let (d, mut now) = (Memory::default(), NOW);
         let mut s = open(&d, wide());
-        write(1, 6, &mut s);
+        write(1, 4, &mut s);
         let block = &written(&d)[0];
         assert_eq!((block.len, block.chunks.len()), (4_096, 2));
         let (at, bad) = &block.chunks[1];
-        d.corrupt(FILE, at + 6, 0x80).unwrap();
+        d.corrupt(FILE, at + 8, 0x80).unwrap();
         now = now + DAY;
         s.advance(now, 0);
         for look in 0..2 {
@@ -375,8 +375,8 @@ fn a_block_can_be_trimmed_while_it_is_read() {
         let blocks = written(&d);
         let pieces = blocks[0].len / 4_096;
         assert!(pieces > 4);
-        d.corrupt(FILE, blocks[0].at + blocks[0].len - 1, 0x80)
-            .unwrap();
+        let (last, _) = blocks[0].chunks.last().unwrap();
+        d.corrupt(FILE, last + 8, 0x80).unwrap();
         now = now + DAY;
         s.advance(now, 0);
         // As far as the last piece of the first look, or of the second one.

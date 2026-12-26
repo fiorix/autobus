@@ -353,7 +353,7 @@ impl Rig {
         let of = blocks.swap_remove(blocks.len() - 1 - self.dice.roll(among as u64) as usize);
         let chunk = self.dice.roll(of.chunks.len() as u64) as usize;
         let whole = self.one_in(3);
-        let at = if whole { of.at } else { of.chunks[chunk].0 + 6 };
+        let at = if whole { of.at } else { of.chunks[chunk].0 + 8 };
         // Another bit each time, so that nothing is made good again.
         if self.d.bytes(&of.path).unwrap()[at] & 0x80 != 0 {
             return;
@@ -566,6 +566,9 @@ impl Rig {
     fn look_through(&mut self) {
         let by_itself = self.one_in(2);
         if by_itself {
+            // It can be at a piece of a file that went since. That takes two
+            // steps, and then it goes on when it takes stock again.
+            self.check(3);
             self.check(u64::MAX);
             self.note("looked by itself");
         }
@@ -917,7 +920,7 @@ fn an_open_epoch_goes_on_over_damage_and_names_it_at_the_end() {
     let mut s = running(&d);
     written_through(1, 3, &mut s);
     written_through(4, 6, &mut s);
-    d.corrupt(FILE, written(&d)[1].at, 0x80).unwrap();
+    damage::ruin(&d, &written(&d)[1]);
     let lost = Err(StoreError::Corrupt(range(4, 6)));
     assert_eq!(call(&mut s, copy(4, 6)), lost);
     // It takes more, and tells how far that is durable.
@@ -980,7 +983,7 @@ fn a_seal_that_damage_overtakes_is_made_again() {
             let (mut lost, mut bad) = (vec![range(1, 2)], range(1, 2));
             let damaged = |bad| Err(StoreError::Corrupt(bad));
             if !is_first {
-                d.corrupt(FILE, ends[0].at, 0x80).unwrap();
+                damage::ruin(&d, &ends[0]);
                 assert_eq!(call(&mut s, copy(1, 2)), damaged(bad));
                 (lost, bad) = (vec![range(1, 4)], range(3, 4));
             }
@@ -992,7 +995,7 @@ fn a_seal_that_damage_overtakes_is_made_again() {
                 s.step(Worker::Flusher);
             }
             let block = &ends[usize::from(!is_first)];
-            d.corrupt(FILE, block.at, 0x80).unwrap();
+            damage::ruin(&d, block);
             let last = bad.last().get();
             s.submit(copy(last - 1, last), NOW).unwrap();
             while s.step(Worker::Cold(0)) || s.step(Worker::Cold(1)) {}
@@ -1050,7 +1053,7 @@ fn what_a_damaged_epoch_has_in_memory_outlives_the_failure_of_another() {
     call(&mut s, append(0, 1, 2)).unwrap();
     call(&mut s, StoreOp::Flush).unwrap();
     call(&mut s, append(1, 1, 2)).unwrap();
-    d.corrupt(FILE, 0, 0x80).unwrap();
+    damage::ruin(&d, &written(&d)[0]);
     d.inject(Fault::DataSync);
     s.submit(StoreOp::Flush, NOW).unwrap();
     s.submit(append(0, 3, 4), NOW).unwrap();
@@ -1116,7 +1119,7 @@ fn one_bad_read_is_no_damage_and_two_are() {
             assert_eq!((found.clean, found.durable), (true, off(4)));
             assert_eq!(damaged(&s), 0.0);
             call(&mut s, StoreOp::BeginBoot(boot(21))).unwrap();
-            d.inject(Fault::ReadError(at));
+            d.inject(Fault::ReadLost(at));
             let lost = Err(StoreError::Corrupt(range(1, 4)));
             assert_eq!(call(&mut s, copy(1, 4)), lost);
             assert!(!d.is_armed());
@@ -1257,7 +1260,7 @@ fn a_later_block_that_is_damaged_hides_nothing() {
     let later = &written(&d)[1];
     let (at, offsets) = &later.chunks[1];
     assert_eq!(offsets, &[2, 4]);
-    d.corrupt(&later.path, at + 6, 0x80).unwrap();
+    d.corrupt(&later.path, at + 8, 0x80).unwrap();
     let mut s = d.open(config()).unwrap();
     call(&mut s, StoreOp::BeginBoot(boot(21))).unwrap();
     assert_eq!(numbers::shown(&s, "damaged_blocks_total"), 0.0);

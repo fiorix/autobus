@@ -6,7 +6,7 @@ use std::io;
 use std::sync::{Arc, OnceLock};
 
 use crate::Config;
-use crate::block::{self, Address, Decoded, Header, Keyed};
+use crate::block::{self, Address, Decoded, Header, Keyed, Listed};
 use crate::blocks::{Blocks, Placed};
 use crate::inspect::Trouble;
 use crate::io::{Device, Reads, finish, invalid, step};
@@ -58,7 +58,7 @@ impl Block {
             footer: OnceLock::new(),
             intact: true,
             stamp,
-            count: h.chunks.iter().map(|c| c.offsets.len()).sum(),
+            count: h.epochs.values().map(|of| of.span.len() as usize).sum(),
         }
     }
 }
@@ -368,8 +368,8 @@ impl Partitions {
                 d.alignment(),
             );
             let path = data_path(self.part);
-            let ranges = block.header.ranges.iter();
-            let ranges = ranges.map(|(key, (span, _))| (*key, span.last()));
+            let ranges = block.header.epochs.iter();
+            let ranges = ranges.map(|(key, of)| (*key, of.span.last()));
             self.changed.entry(self.part).or_default().holds(ranges);
             let end = self.offset + block.bytes.len() as u64;
             if end > self.allocated {
@@ -398,25 +398,18 @@ impl Partitions {
             self.offset = end;
             self.seq += 1;
             ends.insert(self.part, end);
-            let mut held = Vec::with_capacity(block.header.ranges.len());
-            for (&key, (span, commit)) in &block.header.ranges {
-                held.push((key, *span));
+            let mut held = Vec::with_capacity(block.header.epochs.len());
+            for (&key, of) in &block.header.epochs {
+                held.push((key, of.span));
                 if stamp.is_none() {
                     let m = journal.state.epochs[&key].member;
-                    tails.insert(key, (m, span.last(), *commit));
+                    tails.insert(key, (m, of.span.last(), of.commit));
                 }
             }
             let entry = Arc::new(Block::new(&block.header, stamp));
             if let Some(index) = &mut self.index
                 && let Err(e) = index
-                    .add(
-                        d,
-                        &self.config,
-                        flush.now,
-                        entry.clone(),
-                        &block.header,
-                        records,
-                    )
+                    .add(d, &self.config, flush.now, entry.clone(), block.listed)
                     .await
             {
                 self.disable_index(d, e);
@@ -675,13 +668,13 @@ pub(crate) struct Found {
 
 /// What a start does while it has a block in memory anyway.
 pub(crate) trait OnTheWay {
-    fn block(&mut self, path: &str, block: &Arc<Block>, decoded: &Decoded);
+    fn block(&mut self, path: &str, block: &Arc<Block>, listed: Listed);
     fn end(&mut self, path: &str, file: &Found) -> io::Result<()>;
 }
 
 /// Somebody who only looks.
 impl OnTheWay for () {
-    fn block(&mut self, _: &str, _: &Arc<Block>, _: &Decoded) {}
+    fn block(&mut self, _: &str, _: &Arc<Block>, _: Listed) {}
     fn end(&mut self, _: &str, _: &Found) -> io::Result<()> {
         Ok(())
     }
@@ -703,16 +696,10 @@ impl Repair<'_> {
 }
 
 impl OnTheWay for Repair<'_> {
-    fn block(&mut self, path: &str, block: &Arc<Block>, decoded: &Decoded) {
+    fn block(&mut self, path: &str, block: &Arc<Block>, listed: Listed) {
         if let Some(index) = &mut self.index
-            && let Err(e) = finish(index.add(
-                self.d,
-                self.config,
-                MonoTime::ZERO,
-                block.clone(),
-                &decoded.header,
-                &decoded.records,
-            ))
+            && let Err(e) =
+                finish(index.add(self.d, self.config, MonoTime::ZERO, block.clone(), listed))
         {
             self.give_up("rebuild", path, e);
         }
@@ -861,10 +848,9 @@ fn follow(d: &dyn Reads, part: u64, confirmed: u64) -> io::Result<Heads> {
         let counts = heads.trouble.is_none() && offset < confirmed;
         match found {
             Ok(head) => {
-                let ranges = head.ranges.iter();
-                heads
-                    .file
-                    .holds(ranges.map(|(key, (span, _))| (*key, span.last())));
+                let ranges = head.epochs.iter();
+                let ranges = ranges.map(|(key, of)| (*key, of.span.last()));
+                heads.file.holds(ranges);
                 heads.blocks.push(head.address);
                 offset += u64::from(head.address.len);
                 seq = head
@@ -973,10 +959,10 @@ pub(crate) fn scan(
                 eprintln!("reconstructed message IDs in {path} at {}", addr.offset);
             }
             let mut entry = Block::new(&decoded.header, decoded.stamp);
-            let ranges = head.ranges.iter();
-            let mut held: Vec<_> = ranges.map(|(k, (of, _))| (*k, *of)).collect();
+            let ranges = head.epochs.iter();
+            let mut held: Vec<_> = ranges.map(|(key, of)| (*key, of.span)).collect();
             if let Some(stamp) = decoded.stamp {
-                let (&key, _) = head.ranges.first_key_value().expect("decoded one copy key");
+                let (&key, _) = head.epochs.first_key_value().expect("decoded one copy key");
                 if is_over(&key) {
                     valid_end = next;
                     continue;
@@ -1008,7 +994,7 @@ pub(crate) fn scan(
                         .ok_or_else(|| invalid(format!("{path}: missing open for {key}")))?;
                     v.add(record)
                         .map_err(|e| crate::io::context("scan", &path, e))?;
-                    v.commit = v.commit.max(head.ranges[key].1);
+                    v.commit = v.commit.max(head.epochs[key].commit);
                 }
                 // Here too, what is good in an earlier block counts where this
                 // one is damaged. Otherwise it is the only one to name.
@@ -1025,7 +1011,7 @@ pub(crate) fn scan(
             estimate = estimate.max(head.estimate);
             entry.intact = decoded.bad.is_empty();
             let entry = Arc::new(entry);
-            way.block(&path, &entry, &decoded);
+            way.block(&path, &entry, decoded.listed);
             for (key, range) in held {
                 if state.floors.of(key) < range.last() {
                     blocks.add(key, range, &entry);

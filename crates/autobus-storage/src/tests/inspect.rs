@@ -5,6 +5,7 @@ use crate::inspect::{Checked, DataFile, Look, Repair, Report, Trouble};
 use crate::io::{AlignedBuf, Backend};
 use crate::trace::{Event, Operation, Trace};
 use crate::{block, partition};
+use autobus_core::hash::shard_of;
 use autobus_core::range::{union, without};
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
@@ -353,29 +354,45 @@ fn behind_damage_only_a_later_block_is_taken() {
 fn a_look_reads_headers_of_more_than_one_sector() {
     let image = Memory::default();
     let cfg = Config {
+        shards: 300,
         max_payload: 65536,
         buffer_bytes: 1 << 20,
-        segment_bytes: 1 << 18,
+        segment_bytes: 1 << 19,
         partition_bytes: 1 << 20,
-        index_bytes: 1 << 20,
+        index_bytes: 1 << 21,
         ..config()
     };
     let mut s = image.open(cfg).unwrap();
     call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
-    let StoreOp::Append(mut op) = append(1, 200) else {
-        unreachable!()
-    };
-    for (n, record) in op.records.iter_mut().enumerate() {
-        *record = Record::new(RecordFields {
-            position: record.position(),
-            queue: QueueName::new(&format!("queue-{n}")).unwrap(),
+    let mut shards = BTreeSet::new();
+    for n in 0.. {
+        let queue = QueueName::new(&format!("queue-{n}")).unwrap();
+        let shard = shard_of(&queue, 300);
+        if !shards.insert(shard) {
+            continue;
+        }
+        let record = Record::new(RecordFields {
+            position: record(1).position(),
+            queue,
             timestamp_ms: 1,
             headers: Bytes::new(),
             payload: Bytes::new(),
             msg_id: None,
         });
+        let append = Append {
+            member: Member {
+                key: blocks::key_of(shard.0, 1),
+                ..member()
+            },
+            required_slot: Slot(12),
+            committed: off(0),
+            records: vec![record],
+        };
+        call(&mut s, StoreOp::Append(append)).unwrap();
+        if shards.len() == 300 {
+            break;
+        }
     }
-    call(&mut s, StoreOp::Append(op)).unwrap();
     call(&mut s, StoreOp::Flush).unwrap();
     drop(s);
     let bytes = image.bytes(FILE).unwrap();

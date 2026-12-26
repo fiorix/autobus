@@ -1,8 +1,8 @@
-//! Rebuildable partition indexes: for each segment of a file, and for the
-//! whole of it, a directory of what the queues have there. The read side can
-//! always fall back to the blocks.
+//! Rebuildable partition indexes: for each segment of a file a directory of
+//! where the blocks have what, by epoch and by queue, and one for the whole of
+//! it that only says what is there. The read side can always fall back to the
+//! blocks.
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::io;
@@ -10,7 +10,7 @@ use std::ops::{ControlFlow, Range};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use autobus_core::codec::{Decode, DecodeError, Encode, Reader, encode_count};
+use autobus_core::codec::{Decode, DecodeError, Encode, Reader};
 use autobus_core::codec_struct;
 use autobus_core::id::EpochKey;
 use autobus_core::queue::QueueName;
@@ -19,19 +19,20 @@ use autobus_core::time::MonoTime;
 use crc32c::crc32c;
 
 use crate::Config;
-use crate::block::{Address, Header, Keyed};
+use crate::block::{Address, Listed, Place};
 use crate::io::{Device, ReadSlot, step};
+use crate::packed::{self, put, put_step, take, take_step, take_u32};
 use crate::partition::Block;
 
-const SEG: [u8; 8] = *b"ABIDX002";
-const FILE: [u8; 8] = *b"ABFILE01";
+const SEG: [u8; 8] = *b"ABIDX003";
+const FILE: [u8; 8] = *b"ABFILE02";
 
-// The names of an epoch are cut into parts of about this size. A reader who
-// wants one queue, or a few names, reads one or two of them.
-const PART: usize = if cfg!(test) { 256 } else { 64 << 10 };
+// The rows are cut into parts of about this size. A reader who wants one
+// queue, or a few names, reads one or two of them.
+const PART: usize = if cfg!(test) { 256 } else { 32 << 10 };
 
 // A read takes at least this much, so that a small directory costs one.
-const AT_ONCE: usize = 64 << 10;
+const AT_ONCE: usize = 32 << 10;
 
 // The names of a whole file are in memory until it is closed. If they are
 // more than this it goes without a directory of its own.
@@ -58,7 +59,6 @@ pub(crate) struct Extent {
     crc: u32,
 }
 codec_struct!(Extent { at, len, crc });
-const EXTENT: usize = 12;
 
 /// Where a directory is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,100 +69,141 @@ pub(crate) struct Pointer {
     contents: Extent,
 }
 
-/// What a block has of a queue in one epoch, or a file.
+/// Some records that lie together in a block, or all that a file has of them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Piece {
     /// The place of the block in its segment.
     pub block: u32,
-    /// From the first of the records through the last one.
-    pub span: OffsetRange,
-    pub records: u64,
-    /// The latest time that any of them is stamped with.
-    pub last_ms: u64,
-}
-codec_struct!(Piece {
-    block,
-    span,
-    records,
-    last_ms
-});
-const PIECE: usize = 36;
-const ADDRESS: usize = 28;
-
-impl Piece {
-    pub fn extend(&mut self, other: Self) {
-        self.span = extend(self.span, other.span);
-        self.records += other.records;
-        self.last_ms = self.last_ms.max(other.last_ms);
-    }
+    pub place: Place,
 }
 
-type Spans = Vec<(u32, OffsetRange)>;
-// What there is of one queue, with the addresses of the blocks.
-type Found = Vec<(Address, Piece)>;
-
-/// What a directory has of one epoch.
-pub(crate) struct Epoch {
-    records: u64,
-    // Which part of it each block has.
-    spans: Extent,
-    // The queues in the order of their names, and each part but the first
-    // with the first name in there.
-    names: Extent,
-    further: Vec<(QueueName, Extent)>,
-}
-codec_struct!(Epoch {
-    records,
-    spans,
-    names,
-    further
-});
-// The size of one without further parts, and with its key.
-const EPOCH: usize = 28 + 8 + 2 * EXTENT + 4;
-
-impl Epoch {
-    /// Whether it has the records of `range` once each and no others. For
-    /// that all of them have to be in the file, and then it is their number:
-    /// it can have a copy of some as well, or what is before or behind them.
-    pub fn is_all(&self, range: OffsetRange) -> bool {
-        self.records == range.len()
-    }
-
-    /// Where the names are, from the part on that can have `first`.
-    pub fn names(&self, first: Option<&QueueName>) -> impl Iterator<Item = Extent> {
-        let further = &self.further;
-        let before = first.map_or(0, |first| further.partition_point(|(of, _)| of <= first));
-        let all = std::iter::once(self.names).chain(further.iter().map(|(_, of)| *of));
-        all.skip(before)
-    }
-}
-
-/// What a directory is of. The rest of it can be a great deal more than this,
-/// and a reader wants little of that.
+// What the next piece of a row counts from. Mostly it comes a little behind the
+// one before it, in every way.
 #[derive(Default)]
-pub(crate) struct Contents {
-    // The blocks of a segment, in the order in which they were written.
-    blocks: Vec<Address>,
-    epochs: BTreeMap<EpochKey, Epoch>,
+struct Before {
+    block: u32,
+    // Where the last piece ended in its block.
+    end: u32,
+    last: u64,
+    ms: u64,
 }
-codec_struct!(Contents { blocks, epochs });
+
+impl Before {
+    fn end_in(&self, block: u32) -> u64 {
+        if block == self.block {
+            self.end.into()
+        } else {
+            0
+        }
+    }
+
+    fn follow(&mut self, piece: &Piece) {
+        let Piece { block, place } = piece;
+        *self = Self {
+            block: *block,
+            end: place.at.saturating_add(place.len),
+            last: place.span.last().get(),
+            ms: place.last_ms,
+        };
+    }
+
+    fn put(&mut self, piece: &Piece, out: &mut Vec<u8>) {
+        let Piece { block, place } = piece;
+        put_step(out, self.block.into(), (*block).into());
+        put_step(out, self.end_in(*block), place.at.into());
+        put(out, place.len.into());
+        put_step(out, self.last, place.span.first().get());
+        put(out, place.span.len());
+        put(out, place.records);
+        put_step(out, self.ms, place.last_ms);
+        self.follow(piece);
+    }
+
+    fn take(&mut self, reader: &mut Reader<'_>) -> Result<Piece, DecodeError> {
+        let small = |value| u32::try_from(value).map_err(|_| DecodeError::InvalidValue("piece"));
+        let block = small(take_step(reader, self.block.into())?)?;
+        let at = small(take_step(reader, self.end_in(block))?)?;
+        let len = take_u32(reader)?;
+        let first = take_step(reader, self.last)?;
+        let place = Place {
+            at,
+            len,
+            span: packed::range(first, take(reader)?)?,
+            records: take(reader)?,
+            last_ms: take_step(reader, self.ms)?,
+        };
+        let piece = Piece { block, place };
+        self.follow(&piece);
+        Ok(piece)
+    }
+}
+
+// What a row is of: all of an epoch, or one queue in it. The first comes
+// before the others.
+type Of = (EpochKey, Option<QueueName>);
+
+/// The table of a directory. The rest of it can be a great deal more than
+/// this, and a reader wants little of that.
+pub(crate) struct Contents {
+    // The first block of the segment, and how many there are from that on.
+    first: u64,
+    blocks: u32,
+    // Each part of the rows with what its first one is of.
+    parts: Vec<(Of, Extent)>,
+}
+codec_struct!(Contents {
+    first,
+    blocks,
+    parts
+});
 
 impl Contents {
-    pub fn epoch(&self, key: EpochKey) -> Option<&Epoch> {
-        self.epochs.get(&key)
-    }
-
     /// How many blocks it is of.
     pub fn blocks(&self) -> usize {
-        self.blocks.len()
+        self.blocks as usize
     }
 
     /// The place of a block.
     pub fn place(&self, addr: Address) -> Option<u32> {
-        let at = self.blocks.binary_search_by_key(&addr.seq, |of| of.seq);
-        at.ok()
-            .filter(|at| self.blocks[*at] == addr)
-            .map(|at| at as u32)
+        let at = addr.seq.checked_sub(self.first)?;
+        u32::try_from(at).ok().filter(|at| *at < self.blocks)
+    }
+}
+
+// The rows of one part, one after the other.
+struct Rows<'a> {
+    key: EpochKey,
+    reader: Reader<'a>,
+}
+
+const EPOCH_ROW: u8 = 0;
+const QUEUE_ROW: u8 = 1;
+
+impl<'a> Rows<'a> {
+    // The next one. What it has goes to `pieces`, and nothing is made of a
+    // name that nobody wants.
+    fn next(
+        &mut self,
+        pieces: &mut Vec<Piece>,
+    ) -> Result<(EpochKey, Option<&'a str>), DecodeError> {
+        let name = match self.reader.u8()? {
+            EPOCH_ROW => {
+                self.key = EpochKey::decode(&mut self.reader)?;
+                None
+            }
+            QUEUE_ROW => {
+                let len = self.reader.count(1)?;
+                let name = std::str::from_utf8(self.reader.take(len)?);
+                Some(name.map_err(|_| DecodeError::InvalidUtf8)?)
+            }
+            _ => return Err(DecodeError::InvalidValue("row of an index")),
+        };
+        pieces.clear();
+        let mut before = Before::default();
+        for _ in 0..take(&mut self.reader)? {
+            pieces.push(before.take(&mut self.reader)?);
+        }
+        Ok((self.key, name))
     }
 }
 
@@ -219,105 +260,77 @@ impl<'a> Directory<'a> {
         Contents::from_slice(self.bytes(self.of.contents).await?).ok()
     }
 
-    /// Which part of an epoch each block has, by its place.
-    pub async fn spans(&mut self, epoch: &Epoch) -> Option<Spans> {
-        Spans::from_slice(self.bytes(epoch.spans).await?).ok()
-    }
-
-    /// One part of the names of an epoch.
-    pub async fn names(&mut self, part: Extent) -> Option<Names<'_>> {
-        self.bytes(part).await.map(Names)
-    }
-
-    async fn queue(mut self, key: EpochKey, queue: &QueueName) -> Option<Found> {
-        let contents = self.contents().await?;
-        let mut found = Vec::new();
-        let Some(part) = contents
-            .epoch(key)
-            .and_then(|of| of.names(Some(queue)).next())
-        else {
-            return Some(found);
-        };
-        let walked = self.names(part).await?.each(|name, pieces| {
-            let order = name.cmp(queue.as_str());
-            if order.is_eq() {
-                for piece in pieces {
-                    let addr = contents.blocks.get(piece.block as usize);
-                    let addr = addr.ok_or(DecodeError::InvalidValue("block of a piece"))?;
-                    found.push((*addr, *piece));
+    /// Goes through the rows from that of `queue` on, or from that of the
+    /// whole epoch, until `f` has enough. `None` if it does not read.
+    pub async fn rows(
+        &mut self,
+        contents: &Contents,
+        key: EpochKey,
+        queue: Option<&QueueName>,
+        mut f: impl FnMut(EpochKey, Option<&str>, &[Piece]) -> Option<ControlFlow<()>>,
+    ) -> Option<()> {
+        let from = (key, queue.map(QueueName::as_str));
+        let after = contents.parts.partition_point(|((key, name), _)| {
+            let first = (*key, name.as_ref().map(QueueName::as_str));
+            first <= from
+        });
+        let mut pieces = Vec::new();
+        for ((key, _), extent) in &contents.parts[after.saturating_sub(1)..] {
+            let mut rows = Rows {
+                key: *key,
+                reader: Reader::new(self.bytes(*extent).await?),
+            };
+            while rows.reader.remaining() > 0 {
+                let (key, name) = rows.next(&mut pieces).ok()?;
+                if (key, name) >= from && f(key, name, &pieces)?.is_break() {
+                    return Some(());
                 }
             }
-            Ok(match order {
-                Ordering::Less => ControlFlow::Continue(()),
-                _ => ControlFlow::Break(()),
-            })
-        });
-        walked.is_ok().then_some(found)
-    }
-
-    // Whether a whole file has something of a queue.
-    async fn has(mut self, key: EpochKey, queue: &QueueName) -> Option<bool> {
-        let contents = self.contents().await?;
-        let of = contents.epoch(key);
-        let Some(part) = of.and_then(|of| of.names(Some(queue)).next()) else {
-            return Some(false);
-        };
-        let mut has = false;
-        let names = self.names(part).await?;
-        let walked = names.each(|name, _| {
-            has |= name == queue.as_str();
-            Ok(match name < queue.as_str() {
-                true => ControlFlow::Continue(()),
-                false => ControlFlow::Break(()),
-            })
-        });
-        walked.is_ok().then_some(has)
-    }
-}
-
-/// Queues in the order of their names, as they are on the disk. Nothing is
-/// made of those that nobody wants.
-pub(crate) struct Names<'a>(&'a [u8]);
-
-impl<'a> Names<'a> {
-    /// Goes through them until `f` has enough. Returns whether it has.
-    pub fn each(
-        &self,
-        mut f: impl FnMut(&'a str, &[Piece]) -> Result<ControlFlow<()>, DecodeError>,
-    ) -> Result<ControlFlow<()>, DecodeError> {
-        let mut pieces = Vec::new();
-        let mut reader = Reader::new(self.0);
-        while reader.remaining() > 0 {
-            let len = reader.count(1)?;
-            let name = reader.take(len)?;
-            let name = std::str::from_utf8(name).map_err(|_| DecodeError::InvalidUtf8)?;
-            pieces.clear();
-            for _ in 0..reader.count(PIECE)? {
-                pieces.push(Piece::decode(&mut reader)?);
-            }
-            if f(name, &pieces)?.is_break() {
-                return Ok(ControlFlow::Break(()));
-            }
         }
-        Ok(ControlFlow::Continue(()))
+        Some(())
+    }
+
+    /// The row of one queue, or that of the whole epoch. It is empty if there
+    /// is none.
+    pub async fn row(
+        &mut self,
+        contents: &Contents,
+        key: EpochKey,
+        queue: Option<&QueueName>,
+    ) -> Option<Vec<Piece>> {
+        let mut row = Vec::new();
+        let wanted = (key, queue.map(QueueName::as_str));
+        self.rows(contents, key, queue, |key, name, pieces| {
+            if (key, name) == wanted {
+                row = pieces.to_vec();
+            }
+            Some(ControlFlow::Break(()))
+        })
+        .await?;
+        Some(row)
     }
 }
 
-/// What the index says of one queue in one block.
+/// What the index says of a queue in one block, or of an epoch.
 pub(crate) enum Told {
     /// It cannot be read, or there is none yet. The block itself can tell.
     Unknown,
     Nothing,
-    Has(Piece),
+    Has(Vec<Place>),
 }
 
-/// Looks one queue up in the indexes of the blocks that a reader comes by,
-/// and reads each of them once.
+// What a directory has of the one row that is looked for.
+type Found = (Contents, Vec<Piece>);
+
+/// Looks one queue up in the indexes of the blocks that a reader comes by, or
+/// all of an epoch, and reads each of them once.
 #[derive(Default)]
 pub(crate) struct Lookup {
-    // Whether the last file has something of the queue, as far as it tells.
+    // Whether the last file has something of it, as far as it tells.
     file: Option<(u64, Option<bool>)>,
     segment: Option<(Pointer, Option<Found>)>,
+    /// How many bytes it read.
+    pub cost: u64,
 }
 
 impl Lookup {
@@ -326,53 +339,92 @@ impl Lookup {
         d: &Device,
         slot: &mut ReadSlot,
         key: EpochKey,
-        queue: &QueueName,
+        queue: Option<&QueueName>,
         block: &Block,
     ) -> Told {
         let Some(&segment) = block.index.get().filter(|_| block.intact) else {
             return Told::Unknown;
         };
         let part = block.addr.part;
-        if let Some(&file) = block.footer.get().and_then(|file| file.get())
+        if queue.is_some()
+            && let Some(&file) = block.footer.get().and_then(|file| file.get())
             && self.file.is_none_or(|(of, _)| of != part)
         {
-            let has = Directory::new(d, slot, file).has(key, queue).await;
-            self.file = Some((part, has));
+            let row = self.row(d, slot, file, key, queue).await;
+            self.file = Some((part, row.map(|(_, row)| !row.is_empty())));
         }
         if self.file == Some((part, Some(false))) {
             return Told::Nothing;
         }
         if self.segment.as_ref().is_none_or(|(of, _)| *of != segment) {
-            let found = Directory::new(d, slot, segment).queue(key, queue).await;
-            self.segment = Some((segment, found));
+            let row = self.row(d, slot, segment, key, queue).await;
+            self.segment = Some((segment, row));
         }
         let found = self.segment.as_ref().and_then(|(_, found)| found.as_ref());
-        let Some(found) = found else {
+        let Some((contents, row)) = found else {
             return Told::Unknown;
         };
-        let piece = found.iter().find(|(addr, _)| *addr == block.addr);
-        piece.map_or(Told::Nothing, |(_, piece)| Told::Has(*piece))
-    }
-}
-
-// What a directory will have of one epoch.
-struct Group<T> {
-    spans: Spans,
-    names: BTreeMap<QueueName, T>,
-}
-
-impl<T> Default for Group<T> {
-    fn default() -> Self {
-        Self {
-            spans: Vec::new(),
-            names: BTreeMap::new(),
+        let Some(at) = contents.place(block.addr) else {
+            return Told::Unknown;
+        };
+        let from = row.partition_point(|piece| piece.block < at);
+        let own = row[from..].iter().take_while(|piece| piece.block == at);
+        let places: Vec<_> = own.map(|piece| piece.place).collect();
+        match places.is_empty() {
+            true => Told::Nothing,
+            false => Told::Has(places),
         }
     }
+
+    async fn row(
+        &mut self,
+        d: &Device,
+        slot: &mut ReadSlot,
+        of: Pointer,
+        key: EpochKey,
+        queue: Option<&QueueName>,
+    ) -> Option<Found> {
+        let mut directory = Directory::new(d, slot, of);
+        let found = match directory.contents().await {
+            Some(contents) => {
+                let row = directory.row(&contents, key, queue).await;
+                row.map(|row| (contents, row))
+            }
+            None => None,
+        };
+        self.cost += directory.cost;
+        found
+    }
 }
 
-type Groups<T> = BTreeMap<EpochKey, Group<T>>;
+// A row as it will be on the disk, and what it comes to.
+struct Row {
+    bytes: Vec<u8>,
+    count: u32,
+    before: Before,
+    sum: Place,
+}
 
-fn put(bytes: &mut Vec<u8>, write: impl FnOnce(&mut Vec<u8>)) -> Extent {
+impl Row {
+    fn new(first: Piece) -> Self {
+        let (mut before, mut bytes) = (Before::default(), Vec::new());
+        before.put(&first, &mut bytes);
+        Self {
+            bytes,
+            count: 1,
+            before,
+            sum: first.place,
+        }
+    }
+
+    fn add(&mut self, piece: Piece) {
+        self.before.put(&piece, &mut self.bytes);
+        self.count += 1;
+        self.sum.extend(piece.place);
+    }
+}
+
+fn put_extent(bytes: &mut Vec<u8>, write: impl FnOnce(&mut Vec<u8>)) -> Extent {
     let at = bytes.len();
     write(bytes);
     Extent {
@@ -382,54 +434,46 @@ fn put(bytes: &mut Vec<u8>, write: impl FnOnce(&mut Vec<u8>)) -> Extent {
     }
 }
 
-// A directory as it goes to the disk. The contents come last, since only
-// then it is known where everything is.
-fn directory<T: AsRef<[Piece]>>(
+// A directory as it goes to the disk. The table comes last, since only then
+// it is known where everything is.
+fn directory<'a>(
     kind: [u8; 8],
-    blocks: Vec<Address>,
-    groups: &Groups<T>,
+    (first, blocks): (u64, u32),
+    rows: impl Iterator<Item = (&'a Of, u32, &'a [u8])>,
     alignment: usize,
 ) -> (Vec<u8>, Extent) {
     let mut bytes = kind.to_vec();
-    let mut epochs = BTreeMap::new();
-    for (key, group) in groups {
-        let spans = put(&mut bytes, |bytes| group.spans.encode(bytes));
-        let mut names = group.names.iter().peekable();
-        let mut parts = Vec::new();
-        let mut records = 0;
-        while let Some((first, _)) = names.peek() {
-            let first = QueueName::clone(first);
-            let extent = put(&mut bytes, |bytes| {
-                let start = bytes.len();
-                while bytes.len() - start < PART
-                    && let Some((name, pieces)) = names.next()
-                {
-                    let pieces = pieces.as_ref();
-                    name.encode(bytes);
-                    encode_count(pieces.len(), bytes);
-                    for piece in pieces {
-                        piece.encode(bytes);
-                        records += piece.records;
+    let mut parts = Vec::new();
+    let mut rows = rows.peekable();
+    while let Some((first, ..)) = rows.peek() {
+        let first = Of::clone(first);
+        let extent = put_extent(&mut bytes, |bytes| {
+            let start = bytes.len();
+            while bytes.len() - start < PART
+                && let Some(((key, name), count, pieces)) = rows.next()
+            {
+                match name {
+                    None => {
+                        bytes.push(EPOCH_ROW);
+                        key.encode(bytes);
+                    }
+                    Some(name) => {
+                        bytes.push(QUEUE_ROW);
+                        name.encode(bytes);
                     }
                 }
-            });
-            parts.push((first, extent));
-        }
-        // Without a record there is nothing to tell of an epoch. A block
-        // that has lost all of them is not looked up.
-        if !parts.is_empty() {
-            let (_, names) = parts.remove(0);
-            let epoch = Epoch {
-                records,
-                spans,
-                names,
-                further: parts,
-            };
-            epochs.insert(*key, epoch);
-        }
+                put(bytes, count.into());
+                bytes.extend_from_slice(pieces);
+            }
+        });
+        parts.push((first, extent));
     }
-    let contents = Contents { blocks, epochs };
-    let contents = put(&mut bytes, |bytes| contents.encode(bytes));
+    let contents = Contents {
+        first,
+        blocks,
+        parts,
+    };
+    let contents = put_extent(&mut bytes, |bytes| contents.encode(bytes));
     bytes.resize(bytes.len().next_multiple_of(alignment), 0);
     (bytes, contents)
 }
@@ -441,9 +485,9 @@ pub(crate) struct Index {
     window: usize,
     since: MonoTime,
     // The blocks that are in no segment yet, what they have, and what that
-    // takes at most.
+    // takes.
     open: Vec<Arc<Block>>,
-    groups: Groups<Vec<Piece>>,
+    rows: BTreeMap<Of, Row>,
     size: usize,
     whole: Whole,
     footer: Arc<OnceLock<Pointer>>,
@@ -452,64 +496,81 @@ pub(crate) struct Index {
 // What the segments of a file have between them.
 #[derive(Default)]
 struct Whole {
-    groups: Groups<[Piece; 1]>,
+    rows: BTreeMap<Of, Place>,
     size: usize,
     is_over: bool,
 }
 
 impl Whole {
-    fn add(&mut self, groups: Groups<Vec<Piece>>) {
-        for (key, group) in groups {
-            if self.is_over {
-                return;
-            }
-            let mut size = 0;
-            let of = self.groups.entry(key).or_insert_with(|| {
-                size += EPOCH;
-                Group::default()
-            });
-            for (name, pieces) in group.names {
-                let mut pieces = pieces.into_iter();
-                let mut sum = pieces.next().expect("a name comes with a record");
-                pieces.for_each(|piece| sum.extend(piece));
-                match of.names.entry(name) {
-                    Entry::Occupied(mut of) => of.get_mut()[0].extend(sum),
-                    Entry::Vacant(of) => {
-                        size += entry(of.key()) + PIECE;
-                        of.insert([Piece { block: 0, ..sum }]);
-                    }
+    fn add(&mut self, rows: BTreeMap<Of, Row>) {
+        if self.is_over {
+            return;
+        }
+        for (of, row) in rows {
+            match self.rows.entry(of) {
+                Entry::Occupied(mut of) => of.get_mut().extend(row.sum),
+                Entry::Vacant(at) => {
+                    self.size += frame(at.key()) + SUM;
+                    at.insert(row.sum);
                 }
             }
-            self.size += size;
             if self.size > WHOLE {
                 *self = Self {
                     is_over: true,
                     ..Self::default()
                 };
+                return;
             }
         }
     }
+
+    fn directory(self, alignment: usize) -> (Vec<u8>, Extent) {
+        let of_file = |sum: Place| {
+            Row::new(Piece {
+                block: 0,
+                place: Place {
+                    at: 0,
+                    len: 0,
+                    ..sum
+                },
+            })
+        };
+        let rows = self.rows.into_iter().map(|(of, sum)| (of, of_file(sum)));
+        let rows: Vec<_> = rows.collect();
+        let rows = rows.iter().map(|(of, row)| (of, row.count, &row.bytes[..]));
+        directory(FILE, (0, 0), rows, alignment)
+    }
 }
 
-// What a name takes beside its pieces.
-fn entry(name: &QueueName) -> usize {
-    8 + name.as_str().len()
+// What a row takes beside its pieces, at most.
+fn frame((_, name): &Of) -> usize {
+    let of = match name {
+        None => 28,
+        Some(name) => 4 + name.as_str().len(),
+    };
+    1 + of + 5
 }
+
+// What one piece takes that is the sum of others, at most: three numbers that
+// are zero, four that can be large.
+const SUM: usize = 3 + 4 * 10;
+
+// What a part takes in the table, at most.
+const TABLE_ROW: usize = 28 + 1 + 4 + QueueName::MAX_BYTES + 12;
 
 impl Index {
     /// How many bytes of blocks can still come. The index takes less than
-    /// twice as much for them, and that is with a record of its own for each
-    /// queue and each epoch: they are in it twice, for the segment and for
-    /// the file.
+    /// three times as much for them, and that is with a record of its own for
+    /// each queue and each epoch: they are in it twice, for the segment and
+    /// for the file.
     pub fn room(&self, limit: u64, alignment: usize) -> u64 {
         let known = self.size + self.whole.size;
-        // Each of its parts begins with a name once more.
-        let known = known + known / PART * (QueueName::MAX_BYTES + 4 + EXTENT);
         // The segment that is open, the next one and the file can each leave
-        // most of a page empty.
+        // most of a page empty, and have a part that is not full.
         let pages = 2 + usize::from(!self.open.is_empty());
-        let taken = self.bytes + (known + pages * alignment) as u64;
-        limit.saturating_sub(taken) / 2
+        let parts = known / PART + pages;
+        let known = known + parts * TABLE_ROW + pages * alignment;
+        limit.saturating_sub(self.bytes + known as u64) / 3
     }
 
     pub async fn add(
@@ -518,8 +579,7 @@ impl Index {
         cfg: &Config,
         now: MonoTime,
         block: Arc<Block>,
-        header: &Header,
-        records: &[Keyed],
+        listed: Listed,
     ) -> io::Result<()> {
         let len = block.addr.len as usize;
         if self.window + len > cfg.segment_bytes
@@ -530,44 +590,41 @@ impl Index {
         if self.open.is_empty() {
             self.since = now;
         }
-        let at = self.open.len() as u32;
         self.window += len;
-        self.size += ADDRESS;
-        for (key, (span, _)) in &header.ranges {
-            let of = self.groups.entry(*key).or_insert_with(|| {
-                self.size += 2 * EPOCH;
-                Group::default()
-            });
-            self.size += 4 + 16;
-            of.spans.push((at, *span));
-        }
-        for (key, record) in records {
-            let off = record.position().offset();
+        let _ = block.footer.set(self.footer.clone());
+        self.open.push(block);
+        let (_, blocks) = self.extent();
+        for (key, name, place) in listed {
             let piece = Piece {
-                block: at,
-                span: OffsetRange::new(off, off).expect("record offset"),
-                records: 1,
-                last_ms: record.timestamp_ms(),
+                block: blocks - 1,
+                place,
             };
-            let names = &mut self.groups.entry(*key).or_default().names;
-            let pieces = names.entry(record.queue().clone()).or_insert_with(|| {
-                self.size += 2 * entry(record.queue()) + PIECE;
-                Vec::new()
-            });
-            match pieces.last_mut().filter(|last| last.block == at) {
-                Some(last) => last.extend(piece),
-                None => {
-                    self.size += PIECE;
-                    pieces.push(piece);
+            match self.rows.entry((key, name)) {
+                Entry::Occupied(row) => {
+                    let row = row.into_mut();
+                    let before = row.bytes.len();
+                    row.add(piece);
+                    self.size += row.bytes.len() - before;
+                }
+                Entry::Vacant(at) => {
+                    let row = Row::new(piece);
+                    self.size += 2 * frame(at.key()) + SUM + row.bytes.len();
+                    at.insert(row);
                 }
             }
         }
-        let _ = block.footer.set(self.footer.clone());
-        self.open.push(block);
         if self.window == cfg.segment_bytes {
             self.cut(d).await?;
         }
         Ok(())
+    }
+
+    // The first block of the segment that is open, and how many there are from
+    // that on. One can be missing in between that nobody could make out.
+    fn extent(&self) -> (u64, u32) {
+        let seq = |block: Option<&Arc<Block>>| block.map_or(0, |block| block.addr.seq);
+        let first = seq(self.open.first());
+        (first, (seq(self.open.last()) - first) as u32 + 1)
     }
 
     pub async fn tick(&mut self, d: &Device, now: MonoTime) -> io::Result<()> {
@@ -633,11 +690,12 @@ impl Index {
             return Ok(());
         };
         let part = first.addr.part;
-        let blocks = self.open.iter().map(|block| block.addr).collect();
-        let groups = std::mem::take(&mut self.groups);
-        let segment = directory(SEG, blocks, &groups, d.alignment());
+        let blocks = self.extent();
+        let rows = std::mem::take(&mut self.rows);
+        let all = rows.iter().map(|(of, row)| (of, row.count, &row.bytes[..]));
+        let segment = directory(SEG, blocks, all, d.alignment());
         self.size = 0;
-        self.whole.add(groups);
+        self.whole.add(rows);
         let pointer = self.write(d, part, segment).await?;
         for block in self.open.drain(..) {
             let _ = block.index.set(pointer);
@@ -655,7 +713,7 @@ impl Index {
         let whole = std::mem::take(&mut self.whole);
         let mut footer = None;
         if !whole.is_over {
-            let file = directory(FILE, Vec::new(), &whole.groups, d.alignment());
+            let file = whole.directory(d.alignment());
             if self.bytes + file.0.len() as u64 <= limit {
                 footer = Some(self.write(d, part, file).await?);
             }

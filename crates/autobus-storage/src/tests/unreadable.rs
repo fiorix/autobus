@@ -51,7 +51,7 @@ fn unreadable_copy() -> (Memory, Store) {
     let mut s = restart(s, &d);
     call(&mut s, fence()).unwrap();
     for (at, first) in [(4096, 4), (0, 1)] {
-        d.inject(Fault::ReadError(at));
+        d.inject(Fault::ReadLost(at));
         let copy = install::page(first, first + 2, Some(member()));
         call(&mut s, StoreOp::Install(copy)).unwrap();
     }
@@ -73,7 +73,7 @@ fn a_file_that_nobody_can_make_out_stays_once_its_records_can_be_the_last() {
 
     let (d, mut s) = unreadable_copy();
     let original = &damage::written(&d)[1];
-    let at = original.chunks[0].0 + 6;
+    let at = original.chunks[0].0 + 8;
     d.corrupt(&original.path, at, 1).unwrap();
     assert!(call(&mut s, verify(4, 6)).is_err());
     raise(&mut s, 3);
@@ -163,6 +163,7 @@ fn a_file_that_nobody_can_make_out_goes_once_its_copy_was_made_again() {
 fn a_header_that_reaches_into_a_torn_end_does_not_hide_what_follows() {
     let cfg = Config {
         partition_bytes: 1 << 14,
+        index_bytes: 1 << 16,
         ..config()
     };
     let d = Memory::default();
@@ -202,7 +203,7 @@ fn copied_twice() -> (Memory, Store, damage::Written) {
     };
     copy(1, 3);
     copy(4, 6);
-    d.inject(Fault::ReadError(4096));
+    d.inject(Fault::ReadLost(4096));
     copy(4, 6);
     let new = damage::written(&d).pop().unwrap();
     assert_eq!(new.path, partition::data_path(2));
@@ -223,13 +224,13 @@ fn a_copy_that_goes_bad_can_have_its_like_in_a_file_that_nobody_can_make_out() {
     assert_eq!(left_above(&d, &mut s, 3), [2]);
 
     let (d, mut s, new) = copied_twice();
-    d.corrupt(&new.path, new.chunks[0].0 + 6, 1).unwrap();
+    d.corrupt(&new.path, new.chunks[0].0 + 8, 1).unwrap();
     assert!(call(&mut s, verify(4, 6)).is_err());
     assert_eq!(left_above(&d, &mut s, 3), [1, 2]);
 
     // An error that passes, as the next check finds.
     let (d, mut s, _) = copied_twice();
-    d.inject(Fault::ReadError(0));
+    d.inject(Fault::ReadLost(0));
     assert!(call(&mut s, verify(4, 6)).is_err());
     assert_eq!(left_above(&d, &mut s, 3), [1, 2]);
     call(&mut s, verify(4, 6)).unwrap();
@@ -298,7 +299,7 @@ fn goes_missing_later(copied: bool) {
     assert_eq!(parts(&d), [1, 2]);
 
     let last = damage::written(&d).pop().unwrap();
-    d.corrupt(&last.path, last.chunks[0].0 + 6, 0x80).unwrap();
+    d.corrupt(&last.path, last.chunks[0].0 + 8, 0x80).unwrap();
     let page = StoreOp::Read(ReadOp {
         key: member_of(0).key,
         select: Select::Copy,
@@ -478,7 +479,7 @@ fn a_file_of_which_nothing_reads_does_not_go_with_the_boot() {
         }
         drop(s);
         d.crash();
-        d.inject(Fault::ReadError(0));
+        d.inject(Fault::ReadLost(0));
         let mut s = d.open(config()).unwrap();
         assert!(s.startup().copies.is_empty());
         call(&mut s, StoreOp::BeginBoot(boot(21))).unwrap();

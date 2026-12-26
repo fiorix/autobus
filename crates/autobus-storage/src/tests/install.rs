@@ -305,9 +305,8 @@ fn an_installed_middle_offset_can_replace_damage_in_an_older_block() {
     call(&mut s, append(1, 3)).unwrap();
     let _ = report(&mut s);
     let data = d.bytes(FILE).unwrap();
-    let header = block::header(&data).unwrap();
-    let middle = block::header_len(&data).unwrap() + header.chunks[0].len as usize;
-    d.corrupt(FILE, middle + 6, 1).unwrap();
+    let (_, middle, _) = damage::chunks(&data).swap_remove(1);
+    d.corrupt(FILE, middle + 8, 1).unwrap();
     let mut s = restart(s, &d);
     assert_eq!(s.startup().epochs[0].unavailable, [range(2, 2)]);
     call(&mut s, StoreOp::Install(page(2, 2, Some(member())))).unwrap();

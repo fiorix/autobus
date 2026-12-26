@@ -318,8 +318,10 @@ fn a_page_that_goes_on_ends_in_front_of_what_does_not_read() {
     for block in (1..10u64).step_by(2) {
         // Two of them are in a file.
         let (page, records) = interrupted(0, |d, _| {
-            let (part, at) = (1 + block / 2, (block % 2) as usize * 4_096);
-            d.corrupt(&partition::data_path(part), at, 0x80).unwrap();
+            let path = partition::data_path(1 + block / 2);
+            let is_it =
+                |of: &damage::Written| (&of.path, of.at) == (&path, (block % 2) as usize * 4_096);
+            damage::ruin(d, damage::written(d).iter().find(|of| is_it(of)).unwrap());
         });
         let page = page.unwrap();
         assert!(ends_early(&page, &records));
@@ -352,8 +354,10 @@ fn what_an_early_part_of_a_page_finds_broken_is_not_forgotten() {
     let block = damage::written(&d).swap_remove(0);
     let of_other = |key: &EpochKey| *key == member_of(1).key;
     let chunk = block.keys.iter().position(of_other).unwrap();
-    d.corrupt(&block.path, block.chunks[chunk].0 + 6, 0x80)
+    d.corrupt(&block.path, block.chunks[chunk].0 + 8, 0x80)
         .unwrap();
+    // The page has to look at the whole block for that.
+    d.inject(Fault::ReadGlitch(0));
     let page = StoreOp::Read(ReadOp {
         key: member_of(0).key,
         select: Select::Copy,

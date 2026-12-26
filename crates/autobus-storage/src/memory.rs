@@ -34,6 +34,9 @@ pub enum Fault {
     /// Fail a data read covering this file offset, and the next one that does.
     /// One alone counts for nothing.
     ReadError(u64),
+    /// Fail three of them: one of a part of a block, and both looks at the
+    /// whole of it.
+    ReadLost(u64),
     /// Fail only one data read covering this file offset.
     ReadGlitch(u64),
     /// Bring a wrong byte for this file offset in one data read.
@@ -296,11 +299,15 @@ impl Reads for Memory {
                 let error = Error::new(ErrorKind::PermissionDenied, format!("refused {path}"));
                 return (buf, Err(error));
             }
-            if let Some(Fault::ReadError(at) | Fault::ReadGlitch(at)) = i.fault
+            if let Some(Fault::ReadLost(at) | Fault::ReadError(at) | Fault::ReadGlitch(at)) =
+                i.fault
                 && (offset..offset + buf.len() as u64).contains(&at)
             {
-                let is_first = matches!(i.fault, Some(Fault::ReadError(_)));
-                i.fault = is_first.then_some(Fault::ReadGlitch(at));
+                i.fault = match i.fault {
+                    Some(Fault::ReadLost(_)) => Some(Fault::ReadError(at)),
+                    Some(Fault::ReadError(_)) => Some(Fault::ReadGlitch(at)),
+                    _ => None,
+                };
                 #[cfg(target_os = "linux")]
                 let error = Error::from_raw_os_error(libc::EIO);
                 #[cfg(not(target_os = "linux"))]

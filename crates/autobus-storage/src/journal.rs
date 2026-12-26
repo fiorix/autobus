@@ -23,7 +23,7 @@ const SNAP: &str = "meta.checkpoint";
 // they have, and can be read as others. It does so with a new kind of entry as
 // well, and with a new format of a block. Whoever does not know the number
 // stops here, before it takes for damaged what it only does not know.
-pub(crate) const MAGIC: [u8; 8] = *b"ABMETA04";
+pub(crate) const MAGIC: [u8; 8] = *b"ABMETA05";
 const HEADER: usize = 28;
 
 #[derive(Clone, Debug)]

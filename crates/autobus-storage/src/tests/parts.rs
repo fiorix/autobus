@@ -1,0 +1,655 @@
+//! What a read takes from a block, and what it says where a part of that is
+//! not as it should be.
+use super::damage::{Dice, written};
+use super::numbers::shown;
+use super::pages::queue_of;
+use super::*;
+use crate::block::{Address, Listed, Stamp, decode, encode};
+use crate::index::Index;
+use crate::io::{AlignedBuf, Backend, Device, ReadSlot, finish};
+use crate::memory::trace::{Operation, Trace};
+use crate::partition::Block;
+use crate::read::{self, By, Hot, Purpose, Scan};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+const END: u64 = 24;
+
+fn member_of(shard: u32) -> Member {
+    Member {
+        key: blocks::key_of(shard, 1),
+        ..member()
+    }
+}
+
+fn record_of(shard: u32, n: u64, payload: usize) -> Record {
+    Record::new(RecordFields {
+        position: Position::new(member().key.generation, Epoch::FIRST, off(n)).unwrap(),
+        queue: queue_of(shard, n.is_multiple_of(3)),
+        timestamp_ms: n * 10,
+        headers: Bytes::new(),
+        payload: Bytes::from(vec![n as u8; payload]),
+        msg_id: n.is_multiple_of(4).then(|| Bytes::from(format!("id-{n}"))),
+    })
+}
+
+// One block with the records of three epochs, and the index of it.
+fn one_block(payload: usize, is_indexed: bool) -> (Memory, Store, Trace) {
+    let (d, trace) = (Memory::default(), Trace::default());
+    let cfg = Config {
+        shards: 3,
+        max_payload: 4_096,
+        buffer_bytes: 1 << 19,
+        segment_bytes: 1 << 18,
+        partition_bytes: 1 << 19,
+        index_bytes: 1 << 20,
+        ..config()
+    };
+    let mut s = d.open_traced(cfg, &trace).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+    for shard in 0..3 {
+        let append = Append {
+            member: member_of(shard),
+            required_slot: Slot(12),
+            committed: off(0),
+            records: (1..=END).map(|n| record_of(shard, n, payload)).collect(),
+        };
+        call(&mut s, StoreOp::Append(append)).unwrap();
+    }
+    call(&mut s, StoreOp::Flush).unwrap();
+    call(
+        &mut s,
+        StoreOp::Fence {
+            member: member_of(1),
+            applied: Slot(30),
+        },
+    )
+    .unwrap();
+    s.advance(MonoTime::from_millis(1_000), 0);
+    if is_indexed {
+        s.advance(MonoTime::from_millis(12_000), 0);
+    }
+    drive(&mut s);
+    assert_eq!(written(&d).len(), 1);
+    assert_eq!(d.bytes(&index::path(1)).is_some(), is_indexed);
+    trace.take();
+    (d, s, trace)
+}
+
+fn page_of(select: Select) -> StoreOp {
+    StoreOp::Read(ReadOp {
+        key: member_of(1).key,
+        select,
+        ..read(END)
+    })
+}
+
+fn check_of(first: u64) -> StoreOp {
+    StoreOp::Verify {
+        key: member_of(1).key,
+        decided_at: Slot(35),
+        range: range(first, END),
+    }
+}
+
+// The four kinds of read, all of the middle one of the three epochs.
+fn kinds() -> [(&'static str, StoreOp); 4] {
+    [
+        ("queue", page_of(Select::Queue(queue_of(1, true)))),
+        ("copy", page_of(Select::Copy)),
+        ("ids", page_of(Select::Ids)),
+        ("verify", check_of(1)),
+    ]
+}
+
+// The pages of the file that were read, and how much at once at most.
+fn read_of(trace: &Trace, path: &str) -> (BTreeSet<u64>, usize) {
+    let mut pages = BTreeSet::new();
+    let mut most = 0;
+    for event in trace.take() {
+        if let Operation::Read(at) = event.io.operation
+            && event.io.path == path
+        {
+            let len = event.result.unwrap();
+            pages.extend((at / 4_096)..(at + len as u64) / 4_096);
+            most = most.max(len);
+        }
+    }
+    (pages, most)
+}
+
+#[test]
+fn a_read_takes_the_part_of_a_block_that_it_asks_for() {
+    // Records with a chunk of their own, and many in one.
+    for payload in [3_000, 50] {
+        for is_indexed in [false, true] {
+            let (d, mut s, trace) = one_block(payload, is_indexed);
+            let block = &written(&d)[0];
+            let places = damage::chunks(&d.bytes(FILE).unwrap());
+            let pages = |is_it: &dyn Fn(u64) -> bool| -> BTreeSet<u64> {
+                let own = places.iter().filter(|(key, ..)| *key == member_of(1).key);
+                let own = own.filter(|(_, _, of)| is_it(of.offsets[0].first().get()));
+                let pages = own.map(|(_, at, of)| {
+                    let end = at + of.len as usize;
+                    *at as u64 / 4_096..(end as u64).div_ceil(4_096)
+                });
+                pages.flatten().collect()
+            };
+            for (kind, op) in kinds() {
+                call(&mut s, op).unwrap();
+                let (read, most) = read_of(&trace, FILE);
+                let is_queue = kind == "queue" && is_indexed;
+                let mut wanted = pages(&|n| !is_queue || n.is_multiple_of(3));
+                // Only the index has the queues. Whoever vouches for a record
+                // has to see the head, since a start cannot do without it.
+                if !is_indexed || kind == "verify" {
+                    wanted.insert(0);
+                }
+                assert_eq!(read, wanted, "{kind} of {payload}, {is_indexed}");
+                assert!(most <= 3 * 4_096, "{most}");
+            }
+            let all = block.len as u64 / 4_096;
+            assert!(payload == 50 || pages(&|_| true).len() as u64 <= all / 3 + 2);
+            // A page that is full has read nothing for the next one.
+            let StoreOp::Read(op) = page_of(Select::Copy) else {
+                unreachable!()
+            };
+            let op = ReadOp { max_items: 1, ..op };
+            call(&mut s, StoreOp::Read(op)).unwrap();
+            let (read, _) = read_of(&trace, FILE);
+            let first = places.iter().find(|(key, ..)| *key == member_of(1).key);
+            let (_, at, _) = first.unwrap();
+            assert!(read.contains(&(*at as u64 / 4_096)));
+            assert!(read.len() <= 2 + usize::from(!is_indexed), "{read:?}");
+            assert_eq!(shown(&s, "damaged_blocks_total"), 0.0);
+        }
+    }
+}
+
+// What each kind says after some harm: the first offset that it misses, if
+// there is one.
+fn misses(s: &mut Store) -> Vec<(&'static str, Option<u64>)> {
+    let missed = |(kind, op)| {
+        let answer = match (kind, call(s, op)) {
+            ("verify", Ok(StoreReply::Verified(_))) => None,
+            (_, Ok(StoreReply::Page(page))) => {
+                let through = page.scanned_through.get();
+                let own = (1..=through).filter(|n| match kind {
+                    "queue" => n.is_multiple_of(3),
+                    "ids" => n.is_multiple_of(4),
+                    _ => true,
+                });
+                match page.items {
+                    ReadItems::Records(records) => {
+                        assert!(records.into_iter().eq(own.map(|n| record_of(1, n, 50))));
+                    }
+                    ReadItems::Ids(ids) => {
+                        assert!(ids.iter().map(|of| of.offset.get()).eq(own));
+                    }
+                }
+                (through < END).then_some(through + 1)
+            }
+            (_, Err(StoreError::Corrupt(lost))) => Some(lost.first().get()),
+            other => panic!("{other:?}"),
+        };
+        (kind, answer)
+    };
+    // Whoever reads first can find it for the others, which have to say the
+    // same by themselves.
+    kinds().map(missed).to_vec()
+}
+
+// Where the disk brings a wrong byte, and which offset each kind misses first
+// then, without an index and with one.
+struct Harm {
+    what: &'static str,
+    places: Vec<usize>,
+    expected: [[Option<u64>; 4]; 2],
+}
+
+#[test]
+fn whoever_reads_what_is_damaged_says_so_and_nobody_else() {
+    let (d, ..) = one_block(50, true);
+    let bytes = d.bytes(FILE).unwrap();
+    let header = block::header(&bytes).unwrap();
+    let chunks = damage::chunks(&bytes);
+    let own = chunks.iter().filter(|(key, ..)| *key == member_of(1).key);
+    let own = own.map(|(_, at, of)| (at + 20, of.offsets[0].first().get()));
+    let mut own = own.filter(|(_, first)| *first > 6);
+    let asked = own.clone().find(|(_, n)| n.is_multiple_of(3)).unwrap();
+    let beside = own.find(|(_, n)| !n.is_multiple_of(3)).unwrap();
+    let lists = header.stretches(block::header_len(&bytes).unwrap());
+    let lists: Vec<_> = lists.map(|(_, at, _)| at + 1).collect();
+    let (_, last, _) = chunks.last().unwrap();
+    assert!(header.summary_len > 9);
+    let harms = [
+        Harm {
+            what: "the queue",
+            places: vec![asked.0],
+            expected: [[Some(asked.1); 4]; 2],
+        },
+        // Without the index a read goes through all of the epoch.
+        Harm {
+            what: "the other queue",
+            places: vec![beside.0],
+            expected: [Some(beside.1), None]
+                .map(|of_queue| [of_queue, Some(beside.1), Some(beside.1), Some(beside.1)]),
+        },
+        Harm {
+            what: "the other epochs",
+            places: vec![lists[0], chunks[0].1 + 20, lists[2], last + 20],
+            expected: [[None; 4]; 2],
+        },
+        // With the index only whoever vouches for them needs these two.
+        Harm {
+            what: "the list",
+            places: vec![lists[1]],
+            expected: [[Some(1); 4], [None, None, None, Some(1)]],
+        },
+        Harm {
+            what: "the head",
+            places: vec![20],
+            expected: [[Some(1); 4], [None, None, None, Some(1)]],
+        },
+        Harm {
+            what: "the summary",
+            places: vec![damage::end(&bytes) + 9],
+            expected: [[None; 4]; 2],
+        },
+    ];
+    for harm in harms {
+        for (is_indexed, expected) in [false, true].into_iter().zip(harm.expected) {
+            let harmed = || {
+                let (d, s, _) = one_block(50, is_indexed);
+                for at in &harm.places {
+                    d.corrupt(FILE, *at, 0x40).unwrap();
+                }
+                s
+            };
+            for ((kind, op), first) in kinds().into_iter().zip(expected) {
+                let mut s = harmed();
+                let _ = call(&mut s, op);
+                let found = shown(&s, "damaged_blocks_total") == 1.0;
+                assert_eq!(
+                    found,
+                    first.is_some(),
+                    "{}: {kind}, {is_indexed}",
+                    harm.what
+                );
+            }
+            let said = misses(&mut harmed());
+            let said: Vec<_> = said.into_iter().map(|(_, first)| first).collect();
+            assert_eq!(said, expected, "{}, {is_indexed}", harm.what);
+        }
+    }
+}
+
+#[test]
+fn an_index_that_is_damaged_or_gone_costs_nothing_but_time() {
+    let len = {
+        let (d, ..) = one_block(50, true);
+        d.bytes(&index::path(1)).unwrap().len()
+    };
+    for at in (0..len).step_by(7).map(Some).chain([None]) {
+        let (d, mut s, _) = one_block(50, true);
+        match at {
+            Some(at) => d.corrupt(&index::path(1), at, 0x11).unwrap(),
+            None => d.truncate(&index::path(1), 0).unwrap(),
+        }
+        assert!(misses(&mut s).iter().all(|(_, at)| at.is_none()), "{at:?}");
+        assert_eq!(shown(&s, "damaged_blocks_total"), 0.0);
+    }
+}
+
+type Entry = (EpochKey, Option<QueueName>, block::Place);
+
+// A block and its index as a test wants them.
+struct Laid {
+    d: Memory,
+    device: Device,
+    block: Arc<Block>,
+    key: EpochKey,
+}
+
+fn address() -> Address {
+    Address {
+        part: 1,
+        seq: 7,
+        offset: 4_096,
+        len: 0,
+    }
+}
+
+fn encoded(address: Address, stamp: Option<Stamp>) -> block::Encoded {
+    let shards = if stamp.is_some() { 1..2 } else { 0..3 };
+    let records: Vec<_> = shards
+        .flat_map(|shard| (1..=END).map(move |n| (shard, n)))
+        .map(|(shard, n)| (member_of(shard).key, record_of(shard, n, 50)))
+        .collect();
+    let commits = records.iter().map(|(key, _)| (*key, off(0))).collect();
+    encode(address, 0, &records, &commits, stamp, 4_096)
+}
+
+impl Laid {
+    fn new(stamp: Option<Stamp>, change: impl FnOnce(&mut Listed)) -> Self {
+        let d = Memory::default();
+        let device = Device(Arc::new(d.clone()));
+        let mut new = encoded(address(), stamp);
+        let block = Arc::new(Block::new(&new.header, stamp));
+        change(&mut new.listed);
+        let mut index = Index::default();
+        finish(index.add(&device, &config(), NOW, block.clone(), new.listed)).unwrap();
+        let later = MonoTime::from_millis(60_000);
+        finish(index.tick(&device, later)).unwrap();
+        assert!(block.index.get().is_some());
+        let laid = Self {
+            d,
+            device,
+            block,
+            key: member_of(1).key,
+        };
+        laid.write(&new.bytes);
+        laid
+    }
+
+    fn write(&self, bytes: &[u8]) {
+        let mut buf = AlignedBuf::new(bytes.len(), 4_096).unwrap();
+        buf.copy_from_slice(bytes);
+        self.d.write_at(FILE, address().offset, buf).1.unwrap();
+    }
+
+    // What the four kinds of read say, and how many damaged blocks each of
+    // them names. The last one is what counts one by one.
+    fn answers(&self) -> Vec<(Result<Option<ReadPage>, StoreError>, usize)> {
+        let all = range(1, END);
+        let answer = |(kind, op): (_, StoreOp)| {
+            let purpose = match op {
+                StoreOp::Read(op) => Purpose::Page(op),
+                _ => Purpose::Verify,
+            };
+            let scan = Scan {
+                key: self.key,
+                range: all,
+                blocks: vec![(self.block.clone(), all)],
+                more: false,
+                hot: Hot::default(),
+                purpose,
+                begun: None,
+            };
+            let _: &str = kind;
+            let outcome = finish(scan.run_on(&self.device, &mut ReadSlot::default()));
+            (outcome.result, outcome.broken.len())
+        };
+        let mut answers: Vec<_> = kinds().into_iter().map(answer).collect();
+        let (mut slot, mut lookup) = (ReadSlot::default(), Default::default());
+        let by = By::Index(&mut lookup);
+        let work = read::stretch(&self.device, &mut slot, &self.block, self.key, all, by);
+        let found = finish(work).unwrap();
+        let page = ReadPage {
+            items: ReadItems::Records(found.records),
+            scanned_through: off(END),
+        };
+        answers.push((Ok(Some(page)), found.broken.len()));
+        answers
+    }
+}
+
+#[test]
+fn an_index_that_points_to_the_wrong_place_is_no_damage() {
+    let good = Laid::new(None, |_| {}).answers();
+    assert!(
+        good.iter()
+            .all(|(result, broken)| result.is_ok() && *broken == 0)
+    );
+    let own = |of: &Entry| of.0 == member_of(1).key;
+    let len = encoded(address(), None).bytes.len() as u32;
+    type Change<'a> = &'a dyn Fn(&mut block::Place);
+    let changes: [(&str, Change); 11] = [
+        ("a little behind it", &|of| of.at += 8),
+        ("in front of it", &|of| of.at -= 8),
+        ("at the end of the block", &|of| of.at = len - 1),
+        ("behind the block", &|of| of.at = len + 9_000),
+        ("as far as it goes", &|of| of.at = u32::MAX),
+        ("in the head", &|of| of.at = 0),
+        ("nothing", &|of| of.len = 0),
+        ("more than there is", &|of| of.len += 9),
+        ("too much", &|of| of.len = u32::MAX),
+        ("more records", &|of| of.records += 1),
+        ("other offsets", &|of| {
+            of.span = OffsetRange::new(of.span.first(), of.span.last().next().unwrap()).unwrap();
+        }),
+    ];
+    for (what, change) in changes {
+        // All of them, or one.
+        for at in [None, Some(0), Some(1), Some(4)] {
+            let laid = Laid::new(None, |listed| {
+                let own = listed.iter_mut().filter(|of| own(of)).enumerate();
+                for (_, (_, _, place)) in own.filter(|(n, _)| at.is_none_or(|at| at == *n)) {
+                    change(place);
+                }
+            });
+            assert_eq!(laid.answers(), good, "{what}: {at:?}");
+        }
+    }
+    // Chunks and runs that are whole, and others than those that were meant.
+    let turned = |by: usize, is_it: &dyn Fn(&Entry) -> bool| {
+        Laid::new(None, |listed| {
+            let places: Vec<_> = listed
+                .iter()
+                .filter(|of| is_it(of))
+                .map(|of| of.2)
+                .collect();
+            let others = places.iter().cycle().skip(by);
+            let own = listed.iter_mut().filter(|of| is_it(of));
+            for ((_, _, place), other) in own.zip(others) {
+                (place.at, place.len) = (other.at, other.len);
+            }
+        })
+    };
+    for by in 1..5 {
+        assert_eq!(turned(by, &own).answers(), good, "turned by {by}");
+        assert_eq!(turned(by * 9, &|_| true).answers(), good, "by {by} times 9");
+    }
+    // Those of one queue as if they were of the other.
+    let laid = Laid::new(None, |listed| {
+        for (_, name, _) in listed.iter_mut().filter(|of| own(of)) {
+            if let Some(name) = name {
+                *name = queue_of(1, *name != queue_of(1, true));
+            }
+        }
+    });
+    assert_eq!(laid.answers(), good);
+    // Without one of the runs.
+    let laid = Laid::new(None, |listed| {
+        let at = listed.iter().rposition(|of| own(of) && of.1.is_none());
+        listed.remove(at.unwrap());
+    });
+    assert_eq!(laid.answers(), good);
+}
+
+// Whoever goes by the index does not look at the head of a block.
+#[test]
+fn another_block_in_the_place_of_the_one_that_was_meant_is_none() {
+    let stamp = |slot| {
+        Some(Stamp {
+            decided_at: Slot(slot),
+            required_slot: Slot(40),
+        })
+    };
+    let lost = Err(StoreError::Corrupt(range(1, END)));
+    for own in [None, stamp(20)] {
+        let laid = Laid::new(own, |_| {});
+        let good = laid.answers();
+        assert!(
+            good.iter()
+                .all(|(result, broken)| result.is_ok() && *broken == 0)
+        );
+        let later = Address {
+            seq: 8,
+            ..address()
+        };
+        let elsewhere = Address {
+            part: 2,
+            ..address()
+        };
+        let mut others = vec![(later, own), (elsewhere, own)];
+        // That is of one epoch, and so is a copy.
+        others.extend(own.map(|_| (address(), stamp(21))));
+        for (address, other) in others {
+            laid.write(&encoded(address, other).bytes);
+            for (result, broken) in laid.answers().into_iter().take(4) {
+                assert_eq!((result, broken), (lost.clone(), 1), "{address:?} {other:?}");
+            }
+        }
+        laid.write(&encoded(address(), own).bytes);
+        assert_eq!(laid.answers(), good);
+    }
+}
+
+#[test]
+fn a_block_is_cut_into_runs_and_chunks_of_a_limited_size() {
+    let mut dice = Dice(11);
+    let mut large = 0;
+    for _ in 0..60 {
+        let mut records = Vec::new();
+        for shard in 0..1 + dice.roll(3) as u32 {
+            let first = 1 + dice.roll(1 << 40);
+            for n in first..=first + dice.roll(40) {
+                let payload = match dice.roll(8) {
+                    0 => 2_000,
+                    _ => dice.roll(120),
+                };
+                let own = record_of(shard, n, payload as usize);
+                records.push((member_of(shard).key, own));
+            }
+        }
+        let commits = records.iter().map(|(key, _)| (*key, off(5))).collect();
+        let new = encode(address(), 9, &records, &commits, None, 4_096);
+        let found = decode(&new.bytes, new.header.address).unwrap();
+        assert_eq!(found.records, records);
+        assert_eq!(found.listed, new.listed);
+        assert!(found.bad.is_empty() && !found.rebuilt);
+        let head = block::header_len(&new.bytes).unwrap();
+        for (key, own) in &found.header.epochs {
+            let of = |is_run: bool| {
+                let own = new.listed.iter().filter(move |of| of.0 == *key);
+                own.filter(move |of| of.1.is_none() == is_run)
+            };
+            // The head says the same as the index, but for the times.
+            let mut stretches = found.header.stretches(head);
+            let (_, at, _) = stretches.find(|(of, ..)| of == key).unwrap();
+            let runs = own
+                .places(&own.runs(&new.bytes[at..]).unwrap(), at)
+                .unwrap();
+            let listed = of(true).map(|(_, _, place)| block::Place {
+                last_ms: u64::MAX,
+                ..*place
+            });
+            assert!(listed.eq(runs.iter().copied()));
+            let spans = runs.iter().map(|run| run.span);
+            assert_eq!(spans.clone().reduce(index::extend), Some(own.span));
+            assert_eq!(spans.map(|span| span.len()).sum::<u64>(), own.span.len());
+            for (is_run, limit) in [(true, 800), (false, 400)] {
+                for (_, _, place) in of(is_run) {
+                    let frames = 50 * (1 + usize::from(is_run) * place.records as usize);
+                    let fits = place.len as usize <= limit + frames;
+                    assert!(fits || place.records == 1, "{place:?}");
+                    large += u32::from(!fits);
+                }
+            }
+        }
+    }
+    assert!(large > 20, "{large}");
+}
+
+// None of it may run past the end, or make room for what is not there.
+#[test]
+fn a_head_that_says_anything_is_read_or_refused() {
+    let whole = encoded(address(), None);
+    let len = block::header_len(&whole.bytes).unwrap();
+    let mut dice = Dice(5);
+    let (mut read, mut refused) = (0, 0);
+    for turn in 0..60_000 {
+        let mut bytes = whole.bytes.clone();
+        for _ in 0..1 + dice.roll(4) {
+            let at = 16 + dice.roll(len as u64 - 16) as usize;
+            bytes[at] = match dice.roll(3) {
+                0 => 0xff,
+                _ => dice.roll(256) as u8,
+            };
+        }
+        if turn % 3 == 0 {
+            // As good as nothing that was ever written.
+            let from = 60 + dice.roll(len as u64 - 60) as usize;
+            bytes[from..len].fill_with(|| dice.roll(256) as u8);
+        }
+        let crc = crc32c::crc32c(&bytes[..12]);
+        let crc = crc32c::crc32c_append(crc, &bytes[16..len]);
+        bytes[12..16].copy_from_slice(&crc.to_le_bytes());
+        match block::parse_header(&bytes) {
+            Some((header, _)) => {
+                read += 1;
+                for (_, at, own) in header.stretches(len) {
+                    let runs = bytes.get(at..).and_then(|bytes| own.runs(bytes));
+                    let _ = runs.and_then(|runs| own.places(&runs, at));
+                }
+                // What the ranges say has to be what the chunks have.
+                let mut expected = header.address;
+                expected.len = bytes.len() as u32;
+                if let Ok(found) = decode(&bytes, expected) {
+                    for (key, own) in &found.header.epochs {
+                        let here = found.records.iter().filter(|(of, _)| of == key).count();
+                        let bad = found.bad.iter().filter(|(of, _)| of == key).count();
+                        assert_eq!((here + bad) as u64, own.span.len());
+                    }
+                }
+            }
+            None => refused += 1,
+        }
+    }
+    assert!(read > 1_000 && refused > 1_000, "{read} {refused}");
+}
+
+#[test]
+fn numbers_are_packed_and_nothing_else_is_taken_for_one() {
+    use crate::packed::{put, put_step, range as offsets, take, take_step, take_u32};
+    use autobus_core::codec::Reader;
+    let numbers = [
+        0,
+        1,
+        127,
+        128,
+        300,
+        u64::from(u32::MAX),
+        1 << 62,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    for value in numbers {
+        let mut bytes = Vec::new();
+        put(&mut bytes, value);
+        assert_eq!(take(&mut Reader::new(&bytes)), Ok(value));
+        assert!(take(&mut Reader::new(&bytes[..bytes.len() - 1])).is_err());
+        assert_eq!(
+            take_u32(&mut Reader::new(&bytes)).ok(),
+            u32::try_from(value).ok()
+        );
+        for from in numbers {
+            let mut bytes = Vec::new();
+            put_step(&mut bytes, from, value);
+            assert_eq!(take_step(&mut Reader::new(&bytes), from), Ok(value));
+        }
+    }
+    let mut near = Vec::new();
+    put_step(&mut near, 1 << 40, (1 << 40) + 63);
+    put_step(&mut near, 1 << 40, (1 << 40) - 64);
+    assert_eq!(near.len(), 2);
+    assert!(take(&mut Reader::new(&[0xff; 9])).is_err());
+    let beyond = [&[0xff; 9][..], &[2]].concat();
+    assert!(take(&mut Reader::new(&beyond)).is_err());
+    assert!(take(&mut Reader::new(&[0x80; 40])).is_err());
+    assert_eq!(offsets(3, 4), Ok(range(3, 6)));
+    assert!(offsets(3, 0).is_err());
+    assert!(offsets(3, u64::MAX).is_err());
+    assert!(offsets(u64::MAX, 1).is_err());
+}

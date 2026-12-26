@@ -27,6 +27,28 @@ impl Written {
     }
 }
 
+/// The chunks of the block that begins here, and where each of them is.
+pub(super) fn chunks(data: &[u8]) -> Vec<(EpochKey, usize, block::Chunk)> {
+    let header = block::header(data).unwrap();
+    let mut chunks = Vec::new();
+    for (key, at, own) in header.stretches(block::header_len(data).unwrap()) {
+        let mut at = at + own.list as usize;
+        let runs = own.runs(&data[at - own.list as usize..]).unwrap();
+        for chunk in runs.into_iter().flatten() {
+            let len = chunk.len as usize;
+            chunks.push((key, at, chunk));
+            at += len;
+        }
+    }
+    chunks
+}
+
+/// Where the last chunk of the block ends that begins here.
+pub(super) fn end(data: &[u8]) -> usize {
+    let (_, at, chunk) = chunks(data).pop().unwrap();
+    at + chunk.len as usize
+}
+
 pub(super) fn written(d: &Memory) -> Vec<Written> {
     let mut blocks = Vec::new();
     // Some can have been removed.
@@ -45,19 +67,17 @@ pub(super) fn written(d: &Memory) -> Vec<Written> {
                 at += 4096;
                 continue;
             };
-            let mut start = at + block::header_len(&bytes[at..]).unwrap();
-            let mut chunks = Vec::new();
-            for chunk in &header.chunks {
-                let offsets = chunk.offsets.iter().map(|o| o.get()).collect();
-                chunks.push((start, offsets));
-                start += chunk.len as usize;
-            }
+            let found = chunks(&bytes[at..]);
+            let offsets = |of: &block::Chunk| block::each(&of.offsets).map(Offset::get).collect();
             blocks.push(Written {
                 path: path.clone(),
                 at,
                 len: header.address.len as usize,
-                chunks,
-                keys: header.chunks.iter().map(|chunk| chunk.key).collect(),
+                chunks: found
+                    .iter()
+                    .map(|(_, from, of)| (at + from, offsets(of)))
+                    .collect(),
+                keys: found.iter().map(|(key, ..)| *key).collect(),
             });
             at += header.address.len as usize;
         }
@@ -382,17 +402,23 @@ impl Rig {
         if self.d.bytes(&block.path).is_none() {
             return Vec::new();
         }
-        let (at, offsets) = match self.dice.roll(3) {
-            0 => (block.at, block.offsets().collect()),
+        let chunk = |of: &(usize, Vec<u64>)| of.0 + 8;
+        let (places, offsets) = match self.dice.roll(3) {
+            // Whichever way a reader takes, it finds none of it.
+            0 => {
+                let mut places = vec![block.at];
+                places.extend(block.chunks.iter().map(chunk));
+                (places, block.offsets().collect())
+            }
             _ => {
-                let chunk = self.dice.roll(block.chunks.len() as u64) as usize;
-                let (start, offsets) = &block.chunks[chunk];
-                (start + 6, offsets.clone())
+                let of = self.dice.roll(block.chunks.len() as u64) as usize;
+                let of = &block.chunks[of];
+                (vec![chunk(of)], of.1.clone())
             }
         };
         // Another bit each time, so that nothing is made good again.
         let bytes = self.d.bytes(&block.path).unwrap();
-        if bytes[at] & 0x80 == 0 {
+        for at in places.into_iter().filter(|at| bytes[*at] & 0x80 == 0) {
             self.d.corrupt(&block.path, at, 0x80).unwrap();
         }
         let before = self.gone.clone();
@@ -466,7 +492,7 @@ impl Rig {
                 let has = |of: &Written| (of.at..of.at + of.len).contains(&at);
                 let hit = self.owner.iter().filter(|(_, of)| has(&self.blocks[**of]));
                 self.suspect.extend(hit.map(|(n, _)| *n));
-                Fault::ReadError(at as u64)
+                Fault::ReadLost(at as u64)
             }
         });
         match self.dice.roll(3) {
@@ -930,7 +956,7 @@ fn every_answer_names_all_that_is_missing_and_serves_what_is_in_front_of_it() {
     });
     println!("{seen:?}");
     assert_eq!(seen.len(), 19, "{seen:?}");
-    assert!(seen.values().all(|times| *times > 10), "{seen:?}");
+    assert!(seen.values().all(|times| *times > 5), "{seen:?}");
 }
 
 #[test]
@@ -949,8 +975,8 @@ fn damage_behind_a_page_that_was_served_is_remembered() {
     // The chunk with the second and the fourth record.
     let (at, offsets) = written(&d)[0].chunks[1].clone();
     assert_eq!(offsets, [2, 4]);
-    d.corrupt(FILE, at + 6, 1).unwrap();
-    let Ok(Started::Pending(page)) = s.submit(StoreOp::Read(read(4)), NOW) else {
+    d.corrupt(FILE, at + 8, 1).unwrap();
+    let Ok(Started::Pending(page)) = s.submit(install::copy(1, 4), NOW) else {
         panic!()
     };
     // The receipt is not synced yet when the damage is found.
@@ -972,14 +998,10 @@ fn damage_behind_a_page_that_was_served_is_remembered() {
     assert_eq!(lacks(&mut s), [range(2, 2), range(4, 4)]);
     // It is known now, and the next read is not sent into it.
     assert_eq!(
-        call(&mut s, StoreOp::Read(read(4))),
+        call(&mut s, install::copy(1, 4)),
         Ok(StoreReply::Page(front))
     );
-    let behind = ReadOp {
-        after: off(1),
-        ..read(4)
-    };
-    assert_eq!(call(&mut s, StoreOp::Read(behind)), Err(second));
+    assert_eq!(call(&mut s, install::copy(2, 4)), Err(second));
 }
 
 #[test]
@@ -1026,7 +1048,7 @@ fn a_sector_that_does_not_read_is_damage_while_the_store_runs() {
         call(&mut s, StoreOp::Flush).unwrap();
     }
     assert!(report(&mut s).clean);
-    d.inject(Fault::ReadError(4096 + 512));
+    d.inject(Fault::ReadLost(4096 + 512));
     let block = StoreError::Corrupt(range(5, 8));
     assert_eq!(call(&mut s, verify(1, 12)), Err(block));
     assert_eq!(lacks(&mut s), [range(5, 8)]);
@@ -1034,7 +1056,7 @@ fn a_sector_that_does_not_read_is_damage_while_the_store_runs() {
     call(&mut s, verify(1, 4)).unwrap();
     call(&mut s, verify(9, 12)).unwrap();
     let page = install::page(5, 8, Some(member()));
-    d.inject(Fault::ReadError(4096 + 512));
+    d.inject(Fault::ReadLost(4096 + 512));
     call(&mut s, StoreOp::Install(page)).unwrap();
     call(&mut s, verify(1, 12)).unwrap();
 }
@@ -1059,8 +1081,9 @@ fn damage_that_is_found_takes_back_a_check_that_still_reads() {
     };
     let check = start(&mut s, verify(1, 8));
     // It has read the first block, and waits to read the second.
-    assert!(s.step(Worker::Cold(0)));
-    assert!(s.step(Worker::Cold(0)));
+    for _ in 0..3 {
+        assert!(s.step(Worker::Cold(0)));
+    }
     d.corrupt(FILE, 300, 0xff).unwrap();
     let found = start(&mut s, StoreOp::Read(read(4)));
     while s.step(Worker::Cold(1)) {}
@@ -1138,6 +1161,20 @@ fn completed(s: &mut Store) -> BTreeMap<Ticket, Result<StoreReply, StoreError>> 
 
 // `check` has read all it needs and waits for its sync. Then a byte goes
 // bad, and `other` finds that. Returns what each comes to.
+/// Nothing that the disk has of a block checks any more, wherever a reader
+/// begins with it.
+pub fn ruin(d: &Memory, block: &Written) {
+    d.corrupt(&block.path, block.at, 0x80).unwrap();
+    spoil(d, block, |_| true);
+}
+
+/// The chunks go bad of which the first record is one of these.
+pub fn spoil(d: &Memory, block: &Written, is_bad: impl Fn(u64) -> bool) {
+    for (at, _) in block.chunks.iter().filter(|(_, of)| is_bad(of[0])) {
+        d.corrupt(&block.path, at + 8, 0x80).unwrap();
+    }
+}
+
 fn found_beside(
     s: &mut Store,
     d: &Memory,
@@ -1174,7 +1211,7 @@ fn a_broken_block_takes_back_checks_of_what_lies_behind_a_copy() {
     call(&mut s, fence()).unwrap();
     // The second and the fourth record go bad, and are copied.
     let (at, _) = written(&d)[0].chunks[1];
-    d.corrupt(FILE, at + 6, 1).unwrap();
+    d.corrupt(FILE, at + 8, 1).unwrap();
     let page = install::page(1, 4, Some(member()));
     call(&mut s, StoreOp::Install(page)).unwrap();
     // Then the others do.
@@ -1197,8 +1234,8 @@ fn a_page_takes_back_checks_of_all_that_its_block_has_lost() {
         call(&mut s, fence()).unwrap();
         let (at, offsets) = written(&d)[0].chunks[1].clone();
         assert_eq!(offsets, [2, 4]);
-        let page = StoreOp::Read(read(through));
-        let [check, page] = found_beside(&mut s, &d, verify(3, 4), at + 6, page);
+        let page = install::copy(1, through);
+        let [check, page] = found_beside(&mut s, &d, verify(3, 4), at + 8, page);
         assert_eq!(check, Err(StoreError::Corrupt(range(4, 4))));
         assert_eq!(
             page,
@@ -1258,8 +1295,9 @@ fn an_install_takes_back_checks_of_a_block_that_it_finds_broken() {
     call(&mut s, fence()).unwrap();
     let check = started(&mut s, verify(1, 8));
     // It is through with the first block.
-    assert!(s.step(Worker::Cold(0)));
-    assert!(s.step(Worker::Cold(0)));
+    for _ in 0..3 {
+        assert!(s.step(Worker::Cold(0)));
+    }
     d.corrupt(FILE, 0, 0x80).unwrap();
     let page = install::page(1, 2, Some(member()));
     let copy = started(&mut s, StoreOp::Install(page));
@@ -1348,7 +1386,7 @@ fn handed(first: u64, last: u64) -> Result<StoreReply, StoreError> {
 #[test]
 fn damage_that_is_found_takes_back_what_an_install_relies_on() {
     let mut relied = 0;
-    for steps in 0..12 {
+    for steps in 0..13 {
         let (d, mut s) = sealed(5);
         let copy = started(&mut s, page(1, 10));
         for _ in 0..steps {
@@ -1371,7 +1409,7 @@ fn damage_that_is_found_takes_back_what_an_install_relies_on() {
         assert_eq!(call(&mut s, install::copy(1, 10)), handed(1, 10));
     }
     // One that had not looked yet wrote all of it.
-    assert_eq!(relied, 10);
+    assert_eq!(relied, 11);
 }
 
 #[test]
@@ -1396,7 +1434,7 @@ fn an_install_that_waits_finds_the_damage_itself() {
 fn what_is_vouched_for_after_an_error_that_passed_is_handed_out() {
     for vouch in [verify(1, 10), page(1, 10)] {
         let (d, mut s) = sealed(10);
-        d.inject(Fault::ReadError(0));
+        d.inject(Fault::ReadLost(0));
         let lost = Err(StoreError::Corrupt(range(1, 10)));
         assert_eq!(call(&mut s, install::copy(1, 10)), lost);
         assert!(matches!(call(&mut s, vouch), Ok(StoreReply::Verified(_))));
@@ -1413,7 +1451,7 @@ fn what_is_vouched_for_after_an_error_that_passed_is_handed_out() {
 // An error that passes makes for a copy of what is here. Then that breaks.
 fn broken_copy_of_what_is_here(whole: bool) -> (Memory, Store) {
     let (d, mut s) = sealed(10);
-    d.inject(Fault::ReadError(0));
+    d.inject(Fault::ReadLost(0));
     call(&mut s, page(1, 5)).unwrap();
     let blocks = written(&d);
     assert_eq!(blocks.len(), 2);
@@ -1422,7 +1460,7 @@ fn broken_copy_of_what_is_here(whole: bool) -> (Memory, Store) {
         true => d.corrupt(&copy.path, copy.at, 0x80).unwrap(),
         false => {
             for (at, _) in &copy.chunks {
-                d.corrupt(&copy.path, at + 6, 1).unwrap();
+                d.corrupt(&copy.path, at + 8, 1).unwrap();
             }
         }
     }

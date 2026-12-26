@@ -3,24 +3,25 @@
 use std::collections::BTreeMap;
 use std::io;
 
-use autobus_core::codec::{Decode, Encode, Reader};
+use autobus_core::codec::{Decode, DecodeError, Encode, Reader};
 use autobus_core::codec_struct;
 use autobus_core::id::{EpochKey, Offset, Slot};
 use autobus_core::queue::QueueName;
-use autobus_core::range::OffsetRange;
+use autobus_core::range::{OffsetRange, union};
 use autobus_core::record::Record;
 use bytes::Bytes;
 use crc32c::{crc32c, crc32c_append};
 
+use crate::index::extend;
 use crate::io::invalid;
+use crate::packed::{self, put, put_step, take, take_step, take_u32};
 use crate::partition::data_path;
 
 // Each ends in the number of its format. When one of them changes, the number
 // of the journal has to count up as well: that is where a version stops which
 // does not know the new one.
-pub(crate) const MAGIC: [u8; 8] = *b"ABDATA02";
-pub(crate) const COPY_MAGIC: [u8; 8] = *b"ABCOPY03";
-pub(crate) const END: [u8; 8] = *b"ABEND001";
+pub(crate) const MAGIC: [u8; 8] = *b"ABDATA03";
+pub(crate) const COPY_MAGIC: [u8; 8] = *b"ABCOPY04";
 
 // Every version begins a block with the same four things: its format, the
 // length of the head, a CRC of all of the head but itself, and the address.
@@ -29,8 +30,16 @@ pub(crate) const END: [u8; 8] = *b"ABEND001";
 const CRC: usize = 12;
 const PREFIX: usize = 16;
 
+// About how much of an epoch is in one run, and of a queue in one chunk. Who
+// reads the epoch takes whole runs, and who reads a queue whole chunks. With
+// shorter runs a queue would be in more pieces than its reader has pages.
+const RUN: usize = if cfg!(test) { 800 } else { 1 << 20 };
+const CHUNK: usize = if cfg!(test) { 400 } else { 128 << 10 };
+
+// A chunk begins with its length and a CRC.
+pub(crate) const FRAME: usize = 8;
+
 pub(crate) type Keyed = (EpochKey, Record);
-type Groups<'a> = BTreeMap<(EpochKey, &'a QueueName), Vec<&'a Record>>;
 type Ids = Vec<(u32, Offset, Bytes)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,37 +56,215 @@ codec_struct!(Address {
     len
 });
 
+/// What a run has of one queue, or a part of that.
 #[derive(Clone, Debug)]
 pub(crate) struct Chunk {
-    pub key: EpochKey,
-    pub offsets: Vec<Offset>,
     pub len: u32,
-    pub crc: u32,
+    pub offsets: Vec<OffsetRange>,
 }
-codec_struct!(Chunk {
-    key,
-    offsets,
-    len,
-    crc
-});
+
+pub(crate) fn each(ranges: &[OffsetRange]) -> impl Iterator<Item = Offset> {
+    let each = |of: &OffsetRange| of.first().get()..=of.last().get();
+    ranges.iter().flat_map(each).filter_map(Offset::new)
+}
+
+/// The chunks of an epoch. It is cut into runs in the order of the offsets,
+/// and a run has a chunk or more for each queue.
+pub(crate) type Runs = Vec<Vec<Chunk>>;
+
+fn put_runs(runs: &Runs, first: Offset, out: &mut Vec<u8>) {
+    put(out, runs.len() as u64);
+    for run in runs {
+        put(out, run.len() as u64);
+        for chunk in run {
+            put(out, chunk.len.into());
+            put(out, chunk.offsets.len() as u64);
+            let mut next = first.get();
+            for range in &chunk.offsets {
+                put(out, range.first().get() - next);
+                put(out, range.len());
+                next = range.last().get() + 1;
+            }
+        }
+    }
+}
+
+fn take_runs(bytes: &[u8], first: Offset) -> Result<Runs, DecodeError> {
+    let mut reader = Reader::new(bytes);
+    let reader = &mut reader;
+    // A count that is wrong comes to the end of the bytes soon.
+    let mut runs = Vec::new();
+    for _ in 0..take(reader)? {
+        let mut run = Vec::new();
+        for _ in 0..take(reader)? {
+            let len = take_u32(reader)?;
+            let mut offsets = Vec::new();
+            let mut next = first.get();
+            for _ in 0..take(reader)? {
+                let from = next.saturating_add(take(reader)?);
+                let range = packed::range(from, take(reader)?)?;
+                next = range.last().get() + 1;
+                offsets.push(range);
+            }
+            run.push(Chunk { len, offsets });
+        }
+        runs.push(run);
+    }
+    match reader.remaining() {
+        0 => Ok(runs),
+        _ => Err(DecodeError::InvalidValue("list of chunks")),
+    }
+}
+
+/// What a block has of one epoch: a stretch without holes. The list of its
+/// chunks lies in front of them, so that nobody has to read what the block has
+/// of the others.
+#[derive(Clone, Debug)]
+pub(crate) struct Own {
+    pub span: OffsetRange,
+    pub commit: Offset,
+    /// How long the list and the chunks are, and how much of it is the list.
+    pub len: u32,
+    pub list: u32,
+    crc: u32,
+}
+
+impl Encode for Own {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let first = self.span.first().get();
+        put(out, first);
+        put(out, self.span.len());
+        put_step(out, first, self.commit.get());
+        put(out, self.len.into());
+        put(out, self.list.into());
+        self.crc.encode(out);
+    }
+}
+
+impl Decode for Own {
+    fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let first = take(reader)?;
+        let span = packed::range(first, take(reader)?)?;
+        let commit = Offset::new(take_step(reader, first)?);
+        let own = Self {
+            span,
+            commit: commit.ok_or(DecodeError::InvalidValue("commit of an epoch"))?,
+            len: take_u32(reader)?,
+            list: take_u32(reader)?,
+            crc: u32::decode(reader)?,
+        };
+        match own.list <= own.len {
+            true => Ok(own),
+            false => Err(DecodeError::InvalidValue("length of a list")),
+        }
+    }
+}
+
+impl Own {
+    /// The chunks by the list, with which the bytes begin. `None` if it is
+    /// damaged, or if they are not all that the head says.
+    pub fn runs(&self, bytes: &[u8]) -> Option<Runs> {
+        let list = bytes.get(..self.list as usize)?;
+        if crc32c(list) != self.crc {
+            return None;
+        }
+        let runs = take_runs(list, self.span.first()).ok()?;
+        let chunks = || runs.iter().flatten();
+        let len = chunks().map(|chunk| u64::from(chunk.len)).sum::<u64>();
+        let mut offsets = chunks().flat_map(|chunk| &chunk.offsets);
+        let records = offsets.try_fold(0u64, |n, range| n.checked_add(range.len()));
+        let offsets = chunks().flat_map(|chunk| chunk.offsets.iter().copied());
+        let fits = len == u64::from(self.len - self.list)
+            && records == Some(self.span.len())
+            && union(offsets.collect()) == [self.span];
+        fits.then_some(runs)
+    }
+
+    /// Where the runs are, if the list begins at `at`.
+    pub fn places(&self, runs: &Runs, at: usize) -> Option<Vec<Place>> {
+        let mut at = at + self.list as usize;
+        let mut next = self.span.first().get();
+        let mut places = Vec::new();
+        for run in runs {
+            let len = run.iter().map(|chunk| chunk.len as usize).sum::<usize>();
+            let records = run.iter().flat_map(|chunk| &chunk.offsets);
+            let records = records.map(OffsetRange::len).sum();
+            places.push(Place {
+                at: u32::try_from(at).ok()?,
+                len: u32::try_from(len).ok()?,
+                span: packed::range(next, records).ok()?,
+                records,
+                last_ms: u64::MAX,
+            });
+            at += len;
+            next += records;
+        }
+        Some(places)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct Header {
     pub address: Address,
     pub estimate: u64,
-    pub ranges: BTreeMap<EpochKey, (OffsetRange, Offset)>,
-    pub chunks: Vec<Chunk>,
+    pub epochs: BTreeMap<EpochKey, Own>,
     pub summary_len: u32,
     pub summary_crc: u32,
 }
 codec_struct!(Header {
     address,
     estimate,
-    ranges,
-    chunks,
+    epochs,
     summary_len,
     summary_crc
 });
+
+impl Header {
+    /// What the block has of each epoch, and where that begins if the first
+    /// one begins at `at`.
+    pub fn stretches(&self, mut at: usize) -> impl Iterator<Item = (EpochKey, usize, &Own)> {
+        self.epochs.iter().map(move |(key, own)| {
+            let from = at;
+            at += own.len as usize;
+            (*key, from, own)
+        })
+    }
+}
+
+/// Where in a block some records of an epoch are, and which ones.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Place {
+    pub at: u32,
+    pub len: u32,
+    /// From the first of the records through the last one.
+    pub span: OffsetRange,
+    pub records: u64,
+    /// The latest time that any of them is stamped with.
+    pub last_ms: u64,
+}
+
+impl Place {
+    fn of(at: usize, len: usize, records: &[&Record]) -> Option<Self> {
+        let offset = |record: &&Record| record.position().offset();
+        Some(Self {
+            at: at as u32,
+            len: len as u32,
+            span: OffsetRange::new(offset(records.first()?), offset(records.last()?))?,
+            records: records.len() as u64,
+            last_ms: records.iter().map(|record| record.timestamp_ms()).max()?,
+        })
+    }
+
+    pub fn extend(&mut self, other: Self) {
+        self.span = extend(self.span, other.span);
+        self.records += other.records;
+        self.last_ms = self.last_ms.max(other.last_ms);
+    }
+}
+
+/// What the index will say of a block: where each run is, and where the chunks
+/// of each queue are. Nothing damaged is on it.
+pub(crate) type Listed = Vec<(EpochKey, Option<QueueName>, Place)>;
 
 // Copies use their own block version. The stamp is under the header CRC
 // and survives even when the completion frame did not reach the journal.
@@ -94,14 +281,101 @@ codec_struct!(Stamp {
 pub(crate) struct Encoded {
     pub header: Header,
     pub bytes: Vec<u8>,
+    pub listed: Listed,
 }
 
-// Upper bound per record including a private range, chunk, offset,
+// Upper bound per record including a private epoch, run, chunk, offset,
 // summary entry and counts. A block always has room for its own envelope.
 pub(crate) const ENVELOPE: usize = 128;
 pub(crate) const OVERHEAD: usize = 128;
 pub(crate) fn charge(record: &Record) -> usize {
     record.encoded_len() + record.msg_id().map_or(0, Bytes::len) + OVERHEAD
+}
+
+/// The CRC of a chunk goes on from this. So a chunk that is whole is of the
+/// block that was meant, also if nobody has read the head of that.
+pub(crate) fn seed(address: Address, stamp: Option<Stamp>, key: EpochKey) -> u32 {
+    let mut of = Vec::new();
+    (address.part, address.seq, address.offset).encode(&mut of);
+    stamp.encode(&mut of);
+    key.encode(&mut of);
+    crc32c(&of)
+}
+
+fn put_chunk(out: &mut Vec<u8>, seed: u32, queue: &QueueName, records: &[&Record]) {
+    let at = out.len();
+    out.extend_from_slice(&[0; FRAME]);
+    queue.encode(out);
+    for record in records {
+        record.encode_body(out);
+    }
+    let len = (out.len() - at) as u32;
+    out[at..at + 4].copy_from_slice(&len.to_le_bytes());
+    let crc = chunk_crc(seed, &out[at..]);
+    out[at + 4..at + FRAME].copy_from_slice(&crc.to_le_bytes());
+}
+
+fn chunk_crc(seed: u32, bytes: &[u8]) -> u32 {
+    let crc = crc32c_append(seed, &bytes[..4]);
+    crc32c_append(crc, &bytes[FRAME..])
+}
+
+/// How long the chunk says that it is which begins here, and the CRC that it
+/// should have.
+pub(crate) fn frame(bytes: &[u8]) -> Option<(usize, u32)> {
+    let frame = bytes.first_chunk::<FRAME>()?;
+    let (len, crc) = frame.split_first_chunk::<4>()?;
+    let crc = u32::from_le_bytes(crc.try_into().ok()?);
+    Some((u32::from_le_bytes(*len) as usize, crc))
+}
+
+/// The records of a chunk that is whole and of this epoch.
+pub(crate) fn open_chunk(
+    seed: u32,
+    key: EpochKey,
+    bytes: &[u8],
+) -> Option<(QueueName, Vec<Record>)> {
+    let (len, crc) = frame(bytes)?;
+    if len != bytes.len() || chunk_crc(seed, bytes) != crc {
+        return None;
+    }
+    let mut reader = Reader::new(&bytes[FRAME..]);
+    let queue = QueueName::decode(&mut reader).ok()?;
+    let mut records = Vec::new();
+    while reader.remaining() > 0 {
+        let record = Record::decode_body(&queue, &mut reader).ok()?;
+        if record.position().epoch_key(key.shard) != key {
+            return None;
+        }
+        records.push(record);
+    }
+    Some((queue, records))
+}
+
+// Cuts records so that each part takes about `limit` bytes at most. One that
+// is larger is a part of its own.
+fn cut<'a, 'r>(records: &'a [&'r Record], limit: usize) -> impl Iterator<Item = &'a [&'r Record]> {
+    let mut size = 0;
+    records.chunk_by(move |one, next| {
+        size += one.body_len();
+        let fits = size + next.body_len() <= limit;
+        if !fits {
+            size = 0;
+        }
+        fits
+    })
+}
+
+// The offsets of these, which are in order.
+fn ranges(records: &[&Record]) -> Vec<OffsetRange> {
+    let follows = |one: &&Record, next: &&Record| {
+        one.position().offset().next() == Some(next.position().offset())
+    };
+    let of = |records: &[&Record]| {
+        let (first, last) = (records.first()?, records.last()?);
+        OffsetRange::new(first.position().offset(), last.position().offset())
+    };
+    records.chunk_by(follows).filter_map(of).collect()
 }
 
 pub(crate) fn encode(
@@ -112,55 +386,74 @@ pub(crate) fn encode(
     stamp: Option<Stamp>,
     alignment: usize,
 ) -> Encoded {
-    let mut groups = Groups::new();
-    let mut spans = BTreeMap::new();
-    for (key, r) in records {
-        groups.entry((*key, r.queue())).or_default().push(r);
-        let off = r.position().offset();
-        let pair = spans.entry(*key).or_insert((off, off));
-        pair.1 = off;
+    let mut of_epoch: BTreeMap<EpochKey, Vec<&Record>> = BTreeMap::new();
+    for (key, record) in records {
+        of_epoch.entry(*key).or_default().push(record);
     }
-    let ranges = spans
-        .into_iter()
-        .map(|(k, (lo, hi))| {
-            (
-                k,
-                (
-                    OffsetRange::new(lo, hi)
-                        .expect("accepted records have contiguous ascending offsets"),
-                    commits[&k],
-                ),
-            )
-        })
-        .collect();
-    let mut chunks = Vec::new();
+    let mut epochs = BTreeMap::new();
+    let mut listed = Listed::new();
     let mut summary = Ids::new();
+    let mut count = 0;
     let mut payload = Vec::new();
-    for ((key, queue), group) in groups {
-        let start = payload.len();
-        queue.encode(&mut payload);
-        let mut offsets = Vec::with_capacity(group.len());
-        for r in group {
-            let off = r.position().offset();
-            offsets.push(off);
-            r.encode_body(&mut payload);
-            if let Some(id) = r.msg_id() {
-                summary.push((chunks.len() as u32, off, id.clone()));
+    let mut chunks = Vec::new();
+    for (key, records) in of_epoch {
+        let seed = seed(address, stamp, key);
+        let from = listed.len();
+        let mut runs = Runs::new();
+        for records in cut(&records, RUN) {
+            let start = chunks.len();
+            let mut queues: BTreeMap<&QueueName, Vec<&Record>> = BTreeMap::new();
+            for record in records {
+                queues.entry(record.queue()).or_default().push(record);
             }
+            let mut run = Vec::new();
+            for (queue, records) in queues {
+                for records in cut(&records, CHUNK) {
+                    let at = chunks.len();
+                    put_chunk(&mut chunks, seed, queue, records);
+                    let len = chunks.len() - at;
+                    let place = Place::of(at, len, records).expect("it has a record");
+                    listed.push((key, Some(queue.clone()), place));
+                    run.push(Chunk {
+                        len: len as u32,
+                        offsets: ranges(records),
+                    });
+                    let ids = records.iter().filter_map(|record| {
+                        let id = record.msg_id()?.clone();
+                        Some((count, record.position().offset(), id))
+                    });
+                    summary.extend(ids);
+                    count += 1;
+                }
+            }
+            let place = Place::of(start, chunks.len() - start, records);
+            listed.push((key, None, place.expect("it has a record")));
+            runs.push(run);
         }
-        chunks.push(Chunk {
-            key,
-            offsets,
-            len: (payload.len() - start) as u32,
-            crc: crc32c(&payload[start..]),
-        });
+        let offset = |record: Option<&&Record>| record.expect("there is one").position().offset();
+        let first = offset(records.first());
+        let mut list = Vec::new();
+        put_runs(&runs, first, &mut list);
+        for (_, _, place) in &mut listed[from..] {
+            place.at += (payload.len() + list.len()) as u32;
+        }
+        let own = Own {
+            span: OffsetRange::new(first, offset(records.last()))
+                .expect("accepted records have contiguous ascending offsets"),
+            commit: commits[&key],
+            len: (list.len() + chunks.len()) as u32,
+            list: list.len() as u32,
+            crc: crc32c(&list),
+        };
+        epochs.insert(key, own);
+        payload.append(&mut list);
+        payload.append(&mut chunks);
     }
     let summary = summary.to_bytes();
     let mut header = Header {
         address,
         estimate,
-        ranges,
-        chunks,
+        epochs,
         summary_len: summary.len() as u32,
         summary_crc: crc32c(&summary),
     };
@@ -172,8 +465,8 @@ pub(crate) fn encode(
     };
     header.encode(&mut body);
     stamp_into(&mut body);
-    let len = (PREFIX + body.len() + payload.len() + summary.len() + END.len())
-        .next_multiple_of(alignment);
+    let head = PREFIX + body.len();
+    let len = (head + payload.len() + summary.len()).next_multiple_of(alignment);
     address.len = len as u32;
     header.address = address;
     body.clear();
@@ -186,9 +479,15 @@ pub(crate) fn encode(
     bytes.extend_from_slice(&body);
     bytes.extend_from_slice(&payload);
     bytes.extend_from_slice(&summary);
-    bytes.resize(len - END.len(), 0);
-    END.encode(&mut bytes);
-    Encoded { header, bytes }
+    bytes.resize(len, 0);
+    for (_, _, place) in &mut listed {
+        place.at += head as u32;
+    }
+    Encoded {
+        header,
+        bytes,
+        listed,
+    }
 }
 
 /// How long the head of the block is that begins here, also if it is of a
@@ -247,7 +546,7 @@ pub(crate) fn parse_header(data: &[u8]) -> Option<(Header, Option<Stamp>)> {
     };
     reader.finish().ok()?;
     if let Some(stamp) = stamp
-        && (stamp.required_slot < stamp.decided_at || header.ranges.len() != 1)
+        && (stamp.required_slot < stamp.decided_at || header.epochs.len() != 1)
     {
         return None;
     }
@@ -259,92 +558,84 @@ pub(crate) struct Decoded {
     pub header: Header,
     pub records: Vec<Keyed>,
     pub bad: Vec<(EpochKey, Offset)>,
+    pub listed: Listed,
     pub rebuilt: bool,
 }
 
-fn decode_chunk(desc: &Chunk, bytes: &[u8]) -> Option<Vec<Record>> {
-    if crc32c(bytes) != desc.crc {
-        return None;
-    }
-    let mut reader = Reader::new(bytes);
-    let queue = QueueName::decode(&mut reader).ok()?;
-    let mut records = Vec::new();
-    for &offset in &desc.offsets {
-        let record = Record::decode_body(&queue, &mut reader).ok()?;
-        let pos = record.position();
-        if pos.epoch_key(desc.key.shard) != desc.key || pos.offset() != offset {
-            return None;
-        }
-        records.push(record);
-    }
-    reader.finish().ok()?;
-    Some(records)
-}
-
 pub(crate) fn decode(data: &[u8], expected: Address) -> io::Result<Decoded> {
-    let (h, stamp) = parse_header(data).ok_or_else(|| invalid("bad block header"))?;
-    if h.address != expected || expected.len as usize != data.len() || !data.ends_with(&END) {
+    let (header, stamp) = parse_header(data).ok_or_else(|| invalid("bad block header"))?;
+    if header.address != expected || expected.len as usize != data.len() {
         return Err(invalid("wrong block address or incomplete write"));
     }
-    let start = header_len(data).expect("header length already checked");
-    let mut reader = Reader::new(
-        data.get(start..data.len() - END.len())
-            .ok_or_else(|| invalid("bad block length"))?,
-    );
-    let mut records = Vec::new();
-    let mut bad = Vec::new();
-    let mut ids = Ids::new();
-    let mut coverage: BTreeMap<EpochKey, Vec<Offset>> = BTreeMap::new();
-    for (i, desc) in h.chunks.iter().enumerate() {
-        let bytes = reader
-            .take(desc.len as usize)
-            .map_err(|e| invalid(e.to_string()))?;
-        let key = desc.key;
-        coverage
-            .entry(key)
-            .or_default()
-            .extend_from_slice(&desc.offsets);
-        if let Some(chunk) = decode_chunk(desc, bytes) {
-            for r in chunk {
-                if let Some(id) = r.msg_id() {
-                    ids.push((i as u32, r.position().offset(), id.clone()));
-                }
-                records.push((key, r));
-            }
-        } else {
-            bad.extend(desc.offsets.iter().map(|o| (key, *o)));
-        }
-    }
-    if coverage.len() != h.ranges.len() || coverage.is_empty() {
+    if header.epochs.is_empty() {
         return Err(invalid("missing block range"));
     }
-    for (k, mut offsets) in coverage {
-        let (span, _) = h
-            .ranges
-            .get(&k)
-            .ok_or_else(|| invalid("unknown chunk key"))?;
-        offsets.sort_unstable();
-        if offsets.len() as u64 != span.len()
-            || offsets
-                .iter()
-                .enumerate()
-                .any(|(i, o)| o.get() != span.first().get() + i as u64)
-        {
-            return Err(invalid("invalid block coverage"));
+    let part = |at: usize, len: u32| {
+        let bytes = data.get(at..at + len as usize);
+        bytes.ok_or_else(|| invalid("bad block length"))
+    };
+    let mut records = Vec::new();
+    let mut bad = Vec::new();
+    let mut listed = Listed::new();
+    let mut ids = Ids::new();
+    let mut count = 0;
+    let mut end = header_len(data).expect("header length already checked");
+    for (key, at, own) in header.stretches(end) {
+        let bytes = part(at, own.len)?;
+        end = at + bytes.len();
+        let Some(runs) = own.runs(bytes) else {
+            bad.extend(each(std::slice::from_ref(&own.span)).map(|offset| (key, offset)));
+            continue;
+        };
+        let seed = seed(expected, stamp, key);
+        let mut at = at + own.list as usize;
+        for run in runs {
+            let mut whole: Option<Place> = None;
+            for chunk in run {
+                let from = at;
+                let bytes = part(from, chunk.len)?;
+                at += bytes.len();
+                let found = open_chunk(seed, key, bytes).filter(|(_, records)| {
+                    let found = records.iter().map(|record| record.position().offset());
+                    found.eq(each(&chunk.offsets))
+                });
+                if let Some((queue, found)) = found {
+                    let own: Vec<_> = found.iter().collect();
+                    let place = Place::of(from, bytes.len(), &own);
+                    let place = place.ok_or_else(|| invalid("empty chunk"))?;
+                    match &mut whole {
+                        Some(whole) => {
+                            whole.extend(place);
+                            whole.len = at as u32 - whole.at;
+                        }
+                        None => whole = Some(place),
+                    }
+                    listed.push((key, Some(queue), place));
+                    for record in found {
+                        if let Some(id) = record.msg_id() {
+                            ids.push((count, record.position().offset(), id.clone()));
+                        }
+                        records.push((key, record));
+                    }
+                } else {
+                    bad.extend(each(&chunk.offsets).map(|offset| (key, offset)));
+                }
+                count += 1;
+            }
+            listed.extend(whole.map(|place| (key, None, place)));
         }
     }
-    let summary = reader
-        .take(h.summary_len as usize)
-        .map_err(|e| invalid(e.to_string()))?;
+    let summary = part(end, header.summary_len)?;
     // Never source an ID from the summary alone. The verified records
     // reconstruct the exact table, including its chunk references.
-    let rebuilt = crc32c(summary) != h.summary_crc || ids.to_bytes() != summary;
+    let rebuilt = crc32c(summary) != header.summary_crc || ids.to_bytes() != summary;
     records.sort_unstable_by_key(|(k, r)| (*k, r.position().offset()));
     Ok(Decoded {
         stamp,
-        header: h,
+        header,
         records,
         bad,
+        listed,
         rebuilt,
     })
 }

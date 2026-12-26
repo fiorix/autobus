@@ -426,8 +426,8 @@ fn the_records_that_are_kept_are_shown_with_their_limit() {
     assert_eq!(limit, 2.0 * slot + f64::from(4_096 + 4_095));
 }
 
-// A reader takes a whole block, however large the blocks were when it was
-// written.
+// A reader takes a whole block if a part of it is damaged, however large the
+// blocks were when it was written. It does not keep the memory for that.
 #[test]
 fn the_readers_take_no_more_than_their_limit() {
     let d = Memory::default();
@@ -443,14 +443,28 @@ fn the_readers_take_no_more_than_their_limit() {
     call(&mut s, append(1, 100)).unwrap();
     call(&mut s, StoreOp::Shutdown).unwrap();
     drop(s);
+    let block = &super::damage::written(&d)[0];
+    assert!(block.len > 4 * 4_096);
     let mut s = d.open(config()).unwrap();
     call(&mut s, StoreOp::BeginBoot(boot(2))).unwrap();
-    call(&mut s, StoreOp::Read(read(1))).unwrap();
-    let [used, limit] = ["memory_bytes", "memory_limit_bytes"].map(|name| {
-        let name = format!("{name}{{pool=\"read\"}}");
-        shown(&s, &name)
-    });
-    assert!(used > 2.0 * 4_096.0 && used <= limit, "{used} of {limit}");
+    let takes = |s: &Store| {
+        let [used, limit] = ["memory_bytes", "memory_limit_bytes"].map(|name| {
+            let name = format!("{name}{{pool=\"read\"}}");
+            shown(s, &name)
+        });
+        assert!(used <= limit, "{used} of {limit}");
+        used
+    };
+    call(&mut s, install::copy(1, 1)).unwrap();
+    let part = takes(&s);
+    assert!((4_096.0..4.0 * 4_096.0).contains(&part), "{part}");
+    super::damage::spoil(&d, block, |first| first > 90);
+    let StoreReply::Page(page) = call(&mut s, install::copy(1, 100)).unwrap() else {
+        panic!()
+    };
+    assert!(page.scanned_through < off(100));
+    assert_eq!(shown(&s, "damaged_blocks_total"), 1.0);
+    assert!(takes(&s) < 4.0 * 4_096.0);
 }
 
 #[test]
@@ -538,7 +552,7 @@ fn a_damaged_block_is_counted_once_however_often_it_is_read() {
     let expected = [[1.0, 1.0], [2.0, 1.0], [3.0, 2.0]];
     for ((block, first), expected) in blocks.iter().zip([1, 4, 7]).zip(expected) {
         let (chunk, _) = block.chunks[0];
-        d.corrupt(&block.path, chunk + 6, 0x80).unwrap();
+        d.corrupt(&block.path, chunk + 8, 0x80).unwrap();
         let verify = StoreOp::Verify {
             key: member().key,
             decided_at: Slot(35),
@@ -593,7 +607,7 @@ fn a_file_that_nobody_can_make_out_is_damaged_and_shown_with_its_size() {
 // Nobody was told that it was there. Its header can be whole or not.
 #[test]
 fn a_block_that_was_never_finished_is_no_damage() {
-    for fault in [Fault::Tear(2_000), Fault::DataTear(300)] {
+    for fault in [Fault::Tear(2_000), Fault::DataTear(1), Fault::DataTear(200)] {
         let d = Memory::default();
         let mut s = running(&d);
         call(&mut s, append(1, 3)).unwrap();

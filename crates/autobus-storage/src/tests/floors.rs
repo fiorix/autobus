@@ -84,7 +84,7 @@ fn blocks() -> (Memory, Store) {
 fn corrupt(d: &Memory, broken: &[usize]) {
     let blocks = written(d);
     for block in broken.iter().map(|at| &blocks[*at]) {
-        d.corrupt(&block.path, block.at, 0x80).unwrap();
+        damage::ruin(d, block);
     }
 }
 
