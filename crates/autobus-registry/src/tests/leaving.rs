@@ -50,6 +50,8 @@ impl Rig {
             state.check(slot).expect("invariants hold");
         }
         self.restored = Registry::from_snapshot(&self.registry.snapshot()).expect("restores");
+        self.compare_past();
+        self.past.push(self.registry.clone());
         from
     }
 

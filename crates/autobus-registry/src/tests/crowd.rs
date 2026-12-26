@@ -1092,6 +1092,7 @@ impl Crowd {
         let before = self.rig.view();
         let (rig, _) = recovered(&self.rig, &plan);
         self.rig = rig;
+        self.given_up.clear();
         let view = self.rig.view();
         assert!(view.nodes.values().all(|node| !node.up));
         assert!(view.shards.iter().all(|shard| shard.current.is_none()));

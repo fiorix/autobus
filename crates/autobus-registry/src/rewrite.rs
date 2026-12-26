@@ -18,8 +18,8 @@ use bytes::Bytes;
 use quepaxa::Replica;
 
 use crate::OpenError;
-use crate::consensus::{Checkpoint, config, genesis_of, member, timestamp};
-use crate::engine::follow_interval;
+use crate::consensus::{Checkpoint, config, fits_links, genesis_of, timestamp};
+use crate::engine::TOO_LARGE;
 use crate::inspect::receive;
 use crate::machine::{Registry, SnapshotError, StateDigest};
 use crate::record::Record;
@@ -188,6 +188,9 @@ pub fn view_of(
 
 /// Reads `snapshot` the way a node of `genesis` does that starts from it.
 pub(crate) fn read(snapshot: &Bytes, genesis: &Genesis) -> Result<(Registry, Snapshot), OpenError> {
+    if !fits_links(genesis) {
+        return Err(OpenError::Unfit(TOO_LARGE));
+    }
     let read = Checkpoint::from_bytes(snapshot);
     let state = read.map_err(|_| OpenError::Unfit(GARBLED))?.state;
     let registry = Registry::from_snapshot(&state).map_err(|error| match error {
@@ -201,16 +204,22 @@ pub(crate) fn read(snapshot: &Bytes, genesis: &Genesis) -> Result<(Registry, Sna
     if view.active_generation() != Some(genesis.generation) {
         return Err(OpenError::Unfit("it is of another generation"));
     }
+    let first = genesis.voters.first();
+    let first = *first.ok_or(OpenError::Unfit("the genesis names no voter"))?;
+    let (cluster, begins) = (&view.cluster, view.cluster.begins.last());
+    // The genesis names who voted first. Once that has changed, the state no
+    // longer tells.
+    if begins >= Some(&cluster.elected) && genesis.voters != cluster.voters {
+        return Err(OpenError::Unfit("the genesis names other voters"));
+    }
     let snapshot = Snapshot::from_bytes(through, snapshot);
     let snapshot = snapshot.ok_or(OpenError::Unfit(GARBLED))?;
     // Before the first slot of a generation the consensus state can still be
     // that of the one before, as a rewrite leaves it.
-    let is_new = view.cluster.begins.last() > Some(&through);
-    if !(is_new && goes_on(&snapshot, genesis, &registry).is_ok()) {
+    let is_new = begins > Some(&through);
+    if !(is_new && goes_on(&snapshot, genesis, first, &view)) {
         // It makes no difference for whom it is read.
-        let replica = genesis.voters.first();
-        let replica = *replica.ok_or(OpenError::Unfit("the genesis names no voter"))?;
-        receive(snapshot.clone(), genesis, replica)?;
+        receive(snapshot.clone(), genesis, first)?;
     }
     Ok((registry, snapshot))
 }
@@ -225,24 +234,33 @@ pub(crate) fn digest_of(registry: &Registry) -> Option<Digest> {
 }
 
 /// Whether consensus can go on in the group of `genesis`, which has decided
-/// nothing yet, from the state that another group left in `snapshot`.
-fn goes_on(snapshot: &Snapshot, genesis: &Genesis, registry: &Registry) -> Result<(), OpenError> {
-    let first = genesis.leader_order.first();
-    let first = *first.ok_or(OpenError::Unfit("the genesis names no voter"))?;
-    // It says and decides nothing, so its choices need no secret.
-    let config = config(genesis, first, [0; 32], follow_interval(registry));
-    let through = quepaxa::Slot(snapshot.through.0);
-    let now = timestamp(MonoTime::ZERO);
-    let replica = Replica::recover_new_cluster(config, through, snapshot.core.clone(), now)
-        .map_err(|_| OpenError::Unfit("consensus cannot go on from it"))?;
-    let voters = registry.view().map(|view| view.cluster.voters.clone());
-    let voters = voters.unwrap_or_default().into_iter().map(member);
-    let members = replica.members().into_iter().map(|member| member.id);
-    if members.collect::<BTreeSet<_>>() == voters.collect() {
-        Ok(())
-    } else {
-        Err(OpenError::Unfit("it names other voters than consensus"))
-    }
+/// nothing yet, from the state that the one before left in `snapshot`.
+fn goes_on(snapshot: &Snapshot, genesis: &Genesis, first: ReplicaId, view: &RegistryView) -> bool {
+    let follow = view.cluster.settings.follow_interval_ms;
+    let begin = |genesis: &Genesis| {
+        // It says and decides nothing, so its choices need no secret.
+        let config = config(genesis, first, [0; 32], follow);
+        let (through, core) = (quepaxa::Slot(snapshot.through.0), snapshot.core.clone());
+        Replica::recover_new_cluster(config, through, core, timestamp(MonoTime::ZERO))
+    };
+    // No group begins with a state of its own. Nothing else tells of which one
+    // a state is.
+    let is_of = |generation| {
+        let same = begin(&Genesis {
+            generation,
+            ..genesis.clone()
+        });
+        let own = quepaxa::ConfigError::ClusterIdMismatch;
+        same.is_err_and(|error| error == quepaxa::Error::InvalidConfig(own))
+    };
+    // One that ended before its first slot has left the state as it was.
+    let (known, begins) = (&view.cluster.generations, &view.cluster.begins);
+    let earlier = known.iter().zip(begins).rev().skip(1);
+    let empty = earlier
+        .clone()
+        .take_while(|(_, begins)| **begins > snapshot.through);
+    let mut left_by = earlier.take(empty.count() + 1);
+    begin(genesis).is_ok() && left_by.any(|(generation, _)| is_of(*generation))
 }
 
 impl Registry {
@@ -393,5 +411,7 @@ impl Node {
         (self.up, self.full) = (false, false);
         self.reports.clear();
         self.record = Record::default();
+        // That a node was slow then was often the fault of those that are lost.
+        self.given_up_ms = None;
     }
 }

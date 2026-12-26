@@ -1,6 +1,6 @@
 //! The registry as a pure state machine.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -41,6 +41,8 @@ pub struct Registry {
     state: Option<State>,
     view: Option<ViewCache>,
     digests: VecDeque<StateDigest>,
+    /// Slots of which somebody wants the digest as well.
+    asked: BTreeSet<Slot>,
 }
 
 /// What one proposal did.
@@ -287,16 +289,28 @@ impl Registry {
             state.look_again(&changes);
         }
         self.applied = Some(slot);
-        if (slot.0 + 1).is_multiple_of(DIGEST_INTERVAL) {
-            if self.digests.len() == DIGESTS_KEPT {
-                self.digests.pop_front();
-            }
-            self.digests.push_back(StateDigest {
-                slot,
-                sha256: self.digest(),
-            });
+        if (slot.0 + 1).is_multiple_of(DIGEST_INTERVAL) || self.asked.contains(&slot) {
+            self.keep_digest(slot);
         }
         Ok((settled, changes))
+    }
+
+    /// Keeps the digests after `slots` as well, from the present one on.
+    pub(crate) fn ask(&mut self, slots: BTreeSet<Slot>) {
+        self.asked = slots;
+        if let Some(applied) = self.applied.filter(|slot| self.asked.contains(slot)) {
+            self.keep_digest(applied);
+        }
+    }
+
+    fn keep_digest(&mut self, slot: Slot) {
+        if self.digests.len() == DIGESTS_KEPT + self.asked.len() {
+            self.digests.pop_front();
+        }
+        self.digests.push_back(StateDigest {
+            slot,
+            sha256: self.digest(),
+        });
     }
 
     /// What the only command of `proposal` would do in the next slot, with
@@ -362,6 +376,7 @@ impl Registry {
             state: body.state,
             view,
             digests: VecDeque::new(),
+            asked: BTreeSet::new(),
         })
     }
 
@@ -372,6 +387,7 @@ impl Registry {
             view: Some(ViewCache::build(applied, &state)),
             state: Some(state),
             digests: VecDeque::new(),
+            asked: BTreeSet::new(),
         }
     }
 
