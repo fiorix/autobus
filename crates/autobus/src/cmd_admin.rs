@@ -1124,14 +1124,22 @@ async fn run_cluster_upgrade_finalize(global: &GlobalOpts, args: ClusterUpgradeF
     };
     client.close().await;
 
-    write_stdout("cluster upgrade-finalize", |out| {
+    let write_code = write_stdout("cluster upgrade-finalize", |out| {
         if global.json {
             let payload = ClusterUpgradeFinalizeJsonOutput::from(&resp);
             write_json_line(out, &payload)
         } else {
             write_cluster_upgrade_finalize_text(out, &resp)
         }
-    })
+    });
+    if write_code != EXIT_OK {
+        return write_code;
+    }
+    if !resp.dry_run && !resp.changed && resp.nodes.iter().any(|n| n.blocking) {
+        EXIT_ERR
+    } else {
+        EXIT_OK
+    }
 }
 
 async fn run_cluster_admit_clients(global: &GlobalOpts, args: ClusterAdmitClientsArgs) -> u8 {
@@ -5663,6 +5671,27 @@ fn write_cluster_upgrade_finalize_text(
     out: &mut impl Write,
     resp: &ClusterUpgradeFinalizeResponse,
 ) -> io::Result<()> {
+    let highest_version = resp
+        .nodes
+        .iter()
+        .filter(|n| n.counts)
+        .filter_map(|n| n.max_cluster_version)
+        .max()
+        .unwrap_or(resp.current_version)
+        .max(resp.current_version);
+    let blockers: Vec<String> = resp
+        .nodes
+        .iter()
+        .filter(|n| n.blocking)
+        .map(|n| match n.max_cluster_version {
+            None => format!("node {} has never started", n.node_id),
+            Some(_) if highest_version > resp.current_version => {
+                format!("node {} cannot follow version {highest_version}", n.node_id)
+            }
+            Some(v) => format!("node {} supports only version {v}", n.node_id),
+        })
+        .collect();
+
     if resp.dry_run {
         writeln!(out, "dry run: nothing was changed")?;
         if resp.target_version > resp.current_version {
@@ -5671,11 +5700,18 @@ fn write_cluster_upgrade_finalize_text(
                 "cluster_version: {} -> {} (would advance; once finalized there is no way back and older binaries will stop)",
                 resp.current_version, resp.target_version
             )?;
+        } else if !blockers.is_empty() {
+            writeln!(
+                out,
+                "cluster_version: {} (not switched: {})",
+                resp.current_version,
+                blockers.join(", ")
+            )?;
         } else {
             writeln!(
                 out,
-                "cluster_version: {} -> {} (nothing to do)",
-                resp.current_version, resp.target_version
+                "cluster_version: {} (nothing to do)",
+                resp.current_version
             )?;
         }
     } else if resp.changed {
@@ -5684,25 +5720,19 @@ fn write_cluster_upgrade_finalize_text(
             "cluster_version: {} -> {} (finalized; there is no way back and older binaries will stop)",
             resp.current_version, resp.target_version
         )?;
+    } else if !blockers.is_empty() {
+        writeln!(
+            out,
+            "cluster_version: {} (not switched: {})",
+            resp.current_version,
+            blockers.join(", ")
+        )?;
     } else {
         writeln!(
             out,
-            "cluster_version: {} -> {} (nothing to do)",
-            resp.current_version, resp.target_version
+            "cluster_version: {} (nothing to do)",
+            resp.current_version
         )?;
-    }
-
-    let blockers: Vec<String> = resp
-        .nodes
-        .iter()
-        .filter(|n| n.blocking)
-        .map(|n| match n.max_cluster_version {
-            Some(v) => format!("node {} (max_cluster_version={v})", n.node_id),
-            None => format!("node {} (not booted)", n.node_id),
-        })
-        .collect();
-    if !blockers.is_empty() {
-        writeln!(out, "blocking_nodes: {}", blockers.join(", "))?;
     }
 
     writeln!(
@@ -9445,13 +9475,12 @@ mod tests {
             "text={text}"
         );
         assert!(
-            text.contains("cluster_version: 1 -> 1 (nothing to do)\n"),
+            text.contains(
+                "cluster_version: 1 (not switched: node 2 cannot follow version 2, node 3 has never started)\n"
+            ),
             "text={text}"
         );
-        assert!(
-            text.contains("blocking_nodes: node 2 (max_cluster_version=1), node 3 (not booted)\n"),
-            "text={text}"
-        );
+        assert!(!text.contains("nothing to do"), "text={text}");
         assert!(
             text.contains("NODE\tSTATE\tUP\tBINARY\tMAX_VERSION\tCOUNTS\tBLOCKING\n"),
             "text={text}"
@@ -9506,6 +9535,29 @@ mod tests {
             ftext.contains("cluster_version: 1 -> 2 (finalized; there is no way back"),
             "ftext={ftext}"
         );
-        assert!(!ftext.contains("blocking_nodes:"), "ftext={ftext}");
+        assert!(!ftext.contains("not switched"), "ftext={ftext}");
+
+        let noop_resp = ClusterUpgradeFinalizeResponse {
+            dry_run: false,
+            current_version: 2,
+            target_version: 2,
+            changed: false,
+            nodes: vec![UpgradeNodeInfo {
+                node_id: 1,
+                state: "active".into(),
+                up: true,
+                binary_version: Some("0.2.0".into()),
+                max_cluster_version: Some(2),
+                counts: true,
+                blocking: false,
+            }],
+        };
+        let mut nbuf = Vec::new();
+        write_cluster_upgrade_finalize_text(&mut nbuf, &noop_resp).expect("write noop");
+        let ntext = String::from_utf8(nbuf).expect("utf8");
+        assert!(
+            ntext.contains("cluster_version: 2 (nothing to do)\n"),
+            "ntext={ntext}"
+        );
     }
 }

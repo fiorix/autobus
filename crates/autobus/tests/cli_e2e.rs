@@ -13398,7 +13398,9 @@ async fn cli_cluster_upgrade_finalize_and_node_binary_versions() {
     assert_eq!(narr[0]["max_cluster_version"], 2);
     assert!(narr[2].get("binary_version").is_none());
 
-    // Blocked dry-run and real call both exit 0, report nothing to do, and name nodes 2 and 3.
+    // Blocked dry-run exits 0, names blocking nodes and does NOT say "nothing to do".
+    // Real call held back by blocking nodes still writes output to stdout (text or JSON)
+    // and exits non-zero (1).
     let dry_blocked = run_cli(
         &[
             "--server",
@@ -13416,10 +13418,32 @@ async fn cli_cluster_upgrade_finalize_and_node_binary_versions() {
     let db_txt = String::from_utf8(dry_blocked.stdout).expect("utf8");
     assert!(
         db_txt.contains("dry run: nothing was changed\n")
-            && db_txt.contains("cluster_version: 1 -> 1 (nothing to do)\n")
-            && db_txt
-                .contains("blocking_nodes: node 2 (max_cluster_version=1), node 3 (not booted)\n"),
+            && db_txt.contains(
+                "cluster_version: 1 (not switched: node 2 cannot follow version 2, node 3 has never started)\n"
+            )
+            && !db_txt.contains("nothing to do"),
         "db_txt={db_txt}"
+    );
+
+    let real_blocked_txt = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "cluster",
+            "upgrade-finalize",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(real_blocked_txt.status.code(), Some(1));
+    let rbt_txt = String::from_utf8(real_blocked_txt.stdout).expect("utf8");
+    assert!(
+        rbt_txt.contains(
+            "cluster_version: 1 (not switched: node 2 cannot follow version 2, node 3 has never started)\n"
+        ) && !rbt_txt.contains("nothing to do"),
+        "rbt_txt={rbt_txt}"
     );
 
     let real_blocked_json = run_cli(
@@ -13435,7 +13459,7 @@ async fn cli_cluster_upgrade_finalize_and_node_binary_versions() {
         None,
     )
     .await;
-    assert_eq!(real_blocked_json.status.code(), Some(0));
+    assert_eq!(real_blocked_json.status.code(), Some(1));
     let rbv: serde_json::Value = serde_json::from_slice(&real_blocked_json.stdout).expect("json");
     assert_eq!(rbv["changed"], false);
     assert_eq!(rbv["current_version"], 1);
@@ -13533,6 +13557,25 @@ async fn cli_cluster_upgrade_finalize_and_node_binary_versions() {
             .cluster
             .cluster_version,
         2
+    );
+
+    let repeat_txt = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "cluster",
+            "upgrade-finalize",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(repeat_txt.status.code(), Some(0));
+    let rpt_txt = String::from_utf8(repeat_txt.stdout).expect("utf8");
+    assert!(
+        rpt_txt.contains("cluster_version: 2 (nothing to do)\n"),
+        "rpt_txt={rpt_txt}"
     );
 
     let repeat_json = run_cli(
