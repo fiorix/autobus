@@ -597,7 +597,7 @@ fn force(epoch: &EpochView, gone: &[u64]) -> Command {
             version: epoch.decision.as_ref().map(|decision| decision.version),
         },
         range: None,
-        reviewed: epoch.review(&gone).ok(),
+        reviewed: epoch.review(&gone, Some(GENERATION)).ok(),
         gone: owners.copied().collect(),
         answers: Vec::new(),
         accept_loss: true,
@@ -1172,7 +1172,7 @@ fn an_operator_ends_an_epoch_whose_longest_copy_is_gone() {
     let epoch = cluster.shown(2);
     let missing = vec![NodeId(old)];
     assert_eq!(
-        epoch.review(&BTreeSet::new()),
+        epoch.review(&BTreeSet::new(), Some(GENERATION)),
         Err(Rejected::IncompleteEvidence { missing })
     );
     let ended = cluster.admin(2, force(&epoch, &[old]));

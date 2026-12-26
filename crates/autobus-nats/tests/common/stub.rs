@@ -2191,15 +2191,7 @@ fn eval_ops_command(view_opt: &mut Option<Arc<RegistryView>>, command: Command) 
                         current: view_arc.cluster.configured,
                     });
                 }
-                if (next.replication != 1 && next.replication != 3)
-                    || next.store_timeout_ms >= next.node_timeout_ms
-                    || next.dedup_window_ms < 4
-                    || next.dedup_window_ms > view_arc.cluster.max_dedup_window_ms
-                    || next.retention_ms <= view_arc.cluster.max_dedup_window_ms
-                    || next.follow_interval_ms == 0
-                    || next.liveness_interval_ms == 0
-                    || next.tick_interval_ms == 0
-                {
+                if next.check(view_arc.cluster.max_dedup_window_ms).is_err() {
                     return Err(Rejected::Invalid);
                 }
                 let mut concerns = Vec::new();

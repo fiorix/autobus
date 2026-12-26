@@ -972,7 +972,8 @@ fn an_epoch_of_the_generation_before_is_recovered_in_the_next_one() {
         // No epoch ends in one step, also not the one of the other shard, in
         // which nothing was: there is always something to be declared lost.
         assert_eq!((count("SealClean"), count("Decided")), (0, 2));
-        assert_eq!((count("StopSequencer"), count("Recovered")), (2, 2));
+        // The recovery of the cluster says that the old sequencers stopped.
+        assert_eq!((count("StopSequencer"), count("Recovered")), (0, 2));
         // Each generation counts its epochs from the start.
         assert_eq!(
             rig.phases("orders"),

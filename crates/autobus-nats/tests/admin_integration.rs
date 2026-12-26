@@ -7475,3 +7475,146 @@ async fn queue_info_and_list_edge_covers_pages_empty_middle_cutting_permissions_
     handle.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
 }
+
+#[tokio::test]
+async fn config_set_explains_invalid_settings_without_blocking_the_registry() {
+    let backend = StubBackend::new(CLUSTER, GEN2);
+    backend.set_registry_view(Some(Arc::new(build_ops_view())));
+
+    let admin_seed = NKeySeed::generate_user();
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let (server, handle) =
+        Server::from_listener(listener, Arc::clone(&backend), ServerConfig::default())
+            .expect("server");
+    let addr = handle.local_addr();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    let url = format!("ws://{addr}");
+    let admin_client = Client::connect(ClientConfig {
+        servers: vec![url],
+        seed: admin_seed,
+        ca_pem: None,
+        request_timeout: Duration::from_secs(5),
+        verbose: false,
+    })
+    .await
+    .expect("admin client");
+
+    let info = admin_client.cluster_info().await.expect("info");
+    let configured = info.configured_slot;
+
+    // Out-of-range settings (both single-field and cross-field, with explicit
+    // expect, omitted expect, and dry_run) reach the registry first and come
+    // back naming the offending setting and its allowed range.
+    let cases = [
+        (
+            ConfigSetRequest {
+                expect: Some(configured),
+                replication: Some(2),
+                ..ConfigSetRequest::default()
+            },
+            "replication is either 1 or 3",
+        ),
+        (
+            ConfigSetRequest {
+                node_timeout_ms: Some(999),
+                ..ConfigSetRequest::default()
+            },
+            "node_timeout_ms is from 1000 to 86400000",
+        ),
+        (
+            ConfigSetRequest {
+                expect: Some(configured),
+                dry_run: true,
+                node_timeout_ms: Some(2_000),
+                ..ConfigSetRequest::default()
+            },
+            "liveness_interval_ms is from 100 to 666",
+        ),
+        (
+            ConfigSetRequest {
+                expect: Some(configured),
+                store_timeout_ms: Some(5_000),
+                ..ConfigSetRequest::default()
+            },
+            "store_timeout_ms is from 100 to 4999",
+        ),
+        (
+            ConfigSetRequest {
+                expect: Some(configured),
+                tick_interval_ms: Some(60_001),
+                ..ConfigSetRequest::default()
+            },
+            "max_tick_delta_ms is from 60001 to 86400000",
+        ),
+        (
+            ConfigSetRequest {
+                expect: Some(configured),
+                retention_ms: Some(info.max_dedup_window_ms),
+                ..ConfigSetRequest::default()
+            },
+            "retention_ms is at least 120001",
+        ),
+    ];
+    for (req, expected_desc) in cases {
+        let err = admin_client
+            .config_set(&req)
+            .await
+            .expect_err("registry must reject invalid setting");
+        assert!(
+            matches!(
+                err,
+                ClientError::Server(ref env)
+                    if env.error.code == 400
+                        && env.error.err_code == ERR_CODE_INVALID_REQUEST
+                        && env.error.reason == "invalid_request"
+                        && env.error.description == expected_desc
+            ),
+            "req={req:?} err={err:?}"
+        );
+    }
+
+    // The registry remains the judge: a newer cluster that accepts a value
+    // outside this binary's bounds is never blocked up front.
+    backend.clear_admin_commands();
+    backend.script_admin(Ok(Ok(Applied::SetConfig { changed: Slot(99) })));
+    let accepted = admin_client
+        .config_set(&ConfigSetRequest {
+            expect: Some(configured),
+            node_timeout_ms: Some(500),
+            ..ConfigSetRequest::default()
+        })
+        .await
+        .expect("registry acceptance must pass through");
+    assert_eq!(accepted.changed_slot, Some(99));
+    assert_eq!(backend.recorded_admin_commands().len(), 1);
+
+    // When the registry refuses a change that passes local `Settings::check`
+    // (e.g. a newer cluster with tighter bounds), the bare refusal stays.
+    backend.script_admin(Ok(Err(Rejected::Invalid)));
+    let tighter = admin_client
+        .config_set(&ConfigSetRequest {
+            expect: Some(configured),
+            tick_interval_ms: Some(2_000),
+            ..ConfigSetRequest::default()
+        })
+        .await
+        .expect_err("registry refusal must stand");
+    assert!(
+        matches!(
+            tighter,
+            ClientError::Server(ref env)
+                if env.error.code == 400
+                    && env.error.reason == "invalid_request"
+                    && env.error.description == "registry rejected command as invalid"
+        ),
+        "err={tighter:?}"
+    );
+
+    admin_client.close().await;
+    handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}

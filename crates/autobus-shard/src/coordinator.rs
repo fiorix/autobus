@@ -393,7 +393,7 @@ impl Coordinator {
             let is_void = match &recovery.stop {
                 Some(StopEvidence::Stopped { sequencer, .. }) => view.is_shut_out(*sequencer),
                 Some(StopEvidence::ProcessExited { attested_by }) => view.is_shut_out(*attested_by),
-                Some(StopEvidence::Operator { .. }) | None => false,
+                Some(StopEvidence::Operator { .. } | StopEvidence::Recovery { .. }) | None => false,
             };
             if is_void {
                 recovery.stop = None;

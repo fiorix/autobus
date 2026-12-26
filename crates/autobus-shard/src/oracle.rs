@@ -150,8 +150,8 @@ struct Decided {
     // Shards that have epochs of an earlier generation to recover: nobody knows
     // which message IDs were lost with the end of it.
     begun_anew: BTreeSet<ShardId>,
-    // Every epoch a state has shown.
-    seen: BTreeSet<EpochKey>,
+    // Every epoch a state has shown, with the window of its message IDs.
+    seen: BTreeMap<EpochKey, u64>,
     // Since when each epoch can be read how far: `u64::MAX` for all of it,
     // which is once it is recovered.
     readable: BTreeMap<EpochKey, Vec<(u64, u64)>>,
@@ -189,6 +189,8 @@ pub struct Oracle {
     // Where epochs ended that did not go on into the new generation: what
     // was behind it was discarded, and readers may have been told so.
     discarded: BTreeMap<EpochKey, Offset>,
+    // Epochs that did not go on into it at all. Everything in them is lost.
+    forgotten: BTreeSet<EpochKey>,
     // What it was after each slot, if the run goes back to one of them.
     before: Option<BTreeMap<Slot, Decided>>,
 }
@@ -233,6 +235,11 @@ impl Oracle {
         }
     }
 
+    // Whether `a` comes before `b` in the history of their shard.
+    fn is_before(&self, a: Position, b: Position) -> bool {
+        self.place(&a.cursor()) < self.place(&b.cursor())
+    }
+
     // Where a gap for a loss resumes.
     fn gap_after(&self, item: &ReadItem) -> Option<Place> {
         match item {
@@ -243,7 +250,7 @@ impl Oracle {
 
     // Every epoch of `shard` that a state has shown, in history order.
     fn history(&self, shard: ShardId) -> Vec<EpochKey> {
-        let seen = self.state.seen.iter().filter(|key| key.shard == shard);
+        let seen = self.state.seen.keys().filter(|key| key.shard == shard);
         let mut seen: Vec<EpochKey> = seen.copied().collect();
         seen.sort_by_key(|key| self.order(key));
         seen
@@ -268,14 +275,34 @@ impl Oracle {
         let (_, state) = before.last_key_value().ok_or("no state to go back to")?;
         let forgotten = std::mem::replace(&mut self.state, state.clone());
         self.discarded.extend(forgotten.ends);
+        let gone = forgotten.seen.into_keys();
+        let known = &self.state.seen;
+        self.forgotten
+            .extend(gone.filter(|key| !known.contains_key(key)));
+        // The sequencers that committed more than the state says are gone.
+        let epochs = view.shards.iter().flat_map(|shard| &shard.epochs);
+        for epoch in epochs.clone().filter(|epoch| epoch.decision.is_none()) {
+            // Members can have told more of an epoch than the state said that
+            // an earlier recovery began with.
+            let last = (epoch.key, epoch.committed_prefix);
+            ensure!(
+                last.1 == Offset::ZERO || self.accepted.contains_key(&last),
+                "the new generation takes {last:?} for committed, and nobody committed it"
+            );
+        }
+        let known = epochs.map(|epoch| (epoch.key, epoch.committed_prefix));
+        let known: BTreeMap<_, _> = known.collect();
+        self.commits.retain(|key, commit| {
+            let said = known.get(key).copied();
+            *commit = said.unwrap_or(Offset::ZERO).min(*commit);
+            said.is_some()
+        });
         let all = &view.cluster.generations;
         ensure!(
             all.len() == self.generations.len() + 1 && all.starts_with(&self.generations),
             "the generations {all:?} do not follow {:?}",
             self.generations
         );
-        // Positions of two generations have no order of their own.
-        self.succeeded.clear();
         for shard in &view.shards {
             // Any ID can have been taken after that slot. So none is decided
             // for the longest window, from when the old history is whole.
@@ -563,9 +590,7 @@ impl Oracle {
             );
             if let Some(floor) = invoked.floor {
                 ensure!(
-                    floor
-                        .partial_cmp(&ack.position)
-                        .is_none_or(|order| order.is_lt()),
+                    self.is_before(floor, ack.position),
                     "order inversion: {floor} succeeded before {} was sent",
                     ack.position
                 );
@@ -573,22 +598,19 @@ impl Oracle {
             self.acked.insert(at, now_ms);
             self.accept(at, now_ms)?;
         }
-        let latest = self.succeeded.entry(ack.shard).or_insert(ack.position);
-        if (*latest)
-            .partial_cmp(&ack.position)
-            .is_some_and(|order| order.is_lt())
-        {
-            *latest = ack.position;
+        let latest = self.succeeded.get(&ack.shard);
+        if latest.is_none_or(|latest| self.is_before(*latest, ack.position)) {
+            self.succeeded.insert(ack.shard, ack.position);
         }
         Ok(())
     }
 
-    // Whether `at` is inside a declared loss of its epoch.
+    // Whether `at` is inside a declared loss of its epoch, or in an epoch that
+    // is lost as a whole.
     fn lost(&self, at: At) -> bool {
-        self.state
-            .losses
-            .get(&at.0)
-            .is_some_and(|losses| losses.iter().any(|loss| loss.contains(at.1)))
+        let losses = self.state.losses.get(&at.0).into_iter().flatten();
+        let is_declared = losses.into_iter().any(|loss| loss.contains(at.1));
+        is_declared || self.forgotten.contains(&at.0)
     }
 
     // Counts `at` as appended from `now_ms`. An ID names at most one append
@@ -603,21 +625,22 @@ impl Oracle {
         // count all the same.
         if let Some(floor) = self.sent.get(record.payload()).and_then(|sent| sent.floor) {
             ensure!(
-                floor
-                    .partial_cmp(&record.position())
-                    .is_none_or(|order| order.is_lt()),
+                self.is_before(floor, record.position()),
                 "order inversion: {floor} succeeded before {} was sent",
                 record.position()
             );
         }
         if let Some(msg_id) = record.msg_id() {
+            // Counted on the window of the epoch that takes it.
+            let window_ms = self.state.seen.get(&at.0).copied();
+            let window_ms = window_ms.unwrap_or(self.window_ms);
             for (other, since) in &self.accepted {
                 let earlier = &self.issued[other];
                 let same = other.0.shard == at.0.shard
                     && earlier.queue() == record.queue()
                     && earlier.msg_id() == Some(msg_id);
                 ensure!(
-                    !same || now_ms.saturating_sub(*since) >= self.window_ms,
+                    !same || now_ms.saturating_sub(*since) >= window_ms,
                     "message ID appended twice within the window: {} and {}",
                     earlier.position(),
                     record.position()
@@ -648,6 +671,15 @@ impl Oracle {
             covered.len() as u64 == through.get(),
             "commit of {key:?} at {through:?} covers a position never assigned"
         );
+        // Nobody stores for an epoch while one before it could still take a
+        // record.
+        let earlier = self.history(key.shard).into_iter();
+        let mut earlier = earlier.filter(|other| self.order(other) < self.order(&key));
+        let without_end = earlier.find(|other| !self.state.ends.contains_key(other));
+        ensure!(
+            covered.is_empty() || without_end.is_none(),
+            "commit of {key:?} at {through:?} while {without_end:?} before it has no end"
+        );
         for at in covered {
             self.accept(at, now_ms)?;
             // A commit that comes after the end was fixed is held to it
@@ -669,7 +701,11 @@ impl Oracle {
         for shard in &view.shards {
             for epoch in &shard.epochs {
                 let key = epoch.key;
-                self.state.seen.insert(key);
+                self.state.seen.insert(key, epoch.dedup_window_ms);
+                ensure!(
+                    epoch.phase != Phase::Open || self.generations.last() == Some(&key.generation),
+                    "{key:?} is open, and its generation is over"
+                );
                 let Some(decision) = &epoch.decision else {
                     ensure!(
                         !self.state.ends.contains_key(&key),
@@ -737,6 +773,10 @@ impl Oracle {
                             since: view.applied,
                             until_ms,
                         });
+                        // One that was over by then began anew.
+                        if hold.until_ms <= now_ms {
+                            hold.since = view.applied;
+                        }
                         hold.until_ms = hold.until_ms.max(until_ms);
                         self.state.loss_pending.insert(key.shard);
                     }
@@ -934,7 +974,7 @@ impl Oracle {
         );
         *known = shard.trim_ms;
         let before = trims.last().copied().unwrap_or((0, 0, 0));
-        trims.extend(trim);
+        trims.extend(told);
         for key in &history {
             let (generation, epoch) = self.order(key);
             if (generation, epoch) < (before.0, before.1) {
@@ -1155,13 +1195,18 @@ impl Oracle {
         // One that has all there is has what the state releases. Any other
         // may have come further while an epoch was open.
         let (mut expected, tip) = self.released(shard, queue, open_committed, !complete)?;
+        // Up to where it was told that something is trimmed. Each generation
+        // has a trim of its own.
+        let told = batch.items.iter().filter_map(|item| match item {
+            ReadItem::Gap(gap) if gap.kind == GapKind::Trimmed => Some(self.place(&gap.next_after)),
+            _ => None,
+        });
+        let told: Vec<Place> = told.collect();
         if let ReadStart::Time(since_ms) = began.start {
             // Nobody knows what a lost record was of, so the state alone says
             // whether something may be missing.
-            let first = batch.items.first();
-            let is_told = matches!(first, Some(ReadItem::Gap(gap)) if gap.kind == GapKind::Trimmed);
             ensure!(
-                is_told || began.trim.is_none() || since_ms > began.trim_ms,
+                !told.is_empty() || began.trim.is_none() || since_ms > began.trim_ms,
                 "read from {since_ms} was not told of a trim of {} at the latest",
                 began.trim_ms
             );
@@ -1179,24 +1224,23 @@ impl Oracle {
             .trim
             .as_ref()
             .map_or((0, 0, 0), |trim| self.place(trim));
-        let told = match batch.items.first() {
-            Some(ReadItem::Gap(gap)) if gap.kind == GapKind::Trimmed => {
-                Some(self.place(&gap.next_after))
-            }
-            _ => None,
-        };
+        let ended = trims.iter().filter(|place| **place <= trim);
+        let ended: BTreeMap<u32, Place> = ended.map(|place| (place.0, *place)).collect();
         let from = match began.start {
             ReadStart::After(cursor) => Some(cursor),
             _ => None,
         };
+        // One that looks for a time passes what is older as a whole.
+        let passes_older =
+            matches!(began.start, ReadStart::Time(since_ms) if since_ms > began.trim_ms);
         let mut at = match began.start {
             ReadStart::Oldest => trim,
             ReadStart::After(cursor) => self.place(&cursor),
-            ReadStart::Time(_) if told.is_some() => (0, 0, 0),
+            ReadStart::Time(_) if !told.is_empty() && !passes_older => (0, 0, 0),
             ReadStart::Time(_) => trim,
             // Nobody says where that was. It delivers all that follows on
             // whatever comes first.
-            ReadStart::Tail if told.is_some() => trim,
+            ReadStart::Tail if !told.is_empty() => trim,
             ReadStart::Tail => {
                 let first = batch.items.first().map(|item| match item {
                     ReadItem::Record(record) => self.place(&record.position().cursor()),
@@ -1209,10 +1253,13 @@ impl Oracle {
                 first.map_or(mark, before)
             }
         };
-        ensure!(
-            at >= trim || told.is_some_and(|told| told >= trim),
-            "read from {at:?} was not told that {trim:?} was trimmed"
-        );
+        for end in ended.values().filter(|end| at < **end && !passes_older) {
+            let is_told = |told: &Place| told.0 == end.0 && told >= end;
+            ensure!(
+                !batch.items.is_empty() && (mark < *end || told.iter().any(is_told)),
+                "read from {at:?} was not told that {end:?} was trimmed"
+            );
+        }
         for item in &batch.items {
             let (got, reached) = match item {
                 ReadItem::Record(record) => {
@@ -1233,6 +1280,12 @@ impl Oracle {
                     ensure!(
                         trims.contains(&through) && Some(through) <= trimmed,
                         "read told of a trim that never was, to {}",
+                        gap.next_after
+                    );
+                    // Nobody says where a read of the tail stood.
+                    ensure!(
+                        at.0 == through.0 || matches!(began.start, ReadStart::Tail),
+                        "read skipped the end of a generation at {at:?}, and told of a trim to {}",
                         gap.next_after
                     );
                     ensure!(
@@ -1260,6 +1313,10 @@ impl Oracle {
                 owed == Some(&got),
                 "read passed an unresolved end, skipped or reordered: got {got:?} at {at:?}, \
                  where {owed:?} is released"
+            );
+            ensure!(
+                reached.1 == 0 || ended.get(&reached.0).is_none_or(|end| *end < reached),
+                "read delivered {got:?}, and that was trimmed when it began"
             );
             at = reached;
         }
@@ -2704,12 +2761,29 @@ mod tests {
     // Later epoch 2 ends at 2, and one more is acknowledged in epoch 3. Then
     // the voters are gone, and slot 14 is all that is left.
     fn struck() -> Oracle {
+        struck_with(None)
+    }
+
+    // The last state of the old generation, which nobody that is left knows of.
+    fn last() -> Arc<RegistryView> {
+        let seq = incarnation(1, 5);
+        let first = ended(Phase::Recovered, 3, Vec::new(), true).shards[0].epochs[0].clone();
+        let second = cut(Phase::Recovered, 2, Vec::new());
+        let third = epoch_view(3, seq, &[seq], 18, Phase::Open);
+        let mut lost = (*view(20, vec![(*first).clone(), second, third])).clone();
+        lost.applied = Slot(20);
+        Arc::new(lost)
+    }
+
+    // The same with a message ID for the last record that slot 14 knows of.
+    fn struck_with(msg_id: Option<&str>) -> Oracle {
         let mut oracle = Oracle::new(WINDOW).keeping_states();
         oracle.applied(&open(), 0).expect("the first state");
         let mut token = 100;
         let mut told = |oracle: &mut Oracle, epoch, offset, view: &RegistryView| {
             token += 1;
-            place(oracle, token, epoch, offset, None, view, 1_000).expect("assigned");
+            let msg_id = msg_id.filter(|_| (epoch, offset) == (2, 2));
+            place(oracle, token, epoch, offset, msg_id, view, 1_000).expect("assigned");
             let outcome = oracle.outcome(token, &ack(epoch, offset, false), view, 1_000);
             outcome.expect("acknowledged");
         };
@@ -2718,17 +2792,7 @@ mod tests {
         state.applied = Slot(14);
         oracle.applied(&state, 2_000).expect("recovered");
         (1..=2).for_each(|at| told(&mut oracle, 2, at, &state));
-        let seq = incarnation(1, 5);
-        let mut lost = (*view(
-            20,
-            vec![
-                (*state.shards[0].epochs[0]).clone(),
-                cut(Phase::Recovered, 2, Vec::new()),
-                epoch_view(3, seq, &[seq], 18, Phase::Open),
-            ],
-        ))
-        .clone();
-        lost.applied = Slot(20);
+        let lost = last();
         oracle.applied(&lost, 3_000).expect("the last state");
         told(&mut oracle, 3, 1, &lost);
         oracle
@@ -2740,6 +2804,19 @@ mod tests {
             next_after: Cursor::GenerationStart(NEXT),
             reason: Some(GapReason::ClusterRecovery),
         })
+    }
+
+    #[test]
+    fn a_new_generation_takes_nothing_for_committed_that_nobody_committed() {
+        let seq = incarnation(1, 5);
+        let begun = |through| {
+            let mut epoch = epoch_view(2, seq, &[seq], 9, Phase::Closing);
+            epoch.committed_prefix = offset(through);
+            struck().begun_anew(Slot(14), &after(14, epoch, false), 10_000)
+        };
+        assert_eq!((begun(0), begun(1), begun(2)), (Ok(()), Ok(()), Ok(())));
+        let error = failure(begun(3));
+        assert!(error.contains("nobody committed it"), "{error}");
     }
 
     #[test]
@@ -2908,5 +2985,169 @@ mod tests {
         let none = marked(Vec::new(), next(1));
         let read = oracle.read(shard, &queue("orders"), began, offset(1), &none, true);
         assert_eq!(read, Ok(()));
+
+        // Whoever comes from before is told of each of them.
+        place_next(&mut oracle, 2, None, &told, late).expect("assigned");
+        oracle.committed(of_next, offset(2), late).expect("commit");
+        let trimmed = |next_after| {
+            let kind = GapKind::Trimmed;
+            let reason = None;
+            ReadItem::Gap(Gap {
+                kind,
+                next_after,
+                reason,
+            })
+        };
+        let new = |at| ReadItem::Record(next_record(at, None));
+        let all = [
+            trimmed(at(2, 2).cursor()),
+            border(),
+            trimmed(next(1)),
+            new(2),
+        ];
+        let read = |start, items: Vec<ReadItem>| {
+            let began = Began::under(shard, start);
+            let batch = batch(items);
+            oracle.read(shard, &queue("orders"), began, offset(2), &batch, true)
+        };
+        let from = |cursor| ReadStart::After(cursor);
+        let behind = from(at(1, 1).cursor());
+        assert_eq!(read(behind, all.to_vec()), Ok(()));
+        assert_eq!(read(ReadStart::Time(BASE), all.to_vec()), Ok(()));
+        assert_eq!(read(from(at(2, 2).cursor()), all[1..].to_vec()), Ok(()));
+        let start = Cursor::GenerationStart(NEXT);
+        assert_eq!(read(from(start), all[2..].to_vec()), Ok(()));
+        assert_eq!(read(from(next(1)), all[3..].to_vec()), Ok(()));
+        for (missing, why) in [(0, "was not told"), (1, "skipped"), (2, "was not told")] {
+            let mut items = all.to_vec();
+            items.remove(missing);
+            let error = failure(read(behind, items));
+            assert!(error.contains(why), "{missing}: {error}");
+        }
+        // What was gone when it began it cannot have.
+        let items = vec![border(), new(1), trimmed(next(1)), new(2)];
+        failure(read(from(at(2, 2).cursor()), items));
+    }
+
+    #[test]
+    fn nothing_is_committed_while_an_epoch_before_has_no_end() {
+        let mut oracle = struck();
+        let seq = incarnation(1, 5);
+        let closing = epoch_view(2, seq, &[seq], 9, Phase::Closing);
+        let anew = after(14, closing.clone(), false);
+        oracle.begun_anew(Slot(14), &anew, 10_000).expect("anew");
+        let state = after(16, closing, true);
+        oracle.applied(&state, 11_000).expect("open");
+        place_next(&mut oracle, 1, None, &state, 11_000).expect("it may be sent");
+        let of_next = state.shards[0].current.expect("an epoch");
+        let commit = |oracle: &mut Oracle| oracle.committed(of_next, offset(1), 12_000);
+        assert!(failure(commit(&mut oracle)).contains("has no end"));
+        let state = after(17, cut(Phase::Decided, 2, Vec::new()), true);
+        oracle.applied(&state, 12_000).expect("an end");
+        assert_eq!(commit(&mut oracle), Ok(()));
+    }
+
+    #[test]
+    fn no_epoch_of_a_generation_that_is_over_is_open() {
+        let mut oracle = struck();
+        let seq = incarnation(1, 5);
+        let open = after(14, epoch_view(2, seq, &[seq], 9, Phase::Open), false);
+        let error = failure(oracle.begun_anew(Slot(14), &open, 10_000));
+        assert!(error.contains("its generation is over"), "{error}");
+    }
+
+    #[test]
+    fn a_duplicate_never_points_into_what_was_forgotten() {
+        let mut oracle = struck_with(Some("k"));
+        // The ID is taken once more, in an epoch that only the lost knew of.
+        let later = 1_000 + WINDOW;
+        place(&mut oracle, 300, 3, 2, Some("k"), &last(), later).expect("assigned");
+        let outcome = oracle.outcome(300, &ack(3, 2, false), &last(), later);
+        outcome.expect("acknowledged");
+        let seq = incarnation(1, 5);
+        let closing = after(14, epoch_view(2, seq, &[seq], 9, Phase::Closing), false);
+        let now = later + 1_000;
+        oracle.begun_anew(Slot(14), &closing, now).expect("anew");
+        let whole = after(16, cut(Phase::Recovered, 2, Vec::new()), true);
+        oracle.applied(&whole, now).expect("whole again");
+        let by = whole.shards[0].current.expect("an epoch");
+        let judged = |epoch| {
+            let ack = ack(epoch, 2, true).expect("an ack");
+            oracle.duplicate(by, &ack, &whole, now + WINDOW)
+        };
+        assert_eq!(judged(2), Ok(()));
+        let error = failure(judged(3));
+        assert!(error.contains("latest surviving"), "{error}");
+    }
+
+    #[test]
+    fn a_hold_that_is_over_begins_anew_with_the_next_loss() {
+        let mut oracle = struck();
+        let seq = incarnation(1, 5);
+        let closing = after(14, epoch_view(2, seq, &[seq], 9, Phase::Closing), false);
+        oracle.begun_anew(Slot(14), &closing, 10_000).expect("anew");
+        let whole = after(16, cut(Phase::Recovered, 2, Vec::new()), true);
+        oracle.applied(&whole, 11_000).expect("whole again");
+        let now = 11_000 + WINDOW;
+        place_next(&mut oracle, 1, Some("a"), &whole, now).expect("after the hold");
+        let by = whole.shards[0].current.expect("an epoch");
+        oracle.committed(by, offset(1), now).expect("commit");
+        let mut state = (*whole).clone();
+        state.applied = Slot(50);
+        let shard = Arc::make_mut(&mut state.shards[0]);
+        let last = Arc::make_mut(&mut shard.epochs[2]);
+        last.phase = Phase::Recovered;
+        last.stopped = true;
+        last.decision = cut(Phase::Recovered, 1, vec![unknown_from(2)]).decision;
+        shard.current = None;
+        oracle.applied(&state, now + 1).expect("a loss");
+        let ack = PublishAck {
+            shard: by.shard,
+            position: next_record(1, None).position(),
+            duplicate: true,
+        };
+        // The sequencer has yet to hear of the loss.
+        assert_eq!(oracle.duplicate(by, &ack, &whole, now + 2), Ok(()));
+        let error = failure(oracle.duplicate(by, &ack, &state, now + 2));
+        assert!(error.contains("inside the hold"), "{error}");
+    }
+
+    #[test]
+    fn nothing_goes_into_the_old_generation_after_a_success_in_the_new_one() {
+        let mut oracle = struck();
+        let seq = incarnation(1, 5);
+        let closing = after(14, epoch_view(2, seq, &[seq], 9, Phase::Closing), false);
+        oracle.begun_anew(Slot(14), &closing, 10_000).expect("anew");
+        let state = after(16, cut(Phase::Decided, 2, Vec::new()), true);
+        oracle.applied(&state, 11_000).expect("an end");
+        place_next(&mut oracle, 1, None, &state, 11_000).expect("assigned");
+        let ack = |position| {
+            let shard = key(0, 1).shard;
+            let duplicate = false;
+            Ok(PublishAck {
+                shard,
+                position,
+                duplicate,
+            })
+        };
+        let first = ack(next_record(1, None).position());
+        oracle.told(901, &first, 11_000).expect("acknowledged");
+        place(&mut oracle, 300, 2, 3, None, &state, 12_000).expect("assigned");
+        let error = failure(oracle.told(300, &ack(at(2, 3)), 12_000));
+        assert!(error.contains("order inversion"), "{error}");
+    }
+
+    #[test]
+    fn a_message_id_counts_for_the_window_of_the_epoch_that_takes_it() {
+        for (window_ms, again) in [(WINDOW, false), (10_000, true)] {
+            let mut oracle = Oracle::new(WINDOW);
+            let mut state = (*open()).clone();
+            let shard = Arc::make_mut(&mut state.shards[0]);
+            Arc::make_mut(&mut shard.epochs[0]).dedup_window_ms = window_ms;
+            oracle.applied(&state, 0).expect("a state");
+            publish(&mut oracle, 1, 1, Some("m"), 0).expect("first");
+            let second = publish(&mut oracle, 2, 2, Some("m"), 10_000);
+            assert_eq!(second.is_ok(), again, "{second:?}");
+        }
     }
 }

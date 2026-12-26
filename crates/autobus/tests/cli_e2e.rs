@@ -11611,3 +11611,95 @@ async fn ops_cli_uncertain_retry_changed_and_no_answer_messages() {
     handle.shutdown();
     task.await.expect("stopped");
 }
+
+#[tokio::test]
+async fn cli_config_set_explains_out_of_range_settings_and_defers_to_registry() {
+    use autobus_core::id::Slot;
+    use autobus_core::registry::{Applied, KeyView};
+
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x97; 16]);
+    let gen_id = GenerationId([0x98; 16]);
+    let admin_seed = NKeySeed::generate_user();
+    let admin_key = write_seed_file(dir.path(), "admin.nk", &admin_seed);
+    let admin = admin_key.to_str().expect("utf8");
+
+    let backend = StubBackend::new(cluster, gen_id);
+    let mut view = build_cli_ops_view(cluster, gen_id);
+    Arc::make_mut(&mut view.keys).insert(
+        admin_seed.client_key(),
+        KeyView {
+            permissions: Permissions::ALL,
+            name: Some("admin".into()),
+            by: None,
+            changed: Slot(1),
+        },
+    );
+    backend.set_registry_view(Some(Arc::new(view)));
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    for (args, expected) in [
+        (
+            &["config", "set", "--replication", "2"][..],
+            "replication is either 1 or 3",
+        ),
+        (
+            &["config", "set", "--node-timeout", "500ms"][..],
+            "node_timeout_ms is from 1000 to 86400000",
+        ),
+        (
+            &["config", "set", "--node-timeout", "2s", "--dry-run"][..],
+            "liveness_interval_ms is from 100 to 666",
+        ),
+        (
+            &["config", "set", "--tick-interval", "60001ms"][..],
+            "max_tick_delta_ms is from 60001 to 86400000",
+        ),
+        (
+            &["config", "set", "--retention", "120s"][..],
+            "retention_ms is at least 120001",
+        ),
+    ] {
+        let mut argv = vec!["--server", &url, "--key", admin];
+        argv.extend_from_slice(args);
+        let out = run_cli(&argv, None).await;
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected),
+            "args={args:?} expected={expected:?} stderr={stderr}"
+        );
+    }
+
+    // The CLI asks the registry without blocking locally: if a newer cluster
+    // accepts a timer outside the old ranges, the command succeeds.
+    backend.clear_admin_commands();
+    backend.script_admin(Ok(Ok(Applied::SetConfig { changed: Slot(99) })));
+    let accepted = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "config",
+            "set",
+            "--node-timeout",
+            "500ms",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        accepted.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    assert_eq!(backend.recorded_admin_commands().len(), 1);
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
