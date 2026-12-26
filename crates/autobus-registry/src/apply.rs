@@ -42,6 +42,11 @@ const MIN_DEDUP_WINDOW_MS: u64 = 4;
 /// would hit all nodes at once.
 const MAX_TIMER_MS: u64 = 24 * 60 * 60 * 1_000;
 
+/// The least for what repeats all the time, and for a disk to sync a record.
+const OFTEN_MS: u64 = 100;
+
+const SECOND_MS: u64 = 1_000;
+
 const FIRST_NODE: NodeId = NodeId(1);
 const FIRST_REPLICA: ReplicaId = ReplicaId(1);
 
@@ -391,25 +396,39 @@ pub(crate) fn describes_node(url: &str, zone: Option<&String>, weight: u32) -> b
 
 /// Whether a cluster can run with these.
 pub(crate) fn settings_are_valid(settings: &Settings, max_dedup_window_ms: u64) -> bool {
-    let intervals = [
-        settings.liveness_interval_ms,
-        settings.tick_interval_ms,
-        settings.store_timeout_ms,
-        settings.follow_interval_ms,
-        settings.max_tick_delta_ms,
-        settings.recovery_takeover_timeout_ms,
-        settings.fresh_dial_interval_ms,
-    ];
-    let waits = [
-        settings.node_timeout_ms,
-        settings.reseat_cooldown_ms,
-        settings.placement_holddown_ms,
-        settings.lag_reply_budget_ms,
-        settings.seal_clean_wait_ms,
+    // Below these a cluster can shut out whoever could set them right, or have
+    // no time for anything else. The next start reads the same ones again.
+    let least = [
+        // A proof of contact is an answer of a majority. If it takes longer
+        // than this, no node is ready and no admin can connect.
+        (settings.node_timeout_ms, SECOND_MS),
+        // Each of these is a round of messages, and a tick a slot in every
+        // log as well.
+        (settings.liveness_interval_ms, OFTEN_MS),
+        (settings.tick_interval_ms, OFTEN_MS),
+        (settings.follow_interval_ms, OFTEN_MS),
+        // A member has to sync a record in that time, or each write costs the
+        // shard its epoch.
+        (settings.store_timeout_ms, OFTEN_MS),
+        // The members of a new epoch hear of it after its sequencer does, and
+        // are behind until then. They would end it at once.
+        (settings.lag_reply_budget_ms, SECOND_MS),
+        // Everybody would begin the same recovery, and every node open
+        // connections to every other without a pause.
+        (settings.recovery_takeover_timeout_ms, SECOND_MS),
+        (settings.fresh_dial_interval_ms, SECOND_MS),
+        // Registry time would fall behind the clock with every tick, and
+        // whatever waits by it would hardly end.
+        (settings.max_tick_delta_ms, settings.tick_interval_ms),
+        // These only put something off.
+        (settings.reseat_cooldown_ms, 0),
+        (settings.placement_holddown_ms, 0),
+        (settings.seal_clean_wait_ms, 0),
     ];
     matches!(settings.replication, 1 | 3)
-        && intervals.iter().all(|interval| *interval > 0)
-        && intervals.iter().chain(&waits).all(|ms| *ms <= MAX_TIMER_MS)
+        && least
+            .iter()
+            .all(|(ms, least)| (*least..=MAX_TIMER_MS).contains(ms))
         && settings.store_timeout_ms < settings.node_timeout_ms
         // After one that is lost the next one still comes in time, with a
         // whole interval to spare.

@@ -733,11 +733,24 @@ fn settings_change_together_or_not_at_all() {
     const DAY_MS: u64 = 86_400_000;
     type Edit = fn(&mut SettingsChange);
     let mut rig = Rig::new(3, 2, 3);
-    let invalid: [Edit; 14] = [
+    let invalid: [Edit; 23] = [
         |c| c.replication = Some(2),
         |c| c.replication = Some(0),
         |c| c.tick_interval_ms = Some(0),
         |c| c.tick_interval_ms = Some(DAY_MS + 1),
+        // Nobody could set these right again, so nobody can insist on them.
+        |c| {
+            c.liveness_interval_ms = Some(1);
+            c.store_timeout_ms = Some(1);
+            c.node_timeout_ms = Some(3);
+        },
+        |c| c.liveness_interval_ms = Some(99),
+        |c| c.tick_interval_ms = Some(99),
+        |c| c.follow_interval_ms = Some(99),
+        |c| c.store_timeout_ms = Some(99),
+        |c| c.lag_reply_budget_ms = Some(999),
+        |c| c.recovery_takeover_timeout_ms = Some(999),
+        |c| c.fresh_dial_interval_ms = Some(999),
         |c| c.max_tick_delta_ms = Some(u64::MAX),
         |c| c.follow_interval_ms = Some(DAY_MS + 1),
         |c| c.node_timeout_ms = Some(DAY_MS + 1),
@@ -747,6 +760,7 @@ fn settings_change_together_or_not_at_all() {
         |c| c.seal_clean_wait_ms = Some(DAY_MS + 1),
         // Each is fine by itself and not with what stays.
         |c| c.store_timeout_ms = Some(5_000),
+        |c| c.max_tick_delta_ms = Some(999),
         |c| c.node_timeout_ms = Some(2_999),
         |c| c.retention_ms = Some(120_000),
     ];
