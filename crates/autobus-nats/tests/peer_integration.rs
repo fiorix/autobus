@@ -25,13 +25,14 @@ use autobus_core::registry::{
     SealAnswer, Settings, TailReport,
 };
 use autobus_core::wire::{
-    Fetch, JoinAnswer, JoinRefusal, JoinRequest, RangeCall, RangeDone, RangeReply, RegistryMessage,
-    Reply, Request, Seal, Store, StoreAnswer,
+    Fetch, JoinAnswer, JoinRefusal, JoinRequest, RangeCall, RangeDone, RangeReply, RebindRequest,
+    RegistryMessage, Reply, Request, Seal, SeedRequest, Store, StoreAnswer,
 };
 use autobus_nats::peer::proto::{
-    ClientAuth, ClientHello, ConnectHello, HandshakeRole, JoinHello, JoinServerHello,
+    ClientAuth, ClientHello, ConnectHello, HandshakeRole, JoinHello, JoinServerHello, JoinSubmit,
     NodeRemovedTranscriptInput, PeerFrame, ServerAuthAck, ServerHandshakeMsg, TranscriptInput,
-    WIRE_VERSION_MAX, WIRE_VERSION_MIN, build_link_transcript, build_node_removed_transcript,
+    WIRE_VERSION_MAX, WIRE_VERSION_MIN, build_join_submit_transcript, build_link_transcript,
+    build_node_removed_transcript,
 };
 use autobus_nats::peer::verify_node_signature;
 use autobus_nats::{
@@ -1757,7 +1758,7 @@ async fn join_link_proves_unadmitted_key_promotes_to_bulk_and_exchanges_chunked_
     let wrong_err = dial_join(
         &seed_url,
         &joiner_signer,
-        wrong_cluster_req,
+        SeedRequest::Join(wrong_cluster_req),
         None,
         Duration::from_secs(3),
     )
@@ -1774,7 +1775,7 @@ async fn join_link_proves_unadmitted_key_promotes_to_bulk_and_exchanges_chunked_
     // 2. Seed refusing a join request delivers JoinOutcome::Refused and closes cleanly.
     let seed_handle_refuse = seed.peers.clone();
     let refuse_signer = joiner_signer.clone();
-    let refuse_req = base_req.clone();
+    let refuse_req = SeedRequest::Join(base_req.clone());
     let refuse_task = tokio::spawn(async move {
         dial_join(
             &seed_url,
@@ -1796,8 +1797,7 @@ async fn join_link_proves_unadmitted_key_promotes_to_bulk_and_exchanges_chunked_
     .await
     .expect("join event");
     assert_eq!(got_key, joiner_signer.node_key());
-    assert_eq!(got_req.token, TokenId([0x77; 16]));
-    assert_eq!(got_req.secret, [0xcd; 32]);
+    assert_eq!(got_req, SeedRequest::Join(base_req.clone()));
     seed_handle_refuse
         .answer_join(refuse_link, JoinAnswer::Refused(JoinRefusal::Token))
         .expect("answer refused");
@@ -1808,7 +1808,7 @@ async fn join_link_proves_unadmitted_key_promotes_to_bulk_and_exchanges_chunked_
     let untrusted = dial_join(
         &seed_wss,
         &joiner_signer,
-        base_req.clone(),
+        SeedRequest::Join(base_req.clone()),
         None,
         Duration::from_secs(3),
     )
@@ -1820,7 +1820,7 @@ async fn join_link_proves_unadmitted_key_promotes_to_bulk_and_exchanges_chunked_
     //    same connection into LinkClass::Bulk for PeerId { node: 2, boot: None }
     //    and exchanges a >1 MiB chunked SnapshotPart!
     let joiner_signer_ok = joiner_signer.clone();
-    let admit_req = base_req.clone();
+    let admit_req = SeedRequest::Join(base_req.clone());
     let admit_task = tokio::spawn(async move {
         dial_join(
             &seed_wss,
@@ -1844,7 +1844,7 @@ async fn join_link_proves_unadmitted_key_promotes_to_bulk_and_exchanges_chunked_
         .await
         .expect("admit join event");
     assert_eq!(proven_key, joiner_signer.node_key());
-    assert_eq!(proven_req, base_req);
+    assert_eq!(proven_req, SeedRequest::Join(base_req));
 
     let genesis = Genesis {
         generation: GEN,
@@ -3758,4 +3758,744 @@ async fn removed_node_event_redelivers_when_control_queue_was_full_on_first_refu
 
     n1.stop().await;
     n2.stop().await;
+}
+
+#[tokio::test]
+async fn blocked_node_event_redelivers_when_control_queue_was_full_on_first_refusal() {
+    let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind 1");
+    let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind 2");
+    let url1 = format!("ws://{}", l1.local_addr().expect("addr 1"));
+    let url2 = format!("ws://{}", l2.local_addr().expect("addr 2"));
+
+    let s1 = NodeSigner::generate();
+    let s2 = NodeSigner::generate();
+
+    let mut nodes_active = BTreeMap::new();
+    nodes_active.insert(
+        NodeId(1),
+        node_view(1, s1.node_key(), url1, NodeState::Active, Some(Slot(10))),
+    );
+    nodes_active.insert(
+        NodeId(2),
+        node_view(2, s2.node_key(), url2, NodeState::Active, None),
+    );
+    let view_active = build_view(CLUSTER, GEN, Slot(20), nodes_active.clone());
+
+    let local1 = PeerId {
+        node: NodeId(1),
+        boot: Some(Slot(10)),
+    };
+    let local2 = PeerId {
+        node: NodeId(2),
+        boot: None,
+    };
+
+    let mut cfg1 = PeerConfig::new(s1, Arc::clone(&view_active), local1);
+    cfg1.limits.reconnect_base = Duration::from_millis(10);
+    cfg1.limits.reconnect_max = Duration::from_millis(25);
+    let mut cfg2 = PeerConfig::new(s2, view_active, local2);
+    // Capacity 1 so the initial Up event fills node 2's control queue completely.
+    cfg2.limits.event_channel_capacity = 1;
+    cfg2.limits.reconnect_base = Duration::from_millis(10);
+    cfg2.limits.reconnect_max = Duration::from_millis(25);
+
+    let mut n1 = spawn_peer_node(
+        l1,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        cfg1,
+    )
+    .await;
+    let mut n2 = spawn_peer_node(
+        l2,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        cfg2,
+    )
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = n1.rx.control.recv().await {
+            if matches!(ev, PeerEvent::Up { origin } if origin.peer.node == NodeId(2)) {
+                return;
+            }
+        }
+        panic!("n1 control closed before Up");
+    })
+    .await
+    .expect("timed out waiting for initial Control link Up");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !n2.peers.links_up().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for n2 link up");
+
+    // Mark node 2 Blocked on node 1 while n2.rx.control is STILL FULL.
+    let mut nodes_blocked = nodes_active;
+    {
+        let nv = nodes_blocked.get_mut(&NodeId(2)).expect("n2");
+        nv.state = NodeState::Blocked;
+        nv.changed = Slot(666);
+    }
+    n1.peers
+        .update(build_view(CLUSTER, GEN, Slot(666), nodes_blocked), local1);
+
+    // Wait until node 2 has observed at least one NodeBlocked refusal while its
+    // control queue was full, then let at least one more refusal hit while full.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                n2.peers
+                    .last_handshake_error_in(NodeId(1), LinkClass::Control, true),
+                Some(HandshakeError::Rejected(HandshakeReject::NodeBlocked))
+            ) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for n2 to record NodeBlocked while control queue was full");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Drain n2.rx.control: once space opens, the next refusal must deliver
+    // HandshakeFailed(Rejected(NodeBlocked)).
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = n2.rx.control.recv().await {
+            if let PeerEvent::HandshakeFailed {
+                node: Some(NodeId(1)),
+                class: Some(LinkClass::Control),
+                dialed: true,
+                error: HandshakeError::Rejected(HandshakeReject::NodeBlocked),
+            } = ev
+            {
+                return;
+            }
+        }
+        panic!("n2 control channel closed before redelivered NodeBlocked");
+    })
+    .await
+    .expect("NodeBlocked event was lost when control queue was full on first refusal");
+
+    n1.stop().await;
+    n2.stop().await;
+}
+
+#[tokio::test]
+async fn rebind_seed_link_with_earlier_boot_and_existing_links_reads_snapshot() {
+    let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind seed");
+    let l2 = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind old node");
+    let url1 = format!("ws://{}", l1.local_addr().expect("seed addr"));
+    let url2 = format!("ws://{}", l2.local_addr().expect("node2 addr"));
+
+    let s1 = NodeSigner::generate();
+    let s2 = NodeSigner::generate();
+
+    // Node 2 already belongs to the cluster with an earlier boot (Slot(5)) and
+    // existing peer links to node 1 (the seed).
+    let mut nodes_initial = BTreeMap::new();
+    nodes_initial.insert(
+        NodeId(1),
+        node_view(
+            1,
+            s1.node_key(),
+            url1.clone(),
+            NodeState::Active,
+            Some(Slot(10)),
+        ),
+    );
+    nodes_initial.insert(
+        NodeId(2),
+        node_view(
+            2,
+            s2.node_key(),
+            url2.clone(),
+            NodeState::Active,
+            Some(Slot(5)),
+        ),
+    );
+    let view_initial = build_view(CLUSTER, GEN, Slot(15), nodes_initial.clone());
+
+    let local1 = PeerId {
+        node: NodeId(1),
+        boot: Some(Slot(10)),
+    };
+    let local2_old = PeerId {
+        node: NodeId(2),
+        boot: Some(Slot(5)),
+    };
+
+    let mut seed = spawn_peer_node(
+        l1,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        PeerConfig::new(s1, Arc::clone(&view_initial), local1),
+    )
+    .await;
+    let mut old_n2_cfg = PeerConfig::new(s2.clone(), view_initial, local2_old);
+    old_n2_cfg.limits.reconnect_base = Duration::from_secs(60);
+    old_n2_cfg.limits.reconnect_max = Duration::from_secs(60);
+    let old_n2 = spawn_peer_node(
+        l2,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        old_n2_cfg,
+    )
+    .await;
+
+    // Wait until node 2's earlier boot has established its inbound Bulk link
+    // (as well as Control) with the seed.
+    let old_in_bulk = wait_for_up(&mut seed.rx.bulk, NodeId(2), false).await;
+    assert_eq!(
+        old_in_bulk.peer,
+        PeerId {
+            node: NodeId(2),
+            boot: Some(Slot(5)),
+        }
+    );
+    let _old_in_ctrl = wait_for_up(&mut seed.rx.control, NodeId(2), false).await;
+
+    let base_rebind = RebindRequest {
+        cluster: CLUSTER,
+        generation: GEN,
+        node: NodeId(2),
+        previous: ReplicaId(2),
+        operation: [0xab; 16],
+        last_boot: Some(Incarnation {
+            generation: GEN,
+            node: NodeId(2),
+            boot_slot: Slot(5),
+        }),
+    };
+
+    // 1. Cluster mismatch fails on the rebinding dialer before sending JoinSubmit.
+    let mut wrong_cluster = base_rebind.clone();
+    wrong_cluster.cluster = ClusterId([0xee; 16]);
+    let wrong_err = dial_join(
+        &url1,
+        &s2,
+        SeedRequest::Rebind(wrong_cluster),
+        None,
+        Duration::from_secs(3),
+    )
+    .await
+    .expect_err("wrong cluster rebind must fail");
+    assert_eq!(
+        wrong_err,
+        JoinError::WrongCluster {
+            expected: ClusterId([0xee; 16]),
+            actual: CLUSTER,
+        }
+    );
+
+    // 2. Seed refusing a Rebind (e.g. non-voter / Retry) delivers JoinOutcome::Refused.
+    let url1_refuse = url1.clone();
+    let s2_refuse = s2.clone();
+    let refuse_req = SeedRequest::Rebind(base_rebind.clone());
+    let refuse_task = tokio::spawn(async move {
+        dial_join(
+            &url1_refuse,
+            &s2_refuse,
+            refuse_req,
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+    });
+    let (refuse_link, got_key, got_req) = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(ev) = seed.rx.control.recv().await {
+            if let PeerEvent::Join { link, key, request } = ev {
+                return (link, key, request);
+            }
+        }
+        panic!("control closed before PeerEvent::Join");
+    })
+    .await
+    .expect("rebind refuse event");
+    assert_eq!(got_key, s2.node_key());
+    assert_eq!(got_req, SeedRequest::Rebind(base_rebind.clone()));
+    seed.peers
+        .answer_join(refuse_link, JoinAnswer::Refused(JoinRefusal::Retry))
+        .expect("answer rebind retry");
+    let refused = refuse_task.await.expect("rebind task").expect("outcome");
+    assert!(matches!(refused, JoinOutcome::Refused(JoinRefusal::Retry)));
+
+    // 3. While node 2's earlier-boot links are STILL live on the seed, admit
+    //    the Rebind with a new ReplicaId(9) that is NOT YET in seed's
+    //    RegistryView (seed still holds ReplicaId(2) and boot: Some(Slot(5))).
+    let url1_ok = url1.clone();
+    let s2_ok = s2.clone();
+    let ok_req = SeedRequest::Rebind(base_rebind.clone());
+    let admit_task = tokio::spawn(async move {
+        dial_join(&url1_ok, &s2_ok, ok_req, None, Duration::from_secs(5)).await
+    });
+
+    let (admit_link, proven_key, proven_req) =
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(ev) = seed.rx.control.recv().await {
+                if let PeerEvent::Join { link, key, request } = ev {
+                    return (link, key, request);
+                }
+            }
+            panic!("control closed before rebind PeerEvent::Join");
+        })
+        .await
+        .expect("rebind admit event");
+    assert_eq!(proven_key, s2.node_key());
+    assert_eq!(proven_req, SeedRequest::Rebind(base_rebind.clone()));
+
+    let genesis = Genesis {
+        generation: GEN,
+        voters: vec![ReplicaId(1)],
+        leader_order: vec![ReplicaId(1)],
+        max_entry_bytes: 523_264,
+        max_message_bytes: 1_047_552,
+    };
+    seed.peers
+        .answer_join(
+            admit_link,
+            JoinAnswer::Admitted {
+                node: NodeId(2),
+                replica: ReplicaId(9),
+                genesis: genesis.clone(),
+                through: Slot(25),
+            },
+        )
+        .expect("answer rebind admitted");
+
+    // Seed replaces the old boot-5 inbound Bulk link and sees PeerEvent::Up on
+    // Bulk with PeerId { node: 2, boot: None } and the exact admit_link ID.
+    let mut saw_old_replaced = false;
+    let mut promoted = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(saw_old_replaced && promoted.is_some()) {
+            let ev = seed
+                .rx
+                .bulk
+                .recv()
+                .await
+                .expect("bulk closed before promoted rebind Up");
+            match ev {
+                PeerEvent::Down { origin, reason } if origin.link == old_in_bulk.link => {
+                    assert_eq!(reason, DisconnectReason::Replaced);
+                    saw_old_replaced = true;
+                }
+                PeerEvent::Up { origin } if origin.link == admit_link => {
+                    promoted = Some(origin);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("old bulk replaced and promoted rebind Up");
+    let promoted = promoted.expect("promoted origin");
+    assert_eq!(
+        promoted.peer,
+        PeerId {
+            node: NodeId(2),
+            boot: None,
+        }
+    );
+    assert_eq!(promoted.class, LinkClass::Bulk);
+    assert!(!promoted.dialed);
+    let up_now = seed.peers.links_up();
+    assert!(
+        up_now.contains(&(promoted.peer, LinkClass::Bulk, false)),
+        "links_up must report the promoted rebind link with boot: None"
+    );
+    assert!(
+        up_now.contains(&(
+            PeerId {
+                node: NodeId(2),
+                boot: Some(Slot(5)),
+            },
+            LinkClass::Control,
+            false,
+        )),
+        "links_up must keep existing non-Bulk links distinguishable by earlier boot"
+    );
+    old_n2.stop().await;
+
+    let outcome = admit_task.await.expect("rebind task").expect("rebind ok");
+    let JoinOutcome::Admitted {
+        node,
+        replica,
+        genesis: got_genesis,
+        through,
+        mut link,
+    } = outcome
+    else {
+        panic!("expected Admitted");
+    };
+    assert_eq!(node, NodeId(2));
+    assert_eq!(replica, ReplicaId(9));
+    assert_eq!(got_genesis, genesis);
+    assert_eq!(through, Slot(25));
+
+    // Registry updates at the same earlier boot (first before ReplicaId(9) is
+    // applied, then with ReplicaId(9) applied, and even with the old Slot(5)
+    // incarnation banned) must NOT close the promoted pre-boot rebind link.
+    seed.peers.update(
+        build_view(CLUSTER, GEN, Slot(24), nodes_initial.clone()),
+        local1,
+    );
+    let mut nodes_rebound = nodes_initial.clone();
+    {
+        let nv = nodes_rebound.get_mut(&NodeId(2)).expect("n2");
+        nv.replica = ReplicaId(9);
+        nv.banned.push(Incarnation {
+            generation: GEN,
+            node: NodeId(2),
+            boot_slot: Slot(5),
+        });
+    }
+    seed.peers.update(
+        build_view(CLUSTER, GEN, Slot(25), nodes_rebound.clone()),
+        local1,
+    );
+
+    // Read a >1 MiB chunked snapshot over the promoted link.
+    let snap_read = PeerMessage::Registry(RegistryMessage::SnapshotRead {
+        read: 19,
+        through: None,
+        at_least: Slot(25),
+        offset: 0,
+        max_bytes: 2 << 20,
+    });
+    link.send(snap_read.clone(), Duration::from_secs(3))
+        .await
+        .expect("rebind send SnapshotRead");
+    let (msg_origin, got_snap_read) = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = seed.rx.bulk.recv().await {
+            if let PeerEvent::Message {
+                origin, message, ..
+            } = ev
+            {
+                return (origin, message);
+            }
+        }
+        panic!("bulk closed before SnapshotRead");
+    })
+    .await
+    .expect("SnapshotRead message");
+    assert_eq!(msg_origin, promoted);
+    assert_eq!(got_snap_read, snap_read);
+
+    let chunked_part = PeerMessage::Registry(RegistryMessage::SnapshotPart {
+        read: 19,
+        through: Slot(25),
+        total: (3 << 19) as u64,
+        sha256: [0x55; 32],
+        offset: 0,
+        bytes: Bytes::from(vec![0x3c; 3 << 19]),
+    });
+    seed.peers
+        .reply(promoted, chunked_part.clone())
+        .expect("seed reply chunked SnapshotPart");
+    let got_part = link
+        .recv(Duration::from_secs(5))
+        .await
+        .expect("rebind recv chunked SnapshotPart");
+    assert_eq!(got_part, chunked_part);
+
+    // Pre-boot message restriction goes by the link (boot: None), NOT by
+    // node_view.boot (Some(Slot(5))): a non-pre-boot message closes the link.
+    let disallowed = PeerMessage::Request(Request::Seal(Seal {
+        member: Member {
+            key: EpochKey {
+                generation: GEN,
+                shard: ShardId(1),
+                epoch: Epoch::FIRST,
+            },
+            sequencer: Incarnation {
+                generation: GEN,
+                node: NodeId(1),
+                boot_slot: Slot(10),
+            },
+            replica: Incarnation {
+                generation: GEN,
+                node: NodeId(2),
+                boot_slot: Slot(5),
+            },
+        },
+        required_slot: Slot(25),
+    }));
+    let _ = link.send(disallowed, Duration::from_secs(2)).await;
+    let down_reason = wait_for_down(&mut seed.rx.bulk, promoted.link).await;
+    assert!(
+        matches!(down_reason, DisconnectReason::ProtocolError(_)),
+        "expected ProtocolError for disallowed message on promoted rebind link, got {down_reason:?}"
+    );
+    link.close().await;
+
+    // 4. Open another promoted rebind link and verify that once node 2 boots at
+    //    a newer boot slot (Slot(30) > Slot(5)), update() closes it as Superseded.
+    let url1_sup = url1.clone();
+    let s2_sup = s2.clone();
+    let sup_req = SeedRequest::Rebind(base_rebind);
+    let sup_task = tokio::spawn(async move {
+        dial_join(&url1_sup, &s2_sup, sup_req, None, Duration::from_secs(5)).await
+    });
+    let sup_link = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(ev) = seed.rx.control.recv().await {
+            if let PeerEvent::Join { link, .. } = ev {
+                return link;
+            }
+        }
+        panic!("control closed before second rebind PeerEvent::Join");
+    })
+    .await
+    .expect("second rebind event");
+    seed.peers
+        .answer_join(
+            sup_link,
+            JoinAnswer::Admitted {
+                node: NodeId(2),
+                replica: ReplicaId(9),
+                genesis,
+                through: Slot(25),
+            },
+        )
+        .expect("answer second rebind");
+    let promoted2 = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = seed.rx.bulk.recv().await {
+            if let PeerEvent::Up { origin } = ev
+                && origin.link == sup_link
+            {
+                return origin;
+            }
+        }
+        panic!("bulk closed before second promoted Up");
+    })
+    .await
+    .expect("second promoted Up");
+    let JoinOutcome::Admitted { link: link2, .. } =
+        sup_task.await.expect("sup task").expect("sup ok")
+    else {
+        panic!("expected Admitted");
+    };
+
+    let mut nodes_booted = nodes_rebound;
+    nodes_booted.get_mut(&NodeId(2)).expect("n2").boot = Some(Slot(30));
+    seed.peers
+        .update(build_view(CLUSTER, GEN, Slot(30), nodes_booted), local1);
+    let sup_reason = wait_for_down(&mut seed.rx.bulk, promoted2.link).await;
+    assert_eq!(sup_reason, DisconnectReason::Superseded { by: Slot(30) });
+
+    link2.close().await;
+    seed.stop().await;
+}
+
+#[tokio::test]
+async fn seed_submit_rejects_changed_kind_or_changed_field_under_same_signature() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind seed");
+    let seed_url = format!("ws://{}", listener.local_addr().expect("seed addr"));
+    let ws_url = peer_endpoint_url(&seed_url).expect("ws url");
+
+    let seed_signer = NodeSigner::generate();
+    let client_signer = NodeSigner::generate();
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        node_view(
+            1,
+            seed_signer.node_key(),
+            seed_url.clone(),
+            NodeState::Active,
+            Some(Slot(1)),
+        ),
+    );
+    let view = build_view(CLUSTER, GEN, Slot(10), nodes);
+    let mut seed = spawn_peer_node(
+        listener,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        PeerConfig::new(
+            seed_signer,
+            view,
+            PeerId {
+                node: NodeId(1),
+                boot: Some(Slot(1)),
+            },
+        ),
+    )
+    .await;
+
+    let base_join = JoinRequest {
+        cluster: CLUSTER,
+        token: TokenId([0x44; 16]),
+        secret: [0x55; 32],
+        url: "ws://127.0.0.1:9002".into(),
+        zone: Some("z2".into()),
+        roles: Roles::ALL,
+    };
+    let base_rebind = RebindRequest {
+        cluster: CLUSTER,
+        generation: GEN,
+        node: NodeId(2),
+        previous: ReplicaId(2),
+        operation: [0x66; 16],
+        last_boot: Some(Incarnation {
+            generation: GEN,
+            node: NodeId(2),
+            boot_slot: Slot(5),
+        }),
+    };
+
+    let tampered_cases: Vec<(&str, SeedRequest, SeedRequest)> = vec![
+        (
+            "changed kind Join -> Rebind",
+            SeedRequest::Join(base_join.clone()),
+            SeedRequest::Rebind(base_rebind.clone()),
+        ),
+        (
+            "changed kind Rebind -> Join",
+            SeedRequest::Rebind(base_rebind.clone()),
+            SeedRequest::Join(base_join.clone()),
+        ),
+        (
+            "changed JoinRequest.roles",
+            SeedRequest::Join(base_join.clone()),
+            SeedRequest::Join(JoinRequest {
+                roles: Roles::STORAGE,
+                ..base_join.clone()
+            }),
+        ),
+        (
+            "changed RebindRequest.previous",
+            SeedRequest::Rebind(base_rebind.clone()),
+            SeedRequest::Rebind(RebindRequest {
+                previous: ReplicaId(99),
+                ..base_rebind.clone()
+            }),
+        ),
+        (
+            "changed RebindRequest.last_boot",
+            SeedRequest::Rebind(base_rebind.clone()),
+            SeedRequest::Rebind(RebindRequest {
+                last_boot: None,
+                ..base_rebind.clone()
+            }),
+        ),
+    ];
+
+    for (label, signed_req, sent_req) in tampered_cases {
+        let (mut ws, _) = connect_async(&ws_url).await.expect("connect ws");
+        let client_nonce = [0x31u8; 32];
+        let hello = ConnectHello::Join(JoinHello {
+            min_version: WIRE_VERSION_MIN,
+            max_version: WIRE_VERSION_MAX,
+            key: client_signer.node_key(),
+            nonce: client_nonce,
+            dialed_url: ws_url.clone(),
+        });
+        ws.send(Message::Binary(hello.to_bytes().into()))
+            .await
+            .expect("send JoinHello");
+        let challenge_raw = match tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .expect("challenge timeout")
+            .expect("challenge frame")
+            .expect("challenge ok")
+        {
+            Message::Binary(b) => b,
+            other => panic!("{label}: expected binary challenge, got {other:?}"),
+        };
+        let JoinServerHello::Challenge {
+            version,
+            cluster_id,
+            seed_key,
+            nonce: seed_nonce,
+            ..
+        } = JoinServerHello::from_slice(&challenge_raw).expect("decode challenge")
+        else {
+            panic!("{label}: expected Challenge");
+        };
+
+        // Sign `signed_req`, then transmit `sent_req` under that exact signature.
+        let transcript = build_join_submit_transcript(
+            cluster_id,
+            version,
+            client_signer.node_key(),
+            seed_key,
+            &client_nonce,
+            &seed_nonce,
+            &ws_url,
+            &signed_req,
+        );
+        let sig = client_signer.sign(&transcript).expect("sign");
+        let submit = JoinSubmit {
+            request: sent_req,
+            signature: sig,
+        };
+        ws.send(Message::Binary(submit.to_bytes().into()))
+            .await
+            .expect("send tampered JoinSubmit");
+
+        // Seed must reject the bad signature and close the socket without
+        // emitting PeerEvent::Join.
+        let closed = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(frame) = ws.next().await {
+                match frame {
+                    Ok(Message::Close(_)) | Err(_) => return true,
+                    Ok(Message::Binary(b)) => {
+                        panic!("{label}: seed must not answer tampered submit, got {b:?}")
+                    }
+                    Ok(_) => {}
+                }
+            }
+            true
+        })
+        .await
+        .expect("close timeout");
+        assert!(closed, "{label}: connection must close");
+    }
+
+    // Confirm none of the tampered submits produced a PeerEvent::Join, then
+    // verify a valid Rebind still succeeds right after.
+    assert!(
+        seed.rx.control.try_recv().is_err(),
+        "tampered submits must not emit PeerEvent::Join"
+    );
+
+    let seed_url_valid = seed_url.clone();
+    let valid_signer = client_signer.clone();
+    let valid_req = SeedRequest::Rebind(base_rebind.clone());
+    let valid_task = tokio::spawn(async move {
+        dial_join(
+            &seed_url_valid,
+            &valid_signer,
+            valid_req,
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+    });
+    let (link, key, got_req) = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(ev) = seed.rx.control.recv().await {
+            if let PeerEvent::Join { link, key, request } = ev {
+                return (link, key, request);
+            }
+        }
+        panic!("control closed before valid PeerEvent::Join");
+    })
+    .await
+    .expect("valid rebind event");
+    assert_eq!(key, client_signer.node_key());
+    assert_eq!(got_req, SeedRequest::Rebind(base_rebind));
+    seed.peers
+        .answer_join(link, JoinAnswer::Refused(JoinRefusal::Retry))
+        .expect("answer valid rebind");
+    let out = valid_task.await.expect("valid task").expect("valid ok");
+    assert!(matches!(out, JoinOutcome::Refused(JoinRefusal::Retry)));
+
+    seed.stop().await;
 }
