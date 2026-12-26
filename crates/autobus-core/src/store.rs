@@ -316,7 +316,8 @@ pub enum StoreError {
     /// The boot is in a generation that the store has left for another one.
     /// It takes none there again.
     GenerationOver,
-    /// The epoch is dirty and accepts nothing further.
+    /// The epoch may have lost records that it accepted, and accepts nothing
+    /// further.
     Dirty,
     /// The operation reaches below the trim floor.
     Trimmed {
