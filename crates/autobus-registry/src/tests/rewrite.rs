@@ -1,18 +1,25 @@
 //! What a new generation begins with, made out of a snapshot of the last one.
 
 use autobus_core::position::LogPoint;
-use autobus_core::registry::{Genesis, NodeView, Phase, Rebind, VoterChange};
+use autobus_core::registry::{Genesis, NodeView, Phase, Rebind, RegistryClient, VoterChange};
 use bytes::Bytes;
 
+use super::admission::{interrupted, whole};
+use super::client::{Scratch, waker};
 use super::cluster::{Cluster, around, cluster};
+use super::inspect::open_as_seen;
 use super::moves::limits;
 use super::retention::{hand_over, members, release, short_lived};
 use super::voters::{ids, promote};
 use super::*;
 use crate::consensus::{Checkpoint, genesis_of};
+use crate::engine::{Engine, Seat};
+use crate::testing::disk::Memory;
 use crate::testing::network::decided_through;
 use crate::transfer::Snapshot;
-use crate::{Admitted, Network, OpenError, Plan, RewriteError, Rewritten, rewrite, view_of};
+use crate::{
+    Admitted, LocalRegistry, Network, OpenError, Plan, RewriteError, Rewritten, rewrite, view_of,
+};
 
 const NEXT: GenerationId = GenerationId([0x22; 16]);
 
@@ -51,7 +58,7 @@ pub(super) fn recovered(rig: &Rig, plan: &Plan) -> (Rig, Rewritten) {
     (Rig::of(registry), made)
 }
 
-fn boot_all(rig: &mut Rig, nodes: std::ops::RangeInclusive<u64>) {
+fn boot_all(rig: &mut Rig, nodes: impl IntoIterator<Item = u64>) {
     for node in nodes {
         rig.boot(node);
     }
@@ -290,9 +297,15 @@ fn whatever_was_under_way_is_over() {
     for shard in &rig.registry.state().expect("a cluster").shards {
         assert_eq!(shard.pending_loss_window_ms, Some(window_ms));
     }
-    // What had its end keeps it, and so does whoever stopped it.
-    let (was, is) = (before.epoch(closed), now.epoch(closed));
-    assert_eq!(format!("{is:?}"), format!("{was:?}"));
+    // What had its end keeps it. Only its sequencer has stopped for certain.
+    let was = before.epoch(closed).expect("on record");
+    let mut expected = was.clone();
+    let mut evidence = (*was.evidence).clone();
+    assert_eq!((was.stopped, &evidence.stop), (false, &None));
+    evidence.stop = Some(StopEvidence::Recovery { generation: NEXT });
+    (expected.stopped, expected.evidence) = (true, Arc::new(evidence));
+    let is = now.epoch(closed).expect("on record");
+    assert_eq!(format!("{is:?}"), format!("{expected:?}"));
 }
 
 /// The second recovery comes while the first boot of the one before still
@@ -443,6 +456,30 @@ fn an_end_that_is_known_stays() {
     assert_eq!(rig.unresolved(), [S0]);
 }
 
+/// A clean end needs no word that the sequencer has stopped, but a loss does,
+/// and the last copy can go with the nodes that are destroyed.
+#[test]
+fn what_was_handed_over_can_be_declared_lost_later() {
+    let mut rig = Rig::new(3, 1, 6);
+    let key = hand_over(&mut rig, 5);
+    let holders = members(&rig, key);
+    assert_eq!(rig.epoch(key).phase, Phase::Recovered);
+    let all = range(1, 5);
+    let lost = super::retention::force(&rig, key, all);
+    assert_eq!(rig.clone().run(lost), Err(Rejected::StopRequired));
+
+    let left: Vec<_> = (1..=6).filter(|node| !holders.contains(node)).collect();
+    let (mut rig, _) = recovered(&rig, &plan(&left, &holders));
+    boot_all(&mut rig, left);
+    let mut lost = super::retention::force(&rig, key, all);
+    if let Command::ForceEnd { gone, .. } = &mut lost {
+        gone.retain(|gone| holders.contains(&gone.node.0));
+    }
+    rig.run(lost).expect("nothing of before runs any more");
+    let decision = rig.epoch(key).decision.expect("decided");
+    assert_eq!(decision.losses.len(), 1);
+}
+
 /// The first of them is what stopped the sequencer. The second one stops
 /// what ran since.
 #[test]
@@ -537,6 +574,109 @@ fn real_registries_go_on_in_the_new_generation() {
         network.restart(NodeId(4)).expect("opens");
         network.boot(NodeId(4), 9);
         network.level();
+    }
+}
+
+/// The seat of `replica` in the generation that begins with `made`.
+fn seat_in(made: &Rewritten, replica: u32) -> Seat {
+    let seed = [replica as u8; 32];
+    Seat::new(made.genesis.clone(), ReplicaId(replica), seed, Box::new(()))
+}
+
+/// The registry that node 1 leaves of six, and what goes on from it without
+/// nodes 2 and 3.
+fn installable() -> (Rewritten, Bytes, Genesis) {
+    let mut rig = Rig::new(3, 4, 6);
+    rig.hand_votes(&[1, 2, 3]);
+    rig.drain(5, false).expect("drains");
+    rig.block(6, true).expect("blocked");
+    let (snapshot, genesis) = export(&rig);
+    let made = rewrite(&snapshot, &genesis, &plan(&[1, 4], &[2, 3])).expect("made");
+    (made, snapshot, genesis)
+}
+
+#[test]
+fn a_recovery_leaves_a_whole_registry_or_none() {
+    let (made, ..) = installable();
+    let mut all = Vec::new();
+    // One that votes, one that is new to that, and one that drains.
+    for replica in [1, 4, 5] {
+        let seat = || seat_in(&made, replica);
+        let recover = |memory: &Memory| Engine::recover(memory.clone(), seat(), &made.snapshot);
+        let memory = Memory::default();
+        let expected = whole(&recover(&memory).expect("begins"));
+        assert_eq!(expected.0, made.state.through);
+        assert!(matches!(recover(&memory), Err(OpenError::Exists)));
+        for _ in 0..2 {
+            let engine = open_as_seen(&memory, seat()).expect("opens");
+            assert_eq!(whole(&engine), expected);
+        }
+
+        let mut left = 0;
+        for memory in interrupted(&Memory::default(), recover, seat, &expected) {
+            for memory in interrupted(&memory, recover, seat, &expected) {
+                left += 1;
+                drop(recover(&memory).expect("begins at last"));
+                let engine = open_as_seen(&memory, seat()).expect("opens");
+                assert_eq!(whole(&engine), expected);
+            }
+        }
+        assert!(left > 0);
+        all.push(expected);
+    }
+    // Wherever it is installed, it is the same cluster.
+    assert!(all.iter().all(|other| *other == all[0]));
+}
+
+#[test]
+fn nobody_begins_with_what_is_not_theirs() {
+    let (made, before, old) = installable();
+    let unfit = |snapshot: &Bytes, seat: Seat, why: &str| {
+        let memory = Memory::default();
+        let error = Engine::recover(memory.clone(), seat, snapshot).err();
+        assert!(
+            matches!(error, Some(OpenError::Unfit(what)) if what.contains(why)),
+            "{why}: {error:?}"
+        );
+        assert!(memory.disk().names.is_empty(), "{why}");
+    };
+    // Two are destroyed, one is blocked, and there is no seventh.
+    for replica in [2, 3, 6, 7] {
+        unfit(&made.snapshot, seat_in(&made, replica), "not take part");
+    }
+    let seat = |genesis: &Genesis| {
+        let genesis = genesis.clone();
+        Seat::new(genesis, ReplicaId(1), [1; 32], Box::new(()))
+    };
+    unfit(&made.snapshot, seat(&old), "another generation");
+    unfit(&before, seat(&made.genesis), "another generation");
+    // A generation that goes on already is joined and not begun.
+    unfit(&before, seat(&old), "no generation begins");
+    let large = Genesis {
+        max_message_bytes: u32::MAX,
+        ..made.genesis.clone()
+    };
+    unfit(&made.snapshot, seat(&large), "exceed a link");
+}
+
+#[test]
+fn a_survivor_goes_on_in_a_real_directory() {
+    let dir = Scratch::new("recover");
+    let (made, ..) = installable();
+    let node = ReplicaId(1);
+    let recover = || LocalRegistry::recover(&dir.0, &made.genesis, &made.snapshot, node);
+    let open = || {
+        let genesis = made.genesis.clone();
+        LocalRegistry::open(&dir.0, genesis, node, Box::new(()), waker())
+    };
+    assert!(matches!(open(), Err(OpenError::Missing)));
+    recover().expect("begins");
+    assert!(matches!(recover(), Err(OpenError::Exists)));
+    for _ in 0..2 {
+        let view = open().expect("opens").view();
+        assert_eq!(view.applied, made.state.through);
+        assert_eq!(view.active_generation(), Some(NEXT));
+        assert_eq!(view.cluster.voters, made.genesis.voters);
     }
 }
 

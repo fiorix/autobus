@@ -1024,6 +1024,12 @@ fn deadlines_beyond_the_end_of_the_clock_do_not_expire() {
         rig.reseat(&[], 0).expect("reseat");
     }
     assert_eq!(rig.reseat(&[], 0), Err(Rejected::Exhausted));
+    // Whatever is on its way still can be revoked, for as long as there is.
+    let revoke = Command::RevokeToken {
+        by: ADMIN,
+        token: autobus_core::id::TokenId([7; 16]),
+    };
+    assert_eq!(rig.run(revoke), Ok(Applied::RevokeToken));
 
     for cooldown_ms in [0, 30_000] {
         let mut request = bootstrap(1, 1);

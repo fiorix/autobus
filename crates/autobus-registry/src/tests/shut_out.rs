@@ -13,7 +13,7 @@ use super::canonical::Random;
 use super::cluster::cluster;
 use super::leaving::{demote, go_on};
 use super::moves::{comes_late, drain, refused, too_few, undrain};
-use super::nodes::weight;
+use super::nodes::{weight, zone};
 use super::retention::{AGE_MS, SPACE_MS, hand_over, mark, members, release, short_lived};
 use super::voters::{self, SECOND, has_mark, ids, marked, promote};
 use super::*;
@@ -274,6 +274,10 @@ fn an_operator_reads_all_that_speaks_against_a_block() {
         panic!("no force takes the majority");
     };
     assert!(concerns.contains(&no_majority), "{concerns:?}");
+    // It takes no vote away even if there are too few already.
+    let mut few = rig.clone();
+    few.down(3).expect("stops");
+    few.block(4, true).expect("it has no vote");
     // And the one that is down can be blocked.
     rig.block(2, true).expect("it is no loss");
 }
@@ -288,6 +292,100 @@ fn a_block_weighs_the_seats_that_a_node_does_not_have_yet() {
         rig.capacity(full, true).expect("noted");
     }
     assert_eq!(rig.block(spare, false), refused(&[too_few(2, 3)]));
+}
+
+/// The next epoch takes a whole set of nodes, whatever the one that goes was
+/// there for.
+#[test]
+fn a_block_weighs_all_that_the_next_epochs_need() {
+    let cluster = |stores: usize, sequencers: usize| {
+        let mut first = bootstrap(3, 1);
+        first.roles = Roles::STORAGE;
+        let with = |roles| TestNode {
+            roles,
+            ..plain_node()
+        };
+        let mut nodes = vec![with(Roles::STORAGE); stores - 1];
+        nodes.extend(vec![with(Roles::SEQUENCER); sequencers]);
+        let mut rig = Rig::cold(first, nodes);
+        for node in 1..=(stores + sequencers) as u64 {
+            rig.boot(node);
+        }
+        rig.hand_votes(&[1]);
+        rig
+    };
+    // A node that is full keeps its seats, and it gets no others.
+    let mut rig = cluster(3, 2);
+    rig.capacity(2, true).expect("noted");
+    let sequencer = rig.epoch(rig.current()).sequencer.node.0;
+    assert_eq!(rig.block(sequencer, false), refused(&[too_few(2, 3)]));
+    // One without a seat stops nothing.
+    rig.block(9 - sequencer, false)
+        .expect("another one is left");
+
+    let mut rig = cluster(4, 1);
+    rig.capacity(5, true).expect("noted");
+    let member = members(&rig, rig.current()).into_iter().find(|id| *id != 1);
+    let member = member.expect("one of three");
+    assert_eq!(rig.block(member, false), refused(&[Concern::NoSequencer]));
+}
+
+/// Its word that others are out of reach goes with it.
+#[test]
+fn a_block_is_weighed_without_what_the_node_said_of_others() {
+    let mut rig = Rig::new(3, 4, 4);
+    rig.hand_votes(&[1, 2, 3]);
+    rig.suspect(1, 4, 1).expect("reported");
+    rig.suspect(2, 4, 1).expect("reported");
+    rig.finish_all();
+    assert!(!rig.is_up(4));
+    // One that drains still has a say.
+    assert_eq!(rig.clone().drain(1, false), refused(&[too_few(2, 3)]));
+    // Nobody's word brings back one that has stopped.
+    let mut stopped = rig.clone();
+    stopped.down(4).expect("stops");
+    assert_eq!(stopped.block(1, false), refused(&[too_few(2, 3)]));
+    rig.block(1, false).expect("three are left with node 4");
+    assert!(rig.is_up(4));
+    assert!(
+        rig.view()
+            .shards
+            .iter()
+            .all(|shard| shard.current.is_some())
+    );
+
+    // The voters that are left have to reach each other, or nobody could undo
+    // this. Node 2 says that it does not reach node 3.
+    let mut rig = voters::rig(3, 4);
+    rig.suspect(1, 3, 1).expect("reported");
+    rig.suspect(2, 3, 1).expect("reported");
+    let no_majority = Concern::NoMajority { left: 1, need: 2 };
+    let Err(Rejected::Unsafe { concerns }) = rig.block(1, true) else {
+        panic!("no force takes the majority");
+    };
+    assert!(concerns.contains(&no_majority), "{concerns:?}");
+    let target = rig.incarnation(3);
+    rig.by(2, Command::Unsuspect { target, seq: 2 })
+        .expect("node 2 hears it again");
+    rig.block(1, true).expect("two of three are left");
+}
+
+/// Whether a node drains, is blocked or loses its weight, its zone goes.
+#[test]
+fn a_drain_and_a_block_tell_of_the_zones_that_are_left() {
+    let fewer = [Concern::FewerZones { left: 2, need: 3 }];
+    let mut rig = one_votes(3, 2, 4);
+    for (node, name) in [(1, "a"), (2, "a"), (3, "b"), (4, "c")] {
+        rig.update(node, zone(Some(name)), true).expect("changes");
+    }
+    assert_eq!(rig.update(4, weight(0), false), refused(&fewer));
+    assert_eq!(rig.drain(4, false), refused(&fewer));
+    assert_eq!(rig.block(4, false), refused(&fewer));
+    rig.clone().drain(2, false).expect("another is in its zone");
+    rig.clone().block(2, false).expect("another is in its zone");
+    // It is said once.
+    rig.drain(4, true).expect("the operator insists");
+    rig.block(4, false).expect("its zone is gone already");
 }
 
 /// One that is to have no seats still has them while they have nowhere to go,
@@ -429,21 +527,9 @@ fn nothing_that_a_blocked_node_said_counts_any_more() {
 #[test]
 fn a_blocked_node_has_no_say_in_who_is_up() {
     let mut rig = voters::rig(3, 5);
-    let suspect = |rig: &mut Rig, by: u64, node: u64, seq| {
-        let target = rig.incarnation(node);
-        let failed = Paths::PROBE;
-        rig.by(
-            by,
-            Command::Suspect {
-                target,
-                seq,
-                failed,
-            },
-        )
-    };
-    suspect(&mut rig, 3, 5, 1).expect("reported");
-    suspect(&mut rig, 2, 5, 1).expect("reported");
-    suspect(&mut rig, 1, 4, 1).expect("reported");
+    rig.suspect(3, 5, 1).expect("reported");
+    rig.suspect(2, 5, 1).expect("reported");
+    rig.suspect(1, 4, 1).expect("reported");
     assert!(!rig.is_up(5));
     rig.block(3, true).expect("blocked");
     assert!(rig.is_up(5), "one of three is no majority");
@@ -453,10 +539,10 @@ fn a_blocked_node_has_no_say_in_who_is_up() {
         .copied()
         .collect();
     assert_eq!(reporters, [NodeId(2)]);
-    assert_eq!(suspect(&mut rig, 3, 4, 2), Err(Rejected::NotPermitted));
-    assert_eq!(suspect(&mut rig, 1, 3, 2), Err(Rejected::NotPermitted));
+    assert_eq!(rig.suspect(3, 4, 2), Err(Rejected::NotPermitted));
+    assert_eq!(rig.suspect(1, 3, 2), Err(Rejected::NotPermitted));
     // The two that are left still judge, and only both together.
-    suspect(&mut rig, 1, 5, 3).expect("reported");
+    rig.suspect(1, 5, 3).expect("reported");
     assert!(!rig.is_up(5));
     rig.unblock(3).expect("let in");
     assert!(!rig.is_up(5));

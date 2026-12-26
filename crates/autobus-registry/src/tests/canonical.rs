@@ -633,9 +633,9 @@ fn a_fixed_trace_has_a_fixed_digest() {
 }
 
 const TRACE_DIGESTS: [&str; 3] = [
-    "f1e13f2641cda40807d6245fa5900d33e2740dd4913a678a58a42c0367f5d97d",
-    "b72b0cc67c184d4633daa2df285b7b1542ea7f58b6e05cb350b99cffb1a18843",
-    "2c5278d5156f5c5994e7394a6e094bae636b2faaba570269ececbc63939ad3da",
+    "2813a390cb841e73b8c5e23ab4c239c887dee088d680113192014d6a9fa037dd",
+    "466f92853a291b1ce611f698713ac750fde7ed7da394e23e6fb0f3968128e4ab",
+    "81d735e58cf26e21830d09c279d8f06540e1adf91077297a7437ae55a0343a65",
 ];
 
 /// Copies that are told of after the recovery, by a member that was never

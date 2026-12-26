@@ -504,7 +504,7 @@ fn join_second(memory: &Memory, snapshot: &Snapshot) -> Result<Engine<Memory>, O
 }
 
 /// All that a registry consists of.
-fn whole(engine: &Engine<Memory>) -> (Slot, Bytes, Bytes) {
+pub(super) fn whole(engine: &Engine<Memory>) -> (Slot, Bytes, Bytes) {
     let Snapshot {
         through,
         state,
@@ -513,28 +513,29 @@ fn whole(engine: &Engine<Memory>) -> (Slot, Bytes, Bytes) {
     (through, state, core)
 }
 
-/// What a power cut can leave of a join that failed at each of its
-/// operations. Each is either `expected` or no registry at all, and those
-/// that are none are returned.
-fn interrupted(
+/// What a power cut can leave if `create` failed at each of its operations.
+/// Each is either `expected` for the one in `seat` or no registry at all, and
+/// those that are none are returned.
+pub(super) fn interrupted(
     start: &Memory,
-    snapshot: &Snapshot,
+    create: impl Fn(&Memory) -> Result<Engine<Memory>, OpenError>,
+    seat: impl Fn() -> Seat,
     expected: &(Slot, Bytes, Bytes),
 ) -> Vec<Memory> {
     let copy = || Memory::new(start.disk().after_restart());
     let undisturbed = copy();
     let before = undisturbed.disk().operations;
-    drop(join_second(&undisturbed, snapshot).expect("joins"));
+    drop(create(&undisturbed).expect("nothing is in its way"));
     let mut nothing = Vec::new();
     for fail_at in before..undisturbed.disk().operations {
         let memory = copy();
         memory.disk().fail_at = Some(fail_at);
-        let joined = join_second(&memory, snapshot);
-        assert!(joined.is_err(), "operation {fail_at} did not matter");
-        drop(joined);
+        let created = create(&memory);
+        assert!(created.is_err(), "operation {fail_at} did not matter");
+        drop(created);
         for (what, disk) in aftermaths(&memory.disk()) {
             let memory = Memory::new(disk);
-            match open_as_seen(&memory, second_seat()) {
+            match open_as_seen(&memory, seat()) {
                 Ok(engine) => assert_eq!(whole(&engine), *expected),
                 Err(OpenError::Missing) => nothing.push(memory),
                 Err(error) => panic!("operation {fail_at}, {what}: {error}"),
@@ -568,6 +569,14 @@ fn a_join_leaves_a_whole_registry_or_none() {
         state
     };
     let (first, second) = (joined(older), joined(newer));
+    let interrupted = |start: &Memory, snapshot, expected| {
+        interrupted(
+            start,
+            |memory| join_second(memory, snapshot),
+            second_seat,
+            expected,
+        )
+    };
     let left = interrupted(&Memory::default(), older, &first);
     assert!(!left.is_empty());
     let mut left_again = 0;

@@ -23,6 +23,7 @@ use super::shut_out::{block, remove, unblock};
 use super::voters::promote;
 use super::*;
 use crate::Plan;
+use crate::state::Left;
 
 const SECOND_MS: u64 = 1_000;
 const MINUTE_MS: u64 = 60 * SECOND_MS;
@@ -162,12 +163,24 @@ impl Crowd {
     }
 
     fn step(&mut self) {
+        let (before, was_left) = (self.rig.view(), self.left());
+        let one_by_one = self.act();
+        // An operator who asks for a rebalance gets one to every node.
+        if one_by_one && was_left.is_none() {
+            self.check_new_seats(&before);
+        }
+        self.check_keys();
+    }
+
+    /// Does one thing. Returns whether it was one command at a time, so that
+    /// the nodes still are what they were for each.
+    fn act(&mut self) -> bool {
         let id = 1 + self.random.below(NODES);
         let node = self.node(id);
         let Some(from) = self.rig.speaker() else {
             let members = (1..=NODES).find(|id| self.node(*id).state.is_member());
             self.rig.boot(members.expect("most voters are"));
-            return;
+            return true;
         };
         match self.random.below(30) {
             0..=3 => {
@@ -207,12 +220,15 @@ impl Crowd {
             17 => self.revoke_on_the_way(id),
             22 => self.grant(id),
             23 => self.rebind(id),
-            20 | 21 => self.several(),
+            20 | 21 => {
+                self.several();
+                return false;
+            }
             18 | 19 => self.reseat(id),
             _ => {
                 let shards = self.rig.unresolved();
                 if shards.is_empty() {
-                    return;
+                    return true;
                 }
                 let shard = self.one_of(&shards);
                 let view = self.rig.view();
@@ -222,7 +238,59 @@ impl Crowd {
                 self.rig.apply(Some(from), command).expect("a true report");
             }
         }
-        self.check_keys();
+        true
+    }
+
+    /// What a rebalance still has to look at.
+    fn left(&self) -> Option<Left> {
+        let state = self.rig.registry.state().expect("a cluster");
+        state.cluster.rebalance.and_then(|last| last.left)
+    }
+
+    /// Whether a reseat gave up on `node` in the last hour.
+    fn is_given_up(&self, node: NodeId) -> bool {
+        let now = self.rig.view().time_ms;
+        let at = self.given_up.get(&node);
+        at.is_some_and(|at| now - at < 60 * MINUTE_MS)
+    }
+
+    /// Holds every epoch that began since `before` to who gets a seat there:
+    /// a node that a reseat gave up on only if there is nobody else.
+    fn check_new_seats(&mut self, before: &RegistryView) {
+        let view = self.rig.view();
+        let state = self.rig.registry.state().expect("a cluster");
+        let mut seen = Vec::new();
+        for (old, new) in before.shards.iter().zip(&view.shards) {
+            let exclusions = &state.shards[new.shard.0 as usize].exclusions;
+            let mut was = old.epochs.last();
+            for is in new.epochs.iter().filter(|is| old.epoch(is.key).is_none()) {
+                let named = |epoch: &EpochView, role| match role {
+                    Roles::SEQUENCER => vec![epoch.sequencer.node],
+                    _ => seats(epoch).1,
+                };
+                for role in [Roles::STORAGE, Roles::SEQUENCER] {
+                    let held = was.map_or(Vec::new(), |was| named(was, role));
+                    let has = named(is, role);
+                    let takes = view.nodes.iter().filter(|(_, node)| node.takes_seat(role));
+                    let mut left = takes.map(|(id, _)| *id).filter(|id| !has.contains(id));
+                    let is_out = |id: &NodeId| !held.contains(id) && self.is_given_up(*id);
+                    if has.iter().any(&is_out) {
+                        // One that had the seat lost it for a reason.
+                        let is_free = |id: &NodeId| {
+                            let is_known = held.contains(id) || exclusions.contains_key(id);
+                            !is_known && !self.is_given_up(*id)
+                        };
+                        assert_eq!(left.find(is_free), None, "{is:?}");
+                        seen.push("a last resort");
+                    } else if has.iter().any(|id| !held.contains(id)) && left.any(|id| is_out(&id))
+                    {
+                        seen.push("a node that is kept away");
+                    }
+                }
+                was = Some(is);
+            }
+        }
+        self.seen.extend(seen);
     }
 
     /// The slot of the last change that somebody goes by who has not seen
@@ -390,6 +458,12 @@ impl Crowd {
                 // Whatever the limits are.
                 let unresolved = self.rig.unresolved();
                 assert!(held.iter().all(|shard| unresolved.contains(shard)));
+                // Nobody has to insist on what stops no shard.
+                let goes_on = |shard: &ShardId| {
+                    let shard = now.shard(*shard).expect("a shard");
+                    shard.current.is_some()
+                };
+                assert!(is_forced(&command) || held.iter().all(goes_on));
                 self.seen.insert("blocked");
                 is_in == Some(NodeState::Blocked)
             }
@@ -774,7 +848,7 @@ impl Crowd {
 
     /// Where a placement from nothing would put a shard now, written the
     /// long way. `None` if there are too few nodes for it.
-    fn placed_anew(&self, shard: ShardId) -> Option<Seats> {
+    fn placed_anew(&self, shard: ShardId, is_out: impl Fn(NodeId, Roles) -> bool) -> Option<Seats> {
         let view = self.rig.view();
         let score = |id: NodeId| {
             let tickets = 0..view.nodes[&id].weight;
@@ -791,24 +865,22 @@ impl Crowd {
             let left = taking(Roles::STORAGE).filter(|id| !members.contains(id));
             let next = left.min_by_key(|id| {
                 let is_used = members.iter().any(|taken| zone(taken) == zone(id));
-                (is_used, score(*id), *id)
+                (is_out(*id, Roles::STORAGE), is_used, score(*id), *id)
             });
             members.push(next?);
         }
         members.sort_unstable();
-        let sequencer =
-            taking(Roles::SEQUENCER).min_by_key(|id| (!members.contains(id), score(*id), *id));
+        let sequencer = taking(Roles::SEQUENCER).min_by_key(|id| {
+            let is_out = is_out(*id, Roles::SEQUENCER);
+            (is_out, !members.contains(id), score(*id), *id)
+        });
         Some((sequencer?, members))
     }
 
     /// Lets time pass, and holds what a tick starts to what it may start.
     fn tick(&mut self, delta_ms: u64) {
         let before = self.rig.view();
-        let left = |rig: &Rig| {
-            let state = rig.registry.state().expect("a cluster");
-            state.cluster.rebalance.and_then(|last| last.left)
-        };
-        let was_left = left(&self.rig);
+        let was_left = self.left();
         let votes = |id: &u64| {
             let node = &before.nodes[&NodeId(*id)];
             node.up && before.cluster.voters.contains(&node.replica)
@@ -826,22 +898,11 @@ impl Crowd {
         // because it is better there.
         let (mut started, mut chosen, mut waited) = (Vec::new(), Vec::new(), Vec::new());
         let (mut stuck, mut elsewhere) = (Vec::new(), Vec::new());
-        // Those of them that would get a seat where a reseat gave up.
-        let mut barred = Vec::new();
-        let is_barred = |shard: &ShardView, target: &(NodeId, Vec<NodeId>)| {
-            let (sequencer, members) = shard.current().map(seats).expect("open");
-            let fresh = target.1.iter().filter(|node| !members.contains(node));
-            let sequencer = Some(&target.0).filter(|node| **node != sequencer);
-            fresh.chain(sequencer).any(|node| {
-                let at = self.given_up.get(node);
-                at.is_some_and(|at| after.time_ms - at < 60 * MINUTE_MS)
-            })
-        };
+        // Whether one would lie elsewhere if no reseat had given up on a node.
+        let mut is_kept_away = false;
         let mut unresolved = 0;
         for (old, new) in before.shards.iter().zip(&after.shards) {
             let shard = new.shard;
-            let target = self.placed_anew(shard);
-            let is_there = new.current().map(seats) == target;
             // One without an epoch gets the first in the same tick.
             let is_filled = old.current.is_none() && new.current.is_some();
             let last = |shard: &ShardView| {
@@ -851,6 +912,21 @@ impl Crowd {
                 last.map_or(0, |epoch| epoch.key.epoch.get())
             };
             let moves = last(new) - last(old) - u32::from(is_filled);
+            // Nobody who asks for a rebalance has it leave out a node, and a
+            // node that has a seat gets on with it.
+            let held = match moves {
+                0 => new.current(),
+                _ => new.epochs.iter().nth_back(1).map(Arc::as_ref),
+            };
+            let held = held.map(seats).unwrap_or((NodeId(0), Vec::new()));
+            let holds = |node, role| match role {
+                Roles::SEQUENCER => held.0 == node,
+                _ => held.1.contains(&node),
+            };
+            let target = self.placed_anew(shard, |node, role| {
+                was_left.is_none() && self.is_given_up(node) && !holds(node, role)
+            });
+            let is_there = new.current().map(seats) == target;
             if moves > 0 {
                 assert_eq!(moves, 1);
                 if !is_filled && after.has_to_move(old) {
@@ -859,10 +935,6 @@ impl Crowd {
                 } else {
                     chosen.push(shard);
                     assert!(is_there, "{shard:?}");
-                    if old.current.is_some_and(|key| old.epoch(key).is_some()) {
-                        let target = target.expect("it moved there");
-                        barred.extend(is_barred(old, &target).then_some(shard));
-                    }
                 }
                 continue;
             }
@@ -876,9 +948,8 @@ impl Crowd {
                 waited.push(shard);
             } else if !is_there {
                 elsewhere.push(shard);
-                let target = target.filter(|_| new.current.is_some());
-                let is_barred = target.is_some_and(|target| is_barred(new, &target));
-                barred.extend(is_barred.then_some(shard));
+            } else {
+                is_kept_away |= target != self.placed_anew(shard, |_, _| false);
             }
         }
         let blocked = stuck.len() as u32;
@@ -898,7 +969,7 @@ impl Crowd {
         // Nothing is moved for the better before what has to move.
         assert!(chosen.is_empty() || waited.is_empty());
 
-        let is_left = left(&self.rig);
+        let is_left = self.left();
         let state = self.rig.registry.state().expect("a cluster");
         let is_reseated = |shard: &ShardId| !state.shards[shard.0 as usize].reseats.is_empty();
         let is_handed_off = |shard: &ShardId| {
@@ -938,25 +1009,23 @@ impl Crowd {
             };
             assert_eq!(kept, failed);
         } else {
-            let stores = |node: &&NodeView| {
+            let gives = |node: &&NodeView| {
                 let gives = node.state == NodeState::Active && node.weight > 0;
-                gives && node.roles.contains(Roles::STORAGE)
+                gives && node.roles != Roles::NONE
             };
-            let mut stores = after.nodes.values().filter(stores);
-            let is_calm = stores.all(|node| node.up && !node.full) && started.is_empty();
+            let mut giving = after.nodes.values().filter(gives);
+            let is_calm = giving.all(|node| node.up && !node.full) && started.is_empty();
             let rate = u64::from(settings.trickle_rebalance_rate);
             let waited_ms = after.time_ms - self.trickled_ms;
             let is_due = is_calm && unresolved == 0 && rate * waited_ms >= MINUTE_MS;
             if chosen.is_empty() {
                 elsewhere.retain(|shard| !is_reseated(shard));
-                if is_due && has_room && !elsewhere.is_empty() {
-                    elsewhere.retain(|shard| !barred.contains(shard));
+                if is_due && has_room {
                     assert_eq!(elsewhere, []);
-                    self.seen.insert("no way back");
+                    self.seen.extend(is_kept_away.then_some("no way back"));
                 }
             } else {
                 assert!(is_due && chosen.len() == 1);
-                assert_eq!(barred.iter().find(|shard| chosen.contains(shard)), None);
                 self.trickled_ms = after.time_ms;
             }
         }
@@ -1088,7 +1157,10 @@ impl Crowd {
         assert_eq!(view.cluster.rebalance.and_then(|last| last.next), None);
         for shard in &view.shards {
             let epoch = shard.current().expect("a writable epoch");
-            assert_eq!(Some(seats(epoch)), self.placed_anew(shard.shard));
+            assert_eq!(
+                Some(seats(epoch)),
+                self.placed_anew(shard.shard, |_, _| false)
+            );
         }
         self.seen.insert(match is_asked {
             true => "all in place as asked",
@@ -1179,9 +1251,11 @@ fn every_schedule_of_operators_and_failures_ends_in_place() {
         "a grant again",
         "a grant from before",
         "a grant that waits",
+        "a last resort",
         "a late copy",
         "a late request for voters",
         "a move beside a stall",
+        "a node that is kept away",
         "a pause",
         "a rebalance",
         "a rebalance beside a drain",

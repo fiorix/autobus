@@ -187,7 +187,7 @@ pub fn view_of(
 }
 
 /// Reads `snapshot` the way a node of `genesis` does that starts from it.
-fn read(snapshot: &Bytes, genesis: &Genesis) -> Result<(Registry, Snapshot), OpenError> {
+pub(crate) fn read(snapshot: &Bytes, genesis: &Genesis) -> Result<(Registry, Snapshot), OpenError> {
     let read = Checkpoint::from_bytes(snapshot);
     let state = read.map_err(|_| OpenError::Unfit(GARBLED))?.state;
     let registry = Registry::from_snapshot(&state).map_err(|error| match error {
@@ -355,8 +355,9 @@ impl Shard {
         self.high_water = None;
         self.exclusions.clear();
         self.reseats.clear();
-        let unresolved = self.epochs.iter_mut().filter(|epoch| epoch.is_unresolved());
-        for epoch in unresolved {
+        // One that was handed over is no exception: if its last copy is lost
+        // as well, that can only be declared once its sequencer has stopped.
+        for epoch in &mut self.epochs {
             let marks = self.marks.iter().map(|mark| mark.through);
             let marked = marks.filter(|through| epoch.point(through.offset) == *through);
             let marked = marked.map(|through| through.offset).max();

@@ -16,7 +16,7 @@ use autobus_core::id::{NodeId, Roles, ShardId, Slot};
 use autobus_core::registry::{Moves, STALLED_AFTER_MS};
 
 use crate::apply::Changes;
-use crate::placement::{Seats, can_place};
+use crate::placement::{Cause, Seats, can_place};
 use crate::state::{Left, Node, Shard, State};
 
 /// How many shards a tick compares with a placement from nothing. That is
@@ -25,8 +25,8 @@ const COMPARED_PER_TICK: u32 = 256;
 
 const MINUTE_MS: u64 = 60_000;
 
-/// For how long after a reseat no shard goes by itself to a node that it gave
-/// up on. A disk or a link can be too slow for a shard and still answer
+/// For how long after a reseat a node that it gave up on is the last choice
+/// for a shard. A disk or a link can be too slow for a shard and still answer
 /// everybody who asks whether the node runs. Each shard that goes back there
 /// takes no writes until the next reseat.
 const NOT_BACK_MS: u64 = 60 * MINUTE_MS;
@@ -54,7 +54,7 @@ impl State {
             if !self.has_to_move(&self.shards[id.0 as usize]) {
                 continue;
             }
-            let seats = self.seats(id, self.last_epoch(id), None);
+            let seats = self.seats(id, Cause::Handoff, None);
             if seats.is_some_and(|seats| self.hand_off(slot, id, &seats, changes)) {
                 free -= 1;
             }
@@ -78,30 +78,16 @@ impl State {
         true
     }
 
-    /// Where a placement from nothing would put an open shard, if that is
-    /// elsewhere. A shard that was reseated lately stays where that put it:
-    /// it would go back to the node that caused it.
-    fn better_seats(&self, id: ShardId) -> Option<Seats> {
+    /// Where a placement from nothing would put an open shard for `cause`, if
+    /// that is elsewhere. A shard that was reseated lately stays where that
+    /// put it: it would go back to the node that caused it.
+    fn better_seats(&self, id: ShardId, cause: Cause) -> Option<Seats> {
         let shard = &self.shards[id.0 as usize];
         let open = shard.open().filter(|_| shard.reseats.is_empty())?;
         let members = open.members.iter().map(|member| member.replica.node);
-        self.seats(id, None, None).filter(|seats| {
+        self.seats(id, cause, None).filter(|seats| {
             seats.sequencer != open.sequencer.node || !members.eq(seats.replicas.iter().copied())
         })
-    }
-
-    /// Whether `seats` give a seat in a shard to a node that a reseat gave up
-    /// on, and that does not have it now.
-    fn goes_back(&self, id: ShardId, seats: &Seats) -> bool {
-        let is_out = |id: &NodeId| {
-            let node = self.nodes.get(id);
-            node.is_some_and(|node| node.given_up_ms.is_some())
-        };
-        let open = self.shards[id.0 as usize].open();
-        let holds = |id: &NodeId| open.is_some_and(|epoch| epoch.member(*id).is_some());
-        let sequences = open.is_some_and(|epoch| epoch.sequencer.node == seats.sequencer);
-        !sequences && is_out(&seats.sequencer)
-            || seats.replicas.iter().any(|id| !holds(id) && is_out(id))
     }
 
     /// Goes on with a rebalance that has `left` to look at, with `free` moves
@@ -132,7 +118,7 @@ impl State {
                 if !self.is_stalled_since(last_ms) {
                     break;
                 }
-            } else if let Some(seats) = self.better_seats(id)
+            } else if let Some(seats) = self.better_seats(id, Cause::Rebalance)
                 && self.hand_off(slot, id, &seats, changes)
             {
                 free -= 1;
@@ -159,7 +145,7 @@ impl State {
     /// that is due and nothing else is going on. The failures and joins of
     /// nodes leave shards elsewhere, and nobody has to ask for this. So nobody
     /// watches it either, and a shard whose place is with a node that failed
-    /// lately is passed over.
+    /// lately goes to the next best one until that is long ago.
     ///
     /// Once every shard is in its place, nothing is compared until something
     /// changes. A cluster at rest has little else to do in a tick.
@@ -173,15 +159,14 @@ impl State {
         if self.in_place == count || rate == 0 || waited_ms < MINUTE_MS.div_ceil(rate) {
             return;
         }
-        let is_away = |node: &Node| node.keeps_seat(Roles::STORAGE) && (!node.up || node.full);
+        let is_away = |node: &Node| node.kept_roles() != Roles::NONE && (!node.up || node.full);
         let mut shards = self.shards.iter();
         if self.nodes.values().any(is_away) || shards.any(|shard| shard.chain.is_some()) {
             return;
         }
         let end = count.min(self.in_place.saturating_add(COMPARED_PER_TICK));
         for id in (self.in_place..end).map(ShardId) {
-            if let Some(seats) = self.better_seats(id)
-                && !self.goes_back(id, &seats)
+            if let Some(seats) = self.better_seats(id, Cause::Trickle)
                 && self.hand_off(slot, id, &seats, changes)
             {
                 self.trickled_ms = now;

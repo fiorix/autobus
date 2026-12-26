@@ -19,7 +19,6 @@ use bytes::Bytes;
 use super::TestNode;
 use super::network::decided_through;
 use crate::Rewritten;
-use crate::apply::settings_are_valid;
 use crate::client::{Handle, Input, Shared};
 use crate::consensus::{genesis, max_payload};
 use crate::engine::Request;
@@ -628,7 +627,8 @@ impl ScriptedRegistry {
         let view = self.view();
         let mut settings = view.cluster.settings.clone();
         change(&mut settings);
-        if !settings_are_valid(&settings, view.cluster.max_dedup_window_ms) {
+        let longest_ms = view.cluster.max_dedup_window_ms;
+        if settings.check(longest_ms).is_err() {
             return Err(Rejected::Invalid);
         }
         let slot = self.land(&[]);

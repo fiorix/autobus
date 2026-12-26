@@ -184,6 +184,25 @@ fn a_cold_start_waits_for_every_active_storage_node() {
     assert!(rig.registry.state().expect("state").cold_since_ms.is_none());
 }
 
+/// The first sequencer back would get every shard, as the first stores would.
+#[test]
+fn a_cold_start_waits_for_every_node_that_sequences() {
+    let mut first = bootstrap(1, 16);
+    first.roles = Roles::STORAGE;
+    let sequencer = |weight| TestNode {
+        roles: Roles::SEQUENCER,
+        ..node(None, weight)
+    };
+    // The last one gets no seats, so nobody waits for it.
+    let mut rig = Rig::cold(first, vec![sequencer(1), sequencer(1), sequencer(0)]);
+    rig.boot(1);
+    rig.boot(2);
+    assert!(rig.view().shards.iter().all(|s| s.current.is_none()));
+    rig.boot(3);
+    let sequencers: Vec<_> = seats(&rig).iter().map(|(first, _)| *first).collect();
+    assert!([2, 3].iter().all(|node| sequencers.contains(node)));
+}
+
 #[test]
 fn a_cold_start_stops_waiting_after_the_holddown() {
     let mut rig = Rig::cold(bootstrap(3, 4), vec![plain_node(); 4]);
