@@ -33,6 +33,10 @@ pub const EXIT_AUTH: u8 = 4;
 pub const EXIT_AMBIGUOUS: u8 = 5;
 /// Exit code: gap encountered during read with `--fail-on-gap`.
 pub const EXIT_GAP: u8 = 6;
+/// How long the process waits for calls that still block when it is through. A
+/// disk that hangs never returns from one, and whoever watches the process has
+/// to see it end.
+const LAST_CALLS_WAIT: Duration = Duration::from_secs(1);
 /// Default per-request timeout when `--timeout` / `AUTOBUS_TIMEOUT` is omitted.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -222,5 +226,6 @@ fn main() -> ExitCode {
             Commands::Local(args) => cmd_local::run(&cli.global, args).await,
         }
     });
+    rt.shutdown_timeout(LAST_CALLS_WAIT);
     ExitCode::from(code)
 }

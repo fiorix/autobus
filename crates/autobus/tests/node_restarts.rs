@@ -118,24 +118,24 @@ impl Client {
     // a 503 until then. Nothing was sent on a connection that was never
     // made, so that refusal is asked again; any other failure is final.
     fn publish(&self, body: &str) -> (u64, u64) {
-        self.put(body, &[], |_| false)
+        position_of(&self.put(body, &[], |_| false))
     }
 
     // The same with an ID, for a node that may just have lost its proof of
     // contact and lets go of its clients. What became of a record that was
     // on its way then is unknown, and with its ID it can be sent again.
     fn publish_by_id(&self, body: &str) -> (u64, u64) {
-        self.put(body, &["--id", body], |out| out.status.code() == Some(5))
+        position_of(&self.put(body, &["--id", body], |out| out.status.code() == Some(5)))
     }
 
-    fn put(&self, body: &str, id: &[&str], again: impl Fn(&Output) -> bool) -> (u64, u64) {
+    fn put(&self, body: &str, id: &[&str], again: impl Fn(&Output) -> bool) -> String {
         let started = Instant::now();
         loop {
             let out = self.run(&[&["pub", QUEUE, body, "--json"], id].concat());
             let text = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
             if out.status.success() {
-                return position(field(&text, "cursor").expect("a cursor"));
+                return text.into_owned();
             }
             assert!(
                 (stderr.contains("HTTP error: 503") || again(&out))
@@ -216,6 +216,11 @@ fn position(cursor: &str) -> (u64, u64) {
     let mut parts = cursor.split(':').skip(1);
     let mut number = || parts.next().and_then(|part| part.parse().ok());
     (number().expect("an epoch"), number().expect("an offset"))
+}
+
+// The same of the record that a publish answered with `text`.
+fn position_of(text: &str) -> (u64, u64) {
+    position(field(text, "cursor").expect("a cursor"))
 }
 
 fn item(line: &str) -> Item {
@@ -540,6 +545,53 @@ fn a_registry_that_lost_the_boot_the_store_began_is_refused() {
         let stderr = refused(&data);
         assert!(stderr.contains("that the store began"), "{stderr}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The node has read the list of its starts and is about to add this one when the
+// disk stops answering. It has to end, or nobody ever starts it again.
+#[test]
+#[ignore = "waits for the minute after which a disk counts as one that hangs"]
+fn a_node_whose_disk_hangs_while_it_notes_its_start_ends_by_itself() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("node-note-hangs-{}", std::process::id()));
+    let (data, client) = cluster(&dir);
+    let file = data.join("starts");
+    let made = Command::new("mkfifo").arg(&file).status();
+    assert!(made.expect("mkfifo runs").success());
+
+    let mut child = Command::new(BIN)
+        .args(["run", "--data"])
+        .arg(&data)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run starts");
+    let started = Instant::now();
+    // The first read has its answer, and the next one waits for ever. If the
+    // node ends before it reads at all, nothing waits for this thread.
+    let answered = file.clone();
+    thread::spawn(move || std::fs::write(answered, ""));
+    let exit = loop {
+        let exit = child.try_wait().expect("the node can be waited for");
+        if exit.is_some() || started.elapsed() > Duration::from_secs(90) {
+            break exit;
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    let took = started.elapsed();
+    let _ = child.kill();
+    let out = child.wait_with_output().expect("its output");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(exit.and_then(|status| status.code()), Some(1), "{stderr}");
+    assert!(took > Duration::from_secs(55), "after {took:?}: {stderr}");
+    let named = format!("the registry's log in {} answered nothing", data.display());
+    assert!(stderr.contains(&named), "{stderr}");
+
+    // Nothing of that is left once the disk answers.
+    std::fs::remove_file(&file).expect("removed");
+    let node = Node::start(&data);
+    client.publish("after");
+    node.stop_gracefully();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -925,7 +977,11 @@ fn a_node_that_knows_more_than_a_new_generation_keeps_out_of_it() {
         .join(format!("node-generation-{}", std::process::id()));
     let (ahead, client) = cluster(&dir);
     let node = Node::start(&ahead);
-    client.publish("record-1");
+    let publish = |body: &str| {
+        let answer = client.put(body, &[], |_| false);
+        field(&answer, "stream").expect("a stream").to_owned()
+    };
+    let old_stream = publish("record-1");
     node.stop_gracefully();
     let behind = copy(&ahead, &dir.join("behind"));
     let node = Node::start(&ahead);
@@ -971,7 +1027,7 @@ fn a_node_that_knows_more_than_a_new_generation_keeps_out_of_it() {
     // then comes what is new. The one that is left out cannot come back.
     let node = Node::start(&behind);
     client.look(1, &|node| node["up"] == true);
-    client.publish("record-3");
+    let new_stream = publish("record-3");
     let why = refused_with(&ahead, &["--listen", &format!("127.0.0.1:{}", free_port())]);
     assert!(why.contains("runs elsewhere"), "{why}");
     let read = client.run(&["read", QUEUE, "--format", "jsonl"]);
@@ -994,6 +1050,8 @@ fn a_node_that_knows_more_than_a_new_generation_keeps_out_of_it() {
     let (after, same) = begin(new, "cursor");
     assert_eq!((old["seq"].as_u64(), first), (new["seq"].as_u64(), same));
     assert_ne!(before, after);
+    // Whoever knows only the stream and the number can tell them apart as well.
+    assert_ne!(old_stream, new_stream);
     assert_eq!(begin(gap, "next_after"), (after, "0:0".to_owned()));
     node.stop_gracefully();
     let _ = std::fs::remove_dir_all(&dir);

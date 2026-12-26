@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use autobus_core::disk::Disk;
+use autobus_core::disk::{Disk, DiskWork};
 use autobus_core::hash::shard_of;
 use autobus_core::id::{
     ClientKey, EpochKey, Incarnation, Member, NodeId, NodeKey, Offset, Permissions, ShardId, Slot,
@@ -576,9 +576,11 @@ pub struct Core<S, R, C> {
     // The store failed a flush. The node is closing its store to save what
     // it still holds, until this time at the latest, and then halts.
     failing: Option<MonoTime>,
-    // Writes of records, reads of them, the store's journal and the
-    // registry's log.
-    disks: [Watch; 5],
+    // Writes of records, reads of them, removals of their files, the store's
+    // journal, the registry's log, and the errands.
+    disks: [Watch; 6],
+    // The errands that the host was given, as calls to the disk they are for.
+    errands: DiskWork,
     // Whether this node's voter is the one that proposes for all. A
     // registry with one voter never says: that voter leads.
     leads: bool,
@@ -773,6 +775,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             shutdown: None,
             failing: None,
             disks: Default::default(),
+            errands: DiskWork::default(),
             leads: true,
             voters_hold_all: false,
             full,
@@ -1009,6 +1012,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             (Disk::Records, store.removals),
             (Disk::Journal, store.journal),
             (Disk::Registry, self.registry.disk()),
+            // The same disk, but the log can go on while one of these waits.
+            (Disk::Registry, self.errands),
         ];
         let mut stuck = None;
         for (watch, (disk, work)) in self.disks.iter_mut().zip(work) {
@@ -2666,6 +2671,14 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             self.boot_retry_at = Some(self.now + BOOT_RETRY);
             return;
         }
+        // An upgrade is never taken back, so this binary can never boot. It ends
+        // before it leaves anything: whatever watches the node starts it again
+        // and again.
+        let needed = self.view.cluster.cluster_version;
+        if !self.is_noted && self.config.max_cluster_version < needed {
+            self.halt(HaltReason::UnsupportedVersion { needed });
+            return;
+        }
         if !self.is_noted {
             // If this process ends after its boot was applied and before its
             // store has begun it, the next one can tell only by this that
@@ -2735,12 +2748,20 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     /// What the host has to put on record, since the last call. It answers
     /// with [`recorded`](Self::recorded), and the boot waits for that.
     pub fn take_errand(&mut self) -> Option<Errand> {
-        self.errand.take()
+        let errand = self.errand.take()?;
+        self.errands.started += 1;
+        self.tick();
+        // The first look at it is now, so that there is a time for the next:
+        // while the node boots, nothing else may ever wake it.
+        let [.., errands] = &mut self.disks;
+        errands.stuck(self.now, self.errands);
+        Some(errand)
     }
 
     /// The last errand is carried out, or, with `false`, cannot be. A node
     /// that cannot keep its starts apart from those of others does not run.
     pub fn recorded(&mut self, is_done: bool) {
+        self.errands.finished += 1;
         self.tick();
         if self.status != Status::Booting {
             return;
