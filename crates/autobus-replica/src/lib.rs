@@ -248,7 +248,9 @@ impl Replica {
                 self.halted = true;
                 self.fail_ranges(out);
             }
-            StoreEvent::Capacity { .. } => {}
+            // Whoever is asked for damaged records finds that out from the
+            // store, so nothing has to be kept here.
+            StoreEvent::Capacity { .. } | StoreEvent::Damage { .. } => {}
         }
     }
 

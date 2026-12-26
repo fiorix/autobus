@@ -917,6 +917,7 @@ impl Rig {
                 StoreEvent::Complete { ticket, result } => self.ended(ticket, result),
                 StoreEvent::Capacity { full } => self.refuses = full,
                 StoreEvent::Halted => assert!(self.trouble),
+                StoreEvent::Damage { key } => panic!("nothing of {key} is damaged"),
             }
         }
         if let Some(what) = self.armed.take_if(|_| !self.d.is_armed()) {

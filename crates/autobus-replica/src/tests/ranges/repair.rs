@@ -2,7 +2,7 @@ use super::*;
 use autobus_core::store::Install;
 use autobus_core::wire::{RangeReply, Repair};
 
-fn update(source: &mut Host, target: &mut Host) {
+pub(super) fn update(source: &mut Host, target: &mut Host) {
     let mut epoch = decided();
     epoch.committed_prefix = Offset::ZERO;
     let view = with_boot(
@@ -22,7 +22,7 @@ fn pair(src: &Memory, dst: &Memory) -> (Host, Host) {
     (source, target)
 }
 
-fn request(source: &Host, target: &Host) -> Repair {
+pub(super) fn request(source: &Host, target: &Host) -> Repair {
     let mut call = decided_call(span(1, 3));
     call.to = target.replica.boot;
     call.required_slot = Slot(20);
@@ -32,7 +32,7 @@ fn request(source: &Host, target: &Host) -> Repair {
     }
 }
 
-fn start(target: &mut Host, repair: Repair) {
+pub(super) fn start(target: &mut Host, repair: Repair) {
     target.out.clear();
     target.send(origin(LinkClass::Control, 77), Request::Repair(repair));
     target.drive();

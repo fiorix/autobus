@@ -63,6 +63,8 @@ struct Rig {
     // What went bad in one block since the start and is good in an earlier
     // one. The store finds that again when it starts, and not before.
     hidden: BTreeSet<(EpochKey, u64)>,
+    // What the store said last that it lacks.
+    gone: BTreeMap<EpochKey, BTreeSet<u64>>,
     seen: BTreeMap<&'static str, u32>,
 }
 
@@ -91,6 +93,7 @@ impl Rig {
             last: 0,
             hurt: BTreeSet::new(),
             hidden: BTreeSet::new(),
+            gone: BTreeMap::new(),
             seen: BTreeMap::new(),
         }
     }
@@ -137,6 +140,7 @@ impl Rig {
     fn call(&mut self, op: StoreOp) -> Result<StoreReply, StoreError> {
         let started = self.s.submit(op, self.now);
         let mut answer = None;
+        let mut told = Vec::new();
         for event in drive(&mut self.s) {
             match event {
                 StoreEvent::Complete { ticket, result } => {
@@ -153,12 +157,50 @@ impl Rig {
                     self.epochs.get_mut(&key).unwrap().failed = true;
                 }
                 StoreEvent::Capacity { .. } => {}
+                StoreEvent::Damage { key } => told.push(key),
                 StoreEvent::Halted => panic!("halted"),
             }
         }
+        self.look_what_lacks(&told);
         match started? {
             Started::Ready(reply) => Ok(reply),
             Started::Pending(_) => answer.unwrap(),
+        }
+    }
+
+    // The store tells of each piece of damage once, and of nothing else, and
+    // what it lacks is that.
+    fn look_what_lacks(&mut self, told: &[EpochKey]) {
+        for (key, known) in &self.epochs {
+            // A store that has just started can know of a lower floor.
+            let above = |of: BTreeSet<u64>| of.into_iter().filter(|n| *n > known.floor);
+            let gone: BTreeSet<u64> = above(each(&self.s.lacks(*key, &[]))).collect();
+            let before = self.gone.remove(key).unwrap_or_default();
+            let before: BTreeSet<u64> = above(before).collect();
+            assert!(before.is_subset(&gone), "{key}: {gone:?} of {before:?}");
+            let news = gone.len() - before.len();
+            let times = told.iter().filter(|of| *of == key).count();
+            let is_right = (times == 0) == (news == 0) && times <= news;
+            assert!(is_right, "{key}: {times} for {gone:?} after {before:?}");
+            if news > 0 {
+                assert!(gone.is_disjoint(&self.has_to_be_here(*key)), "{key}");
+            }
+            // Of what it is asked for it says no more than that, unless it
+            // never got to the disk, and never will.
+            let asked = OffsetRange::after(Offset::ZERO, off(known.accepted));
+            let lacks = above(each(&self.s.lacks(*key, asked.as_slice())));
+            let mut lacks: BTreeSet<u64> = lacks.collect();
+            let is_over = known.failed || known.member.replica != boot(self.boot);
+            let is_known = |n: &u64| !is_over || *n <= known.durable;
+            lacks.retain(is_known);
+            let named: BTreeSet<u64> = gone.iter().copied().filter(is_known).collect();
+            assert_eq!(lacks, named, "{key}");
+            self.gone.insert(*key, gone);
+        }
+        let unknown = blocks::key_of(7, 1);
+        assert_eq!(self.s.lacks(unknown, &[range(2, 5)]), [range(2, 5)]);
+        if !told.is_empty() {
+            self.note("tells of damage");
         }
     }
 
@@ -565,8 +607,18 @@ impl Rig {
             self.glitch();
         }
         for _ in 0..most {
-            // Nobody has asked for it, so there is nobody to be told.
-            assert_eq!(self.s.poll(), None);
+            let mut told = Vec::new();
+            while let Some(event) = self.s.poll() {
+                // Nobody has asked for it, so there is nothing to answer.
+                let StoreEvent::Damage { key } = event else {
+                    panic!("{event:?}")
+                };
+                told.push(key);
+            }
+            if !told.is_empty() {
+                self.look_what_lacks(&told);
+                self.note("tells of what it found by itself");
+            }
             if !self.s.step(Worker::Checker) {
                 break;
             }
@@ -596,6 +648,10 @@ impl Rig {
         let is_told = |n: &u64| told.contains(n);
         let missed: Vec<_> = held.difference(&good).filter(|n| !hides(n)).collect();
         assert!(missed.is_empty(), "{missed:?} of {key}: {held:?}");
+        let known_lost: BTreeSet<u64> = lost.iter().copied().filter(is_told).collect();
+        let lacks = each(&self.s.lacks(key, &[]));
+        let lacks: BTreeSet<u64> = lacks.into_iter().filter(is_told).collect();
+        assert_eq!(lacks, known_lost, "{key}");
         let there: BTreeSet<u64> = good.iter().copied().filter(is_told).collect();
         assert!(there.is_subset(&held), "{key}: {held:?} of {good:?}");
     }
@@ -683,6 +739,7 @@ impl Rig {
         self.s = self.d.open(self.cfg.clone()).unwrap();
         self.d.disarm();
         self.hidden.clear();
+        self.gone.clear();
         let found = self.s.startup().epochs.clone();
         for (key, known) in &mut self.epochs {
             let Some(found) = found.iter().find(|of| of.key == *key) else {
@@ -705,6 +762,9 @@ impl Rig {
             known.durable = known.durable.max(found.durable.get());
             known.lacks = each(&found.unavailable);
             known.lacks.retain(|n| *n > known.floor);
+        }
+        for key in self.epochs.keys() {
+            self.gone.insert(*key, each(&self.s.lacks(*key, &[])));
         }
         // Of an epoch that never got to the disk nothing is known.
         self.epochs.retain(|_, known| known.durable > 0);
@@ -810,6 +870,8 @@ fn whatever_a_store_says_of_an_epoch_is_what_its_disk_has() {
         "written again beside what is good",
         "started",
         "looked by itself",
+        "tells of damage",
+        "tells of what it found by itself",
     ] {
         let n = seen.get(what).copied().unwrap_or(0);
         assert!(n >= 10, "{what}: {n} of {seen:?}");
@@ -1198,7 +1260,8 @@ fn a_later_block_that_is_damaged_hides_nothing() {
     d.corrupt(&later.path, at + 6, 0x80).unwrap();
     let mut s = d.open(config()).unwrap();
     call(&mut s, StoreOp::BeginBoot(boot(21))).unwrap();
-    assert_eq!(numbers::shown(&s, "damaged_blocks_total"), 1.0);
+    assert_eq!(numbers::shown(&s, "damaged_blocks_total"), 0.0);
+    assert_eq!(s.lacks(member().key, &[range(1, 6)]), []);
     let said = report(&mut s);
     assert_eq!((said.tail, said.unavailable), (off(6), vec![]));
     assert!(call(&mut s, damage::verify(1, 6)).is_ok());

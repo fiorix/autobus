@@ -70,6 +70,7 @@ fn epoch() -> EpochView {
         recovered: None,
         locations: Vec::new(),
         evidence: Arc::default(),
+        lacking: Vec::new(),
     }
 }
 
@@ -125,6 +126,7 @@ fn view(epoch: EpochView, applied: u64) -> Arc<RegistryView> {
                             stopped: false,
                             suspected_by: BTreeMap::new(),
                             banned: Vec::new(),
+                            compared: false,
                         },
                     )
                 })
@@ -176,6 +178,8 @@ struct Host {
     store: Engine,
     out: Vec<Output>,
     now: MonoTime,
+    // How often the store has told of damage.
+    damage: u32,
 }
 
 impl Host {
@@ -209,6 +213,7 @@ impl Host {
             store,
             out: Vec::new(),
             now: NOW,
+            damage: 0,
         };
         host.store.submit(StoreOp::BeginBoot(boot), NOW).unwrap();
         host.drive();
@@ -223,6 +228,7 @@ impl Host {
     fn drive(&mut self) {
         for _ in 0..100 {
             while let Some(event) = self.store.poll() {
+                self.damage += u32::from(matches!(event, StoreEvent::Damage { .. }));
                 self.replica
                     .on_store_event(&mut self.store, self.now, event, &mut self.out);
             }

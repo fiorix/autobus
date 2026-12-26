@@ -21,6 +21,7 @@ use crate::count::{self, Count};
 use crate::inspect::check_node;
 use crate::io::{AlignedBuf, Device, finish, invalid};
 use crate::journal::{self, Entry, Journal, Status};
+use crate::kept::Kept;
 use crate::numbers::{Failed, Moment, Numbers, Shed, Timed};
 use crate::partition::{self, Batch, Flush};
 use crate::pins::{PinUsage, Pins};
@@ -266,6 +267,7 @@ pub struct Store {
     copies: BTreeMap<EpochKey, Slot>,
     // What is on record of them and was not found, or went bad since.
     lost: BTreeMap<EpochKey, Vec<OffsetRange>>,
+    kept: Kept,
     active: Option<Active>,
     barriers: Vec<Barrier>,
     reads: BTreeMap<Ticket, AfterRead>,
@@ -373,6 +375,7 @@ impl Store {
                 .map(|c| (c.key, c.decided_at))
                 .collect(),
             lost: recovery.lost,
+            kept: recovery.kept,
             installing: None,
             startup: recovery.startup,
             expected_node,
@@ -477,6 +480,7 @@ impl Store {
             // Nobody asks any more what is here of one that is trimmed whole.
             if self.pins.rise(key, floor) {
                 self.blocks.trim(key, floor);
+                self.kept.trim(key, floor);
                 if floor != Offset::MAX
                     && let Some(e) = self.epochs.get_mut(&key)
                 {
@@ -1090,13 +1094,20 @@ impl Store {
         }
     }
 
+    // Counts the broken ones that something is missed of.
+    fn note(&mut self, broken: &[Broken]) {
+        for of in broken {
+            if !self.gone_of(std::slice::from_ref(of)).is_empty() {
+                let addr = of.block.addr;
+                self.numbers.damage(addr.part, addr.offset);
+            }
+        }
+    }
+
     // Takes back what was said on the strength of blocks that turn out to be
     // broken. Returns what is gone.
     fn withdraw(&mut self, broken: &[Broken]) -> Vec<(EpochKey, OffsetRange)> {
-        for of in broken {
-            let addr = of.block.addr;
-            self.numbers.damage(addr.part, addr.offset);
-        }
+        self.note(broken);
         let lost = self.gone_of(broken);
         self.lose(&lost);
         for &(key, bad) in &lost {
@@ -1107,10 +1118,20 @@ impl Store {
             }
             self.refute(key, bad);
         }
+        let mut news: BTreeMap<EpochKey, Vec<_>> = BTreeMap::new();
+        for &(key, bad) in &lost {
+            news.entry(key).or_default().push(bad);
+        }
+        news.retain(|key, bad| self.kept.lose(*key, bad));
+        let news = news.into_keys().map(|key| StoreEvent::Damage { key });
+        self.events.extend(news);
         lost
     }
 
     fn is_here(&mut self, receipt: &RepairReceipt) {
+        for range in above(self.floor(receipt.key), &receipt.ranges) {
+            self.kept.add(receipt.key, range);
+        }
         if let Some(mut lost) = self.lost.remove(&receipt.key) {
             lost = without(&lost, &receipt.ranges);
             if !lost.is_empty() {
@@ -1599,6 +1620,7 @@ impl Store {
                 // The floor can have risen since they were on their way.
                 if self.floor(key) < range.last() {
                     self.blocks.add(key, range, &block);
+                    self.kept.add(key, range);
                     self.checks.grow(block.addr.part, self.now);
                 }
             }
@@ -1952,6 +1974,19 @@ impl LocalStore for Store {
     fn startup(&self) -> &Startup {
         &self.startup
     }
+    fn lacks(&self, key: EpochKey, ranges: &[OffsetRange]) -> Vec<OffsetRange> {
+        let floor = self.floor(key);
+        let asked = above(floor, &union(ranges.to_vec()));
+        let mut lacks = self.kept.lacks(key, &asked);
+        // What it has only in memory so far is not lacking, unless it can
+        // never be written.
+        if let Some(e) = self.epochs.get(&key).filter(|e| !e.failed)
+            && let Some(unwritten) = OffsetRange::after(e.durable, e.tail)
+        {
+            lacks = without(&lacks, &[unwritten]);
+        }
+        lacks
+    }
     fn disks(&self) -> StoreWork {
         self.d.disks()
     }
@@ -1995,6 +2030,7 @@ impl LocalStore for Store {
                     self.capacity(full);
                     // A copy hides what it takes the place of, and does not
                     // make good what the member had itself.
+                    self.note(&broken);
                     let lost = self.gone_of(&broken);
                     self.lose(&lost);
                     self.on_write(result);
