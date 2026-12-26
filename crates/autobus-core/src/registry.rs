@@ -2678,7 +2678,7 @@ pub enum SubmitError {
 /// How many nodes the new connections of a voter reach.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Reached {
-    /// Those that the last connection worked to.
+    /// Those that the last connection worked to, or the one before it.
     pub nodes: u32,
     /// How many it dials.
     pub of: u32,
