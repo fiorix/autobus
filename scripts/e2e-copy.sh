@@ -18,8 +18,14 @@
 #      records in the new epoch, kill node 1 with SIGKILL, swap in the copy,
 #      start node 1, and verify all three nodes.
 #   8. Repeat with SIGKILL for all three nodes at the same moment and all three
-#      restarted, once with a quiet-epoch copy on node 1 and once with a copy
-#      older than the epoch on node 1, and verify all three nodes after each.
+#      restarted:
+#      8a. quiet-epoch copy on node 1, waiting past the flush interval so nodes
+#          2 and 3 hold the new records on disk (every record must be kept).
+#      8b. older-than-epoch copy on node 1, waiting past the flush interval so
+#          nodes 2 and 3 hold the new records on disk (every record must be
+#          kept).
+#      8c. older-than-epoch copy on node 1, killing immediately before flush so
+#          records lost on all disks must be reported by an explicit loss gap.
 #
 # Data directories are created under target/ so the store accepts the
 # filesystem.
@@ -226,15 +232,19 @@ publish_batch() {
 # Reads $QUEUE at every node (1, 2, 3) and asserts that every acknowledged
 # record in $DIR/acked is either present with exact payload or covered by an
 # explicit loss gap, with no duplicates, out-of-order records, or node
-# disagreements. Prints a summary line per node.
+# disagreements. When $2 is "all-kept", also demands gapped=0 so no
+# acknowledged record may be lost in a gap. Prints a summary line per node.
 verify_all_nodes() {
     va_tag=$1
+    va_mode=${2:-allow-gap}
+    va_req_kept=0
+    [ "$va_mode" = "all-kept" ] && va_req_kept=1
     for n in 1 2 3; do
         "$BIN" --server "$(url "$n")" read "$QUEUE" --format jsonl \
             > "$DIR/read.${va_tag}.n${n}.jsonl" 2> "$DIR/read.${va_tag}.n${n}.err" \
             || fail "read $QUEUE at node $n ($va_tag) failed: $(cat "$DIR/read.${va_tag}.n${n}.err")"
 
-        summary=$(awk -v ack_file="$DIR/acked" '
+        summary=$(awk -v ack_file="$DIR/acked" -v req_kept="$va_req_kept" '
         function parse_cursor(c, out,    parts) {
             split(c, parts, ":")
             out["gen"] = parts[1]
@@ -344,6 +354,11 @@ verify_all_nodes() {
                     missing_n, ack_n, present, gapped, gap_n, missing_list) > "/dev/stderr"
                 exit 1
             }
+            if (req_kept && gapped > 0) {
+                printf("%d acknowledged record(s) lost in a gap when all had to be kept (acked=%d present=%d gapped=%d gaps=%d)\n",
+                    gapped, ack_n, present, gapped, gap_n) > "/dev/stderr"
+                exit 1
+            }
             if (gapped > 0) {
                 outcome = "loss told by gap"
             } else if (gap_n > 0) {
@@ -405,7 +420,7 @@ nodes_up 1 3
 shards_open 1
 
 echo "== 6. verify quiet-epoch copy across all three nodes"
-verify_all_nodes "quiet-copy"
+verify_all_nodes "quiet-copy" "all-kept"
 
 echo "== 7. copy older than the epoch: copy node 1, move to new epoch, publish, kill -9 node 1, swap copy"
 cp -a "$DIR/n1" "$DIR/n1-copy-old-ep"
@@ -425,7 +440,7 @@ mv "$DIR/n1-copy-old-ep" "$DIR/n1"
 start 1
 nodes_up 1 3
 shards_open 1
-verify_all_nodes "old-epoch-copy"
+verify_all_nodes "old-epoch-copy" "all-kept"
 
 kill_all_swap_and_restart() {
     ka_orig=$1
@@ -456,7 +471,7 @@ kill_all_swap_and_restart() {
     shards_open 1
 }
 
-echo "== 8a. kill -9 all three at once with a quiet-epoch copy on node 1, start all three back"
+echo "== 8a. kill -9 all three at once with a quiet-epoch copy on node 1 after flush, start all three back"
 EP8A=$(open_epoch_num 1)
 publish_batch 1 "all3-quiet-pre" 4 "$EP8A"
 echo "   published 4 records in epoch $EP8A; resting 35 s so disks record that epoch $EP8A is quiet"
@@ -464,10 +479,14 @@ sleep 35
 cp -a "$DIR/n1" "$DIR/n1-copy-all3-quiet"
 publish_batch 1 "all3-quiet-post" 4 "$EP8A"
 echo "   published 4 more records in epoch $EP8A (total acked: $(wc -l < "$DIR/acked" | tr -d ' '))"
+# Storage flushes buffered writes every 1 s (flush_interval), and open-epoch
+# disk flush progress is not exposed externally; wait 3 s so nodes 2 and 3 have
+# the four records synced on disk while the epoch is still open (quiesce is 30 s).
+sleep 3
 kill_all_swap_and_restart "n1-orig-all3-quiet" "n1-copy-all3-quiet"
-verify_all_nodes "all3-quiet-kill9"
+verify_all_nodes "all3-quiet-flushed-kill9" "all-kept"
 
-echo "== 8b. kill -9 all three at once with an older-than-epoch copy on node 1, start all three back"
+echo "== 8b. kill -9 all three at once with an older-than-epoch copy on node 1 after flush, start all three back"
 cp -a "$DIR/n1" "$DIR/n1-copy-all3-old-ep"
 EP_BEFORE8B=$(open_epoch_num 1)
 stop 2 TERM 0
@@ -478,7 +497,24 @@ EP8B=$(open_epoch_num 1)
 [ "$EP8B" -gt "$EP_BEFORE8B" ] || fail "shard 0 epoch did not advance for step 8b ($EP_BEFORE8B -> $EP8B)"
 publish_batch 1 "all3-old-ep-post" 4 "$EP8B"
 echo "   moved shard 0 to epoch $EP8B and published 4 records (total acked: $(wc -l < "$DIR/acked" | tr -d ' '))"
+# Wait 3 s past flush_interval (1 s) so nodes 2 and 3 hold epoch $EP8B on disk
+# before SIGKILL; no external command exposes open-epoch replica flush progress.
+sleep 3
 kill_all_swap_and_restart "n1-orig-all3-old-ep" "n1-copy-all3-old-ep"
-verify_all_nodes "all3-old-ep-kill9"
+verify_all_nodes "all3-old-ep-flushed-kill9" "all-kept"
+
+echo "== 8c. kill -9 all three at once immediately with an older-than-epoch copy on node 1, start all three back"
+cp -a "$DIR/n1" "$DIR/n1-copy-all3-immediate"
+EP_BEFORE8C=$(open_epoch_num 1)
+stop 2 TERM 0
+start 2
+nodes_up 1 3
+shards_open 1
+EP8C=$(open_epoch_num 1)
+[ "$EP8C" -gt "$EP_BEFORE8C" ] || fail "shard 0 epoch did not advance for step 8c ($EP_BEFORE8C -> $EP8C)"
+publish_batch 1 "all3-immediate-post" 4 "$EP8C"
+echo "   moved shard 0 to epoch $EP8C and published 4 records (total acked: $(wc -l < "$DIR/acked" | tr -d ' '))"
+kill_all_swap_and_restart "n1-orig-all3-immediate" "n1-copy-all3-immediate"
+verify_all_nodes "all3-immediate-kill9" "allow-gap"
 
 echo "e2e-copy: ok"
