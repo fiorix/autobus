@@ -801,12 +801,70 @@ fn cursor_at_or_past(cur: Cursor, target: Cursor) -> bool {
 }
 
 struct PubOutcome {
+    conn_gen: u64,
     measured: bool,
     queue_idx: usize,
     q_seq: u64,
     due_at: Instant,
     finished_at: Instant,
     result: Result<bool, ClientError>,
+}
+
+fn record_writer_outcome<T>(
+    outcome: PubOutcome,
+    track_acked_bits: bool,
+    stats: &mut WriterStats,
+    client: &mut Option<(u64, T)>,
+) {
+    match outcome.result {
+        Ok(duplicate) => {
+            if track_acked_bits {
+                stats.acked_bits[outcome.queue_idx].insert(outcome.q_seq);
+            }
+            if duplicate {
+                stats.unexpected_duplicates += 1;
+            }
+            if outcome.measured {
+                stats.acknowledged += 1;
+                let lat_us = outcome
+                    .finished_at
+                    .saturating_duration_since(outcome.due_at)
+                    .as_micros() as u64;
+                stats.latency.record_us(lat_us);
+            }
+        }
+        Err(ClientError::Server(env)) => {
+            if outcome.measured {
+                let reason = if env.error.reason.is_empty() {
+                    format!("http_{}", env.error.code)
+                } else {
+                    env.error.reason.clone()
+                };
+                *stats.refused.entry(reason).or_insert(0) += 1;
+            }
+        }
+        Err(ClientError::ServerErr(_)) => {
+            if outcome.measured {
+                *stats.refused.entry("server_err".to_owned()).or_insert(0) += 1;
+            }
+        }
+        Err(ClientError::Disconnected(_) | ClientError::ServiceUnavailable(_)) => {
+            if outcome.measured {
+                stats.unanswered += 1;
+            }
+            if client
+                .as_ref()
+                .is_some_and(|(conn_gen, _)| *conn_gen == outcome.conn_gen)
+            {
+                *client = None;
+            }
+        }
+        Err(_) => {
+            if outcome.measured {
+                stats.unanswered += 1;
+            }
+        }
+    }
 }
 
 struct WriterStats {
@@ -867,59 +925,12 @@ async fn run_writer(conn_idx: usize, initial_client: Client, shared: WriterShare
         },
     };
 
-    let mut client: Option<Arc<Client>> = Some(Arc::new(initial_client));
+    let mut next_conn_gen: u64 = 1;
+    let mut client: Option<(u64, Arc<Client>)> = Some((next_conn_gen, Arc::new(initial_client)));
     let mut inflight: JoinSet<PubOutcome> = JoinSet::new();
     let mut next_k: u64 = 0;
     let mut conn_q_seq: Vec<u64> = vec![0; q_count];
     let mut reconnect_attempts: usize = 0;
-
-    let record_outcome =
-        |outcome: PubOutcome, stats: &mut WriterStats, client: &mut Option<Arc<Client>>| {
-            match outcome.result {
-                Ok(duplicate) => {
-                    if shared.track_acked_bits {
-                        stats.acked_bits[outcome.queue_idx].insert(outcome.q_seq);
-                    }
-                    if duplicate {
-                        stats.unexpected_duplicates += 1;
-                    }
-                    if outcome.measured {
-                        stats.acknowledged += 1;
-                        let lat_us = outcome
-                            .finished_at
-                            .saturating_duration_since(outcome.due_at)
-                            .as_micros() as u64;
-                        stats.latency.record_us(lat_us);
-                    }
-                }
-                Err(ClientError::Server(env)) => {
-                    if outcome.measured {
-                        let reason = if env.error.reason.is_empty() {
-                            format!("http_{}", env.error.code)
-                        } else {
-                            env.error.reason.clone()
-                        };
-                        *stats.refused.entry(reason).or_insert(0) += 1;
-                    }
-                }
-                Err(ClientError::ServerErr(_)) => {
-                    if outcome.measured {
-                        *stats.refused.entry("server_err".to_owned()).or_insert(0) += 1;
-                    }
-                }
-                Err(ClientError::Disconnected(_) | ClientError::ServiceUnavailable(_)) => {
-                    if outcome.measured {
-                        stats.unanswered += 1;
-                    }
-                    *client = None;
-                }
-                Err(_) => {
-                    if outcome.measured {
-                        stats.unanswered += 1;
-                    }
-                }
-            }
-        };
 
     loop {
         if next_k >= end_k || Instant::now() >= shared.measure_end {
@@ -929,7 +940,9 @@ async fn run_writer(conn_idx: usize, initial_client: Client, shared: WriterShare
         // Drain any already-completed in-flight tasks without blocking.
         while let Some(joined) = inflight.try_join_next() {
             match joined {
-                Ok(outcome) => record_outcome(outcome, &mut stats, &mut client),
+                Ok(outcome) => {
+                    record_writer_outcome(outcome, shared.track_acked_bits, &mut stats, &mut client)
+                }
                 Err(_) => stats.unanswered += 1,
             }
         }
@@ -944,7 +957,12 @@ async fn run_writer(conn_idx: usize, initial_client: Client, shared: WriterShare
                     _ = tokio::time::sleep_until(tokio::time::Instant::from_std(wake)) => {}
                     Some(joined) = inflight.join_next(), if !inflight.is_empty() => {
                         if let Ok(outcome) = joined {
-                            record_outcome(outcome, &mut stats, &mut client);
+                            record_writer_outcome(
+                                outcome,
+                                shared.track_acked_bits,
+                                &mut stats,
+                                &mut client,
+                            );
                         }
                     }
                 }
@@ -963,7 +981,8 @@ async fn run_writer(conn_idx: usize, initial_client: Client, shared: WriterShare
             let dial_deadline = (Instant::now() + shared.timeout).min(shared.measure_end);
             match Client::connect_with_deadline(cfg, Some(dial_deadline.into())).await {
                 Ok(c) => {
-                    client = Some(Arc::new(c));
+                    next_conn_gen = next_conn_gen.wrapping_add(1);
+                    client = Some((next_conn_gen, Arc::new(c)));
                     reconnect_attempts = 0;
                 }
                 Err(_) => continue,
@@ -988,7 +1007,12 @@ async fn run_writer(conn_idx: usize, initial_client: Client, shared: WriterShare
             tokio::select! {
                 Some(joined) = inflight.join_next() => {
                     match joined {
-                        Ok(outcome) => record_outcome(outcome, &mut stats, &mut client),
+                        Ok(outcome) => record_writer_outcome(
+                            outcome,
+                            shared.track_acked_bits,
+                            &mut stats,
+                            &mut client,
+                        ),
                         Err(_) => stats.unanswered += 1,
                     }
                 }
@@ -1005,7 +1029,12 @@ async fn run_writer(conn_idx: usize, initial_client: Client, shared: WriterShare
                 _ = tokio::time::sleep_until(tokio::time::Instant::from_std(sleep_to)) => {}
                 Some(joined) = inflight.join_next(), if !inflight.is_empty() => {
                     match joined {
-                        Ok(outcome) => record_outcome(outcome, &mut stats, &mut client),
+                        Ok(outcome) => record_writer_outcome(
+                            outcome,
+                            shared.track_acked_bits,
+                            &mut stats,
+                            &mut client,
+                        ),
                         Err(_) => stats.unanswered += 1,
                     }
                 }
@@ -1014,7 +1043,10 @@ async fn run_writer(conn_idx: usize, initial_client: Client, shared: WriterShare
         }
 
         // Fire all records due right now while capacity remains.
-        let Some(active_client) = client.as_ref().map(Arc::clone) else {
+        let Some((active_conn_gen, active_client)) = client
+            .as_ref()
+            .map(|(gen_num, c)| (*gen_num, Arc::clone(c)))
+        else {
             continue;
         };
         while next_k < end_k && inflight.len() < shared.max_inflight {
@@ -1072,6 +1104,7 @@ async fn run_writer(conn_idx: usize, initial_client: Client, shared: WriterShare
                     .await
                     .map(|r| r.duplicate);
                 PubOutcome {
+                    conn_gen: active_conn_gen,
                     measured,
                     queue_idx,
                     q_seq,
@@ -1092,7 +1125,12 @@ async fn run_writer(conn_idx: usize, initial_client: Client, shared: WriterShare
             inflight.abort_all();
             while let Some(joined) = inflight.join_next().await {
                 if let Ok(outcome) = joined {
-                    record_outcome(outcome, &mut stats, &mut client);
+                    record_writer_outcome(
+                        outcome,
+                        shared.track_acked_bits,
+                        &mut stats,
+                        &mut client,
+                    );
                 } else {
                     stats.unanswered += 1;
                 }
@@ -1102,7 +1140,12 @@ async fn run_writer(conn_idx: usize, initial_client: Client, shared: WriterShare
         tokio::select! {
             Some(joined) = inflight.join_next() => {
                 match joined {
-                    Ok(outcome) => record_outcome(outcome, &mut stats, &mut client),
+                    Ok(outcome) => record_writer_outcome(
+                        outcome,
+                        shared.track_acked_bits,
+                        &mut stats,
+                        &mut client,
+                    ),
                     Err(_) => stats.unanswered += 1,
                 }
             }
@@ -1112,7 +1155,7 @@ async fn run_writer(conn_idx: usize, initial_client: Client, shared: WriterShare
         }
     }
 
-    if let Some(c) = client.take()
+    if let Some((_, c)) = client.take()
         && let Ok(owned) = Arc::try_unwrap(c)
     {
         owned.close().await;
@@ -2801,5 +2844,95 @@ mod tests {
         );
         assert!(report.records.sent < report.records.due);
         assert!(report.ack_latency_ms.p50.is_some());
+    }
+
+    #[test]
+    fn stale_disconnect_does_not_drop_newer_connection() {
+        let now = Instant::now();
+        let mut stats = WriterStats {
+            due: 4,
+            sent: 4,
+            acknowledged: 0,
+            refused: BTreeMap::new(),
+            unanswered: 0,
+            unexpected_duplicates: 0,
+            latency: Histogram::new(),
+            acked_bits: Vec::new(),
+        };
+        let mut client = Some((2u64, ()));
+
+        // Late replies from connection 1 must NOT drop connection 2.
+        record_writer_outcome(
+            PubOutcome {
+                conn_gen: 1,
+                measured: true,
+                queue_idx: 0,
+                q_seq: 0,
+                due_at: now,
+                finished_at: now,
+                result: Err(ClientError::Disconnected("old socket closed".into())),
+            },
+            false,
+            &mut stats,
+            &mut client,
+        );
+        assert_eq!(client, Some((2, ())));
+        assert_eq!(stats.unanswered, 1);
+
+        record_writer_outcome(
+            PubOutcome {
+                conn_gen: 1,
+                measured: true,
+                queue_idx: 0,
+                q_seq: 1,
+                due_at: now,
+                finished_at: now,
+                result: Err(ClientError::ServiceUnavailable("old socket gone".into())),
+            },
+            false,
+            &mut stats,
+            &mut client,
+        );
+        assert_eq!(client, Some((2, ())));
+        assert_eq!(stats.unanswered, 2);
+
+        // A disconnect from connection 2 itself drops connection 2.
+        record_writer_outcome(
+            PubOutcome {
+                conn_gen: 2,
+                measured: true,
+                queue_idx: 0,
+                q_seq: 2,
+                due_at: now,
+                finished_at: now,
+                result: Err(ClientError::Disconnected("current socket closed".into())),
+            },
+            false,
+            &mut stats,
+            &mut client,
+        );
+        assert_eq!(client, None);
+        assert_eq!(stats.unanswered, 3);
+
+        // ServiceUnavailable from connection 3 itself also drops connection 3.
+        client = Some((3, ()));
+        record_writer_outcome(
+            PubOutcome {
+                conn_gen: 3,
+                measured: false,
+                queue_idx: 0,
+                q_seq: 3,
+                due_at: now,
+                finished_at: now,
+                result: Err(ClientError::ServiceUnavailable(
+                    "current unavailable".into(),
+                )),
+            },
+            false,
+            &mut stats,
+            &mut client,
+        );
+        assert_eq!(client, None);
+        assert_eq!(stats.unanswered, 3);
     }
 }
