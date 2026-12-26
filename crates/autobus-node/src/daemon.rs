@@ -1520,7 +1520,7 @@ async fn torn_down(
     });
     let tell = |alerts: Vec<Alert>| {
         for alert in alerts {
-            notify(Notice::StateDiffers(alert));
+            notify(Notice::Alert(alert));
         }
     };
     let ending = async {
@@ -1644,7 +1644,7 @@ impl Told {
 
     fn alerts(&mut self, handle: &Handle, notify: &impl Fn(Notice)) {
         for alert in handle.take_alerts() {
-            notify(Notice::StateDiffers(alert));
+            notify(Notice::Alert(alert));
         }
     }
 }
@@ -1688,10 +1688,9 @@ pub enum Notice {
         /// Whether it came up.
         up: bool,
     },
-    /// The registry state of another node differs from this node's at
-    /// the same slot, and this node was not stopped for it. One of the
-    /// two is wrong, and nothing in the cluster can tell which.
-    StateDiffers(Alert),
+    /// Something that the node goes on in spite of, and that an operator
+    /// has to look at.
+    Alert(Alert),
     /// An admin key that an operator left with this node is on record. It
     /// may have been before, and may have been revoked since.
     KeyTaken {
@@ -1997,7 +1996,7 @@ mod tests {
         let wait = Duration::from_millis(200);
         let ended = torn_down(wait, stuck, &|notice| told.borrow_mut().push(notice)).await;
         assert!(!ended);
-        assert_eq!(told.into_inner(), [Notice::StateDiffers(alert)]);
+        assert_eq!(told.into_inner(), [Notice::Alert(alert)]);
         drop(release);
     }
 
