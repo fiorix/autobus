@@ -13,7 +13,7 @@ use autobus_core::id::{
 };
 use autobus_core::registry::{
     Applied, Bootstrap, Command, DurableReport, MAX_PAYLOAD, MAX_SHARDS, NodeState, Outcome, Phase,
-    Proposal, Rejected, Settings,
+    Proposal, Rebind, Rejected, Settings,
 };
 
 use crate::admission::{Candidate, Checked, TokenRequest};
@@ -240,11 +240,7 @@ pub(crate) fn apply(
             roles,
             weight,
         } => {
-            // Its refusal must not be taken for one of the candidate.
-            let seed = state.nodes.get(&from.node);
-            if !seed.is_some_and(Node::is_ready) {
-                return Err(Rejected::NotReady { node: from.node });
-            }
+            state.require_seed(from.node)?;
             let candidate = Candidate {
                 key: *key,
                 url,
@@ -346,6 +342,23 @@ pub(crate) fn apply(
                 return Err(Rejected::NotPermitted);
             }
             state.node_grant(slot, from.node, *grant, *key, changes)
+        }
+        Command::Rebind {
+            generation,
+            node,
+            expect,
+            operation,
+            last_boot,
+        } => {
+            state.require_seed(from.node)?;
+            if *generation != state.generation() {
+                return Err(Rejected::Invalid);
+            }
+            let request = Rebind {
+                operation: *operation,
+                previous: *expect,
+            };
+            state.rebind(*node, request, *last_boot, changes)
         }
     }
 }
@@ -489,6 +502,16 @@ impl State {
             Err(Rejected::StaleIncarnation {
                 current: node.boot_slot(),
             })
+        }
+    }
+
+    /// Requires `node` to run and to stay, because another one comes in on
+    /// its word. Its refusal must not be taken for one of the other.
+    fn require_seed(&self, node: NodeId) -> Result<(), Rejected> {
+        if self.nodes.get(&node).is_some_and(Node::is_ready) {
+            Ok(())
+        } else {
+            Err(Rejected::NotReady { node })
         }
     }
 

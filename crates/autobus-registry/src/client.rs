@@ -129,16 +129,17 @@ impl LocalRegistry {
         Self::start_in(dir, waker, |files| Engine::open(files, seat))
     }
 
-    /// Creates the registry of a node that another one has just admitted, in
-    /// `dir`, which must exist and be locked by the caller. If this fails or
-    /// the process dies, `dir` holds either the whole registry or none.
+    /// Creates the registry of a node that another one has just admitted, or
+    /// got another member ID for, in `dir`, which must exist and be locked by
+    /// the caller. If this fails or the process dies, `dir` holds either the
+    /// whole registry or none.
     ///
     /// `snapshot` was read from a seed and covers `admitted.through`. It has
-    /// to hold the node as `admitted` describes it, active and never booted,
+    /// to hold the node as `admitted` describes it, with the same last boot,
     /// or it is [`Unfit`](OpenError::Unfit) and nothing is written. A node
-    /// that has booted or votes is refused, because what it told the others
-    /// is not in the snapshot. The caller keeps the genesis and the replica
-    /// for [`open`](Self::open).
+    /// that votes or has begun another boot is refused, because what it told
+    /// the others is not in the snapshot. The caller keeps the genesis and the
+    /// replica for [`open`](Self::open).
     ///
     /// Nothing is sent. Until somebody opens the registry, `dir` can be
     /// emptied and filled again.

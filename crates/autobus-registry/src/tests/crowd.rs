@@ -47,6 +47,9 @@ struct Crowd {
     tokens: u8,
     /// What nodes brought in from their disks, whose files may still be there.
     grants: BTreeSet<(u64, [u8; 16])>,
+    /// How often each node asked for another member ID. The count names the
+    /// operation.
+    rebinds: BTreeMap<u64, u8>,
     /// When a shard was moved without anybody asking for it.
     trickled_ms: u64,
     /// What the schedule got to.
@@ -139,6 +142,7 @@ impl Crowd {
             late: Vec::new(),
             tokens: 0,
             grants: BTreeSet::new(),
+            rebinds: BTreeMap::new(),
             trickled_ms: 0,
             seen: BTreeSet::new(),
         }
@@ -197,6 +201,7 @@ impl Crowd {
             }
             17 => self.revoke_on_the_way(id),
             22 => self.grant(id),
+            23 => self.rebind(id),
             20 | 21 => self.several(),
             18 | 19 => self.reseat(id),
             _ => {
@@ -248,7 +253,7 @@ impl Crowd {
         let changed = seen(self.node(id).changed);
         let configured = seen(view.cluster.configured);
         let force = self.random.below(2) == 0;
-        let command = match self.random.below(22) {
+        let command = match self.random.below(24) {
             0 | 1 => drain(id, changed, force),
             2 | 3 => undrain(id, changed),
             4 => set_config(configured, replicas(self.one_of(&[1, 3])), true),
@@ -268,7 +273,7 @@ impl Crowd {
             }
             11 => block(id, changed, force),
             12 => unblock(id, changed),
-            13 => {
+            13 | 22 | 23 => {
                 // Seldom one that is ready for it otherwise.
                 let mut nodes = (1..=NODES).map(|id| (id, self.node(id)));
                 let blocked = nodes.find(|(_, node)| node.state == NodeState::Blocked);
@@ -577,6 +582,105 @@ impl Crowd {
             changed: self.rig.applied(),
         };
         assert_eq!(now, expected);
+    }
+
+    /// Has somebody ask for another member ID for node `id`, which may name
+    /// what was so before, run by now, or vote.
+    fn rebind(&mut self, id: u64) {
+        let Some(from) = self.rig.speaker() else {
+            return;
+        };
+        let (before, bytes) = (self.rig.view(), self.rig.state_bytes());
+        // Seldom one that is ready for it otherwise, or has asked before.
+        let ready = before.nodes.iter().filter(|(_, node)| {
+            let votes = before.cluster.voters.contains(&node.replica);
+            node.state.is_member() && !votes && !node.up || node.rebind.is_some()
+        });
+        let ready: Vec<_> = ready.map(|(id, _)| id.0).collect();
+        let id = match self.random.below(3) {
+            0 => id,
+            _ if ready.is_empty() => id,
+            _ => self.one_of(&ready),
+        };
+        let (seed, node) = (&before.nodes[&from.node], &before.nodes[&NodeId(id)]);
+        let last = node.rebind;
+        let count = self.rebinds.get(&id).copied().unwrap_or(0);
+        let is_again = count > 0 && self.random.below(3) == 0;
+        let operation = [if is_again { count } else { count + 1 }; 16];
+        let had = last.map_or(node.replica, |last| last.previous);
+        let present = node.replica;
+        let expect = match self.random.below(6) {
+            0 => had,
+            1 => ReplicaId(1),
+            _ if is_again => had,
+            _ => present,
+        };
+        let current = self.rig.incarnation(id);
+        let last_boot = match self.random.below(6) {
+            0 => None,
+            1 => Some(Incarnation {
+                boot_slot: Slot(current.boot_slot.0.saturating_sub(1)),
+                ..current
+            }),
+            _ => Some(current),
+        };
+        let command = Command::Rebind {
+            generation: GENERATION,
+            node: NodeId(id),
+            expect,
+            operation,
+            last_boot,
+        };
+        let expected = if seed.state != NodeState::Active || !seed.up {
+            Err(Rejected::NotReady { node: from.node })
+        } else if !node.state.is_member() {
+            Err(Rejected::NodeIs { state: node.state })
+        } else if is_again && last.is_some_and(|last| last.operation == operation) {
+            match expect == had {
+                true => Ok(present),
+                false => Err(Rejected::NonceConflict),
+            }
+        } else if expect != present {
+            let operation = last.map(|last| last.operation);
+            Err(Rejected::Rebound {
+                replica: present,
+                operation,
+            })
+        } else if before.cluster.voters.contains(&present) {
+            Err(Rejected::StillVotes)
+        } else if last_boot != Some(current) {
+            Err(Rejected::StaleBoot { current: node.boot })
+        } else if node.up {
+            Err(Rejected::StillRuns)
+        } else {
+            // One more than anybody ever had.
+            let others = before.nodes.values();
+            let had = others.flat_map(|node| {
+                let last = node.rebind.map(|last| last.previous);
+                [Some(node.replica), last]
+            });
+            let highest = had.flatten().max().expect("somebody");
+            self.rebinds.insert(id, count + 1);
+            self.seen.insert("another member ID");
+            Ok(ReplicaId(highest.0 + 1))
+        };
+        let outcome = self.rig.apply(Some(from), command.clone());
+        let what = format!("{command:?}: {outcome:?}, {node:?}");
+        let now = self.rig.view().nodes[&NodeId(id)].replica;
+        match expected {
+            Ok(replica) => {
+                assert_eq!(outcome, Ok(Applied::Rebind { replica }), "{what}");
+                assert_eq!(now, replica);
+                if replica == present {
+                    assert_eq!(self.rig.state_bytes(), bytes, "{what}");
+                    self.seen.insert("the same member ID");
+                }
+            }
+            Err(refusal) => {
+                assert_eq!(outcome, Err(refusal), "{what}");
+                assert_eq!(self.rig.state_bytes(), bytes, "{what}");
+            }
+        }
     }
 
     /// Has the sequencer of some shard hand it over, because node `id` timed
@@ -947,6 +1051,7 @@ fn every_schedule_of_operators_and_failures_ends_in_place() {
         "a voter more",
         "all in place as asked",
         "all in place by themselves",
+        "another member ID",
         "blocked",
         "drained",
         "let in",
@@ -960,6 +1065,7 @@ fn every_schedule_of_operators_and_failures_ends_in_place() {
         "several in a slot",
         "several moves at once",
         "the last admin",
+        "the same member ID",
         "times that do not fit",
     ];
     let known: Vec<_> = seen.keys().copied().collect();

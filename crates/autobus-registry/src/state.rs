@@ -16,7 +16,8 @@ use autobus_core::id::{
 use autobus_core::position::Cursor;
 use autobus_core::range::{LossRange, OffsetRange, retained};
 use autobus_core::registry::{
-    Applied, KeyAuthor, Mark, NodeState, Phase, Settings, StopEvidence, TailReport, keeps_seat,
+    Applied, KeyAuthor, Mark, NodeState, Phase, Rebind, Settings, StopEvidence, TailReport,
+    keeps_seat,
 };
 
 use crate::apply::settings_are_valid;
@@ -225,6 +226,8 @@ codec_struct!(Clock { time_ms, seq });
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Node {
     pub replica: ReplicaId,
+    /// The last time that it got another [`replica`](Self::replica).
+    pub rebind: Option<Rebind>,
     pub key: NodeKey,
     pub url: String,
     pub zone: Option<String>,
@@ -261,6 +264,7 @@ pub(crate) struct Node {
 
 codec_struct!(Node {
     replica,
+    rebind,
     key,
     url,
     zone,
@@ -292,6 +296,7 @@ impl Node {
     ) -> Self {
         Self {
             replica,
+            rebind: None,
             key,
             url,
             zone,
@@ -802,6 +807,15 @@ impl State {
         node.is_some_and(|node| !node.is_member()) || self.is_banned(incarnation)
     }
 
+    /// Whether `replica` votes, or would after the change that is on its way.
+    pub fn is_elected(&self, replica: ReplicaId) -> bool {
+        let change = self.cluster.change.iter();
+        let voters = change.flat_map(|change| &change.voters);
+        voters
+            .chain(&self.cluster.voters)
+            .any(|voter| *voter == replica)
+    }
+
     pub fn shard(&self, shard: ShardId) -> Option<&Shard> {
         self.shards.get(shard.0 as usize)
     }
@@ -938,6 +952,15 @@ impl State {
             keys.collect::<BTreeSet<_>>().len() == self.nodes.len()
                 && known.len() == self.nodes.len(),
             "two nodes with one identity",
+        )?;
+        // One that a node had is given to nobody again.
+        let mut given: BTreeSet<_> = known.clone();
+        ensure(
+            self.nodes.values().all(|node| {
+                node.rebind
+                    .is_none_or(|last| last.previous < node.replica && given.insert(last.previous))
+            }),
+            "a member ID that another node had",
         )?;
         ensure(
             self.nodes.values().all(Node::is_described),

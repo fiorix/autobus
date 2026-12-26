@@ -1,7 +1,10 @@
-//! How further nodes come in: join tokens and the identities they grant.
+//! How nodes come in: join tokens, the identities they grant, and the new
+//! member ID of a node that has lost its registry.
 
-use autobus_core::id::{ClientKey, ClusterId, NodeId, NodeKey, ReplicaId, Roles, Slot, TokenId};
-use autobus_core::registry::{Applied, Genesis, MAX_TOKEN_LIFE_MS, Outcome, Rejected};
+use autobus_core::id::{
+    ClientKey, ClusterId, Incarnation, NodeId, NodeKey, ReplicaId, Roles, Slot, TokenId,
+};
+use autobus_core::registry::{Applied, Genesis, MAX_TOKEN_LIFE_MS, Outcome, Rebind, Rejected};
 use sha2::{Digest, Sha256};
 
 use crate::apply::{Changes, describes_node};
@@ -22,9 +25,9 @@ pub fn token_hash(cluster: ClusterId, token: TokenId, secret: &[u8; 32]) -> [u8;
         .into()
 }
 
-/// Who a node is, once a seed has admitted it.
+/// Who a node is, once a seed has admitted it or got it another member ID.
 ///
-/// The first two come from the node itself. If the seed could supply them,
+/// The first two and the last one come from the node itself. If the seed could supply them,
 /// they would prove nothing about what it sends next.
 #[derive(Clone, Debug)]
 pub struct Admitted {
@@ -39,8 +42,10 @@ pub struct Admitted {
     /// The consensus configuration that the seed answered with.
     pub genesis: Genesis,
     /// The slot that the seed answered with. It had applied that slot, and
-    /// the node was admitted by then.
+    /// the node was admitted by then, or had that member ID.
     pub through: Slot,
+    /// The last boot that the store of the node began, `None` if it never did.
+    pub last_boot: Option<Incarnation>,
 }
 
 /// What an admin asks of a new token.
@@ -194,6 +199,58 @@ impl State {
         changes.tokens = true;
         changes.nodes.insert(node);
         Ok(Applied::Admit { node, replica })
+    }
+
+    /// Gives the node `id` another member ID in place of `request.previous`,
+    /// because its registry is lost. Nothing else about it changes, as it
+    /// still has its store.
+    ///
+    /// The registry held what the node promised in consensus. A voter could
+    /// contradict that from then on, and so could a copy of the node that
+    /// still runs, once it votes.
+    pub(crate) fn rebind(
+        &mut self,
+        id: NodeId,
+        request: Rebind,
+        last_boot: Option<Incarnation>,
+        changes: &mut Changes,
+    ) -> Outcome {
+        let node = self.nodes.get(&id).ok_or(Rejected::UnknownNode)?;
+        if !node.is_member() {
+            return Err(Rejected::NodeIs { state: node.state });
+        }
+        let replica = node.replica;
+        let last = node.rebind;
+        // The node may have lost the first answer, and can run or vote since.
+        if let Some(last) = last.filter(|last| last.operation == request.operation) {
+            return if last == request {
+                Ok(Applied::Rebind { replica })
+            } else {
+                Err(Rejected::NonceConflict)
+            };
+        }
+        if replica != request.previous {
+            let operation = last.map(|last| last.operation);
+            return Err(Rejected::Rebound { replica, operation });
+        }
+        if self.is_elected(replica) {
+            return Err(Rejected::StillVotes);
+        }
+        if last_boot != self.incarnation(id) {
+            let current = node.boot_slot();
+            return Err(Rejected::StaleBoot { current });
+        }
+        if node.up {
+            return Err(Rejected::StillRuns);
+        }
+        let next = self.next_replica;
+        let after = next.0.checked_add(1).ok_or(Rejected::Exhausted)?;
+        let node = self.nodes.get_mut(&id).ok_or(Rejected::UnknownNode)?;
+        self.next_replica = ReplicaId(after);
+        node.replica = next;
+        node.rebind = Some(request);
+        changes.nodes.insert(id);
+        Ok(Applied::Rebind { replica: next })
     }
 
     /// Drops the tokens that no longer admit anybody because of their age.

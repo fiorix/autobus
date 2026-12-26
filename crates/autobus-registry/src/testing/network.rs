@@ -366,12 +366,15 @@ impl Network {
     }
 
     /// Gives the `admitted` node a disk with the registry that `snapshot`
-    /// holds, and starts it.
+    /// holds, and starts it. One that was there before has to be stopped, and
+    /// loses its disk.
     pub fn join(&mut self, admitted: Admitted, snapshot: Snapshot) -> Result<(), OpenError> {
         let (node, replica) = (admitted.node, admitted.replica);
-        if self.nodes.contains_key(&node) {
+        let before = self.nodes.get(&node);
+        if before.is_some_and(|host| host.process.is_some()) {
             return Err(OpenError::Exists);
         }
+        let shown = before.and_then(|host| host.shown);
         let disk = Memory::default();
         let (seat, _) = self.seat(replica);
         Engine::join(disk.clone(), admitted, seat.seed, snapshot)?;
@@ -379,7 +382,7 @@ impl Network {
             replica,
             disk,
             process: None,
-            shown: None,
+            shown,
             #[cfg(test)]
             still: MonoTime::ZERO,
         };

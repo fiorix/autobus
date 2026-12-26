@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use autobus_core::codec::{Decode, Encode};
-use autobus_core::id::{NodeId, ReplicaId, Slot};
+use autobus_core::id::{Incarnation, NodeId, ReplicaId, Slot};
 use autobus_core::peer::Origin;
 use autobus_core::registry::{
     Bootstrap, Changed, Command, Genesis, HaltReason, NodeState, Proposal, ProposalId,
@@ -351,7 +351,8 @@ impl<F: Files> Engine<F> {
         self.advance(&mut Vec::new())
     }
 
-    /// Creates the registry of a node that was admitted and never ran.
+    /// Creates the registry of a node that was admitted and never ran, or of
+    /// one that has another member ID because it lost its registry.
     pub fn join(
         files: F,
         admitted: Admitted,
@@ -427,13 +428,23 @@ impl<F: Files> Engine<F> {
             node.replica == admitted.replica,
             "the node has another replica",
         )?;
+        // One that drains has copies to hand over, unless it never ran.
+        let drains = node.state == NodeState::Draining && admitted.last_boot.is_some();
         ensure(
-            node.state == NodeState::Active,
+            node.state == NodeState::Active || drains,
             "the node may not take part",
         )?;
-        // What it promised to others or was granted by them would be
-        // forgotten here.
-        ensure(node.boot.is_none(), "the node has run before")?;
+        // What another boot promised to others or was granted by them would
+        // be forgotten here.
+        let last_boot = node.boot.map(|boot_slot| Incarnation {
+            generation: admitted.genesis.generation,
+            node: admitted.node,
+            boot_slot,
+        });
+        ensure(
+            last_boot == admitted.last_boot,
+            "the node has run as another boot",
+        )?;
         let elected = cluster
             .change
             .iter()
