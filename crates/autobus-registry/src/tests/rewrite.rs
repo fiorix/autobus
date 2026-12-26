@@ -193,6 +193,15 @@ fn a_snapshot_that_nothing_can_go_on_from_is_refused() {
     wrong.edit(|state| state.next_node = NodeId(1));
     let wrong = pack(&wrong, &genesis, through);
     assert!(view_of(&wrong, &genesis).is_err());
+
+    // Nor does anybody begin a new generation with others than were named.
+    let made = rewrite(&snapshot, &genesis, &plan).expect("made");
+    assert!(view_of(&made.snapshot, &made.genesis).is_ok());
+    let others = Genesis {
+        voters: ids(&[1, 2]),
+        ..made.genesis.clone()
+    };
+    assert!(view_of(&made.snapshot, &others).is_err());
 }
 
 /// Nothing goes on that somebody did in the generation before, and what is
@@ -341,6 +350,8 @@ fn a_destroyed_node_is_blocked_with_the_last_process_that_ran_there() {
     let (mut rig, _) = recovered(&rig, &plan(&[1], &[2, 5, 6]));
     let slot = rig.applied();
     let now = rig.view();
+    let begun = rig.registry.state().expect("a cluster").cluster.active();
+    assert_eq!(begun.destroyed, [2, 5, 6].map(NodeId).into());
     let node = |view: &RegistryView, id| -> NodeView { view.nodes[&NodeId(id)].clone() };
     let state = |id| (node(&now, id).state, node(&now, id).changed);
     let was = |id| (node(&before, id).state, node(&before, id).changed);
