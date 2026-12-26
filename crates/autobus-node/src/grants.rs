@@ -23,6 +23,7 @@ use autobus_nats::peer::{NodeSigner, verify_node_signature};
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::{Error, Notice, failed, hex, random, replace, sync_dir, unhex};
+use crate::format::from_json;
 
 const GRANTS_DIR: &str = "grants";
 const SUFFIX: &str = "json";
@@ -197,10 +198,7 @@ impl Voucher<'_> {
 
     fn read_one(&self, path: &Path) -> Result<Grant, String> {
         let bytes = fs::read(path).map_err(|error| error.to_string())?;
-        let file: GrantFile = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-        if file.format != FORMAT {
-            return Err(format!("unsupported format {}", file.format));
-        }
+        let file: GrantFile = from_json(&bytes, FORMAT)?;
         let id = unhex(&file.grant_id).ok_or("its ID is not one")?;
         // Who removes a grant that was used removes this file, and no copy.
         if path.file_stem() != Some(OsStr::new(&hex(&id))) {
@@ -251,6 +249,18 @@ mod tests {
 
     fn some_key() -> ClientKey {
         NKeySeed::generate_user().client_key()
+    }
+
+    #[test]
+    fn the_file_of_a_grant_is_what_version_1_wrote() {
+        let text = r#"{
+  "format": 2,
+  "grant_id": "01010101010101010101010101010101",
+  "pubkey": "UABC",
+  "seen": 5,
+  "signature": "0202"
+}"#;
+        crate::format::assert_fixed::<GrantFile>(FORMAT, text);
     }
 
     #[test]
@@ -328,7 +338,7 @@ mod tests {
             (&id, &hex(&[9; 16]), "the name of its ID"),
             (&id, "9", "its ID"),
             ("\"seen\": 5", "\"seen\": 6", "did not sign"),
-            ("\"format\": 2", "\"format\": 3", "unsupported format 3"),
+            ("\"format\": 2", "\"format\": 3", "it is in format 3"),
             (&whole[40..], "", "EOF"),
         ] {
             let changed = whole.replacen(from, to, 1);

@@ -22,6 +22,7 @@ use crate::daemon::{
     Error, JOIN_WAIT, ca_bundle, failed, hex, is_initialised, pull, random, replace, sync_dir,
     unhex,
 };
+use crate::format::from_json;
 use crate::identity::{NodeFile, is_registry_name, read_node_file, read_signer};
 use crate::starts;
 
@@ -105,11 +106,7 @@ impl Claim {
             bytes => bytes.map_err(|error| failed("read", &path, error))?,
         };
         let file: RebindFile =
-            serde_json::from_slice(&bytes).map_err(|error| failed("parse", &path, error))?;
-        if file.format != FORMAT {
-            let why = format!("unsupported format {}", file.format);
-            return Err(failed("read", &path, why));
-        }
+            from_json(&bytes, FORMAT).map_err(|why| failed("read", &path, why))?;
         let operation = unhex(&file.operation);
         let operation = operation.ok_or_else(|| failed("read", &path, "it names no operation"))?;
         let claim = Self {
@@ -414,7 +411,26 @@ mod tests {
 
     use super::*;
     use crate::core::Start;
+    use crate::format::assert_fixed;
     use crate::scratch::Scratch;
+
+    #[test]
+    fn the_file_of_an_operation_is_what_version_1_wrote() {
+        let text = r#"{
+  "format": 1,
+  "operation": "01010101010101010101010101010101",
+  "generation": "02020202020202020202020202020202",
+  "previous": 3,
+  "late_boot": {
+    "generation": "02020202020202020202020202020202",
+    "slot": 70,
+    "after": null
+  }
+}"#;
+        assert_fixed::<RebindFile>(FORMAT, text);
+        let (before, _) = text.split_once(",\n  \"late_boot\"").expect("it is there");
+        assert_fixed::<RebindFile>(FORMAT, &format!("{before}\n}}"));
+    }
 
     impl Scratch {
         fn node_id(&self) -> NodeId {

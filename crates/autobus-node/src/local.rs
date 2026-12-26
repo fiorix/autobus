@@ -18,6 +18,7 @@ use sha2::{Digest as _, Sha256};
 
 use self::inspect::{Look, Report};
 use crate::daemon::{Error, failed, hex, is_initialised, write_private};
+use crate::format::another;
 use crate::grants::Voucher;
 use crate::identity::{NodeFile, read_node_file, read_signer};
 pub use crate::rebind::{Rebound, rebind};
@@ -207,7 +208,7 @@ codec_struct!(Export {
     snapshot
 });
 
-const EXPORT_MAGIC: &[u8; 8] = b"ABSNAP01";
+const EXPORT_MAGIC: &[u8; 8] = b"ABSNAP02";
 const SUM: usize = 32;
 
 impl Export {
@@ -235,9 +236,16 @@ pub(crate) fn seal_file(magic: &[u8; 8], contents: &impl Encode) -> Vec<u8> {
 /// Reads what [`seal_file`] made. The error says what is wrong with it, and
 /// calls it `name`.
 pub(crate) fn open_file<T: Decode>(magic: &[u8; 8], name: &str, bytes: &[u8]) -> Result<T, String> {
-    let rest = bytes
-        .strip_prefix(magic)
-        .ok_or_else(|| format!("it is no {name}, or one of another version"))?;
+    let Some(rest) = bytes.strip_prefix(magic) else {
+        // The last two characters are the format, and the others the kind.
+        let format = |of: &[u8]| str::from_utf8(of.get(6..8)?).ok()?.parse().ok();
+        let is_kind = bytes.starts_with(&magic[..6]);
+        let found = format(bytes).filter(|_| is_kind).zip(format(magic));
+        return Err(found.map_or_else(
+            || format!("it is no {name}"),
+            |(found, known)| another(found, known),
+        ));
+    };
     let (body, sum) = rest.split_last_chunk::<SUM>().ok_or("it ends too early")?;
     let covered = &bytes[..magic.len() + body.len()];
     if <[u8; SUM]>::from(Sha256::digest(covered)) != *sum {

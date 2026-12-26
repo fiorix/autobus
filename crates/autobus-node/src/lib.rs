@@ -10,6 +10,7 @@ mod core;
 mod count;
 pub mod daemon;
 mod disk;
+mod format;
 mod grants;
 mod holdings;
 pub mod host;

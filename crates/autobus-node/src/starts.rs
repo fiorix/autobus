@@ -21,9 +21,14 @@ use autobus_core::id::{Incarnation, Slot};
 
 use crate::core::{Errand, Start};
 use crate::daemon::{Error, failed, hex, replace, sync_dir, unhex};
+use crate::format::another;
 
 const FILE: &str = "starts";
 const STAGED: &str = "starts.tmp";
+
+// What the file begins with, and the format behind that.
+const HEAD: &str = "autobus-starts ";
+const FORMAT: u32 = 1;
 
 // More starts in a row that got no further are not all on record. Each of them
 // had reached a majority of the voters, and none was refused its boot.
@@ -40,8 +45,15 @@ pub(crate) fn read(meta: &Path) -> Result<Vec<Start>, Error> {
         Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
         Err(error) => return Err(failed("read", &path, error)),
     };
-    let known = text.lines().map(parse).collect::<Option<_>>();
-    known.ok_or_else(|| {
+    let mut lines = text.lines();
+    let format = lines.next().and_then(|head| head.strip_prefix(HEAD));
+    let format = format.and_then(|format| format.parse().ok());
+    if let Some(other) = format.filter(|format| *format != FORMAT) {
+        return Err(failed("read", &path, another(other, FORMAT)));
+    }
+    let has_head = format.is_some() || text.is_empty();
+    let known = lines.map(parse).collect::<Option<_>>();
+    known.filter(|_| has_head).ok_or_else(|| {
         let why = "it has a line that is no start. This file lists the starts of the node that were \
                    cut off before its store knew of them, and no record is lost if it is deleted. \
                    The node then goes on, unless its last start was one of those: the cluster \
@@ -83,7 +95,8 @@ fn take_back(meta: &Path, start: Start) -> Result<(), Error> {
 }
 
 fn write(meta: &Path, known: &[Start]) -> Result<(), Error> {
-    let text: String = known.iter().map(line).collect();
+    let mut text = format!("{HEAD}{FORMAT}\n");
+    text.extend(known.iter().map(line));
     replace(&meta.join(STAGED), &meta.join(FILE), text.as_bytes())
 }
 
@@ -228,11 +241,14 @@ mod tests {
         assert_eq!(known[KEPT - 2..], last);
 
         let nonce = hex(&[7; 16]);
+        let head = format!("{HEAD}{FORMAT}");
         for bad in [
-            "9 0102",
-            &nonce,
-            &format!("x {nonce}"),
-            &format!(" {nonce}"),
+            format!("{head}\n9 0102"),
+            format!("{head}\n{nonce}"),
+            format!("{head}\nx {nonce}"),
+            format!("{head}\n {nonce}"),
+            format!("9 {nonce}"),
+            format!("{HEAD}\n9 {nonce}"),
         ] {
             fs::write(dir.join(FILE), format!("{bad}\n")).expect("a file");
             let error = super::read(&dir).expect_err("refused").to_string();
@@ -243,6 +259,32 @@ mod tests {
             assert!(error.contains("if it is deleted"), "{error}");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // The files of version 1 are read by every later one. A change here needs
+    // another format.
+    #[test]
+    fn the_file_is_what_version_1_wrote_and_another_format_is_named() {
+        let place = Scratch::empty("starts-format");
+        let start = |after: Option<u64>, nonce| Start {
+            after: after.map(Slot),
+            nonce: [nonce; 16],
+        };
+        let starts = [start(None, 1), start(Some(9), 0xab)];
+        for start in starts {
+            note(&place.0, start).expect("written");
+        }
+        let file = place.0.join(FILE);
+        assert_eq!(
+            fs::read_to_string(&file).expect("a file"),
+            "autobus-starts 1\n\
+             none 01010101010101010101010101010101\n\
+             9 abababababababababababababababab\n"
+        );
+        fs::write(&file, "autobus-starts 2\n[more than this]\n").expect("a file");
+        let error = read(&place.0).expect_err("refused").to_string();
+        assert!(error.ends_with(&another(2, 1)), "{error}");
+        assert!(!error.contains("deleted"), "{error}");
     }
 
     #[test]

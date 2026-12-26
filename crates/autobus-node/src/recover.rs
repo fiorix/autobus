@@ -27,11 +27,12 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::{Error, failed, is_initialised, random, replace, sync_dir, write_private};
+use crate::format::from_json;
 use crate::identity::{NodeFile, read_signer};
 use crate::local::{Export, Itself, Registry, STRANGE, UNUSED, open_file, refusal_text, seal_file};
 use crate::starts;
 
-const BUNDLE_MAGIC: &[u8; 8] = b"ABNEWGEN";
+const BUNDLE_MAGIC: &[u8; 8] = b"ABNGEN01";
 
 /// A new generation, as every node that is left takes it in.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -359,12 +360,8 @@ impl Mark {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             bytes => bytes.map_err(|error| failed("read", &path, error))?,
         };
-        let mark: Self =
-            serde_json::from_slice(&bytes).map_err(|error| failed("parse", &path, error))?;
-        match mark.format {
-            MARK_FORMAT => Ok(Some(mark)),
-            other => Err(failed("read", &path, format!("unsupported format {other}"))),
-        }
+        let mark = from_json(&bytes, MARK_FORMAT).map_err(|why| failed("read", &path, why))?;
+        Ok(Some(mark))
     }
 
     fn write(&self, meta: &Path) -> Result<(), Error> {
@@ -679,6 +676,8 @@ mod tests {
 
     use super::*;
     use crate::core::Start;
+    use crate::daemon::hex;
+    use crate::format::{another, assert_fixed};
     use crate::local::export;
     use crate::scratch::Scratch;
 
@@ -1027,6 +1026,44 @@ mod tests {
     }
 
     #[test]
+    fn the_mark_is_what_version_1_wrote() {
+        let text = r#"{
+  "format": 1,
+  "source_generation": "01010101010101010101010101010101",
+  "generation": "02020202020202020202020202020202",
+  "bundle": "/srv/new.bundle"
+}"#;
+        assert_fixed::<Mark>(MARK_FORMAT, text);
+    }
+
+    #[test]
+    fn a_snapshot_is_the_file_that_version_1_wrote() {
+        let genesis = Genesis {
+            generation: GENERATION,
+            voters: vec![ReplicaId(1), ReplicaId(2)],
+            leader_order: vec![ReplicaId(2), ReplicaId(1)],
+            max_entry_bytes: 1 << 19,
+            max_message_bytes: 1 << 20,
+        };
+        let export = Export {
+            node: NodeId(2),
+            genesis,
+            state: digest(Slot(100), 0),
+            digests: vec![digest(Slot(50), 1)],
+            is_whole: true,
+            snapshot: Bytes::from_static(b"state"),
+        };
+        let file = export.to_file();
+        // As with the bundle below.
+        assert_eq!(file[..8], *b"ABSNAP02");
+        assert_eq!(
+            hex(&file[file.len() - 32..]),
+            "c56c5e152d9b9574031f9c85b699f9e80306619a97b945b30bb62dd92bf0bb64"
+        );
+        assert_eq!(Export::from_file(&file), Ok(export));
+    }
+
+    #[test]
     fn a_bundle_comes_back_from_its_file_and_is_no_snapshot() {
         let genesis = Genesis {
             generation: GENERATION,
@@ -1046,8 +1083,20 @@ mod tests {
             snapshot: Bytes::from_static(b"new"),
         };
         let file = bundle.to_file();
+        // The files of version 1 are read by every later one. If this fails,
+        // the bundle needs a new format, or the change goes back.
+        assert_eq!(file[..8], *b"ABNGEN01");
+        assert_eq!(
+            hex(&file[file.len() - 32..]),
+            "ceaa91fcc35ed04305c0b0a3de7246e2034435fe8d1c63bfb82a9d2950fa1f15"
+        );
         assert_eq!(Bundle::from_file(&file), Ok(bundle));
-        Export::from_file(&file).expect_err("another kind of file");
+        let other = Export::from_file(&file).expect_err("another kind of file");
+        assert_eq!(other, "it is no snapshot of a registry");
+        let mut later = file.clone();
+        later[..8].copy_from_slice(b"ABNGEN02");
+        let named = Bundle::from_file(&later).expect_err("another format");
+        assert_eq!(named, another(2, 1));
         for at in 0..file.len() {
             let mut damaged = file.clone();
             damaged[at] ^= 1;

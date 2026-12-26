@@ -10,6 +10,7 @@ use autobus_nats::peer::NodeSigner;
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::{Error, failed, replace, sync_dir};
+use crate::format::from_json;
 
 pub(crate) const NODE_FILE: &str = "node.json";
 /// The node file while it is being written. The store knows this name as
@@ -38,15 +39,11 @@ pub(crate) struct NodeFile {
     // The directory of the registry, below that of the metadata. It has a
     // name of its own in each generation and for each member ID, so that a
     // node goes from one to the next with the rename of this file.
-    #[serde(default)]
     pub(crate) registry: String,
     // The node's member id in consensus, and the configuration every
     // member of the generation started from. A node that joined received
-    // both from its seed; neither can be derived later. They are absent
-    // from a file of an earlier format, which is refused by its format.
-    #[serde(default)]
+    // both from its seed; neither can be derived later.
     pub(crate) replica: u32,
-    #[serde(default)]
     pub(crate) consensus: ConsensusFile,
 }
 
@@ -114,7 +111,7 @@ impl NodeFile {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ConsensusFile {
     voters: Vec<u32>,
     leader_order: Vec<u32>,
@@ -163,11 +160,7 @@ pub(crate) fn read_node_file(meta: &Path, node: NodeId, store_id: &str) -> Resul
     let path = meta.join(NODE_FILE);
     let bytes = fs::read(&path).map_err(|error| failed("read", &path, error))?;
     let file: NodeFile =
-        serde_json::from_slice(&bytes).map_err(|error| failed("parse", &path, error))?;
-    if file.format != NODE_FILE_FORMAT {
-        let why = format!("unsupported format {}", file.format);
-        return Err(failed("read", &path, why));
-    }
+        from_json(&bytes, NODE_FILE_FORMAT).map_err(|why| failed("read", &path, why))?;
     if NodeId(file.node_id) != node || file.store_id != store_id {
         let why = "the store does not belong to this node";
         return Err(failed("open", &path, why));
@@ -201,6 +194,39 @@ pub(crate) fn seed_line(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::assert_fixed;
+
+    #[test]
+    fn the_file_of_a_node_is_what_version_1_wrote() {
+        let text = r#"{
+  "format": 3,
+  "node_id": 2,
+  "cluster_id": "01010101010101010101010101010101",
+  "generation": "02020202020202020202020202020202",
+  "store_id": "03030303030303030303030303030303",
+  "listen": "127.0.0.1:8080",
+  "metrics_listen": "127.0.0.1:9090",
+  "advertise": "wss://two.example",
+  "registry": "registry-02020202-4",
+  "replica": 4,
+  "consensus": {
+    "voters": [
+      1,
+      4
+    ],
+    "leader_order": [
+      4,
+      1
+    ],
+    "max_entry_bytes": 524288,
+    "max_message_bytes": 1048576
+  }
+}"#;
+        assert_fixed::<NodeFile>(NODE_FILE_FORMAT, text);
+        let without = text.replace("  \"metrics_listen\": \"127.0.0.1:9090\",\n", "");
+        assert_ne!(without, text);
+        assert_fixed::<NodeFile>(NODE_FILE_FORMAT, &without);
+    }
 
     #[test]
     fn a_registry_directory_is_named_and_not_a_path() {
