@@ -4,12 +4,12 @@ use std::collections::BTreeMap;
 
 use autobus_core::ingress::{PublishAck, PublishError, ReadBatch, ReadError};
 use autobus_core::metrics::{Histogram, Page};
-use autobus_core::registry::RegistryClient;
+use autobus_core::registry::{Command, NodeState, RegistryClient};
 use autobus_core::store::LocalStore;
 use autobus_core::time::MonoTime;
 use autobus_shard::sequencer::Token;
 
-use super::{Alert, Clock, Core};
+use super::{Alert, Clock, Core, Status};
 
 /// What can come of a publish at a sequencer. One that its edge finds invalid
 /// does not get that far, except for its conditions.
@@ -27,16 +27,64 @@ const PUBLISHED: [&str; 11] = [
     "unknown_outcome",
 ];
 
-const READ: [&str; 6] = [
+/// Why a publish is refused before a sequencer has it.
+const REFUSED: [&str; 5] = [
+    // The node is starting or stopping.
+    "not_running",
+    // It cannot show that it is in contact with most of the voters.
+    "no_contact",
+    // Nobody is known to sequence the shard, or whoever sent it here is wrong
+    // about this node.
+    "no_sequencer",
+    // Another node took too long to hand it over.
+    "late",
+    // Too many are on their way between two nodes.
+    "full",
+];
+
+/// What can come of a publish that is for the sequencer of another node.
+const FORWARDED: [&str; 9] = [
+    "stored",
+    "duplicate",
+    // What that node said, for whatever reason.
+    "refused",
+    "unknown_outcome",
+    // The node was silent for too long.
+    "no_answer",
+    "link_lost",
+    // There was no link, or it did not take it.
+    "not_sent",
+    // Its time was up before it could leave.
+    "late",
+    // This node ended first.
+    "given_up",
+];
+
+/// Why a sequencer asks for a new epoch.
+const RESEATS: [&str; 2] = ["replicas", "offsets"];
+
+const READ: [&str; 7] = [
     "served",
     "invalid_request",
     "invalid_cursor",
     "history_unavailable",
     "unavailable",
     "too_large",
+    "cancelled",
 ];
 
 const ALERTS: [&str; 2] = ["digest_differs", "dials_few"];
+
+/// The calls that are watched, in the order in which the core has them.
+const WATCHED: [&str; 6] = [
+    "record_writes",
+    "record_reads",
+    "record_removals",
+    "journal",
+    "registry_log",
+    // Small files that the node keeps beside the registry.
+    "node_files",
+];
 
 /// How often each of a few things happened. All of them are on the page from
 /// the start, so that the first time shows as a rise.
@@ -77,7 +125,10 @@ pub(super) struct Numbers {
     taken: BTreeMap<Token, MonoTime>,
     commits: Histogram,
     publishes: Tally<11>,
-    reads: Tally<6>,
+    refused: Tally<5>,
+    forwarded: Tally<9>,
+    reseats: Tally<2>,
+    reads: Tally<7>,
     alerts: Tally<2>,
 }
 
@@ -87,6 +138,9 @@ impl Default for Numbers {
             taken: BTreeMap::new(),
             commits: Histogram::default(),
             publishes: Tally::new(PUBLISHED),
+            refused: Tally::new(REFUSED),
+            forwarded: Tally::new(FORWARDED),
+            reseats: Tally::new(RESEATS),
             reads: Tally::new(READ),
             alerts: Tally::new(ALERTS),
         }
@@ -121,6 +175,38 @@ impl Numbers {
         }
     }
 
+    /// The sequencers are gone, and with them what they had taken.
+    pub(super) fn lose(&mut self) {
+        for _ in std::mem::take(&mut self.taken) {
+            self.publishes.count(PublishError::UnknownOutcome.reason());
+        }
+    }
+
+    /// A publish is refused before a sequencer has it.
+    pub(super) fn refuse(&mut self, why: &str) {
+        self.refused.count(why);
+    }
+
+    /// A publish for the sequencer of another node has an outcome.
+    pub(super) fn forward(&mut self, how: &str) {
+        self.forwarded.count(how);
+    }
+
+    /// A sequencer here puts `command` to the registry.
+    pub(super) fn propose(&mut self, command: &Command) {
+        if let Command::Reseat { timed_out, .. } = command {
+            self.reseats.count(match timed_out.is_empty() {
+                true => "offsets",
+                false => "replicas",
+            });
+        }
+    }
+
+    /// Whoever asked for a read has gone.
+    pub(super) fn leave(&mut self) {
+        self.reads.count("cancelled");
+    }
+
     pub(super) fn read(&mut self, result: &Result<ReadBatch, ReadError>) {
         self.reads
             .count(result.as_ref().map_or_else(ReadError::reason, |_| "served"));
@@ -146,6 +232,30 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             "Whether the node admits clients.",
             u64::from(self.is_ready()),
         );
+        let is_over = self.is_over() || self.status == Status::Stopping;
+        let is_member = self.own_state().is_none_or(NodeState::is_member);
+        page.gauges(
+            "autobus_node_not_ready",
+            "What keeps the node from admitting clients. More than one can hold.",
+            "reason",
+            [
+                ("starting", self.status == Status::Booting),
+                ("stopping", is_over),
+                ("no_contact", !self.in_contact(self.now)),
+                ("store_full", self.full),
+                ("blocked", !is_member),
+            ]
+            .map(|(reason, holds)| (reason, u64::from(holds))),
+        );
+        page.ages(
+            "autobus_node_disk_silent_seconds",
+            "For how long calls of a kind have been open without one that returned. After a minute the node ends.",
+            "calls",
+            WATCHED
+                .into_iter()
+                .zip(&self.disks)
+                .map(|(calls, watch)| (calls, watch.silent())),
+        );
         if let Some(from) = self.fresh_from {
             page.age(
                 "autobus_node_majority_age_seconds",
@@ -163,6 +273,18 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             "autobus_node_forwarded_publishes",
             "Publishes that wait for a sequencer of another node.",
             self.forwards.len() as u64,
+        );
+        page.counters(
+            "autobus_node_forwarded_publishes_total",
+            "Publishes that were for a sequencer of another node, by what came of them.",
+            "result",
+            self.numbers.forwarded.values(),
+        );
+        page.counters(
+            "autobus_node_refused_publishes_total",
+            "Publishes that this node refused before any sequencer had them.",
+            "reason",
+            self.numbers.refused.values(),
         );
         page.gauge(
             "autobus_node_reads",
@@ -195,8 +317,14 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         );
         page.histogram(
             "autobus_shard_commit_seconds",
-            "Time from when a sequencer here took a record until all replicas had it.",
+            "Time from when a sequencer here took a record until all replicas had it in memory.",
             &self.numbers.commits,
+        );
+        page.counters(
+            "autobus_shard_reseats_total",
+            "Times that a sequencer here asked for a new epoch, as replicas did not answer or the offsets of its own ran out.",
+            "reason",
+            self.numbers.reseats.values(),
         );
 
         self.store.metrics(&mut page);
@@ -243,7 +371,7 @@ mod tests {
             numbers.read(&Err(error));
         }
         assert_eq!(numbers.publishes.counts, [0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
-        assert_eq!(numbers.reads.counts, [0, 1, 1, 1, 1, 1]);
+        assert_eq!(numbers.reads.counts, [0, 1, 1, 1, 1, 1, 0]);
         assert_eq!((numbers.publishes.other, numbers.reads.other), (0, 0));
         assert_eq!(numbers.commits.count(), 0);
     }

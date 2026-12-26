@@ -1002,7 +1002,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         self.id_pages_left = ID_SCAN_PAGES;
         self.settle();
         self.timers();
-        self.settle();
+        // The store dates what it finished with the time that it is told next.
+        // On a quiet node that would be the time of the next turn.
+        if self.settle() {
+            self.tick();
+            self.store.advance(self.now, self.view.time_ms);
+            self.settle();
+        }
     }
 
     // A disk that hangs gives no error to act on. The node would count as a
@@ -1131,14 +1137,14 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     // think the other sequences would send it round for ever.
     fn admit(&mut self, token: Token, publish: Publish, forward: Option<u64>) {
         if self.status != Status::Running {
-            self.ack(token, Err(PublishError::ShardUnavailable));
+            self.refuse(token, "not_running", PublishError::ShardUnavailable);
             return;
         }
         // A publish a client brought to this node is turned away while
         // the node cannot prove it is in contact with the cluster. One
         // that another node took and handed over was admitted there.
         if forward.is_some() && !self.in_contact(self.now) {
-            self.ack(token, Err(PublishError::ShardUnavailable));
+            self.refuse(token, "no_contact", PublishError::ShardUnavailable);
             return;
         }
         let shard = shard_of(&publish.queue, self.view.cluster.shard_count);
@@ -1165,11 +1171,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             .map(|epoch| epoch.sequencer.node)
             .filter(|node| *node != me);
         let (Some(to), Some(budget_ms)) = (elsewhere, forward) else {
-            self.ack(token, Err(PublishError::ShardUnavailable));
+            self.refuse(token, "no_sequencer", PublishError::ShardUnavailable);
             return;
         };
         if self.forwards.len() >= MAX_FORWARDS {
-            self.ack(token, Err(PublishError::CapacityExhausted));
+            self.refuse(token, "full", PublishError::CapacityExhausted);
             return;
         }
         self.forward_seq += 1;
@@ -1191,6 +1197,21 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 budget_ms,
             }),
         });
+    }
+
+    // Turns away a publish that no sequencer had.
+    fn refuse(&mut self, token: Token, why: &str, error: PublishError) {
+        self.numbers.refuse(why);
+        self.ack(token, Err(error));
+    }
+
+    // Settles a publish that was meant for the sequencer of another node, if
+    // it is not settled yet. `how` is what the numbers have for it.
+    fn end_forward(&mut self, id: u64, how: &str, result: Result<PublishAck, PublishError>) {
+        if let Some(forward) = self.forwards.remove(&id) {
+            self.numbers.forward(how);
+            self.ack(forward.token, result);
+        }
     }
 
     // Records the outcome of a publish for whoever asked: the host, or
@@ -1366,10 +1387,12 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 let token = TAKEN | self.taken_seq;
                 self.taken.insert(token, (origin, forward.id));
                 let waited_ms = charged_ms(waited);
-                if forward.budget_ms <= waited_ms || self.taken.len() > MAX_FORWARDS {
-                    // Its time for admission is used up, or too many wait
-                    // here already. No position is assigned.
-                    self.ack(token, Err(PublishError::CapacityExhausted));
+                // Its time for admission is used up, or too many wait here
+                // already. No position is assigned.
+                if forward.budget_ms <= waited_ms {
+                    self.refuse(token, "late", PublishError::CapacityExhausted);
+                } else if self.taken.len() > MAX_FORWARDS {
+                    self.refuse(token, "full", PublishError::CapacityExhausted);
                 } else {
                     self.admit(token, forward.publish, None);
                 }
@@ -1382,9 +1405,14 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                         .forwards
                         .get(&id)
                         .is_some_and(|forward| forward.link == Some(origin.link))
-                    && let Some(forward) = self.forwards.remove(&id)
                 {
-                    self.ack(forward.token, result);
+                    let how = match &result {
+                        Ok(ack) if ack.duplicate => "duplicate",
+                        Ok(_) => "stored",
+                        Err(PublishError::UnknownOutcome) => "unknown_outcome",
+                        Err(_) => "refused",
+                    };
+                    self.end_forward(id, how, result);
                 }
             }
             PeerMessage::AskCommit(AskCommit { id, key }) => {
@@ -1494,9 +1522,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             .map(|(id, _)| *id)
             .collect();
         for id in lost {
-            if let Some(forward) = self.forwards.remove(&id) {
-                self.ack(forward.token, Err(PublishError::UnknownOutcome));
-            }
+            self.end_forward(id, "link_lost", Err(PublishError::UnknownOutcome));
         }
         // A publish taken over that link has nobody waiting any more. It
         // runs to its end here all the same.
@@ -1588,9 +1614,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 message: PeerMessage::Forward(Forward { id, .. }),
                 ..
             } => {
-                if let Some(forward) = self.forwards.remove(&id) {
-                    self.ack(forward.token, Err(PublishError::ShardUnavailable));
-                }
+                self.end_forward(id, "not_sent", Err(PublishError::ShardUnavailable));
             }
             // A store or a commit that did not leave told its member
             // nothing. The sequencer owes it again, on a timer of its
@@ -1672,9 +1696,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             true
         });
         for id in late {
-            if let Some(forward) = self.forwards.remove(&id) {
-                self.ack(forward.token, Err(PublishError::CapacityExhausted));
-            }
+            self.end_forward(id, "late", Err(PublishError::CapacityExhausted));
         }
         batch
     }
@@ -2246,8 +2268,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 Some(_) => PublishError::UnknownOutcome,
                 None => PublishError::ShardUnavailable,
             };
+            self.numbers.forward("given_up");
             self.acks.push((forward.token, Err(outcome)));
         }
+        self.numbers.lose();
         self.taken.clear();
         // Nothing more is said to other nodes, except a refusal, which
         // stays true. Whatever else waits to be sent was true of a node
@@ -2343,7 +2367,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
 
     // Runs until neither the registry, the store nor the machines have
     // anything further to say, or the node is over.
-    fn settle(&mut self) {
+    // Whether the store had something to report is returned.
+    fn settle(&mut self) -> bool {
+        let mut stored = false;
         while !self.is_over() {
             // The clocks are read after an event is in hand and before it
             // is acted on: whatever it commits or starts is dated no
@@ -2353,6 +2379,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 self.on_registry(event);
             } else if let Some(event) = self.store.poll() {
                 self.tick();
+                stored = true;
                 self.on_store(event);
             } else if let Some(work) = self.work.pop_front() {
                 self.tick();
@@ -2362,6 +2389,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             }
         }
         self.finish_stop();
+        stored
     }
 
     fn on_registry(&mut self, event: RegistryEvent) {
@@ -3536,6 +3564,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     self.ack(token, result);
                 }
                 sequencer::Output::Propose(command) => {
+                    self.numbers.propose(&command);
                     self.work.push_back(Work::Propose(vec![command]));
                 }
                 sequencer::Output::Reply { to, reply } if to == self.config.node => {
@@ -3692,12 +3721,12 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             .map(|(id, _)| *id)
             .collect();
         for id in overdue {
-            let Some(forward) = self.forwards.remove(&id) else {
+            let Some(forward) = self.forwards.get(&id) else {
                 continue;
             };
-            let outcome = match forward.link {
+            let (how, outcome) = match forward.link {
                 // It left, and may have been appended.
-                Some(_) => PublishError::UnknownOutcome,
+                Some(_) => ("no_answer", PublishError::UnknownOutcome),
                 // It never left, and now it never will: its message is
                 // taken back before anybody sends it.
                 None => {
@@ -3710,10 +3739,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                             } if *queued == id
                         )
                     });
-                    PublishError::ShardUnavailable
+                    ("not_sent", PublishError::ShardUnavailable)
                 }
             };
-            self.ack(forward.token, Err(outcome));
+            self.end_forward(id, how, Err(outcome));
         }
         self.scan_ids();
         if self.catch_up_at.is_some_and(|at| now >= at) {
@@ -3853,9 +3882,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
 
     /// Nobody waits for this read any more.
     pub fn drop_read(&mut self, id: ReadId) {
-        self.asking.remove(&id);
-        self.doubted.remove(&id);
-        self.reads.remove(&id);
+        let asked = self.asking.remove(&id).is_some();
+        let doubted = self.doubted.remove(&id).is_some();
+        if self.reads.remove(&id).is_some() || asked || doubted {
+            self.numbers.leave();
+        }
         #[cfg(test)]
         self.asked.remove(&id);
     }
