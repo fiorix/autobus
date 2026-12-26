@@ -2614,6 +2614,9 @@ pub enum HaltReason {
         /// The slot of that boot.
         by: Slot,
     },
+    /// The registry takes no boot from this node. It does not know the last
+    /// one that the store of the node began, or not the node.
+    BootRefused,
     /// The local registry log failed.
     Storage,
     /// An operator removed the node of this process from the cluster.

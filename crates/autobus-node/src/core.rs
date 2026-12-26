@@ -243,6 +243,19 @@ pub type AskId = u64;
 /// turned away: an operator's command is never worth a node's memory.
 const MAX_ASKS: usize = 1_024;
 
+/// Something for the record that a node keeps beside its store and its
+/// registry, of the starts whose boot the store may not know of. The host
+/// carries it out, as the core does no IO, and says so with
+/// [`Core::recorded`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Errand {
+    /// Add the start with this nonce. Its boot is asked for after that.
+    Note([u8; 16]),
+    /// Forget them all, as the store has begun a boot. The node takes part
+    /// after that.
+    Forget,
+}
+
 /// Something whoever runs the node has to be told, and that the node
 /// goes on in spite of.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -443,12 +456,14 @@ pub struct Core<S, R, C> {
     clock: C,
     view: Arc<RegistryView>,
     status: Status,
-    // The barrier asked for before the boot is requested. The boot names
-    // the node's boot before it, and that has to come from a view that
-    // is proved current: a node that was cut off before it learned of
-    // its own last boot would otherwise name an older one and be turned
-    // away as stale.
+    // The barrier asked for before the boot is requested. A node that is
+    // blocked or that finds no generation is told so by a view that is
+    // proved current, and leaves no start on record.
     boot_barrier: Option<RequestId>,
+    // What the host has not taken yet.
+    errand: Option<Errand>,
+    // Whether this start is on record.
+    is_noted: bool,
     // The boot that the one of this process succeeds.
     last_boot: Option<Slot>,
     // The boot as it was first requested. A retry repeats it exactly, so
@@ -460,7 +475,9 @@ pub struct Core<S, R, C> {
     boot_ambiguous: bool,
     // A stop is waiting for the boot to resolve, until this time.
     boot_stop_at: Option<MonoTime>,
-    opening: Option<(Ticket, Incarnation)>,
+    // The boot that the store begins, or that it has begun, without a
+    // ticket, while the starts before it are not forgotten yet.
+    opening: Option<(Option<Ticket>, Incarnation)>,
     process: Option<Process>,
     work: VecDeque<Work>,
     // What other nodes are to be sent, in order.
@@ -691,6 +708,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             boot_ambiguous: false,
             boot_stop_at: None,
             opening: None,
+            errand: None,
+            is_noted: false,
             process: None,
             work: VecDeque::new(),
             outbound: Vec::new(),
@@ -2411,9 +2430,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     }
                     // The registry has lost the boot of the store, or takes
                     // none from this process: there is nothing to run as.
-                    _ => self.halt(HaltReason::Superseded {
-                        by: self.view.applied,
-                    }),
+                    _ => self.halt(HaltReason::BootRefused),
                 }
             }
             // This process has a copy of what another one runs with. It must
@@ -2615,6 +2632,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             self.boot_retry_at = Some(self.now + BOOT_RETRY);
             return;
         }
+        if !self.is_noted {
+            // If this process ends after its boot was applied and before its
+            // store has begun it, the next one can tell only by this that
+            // nobody else has run as this node.
+            self.errand = Some(Errand::Note(self.config.nonce));
+            return;
+        }
         let command = Command::Boot {
             generation,
             node: self.config.node,
@@ -2648,14 +2672,49 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         }
     }
 
+    /// What the host has to put on record, since the last call. It answers
+    /// with [`recorded`](Self::recorded), and the boot waits for that.
+    pub fn take_errand(&mut self) -> Option<Errand> {
+        self.errand.take()
+    }
+
+    /// The last errand is carried out, or, with `false`, cannot be. A node
+    /// that cannot keep its starts apart from those of others does not run.
+    pub fn recorded(&mut self, is_done: bool) {
+        self.tick();
+        if self.status != Status::Booting {
+            return;
+        }
+        match self.opening {
+            _ if !is_done => self.halt(HaltReason::Storage),
+            None => {
+                self.is_noted = true;
+                self.request_boot();
+            }
+            Some((None, boot)) => {
+                self.opening = None;
+                self.start(boot);
+            }
+            Some((Some(_), _)) => {}
+        }
+    }
+
     // Starts the journal generation of this boot. The machines come to
     // life once it is synced.
     fn open(&mut self, boot: Incarnation) {
         match self.store.submit(StoreOp::BeginBoot(boot), self.now) {
-            Ok(Started::Ready(_)) => self.start(boot),
-            Ok(Started::Pending(ticket)) => self.opening = Some((ticket, boot)),
+            Ok(Started::Ready(_)) => self.begun(boot),
+            Ok(Started::Pending(ticket)) => self.opening = Some((Some(ticket), boot)),
             Err(_) => self.halt(HaltReason::Storage),
         }
+    }
+
+    // The store knows of the boot. From here on a store that does not is one
+    // that was set back, so no start may be left that would excuse it, before
+    // anybody is told anything.
+    fn begun(&mut self, boot: Incarnation) {
+        self.opening = Some((None, boot));
+        self.errand = Some(Errand::Forget);
     }
 
     fn start(&mut self, boot: Incarnation) {
@@ -2689,10 +2748,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     fn on_store(&mut self, event: StoreEvent) {
         match event {
             StoreEvent::Complete { ticket, result } => {
-                if self.opening.is_some_and(|(opening, _)| opening == ticket) {
-                    let (_, boot) = self.opening.take().expect("checked");
+                if let Some((_, boot)) =
+                    self.opening.filter(|(opening, _)| *opening == Some(ticket))
+                {
                     match result {
-                        Ok(_) => self.start(boot),
+                        Ok(_) => self.begun(boot),
                         Err(_) => self.halt(HaltReason::Storage),
                     }
                 } else if self.shutdown == Some(ticket) {

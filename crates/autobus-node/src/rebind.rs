@@ -9,7 +9,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use autobus_core::id::{ClusterId, NodeId, ReplicaId, Slot};
+use autobus_core::id::{ClusterId, Incarnation, NodeId, ReplicaId, Slot};
 use autobus_core::registry::Genesis;
 use autobus_core::wire::{JoinRefusal, RebindRequest, SeedRequest};
 use autobus_nats::peer::{JoinError, JoinOutcome, NodeSigner, dial_join};
@@ -23,6 +23,7 @@ use crate::daemon::{
     unhex,
 };
 use crate::identity::{NodeFile, is_registry_name, read_node_file, read_signer};
+use crate::starts;
 
 const REBIND_FILE: &str = "rebind.json";
 const REBIND_FILE_TMP: &str = "rebind.json.tmp";
@@ -44,6 +45,9 @@ enum Denied {
     No(String),
     /// It may have given one. Only the same operation finds out.
     Unknown(String),
+    /// It has another boot of the node as the last, with this nonce, and gave
+    /// none on the word of this store.
+    OtherBoot(Incarnation, [u8; 16]),
 }
 
 /// A node with a new member ID.
@@ -69,6 +73,16 @@ struct RebindFile {
     operation: String,
     generation: String,
     previous: u32,
+    // The last boot of the node, if that is one its store does not know of.
+    // Whoever repeats the operation has to name the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    late_boot: Option<LateBoot>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct LateBoot {
+    generation: String,
+    slot: u64,
 }
 
 struct Claim {
@@ -115,16 +129,41 @@ impl Claim {
             operation: hex(&operation),
             generation: node.generation.clone(),
             previous: node.replica,
+            late_boot: None,
         };
-        let path = meta.join(REBIND_FILE);
-        let json = serde_json::to_vec_pretty(&file);
-        let json = json.map_err(|error| failed("write", &path, error))?;
-        replace(&meta.join(REBIND_FILE_TMP), &path, &json)?;
-        Ok(Self {
+        let claim = Self {
             meta: meta.to_path_buf(),
             file,
             operation,
+        };
+        claim.write()?;
+        Ok(claim)
+    }
+
+    fn write(&self) -> Result<(), Error> {
+        let path = self.meta.join(REBIND_FILE);
+        let json = serde_json::to_vec_pretty(&self.file);
+        let json = json.map_err(|error| failed("write", &path, error))?;
+        replace(&self.meta.join(REBIND_FILE_TMP), &path, &json)
+    }
+
+    // The boot of `node` that the operation goes by in place of the last one
+    // that its store knows of.
+    fn late_boot(&self, node: NodeId) -> Option<Incarnation> {
+        let late = self.file.late_boot.as_ref()?;
+        Some(Incarnation {
+            generation: late.generation.parse().ok()?,
+            node,
+            boot_slot: Slot(late.slot),
         })
+    }
+
+    fn go_by(&mut self, late: Incarnation) -> Result<(), Error> {
+        self.file.late_boot = Some(LateBoot {
+            generation: late.generation.to_string(),
+            slot: late.boot_slot.0,
+        });
+        self.write()
     }
 
     // Whether the node has the ID that it asked for.
@@ -185,6 +224,9 @@ async fn ask_seed(
         JoinOutcome::Refused(JoinRefusal::Retry) => Err(Denied::Unknown(format!(
             "{seed} cannot reach the registry now, or did not hear what became of it"
         ))),
+        JoinOutcome::Refused(JoinRefusal::OtherBoot {
+            last: Some((last, nonce)),
+        }) => Err(Denied::OtherBoot(last, nonce)),
         JoinOutcome::Refused(refusal) => Err(Denied::No(format!(
             "{seed} refused it: {}",
             refusal_text(refusal)
@@ -210,6 +252,10 @@ async fn ask_seed(
     }
 }
 
+const OTHER_BOOT: &str = "the cluster knows another start of this node as the last than its store \
+                          does: the store was set back, or is an old copy, and cannot go on as \
+                          this node";
+
 fn refusal_text(refusal: JoinRefusal) -> String {
     match refusal {
         JoinRefusal::WrongCluster => "it is a node of another cluster".to_owned(),
@@ -228,11 +274,7 @@ fn refusal_text(refusal: JoinRefusal) -> String {
              that it stopped"
                 .to_owned()
         }
-        JoinRefusal::OtherBoot => {
-            "the cluster knows another start of this node as the last than its store does: \
-             the store was set back, or is an old copy, and cannot go on as this node"
-                .to_owned()
-        }
+        JoinRefusal::OtherBoot { .. } => OTHER_BOOT.to_owned(),
         JoinRefusal::Rebound { replica, .. } => {
             format!("the node has got member ID {replica} since, and this is an old copy of it")
         }
@@ -247,7 +289,7 @@ fn refusal_text(refusal: JoinRefusal) -> String {
 // The same with whatever `ask` gets from the cluster.
 async fn rebind_with(
     data: &Path,
-    ask: impl AsyncFnOnce(&NodeSigner, RebindRequest) -> Result<Given, Denied>,
+    ask: impl AsyncFn(&NodeSigner, RebindRequest) -> Result<Given, Denied>,
 ) -> Result<Rebound, Error> {
     let refused = |why: &str| failed("rebind the registry in", data, why);
     if !is_initialised(data) {
@@ -257,7 +299,7 @@ async fn rebind_with(
     let lock = lock.map_err(|error| failed("open the store in", data, error))?;
     let meta = lock.meta_dir().to_path_buf();
     let mut node = read_node_file(&meta, lock.node_id(), &hex(&lock.store_id()))?;
-    let (claim, is_new) = match Claim::find(&meta, &node)? {
+    let (mut claim, is_new) = match Claim::find(&meta, &node)? {
         Some(claim) => (claim, false),
         None => (Claim::begin(&meta, &node)?, true),
     };
@@ -274,17 +316,32 @@ async fn rebind_with(
     let signer = read_signer(&meta)?;
     let store = lock.inspect(Config::default(), Look::Headers);
     let store = store.map_err(|error| failed("read the store in", data, error))?;
-    let request = RebindRequest {
+    let mut request = RebindRequest {
         cluster,
         generation,
         node: lock.node_id(),
         previous: ReplicaId(previous),
         operation: claim.operation,
-        last_boot: store.last_boot,
+        last_boot: claim.late_boot(lock.node_id()).or(store.last_boot),
     };
-    let given = match ask(&signer, request.clone()).await {
+    let mut answer = ask(&signer, request.clone()).await;
+    // A process of this node can have been cut off after its boot was applied
+    // and before its store knew of it. That is no copy, and it left its nonce.
+    if let Err(Denied::OtherBoot(late, nonce)) = answer
+        && request.last_boot.map(|boot| boot.boot_slot) < Some(late.boot_slot)
+        && starts::read(&meta)?.contains(&nonce)
+    {
+        claim.go_by(late)?;
+        request.last_boot = Some(late);
+        answer = ask(&signer, request.clone()).await;
+    }
+    let given = match answer {
         Ok(given) => given,
-        Err(Denied::No(why)) => {
+        Err(denied @ (Denied::No(_) | Denied::OtherBoot(..))) => {
+            let why = match denied {
+                Denied::No(why) => why,
+                _ => OTHER_BOOT.to_owned(),
+            };
             // An operation of an earlier run may have been carried out, and
             // the no can have another reason, such as a node that was blocked
             // since. Without the operation nobody would learn the ID.
@@ -311,7 +368,7 @@ async fn rebind_with(
         replica: given.replica,
         genesis: given.genesis.clone(),
         through: given.through,
-        last_boot: store.last_boot,
+        last_boot: request.last_boot,
     };
     node.move_to(&meta, &given.genesis, given.replica, |dir| {
         let joined = LocalRegistry::join(dir, itself, given.snapshot);
@@ -380,6 +437,11 @@ mod tests {
             self.0.join("data")
         }
 
+        fn node_id(&self) -> NodeId {
+            let lock = StoreLock::open(&self.data(), None, true).expect("a store");
+            lock.node_id()
+        }
+
         fn claim(&self) -> Option<RebindFile> {
             let file = fs::read(self.data().join(REBIND_FILE)).ok()?;
             Some(serde_json::from_slice(&file).expect("readable"))
@@ -409,7 +471,7 @@ mod tests {
                 assert_eq!(request.previous, ReplicaId(claim.previous));
                 assert_eq!(request.last_boot, None);
                 asked.borrow_mut().push(request.operation);
-                Err(denied)
+                Err(denied.clone())
             };
             let refused = rebind_with(&place.data(), ask).await;
             refused.expect_err("there is no answer").to_string()
@@ -434,6 +496,42 @@ mod tests {
         let asked = asked.into_inner();
         assert_ne!(asked[0], asked[1]);
         assert!(asked[2..].iter().all(|again| *again == asked[1]));
+    }
+
+    #[tokio::test]
+    async fn a_boot_that_the_store_does_not_know_of_is_taken_from_a_start_of_this_node() {
+        let place = Scratch::with_a_node("late");
+        let late = Incarnation {
+            generation: GenerationId([9; 16]),
+            node: place.node_id(),
+            boot_slot: Slot(20),
+        };
+        // The cluster has that one as the last, and what comes of a request
+        // that names it is not heard.
+        let rebind = async || {
+            let asked = RefCell::new(Vec::new());
+            let ask = async |_: &NodeSigner, request: RebindRequest| {
+                asked.borrow_mut().push(request.last_boot);
+                Err(match request.last_boot {
+                    Some(last) if last == late => Denied::Unknown("timed out".to_owned()),
+                    _ => Denied::OtherBoot(late, [7; 16]),
+                })
+            };
+            let refused = rebind_with(&place.data(), ask).await;
+            let why = refused.expect_err("there is no answer").to_string();
+            (asked.into_inner(), why)
+        };
+        // Nobody here asked for it, so this is a copy.
+        starts::note(&place.data(), [6; 16]).expect("written");
+        let (asked, why) = rebind().await;
+        assert_eq!(asked, [None]);
+        assert!(why.contains("an old copy"), "{why}");
+        assert_eq!(place.claim(), None);
+        starts::note(&place.data(), [7; 16]).expect("written");
+        assert_eq!(rebind().await.0, [None, Some(late)]);
+        // The operation may be through by that name, so it keeps to it.
+        starts::forget(&place.data()).expect("removed");
+        assert_eq!(rebind().await.0, [Some(late)]);
     }
 
     #[tokio::test]

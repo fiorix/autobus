@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use autobus_core::id::{ClusterId, NodeId, NodeKey, Roles};
+use autobus_core::id::{ClusterId, Incarnation, NodeId, NodeKey, Roles};
 use autobus_core::ingress::Backend;
 use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::{
@@ -71,13 +71,13 @@ impl Wire {
         let _ = self.0.set(peer);
     }
 
-    /// How long a handshake may wait for news of the registry. No other node
-    /// can tell any before links lead both ways, and the handshake that waits
-    /// may be the one that such a link needs. What this node can find out
-    /// alone it knows at once.
-    pub(crate) fn patience(&self) -> Duration {
-        let up = self.0.get().map(PeerHandle::links_up);
-        if up.is_some_and(|up| is_answered(&up)) {
+    /// How long a handshake of `me` may wait for news of the registry. There
+    /// is none before links lead to a majority of the voters and back, and the
+    /// handshake that waits may be the one that such a link needs. What this
+    /// node can find out alone it knows at once.
+    pub(crate) fn patience(&self, view: &RegistryView, me: NodeId) -> Duration {
+        let up = self.0.get().map(PeerHandle::links_up).unwrap_or_default();
+        if is_answered(&up, view, me) {
             Duration::MAX
         } else {
             ALONE_WAIT
@@ -85,11 +85,16 @@ impl Wire {
     }
 }
 
-// Whether some process gets what the registry asks, and this one its answer.
-fn is_answered(up: &[(PeerId, LinkClass, bool)]) -> bool {
+// Whether a majority of the voters gets what the registry of `me` asks, and
+// `me` their answers.
+fn is_answered(up: &[(PeerId, LinkClass, bool)], view: &RegistryView, me: NodeId) -> bool {
     let has = |peer, dialed| up.contains(&(peer, LinkClass::Control, dialed));
-    up.iter()
-        .any(|(peer, ..)| has(*peer, true) && has(*peer, false))
+    let answers = up.iter().map(|(peer, ..)| *peer);
+    let answers = answers.filter(|peer| has(*peer, true) && has(*peer, false));
+    let nodes: BTreeSet<NodeId> = answers.map(|peer| peer.node).chain([me]).collect();
+    let voters = &view.cluster.voters;
+    let known = nodes.iter().filter_map(|node| view.nodes.get(node));
+    known.filter(|node| voters.contains(&node.replica)).count() > voters.len() / 2
 }
 
 impl Outbox for Wire {
@@ -306,7 +311,7 @@ impl Desk {
         if known.rebind != Some(made) {
             match self.handle.rebind(request.clone()).await {
                 Ok(Ok(Applied::Rebind { .. })) => {}
-                Ok(Err(why)) => return refused(no_new_id(why)),
+                Ok(Err(why)) => return refused(no_new_id(why, &view, node)),
                 _ => return refused(JoinRefusal::Retry),
             }
             let Ok(current) = self.handle.registry().await else {
@@ -328,7 +333,7 @@ impl Desk {
             return refused(JoinRefusal::Blocked);
         }
         if view.incarnation(node) != request.last_boot {
-            return refused(JoinRefusal::OtherBoot);
+            return refused(JoinRefusal::OtherBoot { last: None });
         }
         if known.up {
             return refused(JoinRefusal::StillRuns);
@@ -429,13 +434,25 @@ impl Desk {
     }
 }
 
-// What a node is told that gets no new member ID.
-fn no_new_id(why: Rejected) -> JoinRefusal {
+// What `node` is told that gets no new member ID. `view` can be older than the
+// answer.
+fn no_new_id(why: Rejected, view: &RegistryView, node: NodeId) -> JoinRefusal {
     match why {
         Rejected::Invalid => JoinRefusal::OtherGeneration,
         Rejected::UnknownNode => JoinRefusal::Unknown,
         Rejected::NodeIs { .. } => JoinRefusal::Blocked,
-        Rejected::StaleBoot { .. } => JoinRefusal::OtherBoot,
+        Rejected::StaleBoot { current, nonce } => {
+            let boot = current.and_then(|boot_slot| {
+                Some(Incarnation {
+                    generation: view.cluster.generation_at(boot_slot)?,
+                    node,
+                    boot_slot,
+                })
+            });
+            JoinRefusal::OtherBoot {
+                last: boot.zip(nonce),
+            }
+        }
         Rejected::StillVotes => JoinRefusal::StillVotes,
         Rejected::StillRuns => JoinRefusal::StillRuns,
         Rejected::Rebound { replica, operation } => JoinRefusal::Rebound { replica, operation },
@@ -766,33 +783,72 @@ async fn pump(
 mod tests {
     use std::cell::RefCell;
 
-    use autobus_core::id::{Epoch, EpochKey, GenerationId, Incarnation, Offset, ShardId, Slot};
+    use autobus_core::id::{ClientKey, Epoch, EpochKey, GenerationId, Offset, ShardId, Slot};
     use autobus_core::range::OffsetRange;
+    use autobus_core::registry::{Bootstrap, Settings};
     use autobus_core::store::{ReadItems, ReadPage};
     use autobus_core::wire::RangeCall;
+    use autobus_registry::{ScriptedRegistry, TestNode};
 
     use super::*;
     use LinkClass::{Bulk, Control, Data};
 
+    // Nodes 1 to 5, of which the first three vote.
+    fn three_of_five() -> Arc<RegistryView> {
+        let bootstrap = Bootstrap {
+            cluster_id: ClusterId([2; 16]),
+            generation: GenerationId([1; 16]),
+            cluster_version: 1,
+            shard_count: 1,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: Settings::default().dedup_window_ms,
+            settings: Settings::default(),
+            node_key: NodeKey([1; 32]),
+            url: "wss://node-1.test".to_owned(),
+            zone: None,
+            roles: Roles::ALL,
+            weight: 1,
+            admin_key: ClientKey([3; 32]),
+        };
+        let other = TestNode {
+            roles: Roles::ALL,
+            weight: 1,
+            zone: None,
+        };
+        let registry = ScriptedRegistry::new(bootstrap, vec![other.clone(); 2], vec![other; 2]);
+        registry.expect("a cluster").view()
+    }
+
     #[test]
-    fn the_registry_is_answered_once_control_links_lead_both_ways() {
-        let peer = |boot| PeerId {
-            node: NodeId(2),
+    fn the_registry_is_answered_once_control_links_lead_to_a_majority_and_back() {
+        let view = three_of_five();
+        let peer = |node, boot| PeerId {
+            node: NodeId(node),
             boot: Some(Slot(boot)),
         };
-        let to = (peer(5), LinkClass::Control, true);
-        let from = (peer(5), LinkClass::Control, false);
-        assert!(is_answered(&[to, from]));
+        let both = |node| {
+            let peer = peer(node, 5);
+            [(peer, Control, true), (peer, Control, false)]
+        };
+        let is_answered = |me, up: &[_]| is_answered(up, &view, NodeId(me));
+        // A voter needs one other, and a node that does not vote needs two.
+        assert!(is_answered(1, &both(2)));
+        assert!(!is_answered(4, &both(2)));
+        assert!(is_answered(4, &[both(2), both(3)].concat()));
+        // Those that do not vote know nothing of a decision.
+        assert!(!is_answered(4, &both(5)));
+        assert!(!is_answered(1, &[both(4), both(5)].concat()));
+        let [to, from] = both(2);
         for up in [
             vec![],
             vec![to],
             vec![from],
             // Another class does not carry the answer, and another process of
             // the node does not have it.
-            vec![to, (peer(5), LinkClass::Bulk, false)],
-            vec![to, (peer(4), LinkClass::Control, false)],
+            vec![to, (peer(2, 5), Bulk, false)],
+            vec![to, (peer(2, 4), Control, false)],
         ] {
-            assert!(!is_answered(&up), "{up:?}");
+            assert!(!is_answered(1, &up), "{up:?}");
         }
     }
 

@@ -37,6 +37,7 @@ use autobus_shard::sequencer::Limits;
 use autobus_storage::{Memory, Store, Worker};
 use bytes::Bytes;
 
+use crate::core::Errand;
 use crate::host::admitted;
 use crate::{Alert, Clock, Config, Core, ReadId, Status};
 
@@ -505,28 +506,21 @@ fn brief(result: &Result<PublishAck, PublishError>) -> Acked {
         .map_err(|error| *error)
 }
 
-// One machine: a disk, a registry and at most one running process.
-// What a node keeps of its starts beside its store.
+// What a node keeps beside its store of the starts that the store may not
+// know of.
 #[derive(Default)]
-struct Unsettled {
-    begun: Option<Incarnation>,
-    nonces: Vec<[u8; 16]>,
-}
+struct Unsettled(Vec<[u8; 16]>);
 
 impl Unsettled {
-    // Adds the start with `nonce` on `store`, and returns those before it
-    // whose boot the store cannot know.
-    fn add(&mut self, nonce: [u8; 16], store: &impl LocalStore) -> Vec<[u8; 16]> {
-        let last = store.startup().last_boot;
-        if self.begun != last {
-            self.begun = last;
-            self.nonces.clear();
+    fn carry_out(&mut self, errand: Errand) {
+        match errand {
+            Errand::Note(nonce) => self.0.push(nonce),
+            Errand::Forget => self.0.clear(),
         }
-        self.nonces.push(nonce);
-        self.nonces[..self.nonces.len() - 1].to_vec()
     }
 }
 
+// One machine: a disk, a registry and at most one running process.
 struct Machine {
     disk: Memory,
     durable: Rc<RefCell<Durable>>,
@@ -611,7 +605,6 @@ impl Machine {
         let mut store = Stepped::new(self.disk.open(storage_config()).expect("opens"));
         store.instant_ids = self.instant_ids;
         let nonce = [self.starts; 16];
-        let unsettled = self.unsettled.add(nonce, &store);
         let handle = Handle {
             durable: Rc::clone(&self.durable),
             pending: VecDeque::new(),
@@ -623,7 +616,7 @@ impl Machine {
         let config = Config {
             node: NODE,
             nonce,
-            unsettled,
+            unsettled: self.unsettled.0.clone(),
             binary_version: "0.1.0".to_owned(),
             max_cluster_version: self.max_version,
             limits: Limits {
@@ -660,6 +653,11 @@ impl Machine {
 
     fn poll(&mut self) {
         self.core().poll();
+        while let Some(errand) = self.core().take_errand() {
+            self.unsettled.carry_out(errand);
+            self.core().recorded(true);
+            self.core().poll();
+        }
     }
 
     fn pass(&mut self, ms: u64) {
@@ -1130,7 +1128,14 @@ fn pages_of_ids_that_come_at_once_leave_the_node_its_turn() {
     // The store of the next start has every ID at hand and answers each
     // read at once with the next one: 33 pages for 33 offsets.
     machine.instant_ids = true;
-    machine.start();
+    machine.make();
+    while machine.core().status() == Status::Booting {
+        machine.core().poll();
+        if let Some(errand) = machine.core().take_errand() {
+            machine.unsettled.carry_out(errand);
+            machine.core().recorded(true);
+        }
+    }
     // One call of the host takes 16 of them and comes back.
     assert_eq!(machine.store().instant_pages, 16);
     let info = machine.core().publish_info(&queue("orders")).expect("info");
@@ -1743,7 +1748,9 @@ fn a_boot_that_is_refused_or_lost_is_asked_again() {
         assert_eq!(machine.core().status(), Status::Booting);
         machine.pass(1);
         assert_eq!(machine.core().status(), Status::Running);
-        assert_eq!(machine.commands(), ["Boot"]);
+        let commands = machine.commands();
+        let boots = commands.iter().filter(|command| **command == "Boot");
+        assert_eq!(boots.count(), 1, "{commands:?}");
     }
     // With a stop already asked for there is nothing to retry for.
     let mut machine = Machine::created();
@@ -2098,26 +2105,60 @@ fn a_binary_that_is_too_old_for_the_cluster_says_so_and_ends() {
 #[test]
 fn a_node_that_was_cut_off_before_its_store_knew_of_its_boot_starts_again() {
     let (mut machine, by) = left_behind();
-    // The store began the boot before that one, and nothing was left of the
-    // starts up to there.
-    machine.unsettled = Unsettled {
-        begun: machine
-            .disk
-            .open(storage_config())
-            .expect("opens")
-            .startup()
-            .last_boot,
-        nonces: vec![[0xee; 16]],
-    };
+    machine.unsettled = Unsettled(vec![[0xee; 16]]);
     machine.start();
     assert_eq!(machine.core().status(), Status::Running);
     assert!(machine.core().boot().expect("booted").boot_slot > by);
     let acked = machine.publish(2, "orders", None);
     assert!(matches!(acked, Ok((_, _, false))), "{acked:?}");
-    // The store knows of a later boot now, so the first one counts no more.
-    machine.stop();
+    // The store knows of a later boot now, so none of them counts any more.
+    assert!(machine.unsettled.0.is_empty());
+}
+
+#[test]
+fn a_start_is_on_record_from_before_its_boot_until_its_store_has_begun_it() {
+    let mut machine = Machine::created();
     machine.make();
-    assert!(!machine.unsettled.nonces.contains(&[0xee; 16]));
+    let boots = |machine: &Machine| {
+        let durable = machine.durable.borrow();
+        let decided = durable.log.iter();
+        decided
+            .filter(|(command, _)| matches!(command, Command::Boot { .. }))
+            .count()
+    };
+    let nonce = [machine.starts; 16];
+    machine.core().poll();
+    assert_eq!(machine.core().take_errand(), Some(Errand::Note(nonce)));
+    // It asks for nothing until that is done, however long it takes.
+    machine.set_ms(60_000);
+    machine.core().poll();
+    assert_eq!(machine.core().take_errand(), None);
+    assert_eq!(boots(&machine), 0);
+    machine.core().recorded(true);
+    machine.core().poll();
+    assert_eq!(boots(&machine), 1);
+    // The store has begun the boot, and the node takes no part yet.
+    assert_eq!(machine.core().take_errand(), Some(Errand::Forget));
+    assert_eq!(machine.core().status(), Status::Booting);
+    machine.submit(1, "orders", None);
+    assert_eq!(machine.acks(), [(1, Err(PublishError::ShardUnavailable))]);
+    machine.core().recorded(true);
+    machine.core().poll();
+    assert_eq!(machine.core().status(), Status::Running);
+    assert_eq!(machine.core().take_errand(), None);
+}
+
+#[test]
+fn a_node_that_cannot_put_its_start_on_record_ends_without_a_boot() {
+    let mut machine = Machine::created();
+    machine.make();
+    machine.core().poll();
+    assert!(machine.core().take_errand().is_some());
+    machine.core().recorded(false);
+    machine.core().poll();
+    let ended = Status::Halted(HaltReason::Storage);
+    assert_eq!(machine.core().status(), ended);
+    assert!(machine.durable.borrow().log.is_empty());
 }
 
 #[test]

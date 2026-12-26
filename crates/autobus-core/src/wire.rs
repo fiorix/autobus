@@ -852,8 +852,13 @@ pub enum JoinRefusal {
     /// it has just stopped and the voters have yet to notice.
     StillRuns,
     /// The registry has another boot of the node as the last. The store was
-    /// set back, or is a copy of an earlier state.
-    OtherBoot,
+    /// set back, or is a copy of an earlier state. Or a process of the node
+    /// asked for that boot and was cut off before its store knew of it: the
+    /// node can tell by the nonce.
+    OtherBoot {
+        /// The one it has, with its nonce, if the seed knows it.
+        last: Option<(Incarnation, [u8; 16])>,
+    },
     /// The node has got another member ID since.
     Rebound {
         /// The one it has.
@@ -875,7 +880,7 @@ codec_enum!(JoinRefusal {
     8 => OtherGeneration,
     9 => StillVotes,
     10 => StillRuns,
-    11 => OtherBoot,
+    11 => OtherBoot { last },
     12 => Rebound { replica, operation },
 });
 
@@ -1230,7 +1235,10 @@ mod tests {
             JoinAnswer::Refused(JoinRefusal::OtherGeneration),
             JoinAnswer::Refused(JoinRefusal::StillVotes),
             JoinAnswer::Refused(JoinRefusal::StillRuns),
-            JoinAnswer::Refused(JoinRefusal::OtherBoot),
+            JoinAnswer::Refused(JoinRefusal::OtherBoot { last: None }),
+            JoinAnswer::Refused(JoinRefusal::OtherBoot {
+                last: Some((incarnation(2, 41), [0x13; 16])),
+            }),
             JoinAnswer::Refused(JoinRefusal::Rebound {
                 replica: ReplicaId(9),
                 operation: Some([0x12; 16]),

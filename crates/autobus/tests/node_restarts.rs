@@ -780,6 +780,8 @@ fn a_copy_of_a_node_does_not_start_whether_the_original_answers_or_not() {
         let why = refused_with(copied, &["--listen", &elsewhere]);
         assert!(why.contains("runs elsewhere"), "{why}");
         assert_eq!(boots(), known);
+        // Nor may it ever take a boot of its own for one of the original.
+        assert!(!copied.join("starts").exists());
     }
     let items = [
         (at, "record-1"),
@@ -803,13 +805,9 @@ fn a_copy_of_a_node_does_not_start_whether_the_original_answers_or_not() {
     };
     let known = is_after(&known[1])["boot_slot"].clone();
     assert_eq!(through.read_all(), items);
-    // Its store knows of this start, so what says that it may not is gone. A
-    // store that is set back alone is not let in by it.
-    let started = Instant::now();
-    while second.join("starts").exists() {
-        assert!(started.elapsed() < Duration::from_secs(10));
-        thread::sleep(Duration::from_millis(50));
-    }
+    // Its store knows of this start, so what says that it may not went before
+    // it served anybody. A store that is set back alone is not let in by it.
+    assert!(!second.join("starts").exists());
     // The original goes on after it was killed as well.
     two.kill();
     let two = Node::start(&second);

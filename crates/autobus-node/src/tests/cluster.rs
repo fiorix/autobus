@@ -492,12 +492,11 @@ impl Cluster {
         member.starts += 1;
         let nonce = [node as u8 * 16 + member.starts; 16];
         let store = Stepped::new(member.disk.open(storage_config()).expect("opens"));
-        let unsettled = member.unsettled.add(nonce, &store);
         let voice = Voice::new(&log, NodeId(node), nonce);
         let config = Config {
             node: NodeId(node),
             nonce,
-            unsettled,
+            unsettled: member.unsettled.0.clone(),
             binary_version: "0.1.0".to_owned(),
             max_cluster_version: 1,
             limits: Limits::default(),
@@ -745,6 +744,11 @@ impl Cluster {
                 continue;
             }
             self.core(node).poll();
+            if let Some(errand) = self.core(node).take_errand() {
+                self.members[node as usize - 1].unsettled.carry_out(errand);
+                self.core(node).recorded(true);
+                moved = true;
+            }
             self.stored(node);
             for outbound in self.core(node).take_outbound() {
                 moved = true;

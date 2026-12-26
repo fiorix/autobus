@@ -38,11 +38,11 @@ use autobus_core::registry::{
 use autobus_core::store::LocalStore;
 use autobus_core::time::MonoTime;
 use tokio::sync::{Notify, mpsc, oneshot};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 
 use autobus_core::wire::{JoinRequest, RebindRequest, RegistryMessage};
 
-use crate::core::{Alert, Answer, Clock, Core, Outbound, Probe};
+use crate::core::{Alert, Answer, Clock, Core, Errand, Outbound, Probe};
 use crate::count::{About, Counted};
 use crate::grants::{Fate, Grant};
 
@@ -733,7 +733,14 @@ pub struct Host<S, R> {
     // What the links were last told: the applied slot and this node's
     // boot.
     told: Option<(Slot, PeerId)>,
+    // Puts on record what the core asks for, or says that it cannot. Without
+    // it there is no record, and nothing to wait for.
+    records: Option<Arc<Records>>,
+    recording: Option<JoinHandle<bool>>,
 }
+
+/// Carries out one errand of a node, away from its loop.
+pub(crate) type Records = dyn Fn(Errand) -> bool + Send + Sync;
 
 impl<S: LocalStore, R: RegistryClient> Host<S, R> {
     /// Wraps `core` in a loop. `info` is what clients are told about this
@@ -777,6 +784,8 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
             data: None,
             bulk: None,
             told: None,
+            records: None,
+            recording: None,
         };
         (host, handle)
     }
@@ -789,6 +798,13 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
         self.control = Some(events.control);
         self.data = Some(events.data);
         self.bulk = Some(events.bulk);
+        self
+    }
+
+    /// Gives the node what keeps its starts on record.
+    #[must_use]
+    pub(crate) fn with_records(mut self, records: Arc<Records>) -> Self {
+        self.records = Some(records);
         self
     }
 
@@ -823,6 +839,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 self.core.stop();
             }
             self.core.poll();
+            self.record();
             self.carry();
             for (token, result) in self.core.take_acks() {
                 if let Some(reply) = publishes.remove(&token) {
@@ -919,6 +936,10 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                     self.on_link(LinkClass::Control, event);
                 }
                 () = self.wakeup.0.notified() => {}
+                is_done = recorded(&mut self.recording) => {
+                    self.recording = None;
+                    self.core.recorded(is_done);
+                }
                 event = next_event(&mut self.data) => self.on_link(LinkClass::Data, event),
                 event = next_event(&mut self.bulk) => self.on_link(LinkClass::Bulk, event),
                 () = tokio::time::sleep(sleep), if burst == 0 => {}
@@ -1032,6 +1053,23 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
         }
     }
 
+    // Has done what the core wants on record. A disk that does not answer
+    // holds up the boot, and not the loop.
+    fn record(&mut self) {
+        while let Some(errand) = self.core.take_errand() {
+            match &self.records {
+                Some(records) => {
+                    let records = Arc::clone(records);
+                    self.recording = Some(tokio::task::spawn_blocking(move || records(errand)));
+                }
+                None => {
+                    self.core.recorded(true);
+                    self.core.poll();
+                }
+            }
+        }
+    }
+
     // Hands the links what the core has to say, and tells the core at
     // once which connection took each message, or that none did. A core
     // that is over says nothing more, also of what it queued before.
@@ -1113,6 +1151,14 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 .extend(alerts);
         }
         let view = Arc::clone(self.core.view());
+        // Before anybody can read that the node is ready: whom it admits is
+        // in the view.
+        let before = self
+            .shared
+            .view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(Arc::clone(&view));
         let until = self.core.ready_until().map_or(0, |until| until.as_nanos());
         {
             let mut gains = self
@@ -1138,12 +1184,6 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = self.info.clone();
         }
-        let before = self
-            .shared
-            .view
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace(Arc::clone(&view));
         // Only now: a client that is let in again asks the view.
         let Some(edge) = &self.edge else { return };
         if let Some(before) = before {
@@ -1174,6 +1214,14 @@ fn changed_keys(before: &RegistryView, now: &RegistryView) -> Vec<ClientKey> {
 async fn next_event(queue: &mut Option<mpsc::Receiver<LinkEvent>>) -> Option<LinkEvent> {
     match queue {
         Some(queue) => queue.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+// Whether the errand under way was carried out, or never if none is.
+async fn recorded(errand: &mut Option<JoinHandle<bool>>) -> bool {
+    match errand {
+        Some(errand) => errand.await.unwrap_or(false),
         None => std::future::pending().await,
     }
 }
