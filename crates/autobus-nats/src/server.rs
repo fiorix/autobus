@@ -56,10 +56,10 @@ use crate::admin::{
     ShardListRequest, ShardRebalanceRequest, ShardRebalanceResponse, TokenCreateRequest,
     TokenCreateResponse, TokenListRequest, TokenRevokeRequest, TokenRevokeResponse,
     build_cluster_info, build_force_end_plan, build_force_end_review, build_key_list,
-    build_node_list, build_shard_info, build_shard_list, build_token_list, encode_queue_list_page,
-    explain_invalid_settings, format_missing_gone_description, parse_canonical_u32,
-    parse_empty_json_request, parse_optional_json_request, permissions_to_strings, phase_str,
-    roles_to_strings,
+    build_node_list, build_shard_info, build_shard_list, build_token_list, describe_missing_gone,
+    encode_queue_list_page, explain_invalid_settings, format_missing_gone_description,
+    parse_canonical_u32, parse_empty_json_request, parse_optional_json_request,
+    permissions_to_strings, phase_str, roles_to_strings,
 };
 use crate::envelope::{
     ERR_CODE_CONFLICT, ErrorBody, ErrorEnvelope, PublishInfoResponse, PublishReply,
@@ -2499,6 +2499,36 @@ fn handle_publish_op<B: Backend>(
                     "unexpected registry outcome for ForceEnd: {other:?}"
                 ))
                 .to_json_bytes(),
+                Ok(Err(Rejected::IncompleteEvidence { missing })) => {
+                    match fresh_authorized_view(
+                        &*backend,
+                        caller,
+                        API_SHARD_FORCE_END,
+                        Permissions::ADMIN,
+                    )
+                    .await
+                    {
+                        Ok(view) => {
+                            let missing_nodes = describe_missing_gone(&view, &missing);
+                            let desc = format_missing_gone_description(
+                                parsed.range.is_some(),
+                                &missing_nodes,
+                            );
+                            ErrorEnvelope::from_body(ErrorBody::new(
+                                409,
+                                ERR_CODE_CONFLICT,
+                                desc,
+                                false,
+                                "incomplete_evidence",
+                            ))
+                            .to_json_bytes()
+                        }
+                        Err(_) => {
+                            force_end_rejected_envelope(Rejected::IncompleteEvidence { missing })
+                                .to_json_bytes()
+                        }
+                    }
+                }
                 Ok(Err(rejected)) => force_end_rejected_envelope(rejected).to_json_bytes(),
                 Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
             };

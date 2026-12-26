@@ -2381,6 +2381,16 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     }),
                 }
             }
+            // This process has a copy of what another one runs with. It must
+            // not wait for that one to go: it would then go on as this node
+            // without all that the other one has acknowledged since.
+            RegistryEvent::Refused {
+                request,
+                reason: SubmitError::Running { boot },
+            } if Some(request) == self.boot_request => {
+                self.boot_request = None;
+                self.halt(HaltReason::RunsElsewhere { boot });
+            }
             // The boot was not started. With a stop already asked for there
             // is nothing to boot for. Otherwise it is asked again.
             RegistryEvent::Refused { request, .. } if Some(request) == self.boot_request => {

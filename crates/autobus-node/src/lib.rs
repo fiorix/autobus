@@ -15,7 +15,6 @@ pub mod host;
 mod identity;
 pub mod local;
 mod peers;
-mod pending;
 mod rebind;
 mod recover;
 mod remote;

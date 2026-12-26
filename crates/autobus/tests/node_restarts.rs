@@ -152,6 +152,22 @@ impl Client {
             thread::sleep(Duration::from_millis(100));
         }
     }
+
+    // What the cluster says of the node `id`, once that is as `wanted`.
+    fn look(&self, id: u64, wanted: &dyn Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+        let started = Instant::now();
+        loop {
+            let out = self.run(&["node", "list", "--json"]);
+            let found: Option<serde_json::Value> = serde_json::from_slice(&out.stdout).ok();
+            let nodes = found.as_ref().and_then(|found| found["nodes"].as_array());
+            let node = nodes.and_then(|nodes| nodes.iter().find(|node| node["node_id"] == id));
+            if let Some(node) = node.filter(|node| wanted(node)) {
+                return node.clone();
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "{out:?}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -288,9 +304,14 @@ fn check(
 // to stderr. A node that starts serving instead is killed and fails the
 // test, where waiting for it to exit would wait for ever.
 fn refused(data: &Path) -> String {
+    refused_with(data, &[])
+}
+
+fn refused_with(data: &Path, extra: &[&str]) -> String {
     let mut child = Command::new(BIN)
         .args(["run", "--data"])
         .arg(data)
+        .args(extra)
         .stderr(Stdio::piped())
         .spawn()
         .expect("run starts");
@@ -684,6 +705,170 @@ fn an_admin_key_left_with_a_voter_counts_from_its_next_start_and_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// A second node for the cluster in `dir`, and its URL.
+fn join(dir: &Path, client: &Client) -> (PathBuf, String) {
+    let token = client.run(&["token", "create", "--ttl", "10m", "--uses", "1"]);
+    assert!(token.status.success(), "{token:?}");
+    let token_file = dir.join("token");
+    std::fs::write(&token_file, &token.stdout).expect("written");
+    let data = dir.join("second");
+    let address = format!("127.0.0.1:{}", free_port());
+    let url = format!("ws://{address}");
+    let joined = Command::new(BIN)
+        .args(["join", "--seed", &client.server, "--advertise", &url])
+        .args(["--listen", &address, "--data"])
+        .arg(&data)
+        .arg("--token-file")
+        .arg(&token_file)
+        .output()
+        .expect("join runs");
+    assert!(joined.status.success(), "{joined:?}");
+    (data, url)
+}
+
+fn copy(from: &Path, to: &Path) -> PathBuf {
+    let copied = Command::new("cp").arg("-r").args([from, to]).status();
+    assert!(copied.expect("cp runs").success());
+    to.to_owned()
+}
+
+#[test]
+#[ignore = "needs real files under the target directory and free ports"]
+fn a_copy_of_a_node_does_not_start_while_the_original_answers() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("node-copy-{}", std::process::id()));
+    let (first, client) = cluster(&dir);
+    let one = Node::start(&first);
+    let (second, url) = join(&dir, &client);
+    let through = Client {
+        server: url,
+        key: client.key.clone(),
+    };
+    let two = Node::start(&second);
+    let at = through.publish("record-1");
+    client.look(2, &|node| node["up"] == true);
+    two.stop_gracefully();
+    // A copy has all that the original has, and an address of its own.
+    let twin = copy(&second, &dir.join("twin"));
+    let two = Node::start(&second);
+    client.look(2, &|node| node["up"] == true);
+    one.stop_gracefully();
+    let voter = copy(&first, &dir.join("voter"));
+    let one = Node::start(&first);
+    let boots =
+        || [1, 2].map(|id| client.look(id, &|node| node["up"] == true)["boot_slot"].clone());
+    let known = boots();
+    assert!(known.iter().all(|slot| slot.is_u64()), "{known:?}");
+    // Nobody takes an original for its copy, and it does not notice. The only
+    // voter would let the other one in without a question.
+    for copied in [&twin, &voter, &twin] {
+        let elsewhere = format!("127.0.0.1:{}", free_port());
+        let why = refused_with(copied, &["--listen", &elsewhere]);
+        assert!(why.contains("runs elsewhere"), "{why}");
+        assert_eq!(boots(), known);
+    }
+    let items = [(at, "record-1"), (through.publish("record-2"), "record-2")];
+    let items = items.map(|(at, body)| Item::Record {
+        at,
+        body: body.to_owned(),
+    });
+    assert_eq!(through.read_all(), items);
+    two.stop_gracefully();
+    one.stop_gracefully();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Runs one of the commands for a node that is stopped.
+fn local(args: &[&str], paths: &[(&str, &Path)]) -> Output {
+    let mut command = Command::new(BIN);
+    command.args(["--json", "local"]).args(args);
+    for (flag, path) in paths {
+        command.arg(flag).arg(path);
+    }
+    command.output().expect("the command runs")
+}
+
+#[test]
+#[ignore = "needs real files under the target directory and free ports"]
+fn a_node_that_knows_more_than_a_new_generation_keeps_out_of_it() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("node-generation-{}", std::process::id()));
+    let (ahead, client) = cluster(&dir);
+    let node = Node::start(&ahead);
+    client.publish("record-1");
+    node.stop_gracefully();
+    let behind = copy(&ahead, &dir.join("behind"));
+    let node = Node::start(&ahead);
+    client.publish("record-2");
+    node.stop_gracefully();
+
+    // The cluster goes on from the state that is older.
+    let (snapshot, bundle) = (dir.join("snapshot"), dir.join("bundle"));
+    let exported = local(
+        &["snapshot-export"],
+        &[("--data", &behind), ("--out", &snapshot)],
+    );
+    assert!(exported.status.success(), "{exported:?}");
+    let prepare = |data: &Path| {
+        local(
+            &["recover-cluster", "prepare", "--voters", "1"],
+            &[
+                ("--data", data),
+                ("--snapshot", &snapshot),
+                ("--out", &bundle),
+            ],
+        )
+    };
+    let install = |data: &Path| {
+        local(
+            &["recover-cluster", "install"],
+            &[("--data", data), ("--bundle", &bundle)],
+        )
+    };
+    let refused = |output: Output| {
+        let why = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(1), "{why}");
+        assert!(why.contains("and the snapshot ends at"), "{why}");
+    };
+    refused(prepare(&ahead));
+    let made = prepare(&behind);
+    assert!(made.status.success(), "{made:?}");
+    refused(install(&ahead));
+    let installed = install(&behind);
+    assert!(installed.status.success(), "{installed:?}");
+
+    // What was known is there, then every reader is told of the break, and
+    // then comes what is new. The one that is left out cannot come back.
+    let node = Node::start(&behind);
+    client.look(1, &|node| node["up"] == true);
+    client.publish("record-3");
+    let why = refused_with(&ahead, &["--listen", &format!("127.0.0.1:{}", free_port())]);
+    assert!(why.contains("runs elsewhere"), "{why}");
+    let read = client.run(&["read", QUEUE, "--format", "jsonl"]);
+    let read = String::from_utf8_lossy(&read.stdout).into_owned();
+    let read = read.lines().map(serde_json::from_str);
+    let read: Vec<serde_json::Value> = read.collect::<Result<_, _>>().expect("JSON lines");
+    let [old, gap, new] = &read[..] else {
+        panic!("two records and what is between them: {read:?}");
+    };
+    assert_eq!([&old["data"], &new["data"]], ["record-1", "record-3"]);
+    assert_eq!(gap["reason"], "cluster_recovery", "{gap}");
+    // The epochs count from the start again. So both records have the same
+    // number, and only the whole position tells them apart.
+    let begin = |line: &serde_json::Value, field: &str| {
+        let position = line[field].as_str().expect("a position");
+        let (generation, rest) = position.split_once(':').expect("a generation");
+        (generation.to_owned(), rest.to_owned())
+    };
+    let (before, first) = begin(old, "cursor");
+    let (after, same) = begin(new, "cursor");
+    assert_eq!((old["seq"].as_u64(), first), (new["seq"].as_u64(), same));
+    assert_ne!(before, after);
+    assert_eq!(begin(gap, "next_after"), (after, "0:0".to_owned()));
+    node.stop_gracefully();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 #[ignore = "needs real files under the target directory and free ports"]
 fn a_node_that_lost_its_registry_goes_on_as_the_same_node() {
@@ -694,36 +879,9 @@ fn a_node_that_lost_its_registry_goes_on_as_the_same_node() {
     let before: Vec<_> = (1..=5)
         .map(|n| (client.publish(&format!("record-{n}")), n))
         .collect();
-    let token = client.run(&["token", "create", "--ttl", "10m", "--uses", "1"]);
-    assert!(token.status.success(), "{token:?}");
-    let token_file = dir.join("token");
-    std::fs::write(&token_file, &token.stdout).expect("written");
-    let second = dir.join("second");
-    let address = format!("127.0.0.1:{}", free_port());
-    let url = format!("ws://{address}");
+    let (second, url) = join(&dir, &client);
     let text = |path: &Path| path.to_str().expect("a path").to_owned();
-    let joined = Command::new(BIN)
-        .args(["join", "--seed", &client.server, "--advertise", &url])
-        .args(["--listen", &address, "--data", &text(&second)])
-        .args(["--token-file", &text(&token_file)])
-        .output()
-        .expect("join runs");
-    assert!(joined.status.success(), "{joined:?}");
-    // What the cluster says of the second node.
-    let look = |wanted: &dyn Fn(&serde_json::Value) -> bool| {
-        let started = Instant::now();
-        loop {
-            let out = client.run(&["node", "list", "--json"]);
-            let found: Option<serde_json::Value> = serde_json::from_slice(&out.stdout).ok();
-            let nodes = found.as_ref().and_then(|found| found["nodes"].as_array());
-            let node = nodes.and_then(|nodes| nodes.iter().find(|node| node["node_id"] == 2));
-            if let Some(node) = node.filter(|node| wanted(node)) {
-                return node.clone();
-            }
-            assert!(started.elapsed() < Duration::from_secs(30), "{out:?}");
-            thread::sleep(Duration::from_millis(100));
-        }
-    };
+    let look = |wanted: &dyn Fn(&serde_json::Value) -> bool| client.look(2, wanted);
     let two = Node::start(&second);
     let known = look(&|node| node["up"] == true);
     let rebind_at = |seed: &str, data: &Path, ends_well: bool| {
@@ -747,12 +905,7 @@ fn a_node_that_lost_its_registry_goes_on_as_the_same_node() {
     look(&|node| node["up"] == true && node["replica_id"] == known["replica_id"]);
     two.stop_gracefully();
 
-    let copy = |to: &str| {
-        let to = dir.join(to);
-        let copied = Command::new("cp").arg("-r").args([&second, &to]).status();
-        assert!(copied.expect("cp runs").success());
-        to
-    };
+    let copy = |to: &str| copy(&second, &dir.join(to));
     let before_rebind = copy("before-rebind");
     let lost = second.join("registry");
     std::fs::remove_dir_all(&lost).expect("removed");

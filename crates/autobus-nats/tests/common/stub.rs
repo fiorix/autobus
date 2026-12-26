@@ -1380,16 +1380,14 @@ impl StubBackend {
                         let Some(node) = view_arc.nodes.get(&holder.node) else {
                             return Ok(Err(Rejected::UnknownNode));
                         };
-                        if active_gen != Some(holder.generation)
-                            || node.boot != Some(holder.boot_slot)
-                        {
+                        if view_arc.incarnation(holder.node) != Some(*holder) {
                             return Ok(Err(Rejected::StaleIncarnation { current: node.boot }));
                         }
                     }
 
                     match (epoch.phase, range, reviewed) {
                         (Phase::Fenced, None, Some(reviewed_end)) => {
-                            let derived = match epoch.review(&gone_nodes) {
+                            let derived = match epoch.review(&gone_nodes, active_gen) {
                                 Ok(r) => r,
                                 Err(err) => return Ok(Err(err)),
                             };
@@ -1473,6 +1471,15 @@ impl StubBackend {
                         {
                             if epoch.phase == Phase::Recovered && !epoch.stopped {
                                 return Ok(Err(Rejected::StopRequired));
+                            }
+                            if loss_range.first() <= epoch.floor {
+                                return Ok(Err(Rejected::Trimmed {
+                                    floor: autobus_core::position::LogPoint {
+                                        generation: epoch.key.generation,
+                                        epoch: epoch.key.epoch,
+                                        offset: epoch.floor,
+                                    },
+                                }));
                             }
                             let Some(decision) = epoch.decision.as_ref() else {
                                 return Ok(Err(Rejected::WrongState {

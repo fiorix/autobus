@@ -30,7 +30,7 @@ use autobus_core::store::LocalStore;
 use autobus_core::wire::{JoinRefusal, JoinRequest, SeedRequest};
 use autobus_nats::peer::{
     JoinError, JoinLink, JoinOutcome, NodeSigner, PeerAcceptor, PeerConfig, PeerHandle, dial_join,
-    peer_transport,
+    peer_transport, probe_peer,
 };
 use autobus_nats::{IngressHandle, NKeySeed, Server, ServerConfig};
 use autobus_registry::{
@@ -1127,6 +1127,18 @@ pub async fn run(
             "it does not hold this node under its key",
         ));
     }
+    // Somebody who holds this node's key where the cluster looks for the node
+    // is the original, and this is a copy of it. Two of them must not vote,
+    // and nobody else asks before a voter does. It is asked while the store
+    // is read. That nobody answers proves nothing, and the voter that passes
+    // the boot on asks once more.
+    let url = view.nodes[&node_id].url.clone();
+    let asked = {
+        let (url, ca, key) = (url.clone(), ca.clone(), signer.node_key());
+        tokio::spawn(
+            async move { probe_peer(&url, Some(key), ca.as_deref(), peers::PROBE_WAIT).await },
+        )
+    };
     let usual = autobus_storage::Config::default();
     let storage = autobus_storage::Config {
         shards: view.cluster.shard_count,
@@ -1168,6 +1180,10 @@ pub async fn run(
                 view.applied.0, recorded.0
             ),
         ));
+    }
+
+    if let Ok(Ok(_)) = asked.await {
+        return Err(failed("run", data, runs_elsewhere(&url)));
     }
 
     let config = Config {
@@ -1419,10 +1435,23 @@ pub async fn run(
             node.replica,
             data.display(),
         ))),
+        (Status::Halted(HaltReason::RunsElsewhere { .. }), _) => {
+            let view = handle.view();
+            let known = view.as_ref().and_then(|view| view.nodes.get(&node_id));
+            let url = known.map_or(&url, |known| &known.url);
+            Err(failed("run", data, runs_elsewhere(url)))
+        }
         (other, _) => Err(Error::new(
             hung(other, data, &meta).unwrap_or_else(|| format!("the node ended as {other:?}")),
         )),
     }
+}
+
+fn runs_elsewhere(url: &str) -> String {
+    format!(
+        "this node runs elsewhere: a process with its key answers at {url}. If this is a copy or \
+         a restored backup, it must never run. If the node was moved here, stop the other one first"
+    )
 }
 
 // How long a node that ended as `status` waits for its store and registry

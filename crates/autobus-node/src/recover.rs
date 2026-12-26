@@ -20,7 +20,7 @@ use autobus_core::codec_struct;
 use autobus_core::id::{GenerationId, Incarnation, NodeId, NodeKey, ReplicaId, Slot};
 use autobus_core::registry::{Genesis, RegistryView};
 use autobus_core::wire::Digest;
-use autobus_registry::{Plan, rewrite, view_of};
+use autobus_registry::{LocalRegistry, Plan, rewrite, view_of};
 use autobus_storage::inspect::{Look, Report};
 use autobus_storage::{Config, StoreLock};
 use bytes::Bytes;
@@ -29,7 +29,6 @@ use serde::{Deserialize, Serialize};
 use crate::daemon::{Error, failed, is_initialised, random, replace, sync_dir, write_private};
 use crate::identity::{NodeFile, read_signer};
 use crate::local::{Export, Itself, Registry, STRANGE, UNUSED, open_file, refusal_text, seal_file};
-use crate::pending::recover;
 
 const BUNDLE_MAGIC: &[u8; 8] = b"ABNEWGEN";
 
@@ -300,7 +299,7 @@ pub fn install(data: &Path, bundle: &Path, force: bool) -> Result<Installed, Err
     let known = known.filter(|known| known.state.is_member() && known.key == stopped.key);
     let known = known.ok_or_else(|| refused(OUT.to_owned()))?;
     file.move_to(&meta, &made.genesis, known.replica, |dir| {
-        let recovered = recover(dir, &made.genesis, &made.snapshot, known.replica);
+        let recovered = LocalRegistry::recover(dir, &made.genesis, &made.snapshot, known.replica);
         recovered.map_err(|error| error.to_string())
     })?;
     Ok(installed(&file, false))

@@ -705,3 +705,136 @@ fn run_refuses_a_registry_or_a_node_key_that_is_not_its_own() {
     fs::write(ours.join("node.key"), own_key).expect("restored");
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn prepare(data: &Path, snapshot: &Path, out: &Path, extra: &[&str]) -> Output {
+    Command::new(BIN)
+        .args(["local", "recover-cluster", "prepare", "--data"])
+        .arg(data)
+        .arg("--snapshot")
+        .arg(snapshot)
+        .arg("--out")
+        .arg(out)
+        .args(extra)
+        .output()
+        .expect("prepare runs")
+}
+
+fn install(data: &Path, bundle: &Path, extra: &[&str]) -> Output {
+    Command::new(BIN)
+        .args(["local", "recover-cluster", "install", "--data"])
+        .arg(data)
+        .arg("--bundle")
+        .arg(bundle)
+        .args(extra)
+        .output()
+        .expect("install runs")
+}
+
+// The value of a line of the answer.
+fn told(output: &Output, name: &str) -> String {
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let value = text
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(": "));
+    value
+        .unwrap_or_else(|| panic!("no {name} in {text}"))
+        .to_owned()
+}
+
+// A node that has not run, and what it knows of its registry.
+fn exported(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
+    let data = dir.join(name);
+    let made = init(&data, &dir.join(format!("{name}.nk")), &[]);
+    assert!(made.status.success(), "{}", stderr(&made));
+    let snapshot = dir.join(format!("{name}.snapshot"));
+    let written = export(&data, &snapshot, &[]);
+    assert!(written.status.success(), "{}", stderr(&written));
+    (data, snapshot)
+}
+
+#[test]
+fn a_node_goes_on_in_one_new_generation_and_in_no_other() {
+    let dir = scratch("recover");
+    let (data, snapshot) = exported(&dir, "one");
+    let (stranger, _) = exported(&dir, "two");
+    let before = listing(&data);
+    let refused = |output: &Output, why: &str| {
+        assert_eq!(output.status.code(), Some(1), "{why}");
+        assert!(stderr(output).contains(why), "{why}: {}", stderr(output));
+    };
+
+    // A plan that cannot be carried out leaves nothing behind.
+    let bundle = dir.join("bundle");
+    let plans: [(&[&str], &str); 3] = [
+        (&["--voters", "2"], "does not know node 2"),
+        (&["--voters", "1,1"], "named twice"),
+        (
+            &["--voters", "1", "--confirm-destroyed-voters", "1"],
+            "cannot both vote and be destroyed",
+        ),
+    ];
+    for (plan, why) in plans {
+        refused(&prepare(&data, &snapshot, &bundle, plan), why);
+        assert!(!bundle.exists(), "{why}");
+        assert_eq!(listing(&data), before, "{why}");
+    }
+    let voters = ["--voters", "1"];
+    refused(
+        &prepare(&stranger, &snapshot, &bundle, &voters),
+        "another cluster",
+    );
+    assert!(!bundle.exists());
+
+    // Two bundles are two clusters. So the second one is made only by force,
+    // and then the first one is refused here.
+    let made = prepare(&data, &snapshot, &bundle, &voters);
+    assert!(made.status.success(), "{}", stderr(&made));
+    assert!(stderr(&made).contains("fewer than three voters"));
+    let second = dir.join("second");
+    refused(
+        &prepare(&data, &snapshot, &second, &voters),
+        "was made here",
+    );
+    assert!(!second.exists());
+    let forced = prepare(&data, &snapshot, &second, &["--voters", "1", "--force"]);
+    assert!(forced.status.success(), "{}", stderr(&forced));
+    let generation = told(&forced, "generation");
+    assert_ne!(generation, told(&made, "generation"));
+    refused(&install(&data, &bundle, &[]), "this is another");
+
+    // One byte is enough for a bundle that nobody installs.
+    let whole = fs::read(&second).expect("the bundle");
+    let garbled = dir.join("garbled");
+    for at in [0, whole.len() / 2, whole.len() - 1] {
+        let mut bytes = whole.clone();
+        bytes[at] ^= 1;
+        fs::write(&garbled, &bytes).expect("a file");
+        let output = install(&data, &garbled, &[]);
+        assert_eq!(output.status.code(), Some(1), "byte {at}");
+    }
+    refused(&install(&stranger, &second, &[]), "another cluster");
+
+    // What an install left that was cut off is in nobody's way.
+    let left = data.join(format!("registry-{generation:.8}-1"));
+    fs::create_dir_all(left.join("log")).expect("a directory");
+    fs::write(left.join("log").join("half"), b"half").expect("a file");
+    let installed = install(&data, &second, &[]);
+    assert!(installed.status.success(), "{}", stderr(&installed));
+    assert_eq!(told(&installed, "generation"), generation);
+    assert_eq!(told(&installed, "repeat"), "false");
+    assert_eq!(told(&installed, "registry"), left.display().to_string());
+    assert!(!left.join("log").join("half").exists());
+    let look = inspect(&data, &[]);
+    assert!(look.status.success(), "{}", stderr(&look));
+    assert!(String::from_utf8_lossy(&look.stdout).contains(&generation));
+
+    // Again it changes nothing, and nothing leads to the other one.
+    let after = listing(&data);
+    let again = install(&data, &second, &[]);
+    assert_eq!(told(&again, "repeat"), "true");
+    for force in [&[][..], &["--force"]] {
+        refused(&install(&data, &bundle, force), "it is in generation");
+    }
+    assert_eq!(listing(&data), after);
+    let _ = fs::remove_dir_all(&dir);
+}

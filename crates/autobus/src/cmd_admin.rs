@@ -2068,12 +2068,6 @@ fn validate_force_end_plan_file(plan: &ForceEndPlanFile) -> Result<ValidatedForc
             .generation
             .parse()
             .map_err(|_| format!("entries[{idx}]: invalid generation {:?}", entry.generation))?;
-        if entry_gen != destroyed.generation {
-            return Err(format!(
-                "entries[{idx}]: generation {} does not match destroyed_node generation {}",
-                entry.generation, destroyed.generation
-            ));
-        }
         if Epoch::new(entry.epoch).is_none() {
             return Err(format!("entries[{idx}]: invalid epoch {}", entry.epoch));
         }
@@ -2100,12 +2094,6 @@ fn validate_force_end_plan_file(plan: &ForceEndPlanFile) -> Result<ValidatedForc
             let inc: Incarnation = raw
                 .parse()
                 .map_err(|_| format!("entries[{idx}]: invalid gone incarnation {raw:?}"))?;
-            if inc.generation != destroyed.generation {
-                return Err(format!(
-                    "entries[{idx}]: gone incarnation {inc} does not match plan generation {}",
-                    destroyed.generation
-                ));
-            }
             parsed_gone.push(inc);
             all_gone_nodes.insert(inc.node);
         }
@@ -6563,6 +6551,67 @@ mod tests {
             .losses
             .clone();
         assert!(validate_force_end_plan_file(&bad_multi_tail).is_err());
+
+        // Plan for a node whose last boot is in a later generation may carry
+        // entries for earlier-generation epochs, empty cut-off epochs, and
+        // gone lists mixing prior- and current-generation boots.
+        let gen1 = GenerationId([0xaa; 16]);
+        let gen2 = GenerationId([0xbb; 16]);
+        let cross_gen_plan = ForceEndPlanFile {
+            plan_version: FORCE_END_PLAN_VERSION,
+            cluster_id: "11".repeat(16),
+            applied_slot: 60,
+            destroyed_node: format!("{gen2}:5:55"),
+            entries: vec![
+                ForceEndPlanFileEntry {
+                    request_id: "e1".repeat(16),
+                    generation: gen1.to_string(),
+                    shard: 0,
+                    epoch: 1,
+                    expected_state: "fenced".into(),
+                    decision_version: None,
+                    decided_end: None,
+                    reviewed: Some(ReviewedEndInfo {
+                        end: 0,
+                        losses: vec![LossRangeInfo {
+                            first: 1,
+                            last: None,
+                        }],
+                    }),
+                    loss_range: None,
+                    surviving_ranges: Vec::new(),
+                    proposed_losses: vec![LossRangeInfo {
+                        first: 1,
+                        last: None,
+                    }],
+                    gone: vec![format!("{gen1}:2:12"), format!("{gen2}:5:55")],
+                    notes: Vec::new(),
+                },
+                ForceEndPlanFileEntry {
+                    request_id: "e2".repeat(16),
+                    generation: gen1.to_string(),
+                    shard: 1,
+                    epoch: 1,
+                    expected_state: "decided".into(),
+                    decision_version: Some(0),
+                    decided_end: Some(60),
+                    reviewed: None,
+                    loss_range: Some(OffsetRangeInfo {
+                        first: 41,
+                        last: 60,
+                    }),
+                    surviving_ranges: vec![OffsetRangeInfo { first: 1, last: 40 }],
+                    proposed_losses: vec![LossRangeInfo {
+                        first: 41,
+                        last: Some(60),
+                    }],
+                    gone: vec![format!("{gen2}:5:55")],
+                    notes: Vec::new(),
+                },
+            ],
+            excluded: Vec::new(),
+        };
+        assert!(validate_force_end_plan_file(&cross_gen_plan).is_ok());
     }
 
     #[test]
