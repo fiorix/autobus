@@ -479,8 +479,9 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
         }
         Notice::Alert(Alert::DialsNobody(true)) => eprintln!(
             "autobus: ALERT: no new connection of this node works to any other node. \
-             Links that are up go on, and no node is held for down because of this: \
-             look at the certificates, the name server and the network of this node first"
+             Links that are up go on, and as long as this lasts no further node is \
+             held for down because of it. Look at the certificates, the name server and \
+             the network of this node first"
         ),
         Notice::Alert(Alert::DialsNobody(false)) => {
             eprintln!("autobus: new connections of this node work again");
