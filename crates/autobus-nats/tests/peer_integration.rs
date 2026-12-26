@@ -4112,33 +4112,27 @@ async fn rebind_seed_link_with_earlier_boot_and_existing_links_reads_snapshot() 
         )
         .expect("answer rebind admitted");
 
-    // Seed replaces the old boot-5 inbound Bulk link and sees PeerEvent::Up on
-    // Bulk with PeerId { node: 2, boot: None } and the exact admit_link ID.
-    let mut saw_old_replaced = false;
-    let mut promoted = None;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !(saw_old_replaced && promoted.is_some()) {
-            let ev = seed
-                .rx
-                .bulk
-                .recv()
-                .await
-                .expect("bulk closed before promoted rebind Up");
+    // Seed keeps the existing boot-5 inbound Bulk link up and admits the
+    // unbooted promoted rebind Bulk link alongside it with PeerId { node: 2, boot: None }
+    // and the exact admit_link ID.
+    let promoted = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = seed.rx.bulk.recv().await {
             match ev {
                 PeerEvent::Down { origin, reason } if origin.link == old_in_bulk.link => {
-                    assert_eq!(reason, DisconnectReason::Replaced);
-                    saw_old_replaced = true;
+                    panic!(
+                        "promoted unbooted rebind link must not prematurely replace booted bulk link: {reason:?}"
+                    );
                 }
                 PeerEvent::Up { origin } if origin.link == admit_link => {
-                    promoted = Some(origin);
+                    return origin;
                 }
                 _ => {}
             }
         }
+        panic!("bulk closed before promoted rebind Up");
     })
     .await
-    .expect("old bulk replaced and promoted rebind Up");
-    let promoted = promoted.expect("promoted origin");
+    .expect("promoted rebind Up");
     assert_eq!(
         promoted.peer,
         PeerId {
@@ -4152,6 +4146,17 @@ async fn rebind_seed_link_with_earlier_boot_and_existing_links_reads_snapshot() 
     assert!(
         up_now.contains(&(promoted.peer, LinkClass::Bulk, false)),
         "links_up must report the promoted rebind link with boot: None"
+    );
+    assert!(
+        up_now.contains(&(
+            PeerId {
+                node: NodeId(2),
+                boot: Some(Slot(5)),
+            },
+            LinkClass::Bulk,
+            false,
+        )),
+        "links_up must keep the earlier-boot Bulk link up alongside the unbooted promoted link"
     );
     assert!(
         up_now.contains(&(
@@ -4540,4 +4545,319 @@ async fn seed_submit_rejects_changed_kind_or_changed_field_under_same_signature(
     assert!(matches!(out, JoinOutcome::Refused(JoinRefusal::Retry)));
 
     seed.stop().await;
+}
+
+/// Two processes sharing node 2's Ed25519 key connect to node 1: the first is
+/// booted (`boot: Some(5)`) and the second is not (`boot: None`). The unbooted
+/// process's inbound links must coexist without replacing the booted process's
+/// links; both keep exchanging messages and replies on their own links; and
+/// once a new boot (`Slot(11)`) applies in node 1's view, the first process's
+/// links close with `Superseded { by: Slot(11) }`.
+#[tokio::test]
+async fn inbound_preboot_copy_does_not_displace_booted_peer_until_new_boot_applies() {
+    let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind 1");
+    let l2a = TcpListener::bind("127.0.0.1:0").await.expect("bind 2a");
+    let l2b = TcpListener::bind("127.0.0.1:0").await.expect("bind 2b");
+    let url1 = format!("ws://{}", l1.local_addr().expect("addr1"));
+    let url2 = format!("ws://{}", l2a.local_addr().expect("addr2"));
+
+    let s1 = NodeSigner::generate();
+    let s2 = NodeSigner::generate();
+
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        node_view(1, s1.node_key(), url1, NodeState::Active, Some(Slot(5))),
+    );
+    nodes.insert(
+        NodeId(2),
+        node_view(2, s2.node_key(), url2, NodeState::Active, Some(Slot(5))),
+    );
+    let view = build_view(CLUSTER, GEN, Slot(10), nodes);
+
+    let b1 = StubBackend::new(CLUSTER, GEN);
+    let b2a = StubBackend::new(CLUSTER, GEN);
+    let b2b = StubBackend::new(CLUSTER, GEN);
+
+    let local1 = PeerId {
+        node: NodeId(1),
+        boot: Some(Slot(5)),
+    };
+    let local2_booted = PeerId {
+        node: NodeId(2),
+        boot: Some(Slot(5)),
+    };
+    let local2_preboot = PeerId {
+        node: NodeId(2),
+        boot: None,
+    };
+
+    let mut n1 = spawn_peer_node(
+        l1,
+        b1,
+        EdgeLimits::default(),
+        PeerConfig::new(s1, Arc::clone(&view), local1),
+    )
+    .await;
+    let mut n2_booted = spawn_peer_node(
+        l2a,
+        b2a,
+        EdgeLimits::default(),
+        PeerConfig::new(s2.clone(), Arc::clone(&view), local2_booted),
+    )
+    .await;
+
+    // Wait for node 2 (booted at slot 5) to establish inbound Control and Bulk
+    // links on node 1, plus outbound Control/Bulk on node 2 itself.
+    let booted_in_ctrl = wait_for_up(&mut n1.rx.control, NodeId(2), false).await;
+    assert_eq!(booted_in_ctrl.peer, local2_booted);
+    let booted_in_bulk = wait_for_up(&mut n1.rx.bulk, NodeId(2), false).await;
+    assert_eq!(booted_in_bulk.peer, local2_booted);
+    let _ = wait_for_up(&mut n2_booted.rx.control, NodeId(1), true).await;
+    let _ = wait_for_up(&mut n2_booted.rx.bulk, NodeId(1), true).await;
+
+    // Now start a second process under node 2's same key BEFORE it has a boot.
+    // It gets in immediately even while the booted process's links are live.
+    let mut n2_preboot = spawn_peer_node(
+        l2b,
+        b2b,
+        EdgeLimits::default(),
+        PeerConfig::new(s2, Arc::clone(&view), local2_preboot),
+    )
+    .await;
+
+    let preboot_in_ctrl = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = n1.rx.control.recv().await {
+            match ev {
+                PeerEvent::Down { origin, reason } if origin.link == booted_in_ctrl.link => {
+                    panic!("pre-boot control link displaced booted link: {reason:?}");
+                }
+                PeerEvent::Up { origin } if origin.peer == local2_preboot && !origin.dialed => {
+                    return origin;
+                }
+                _ => {}
+            }
+        }
+        panic!("n1 control closed before pre-boot Up");
+    })
+    .await
+    .expect("pre-boot control Up");
+
+    let preboot_in_bulk = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = n1.rx.bulk.recv().await {
+            match ev {
+                PeerEvent::Down { origin, reason } if origin.link == booted_in_bulk.link => {
+                    panic!("pre-boot bulk link displaced booted link: {reason:?}");
+                }
+                PeerEvent::Up { origin } if origin.peer == local2_preboot && !origin.dialed => {
+                    return origin;
+                }
+                _ => {}
+            }
+        }
+        panic!("n1 bulk closed before pre-boot Up");
+    })
+    .await
+    .expect("pre-boot bulk Up");
+
+    let _ = wait_for_up(&mut n2_preboot.rx.control, NodeId(1), true).await;
+    let _ = wait_for_up(&mut n2_preboot.rx.bulk, NodeId(1), true).await;
+
+    // links_up on node 1 reports BOTH booted and pre-boot inbound links at once.
+    let up_now = n1.peers.links_up();
+    assert!(up_now.contains(&(local2_booted, LinkClass::Control, false)));
+    assert!(up_now.contains(&(local2_booted, LinkClass::Bulk, false)));
+    assert!(up_now.contains(&(local2_preboot, LinkClass::Control, false)));
+    assert!(up_now.contains(&(local2_preboot, LinkClass::Bulk, false)));
+
+    // Both processes send messages and each receives its answer on its own link.
+    let from_booted = PeerMessage::Registry(RegistryMessage::Consensus(Bytes::from_static(
+        b"from-booted",
+    )));
+    let answer_booted = PeerMessage::Registry(RegistryMessage::Consensus(Bytes::from_static(
+        b"answer-booted",
+    )));
+    let from_preboot = PeerMessage::Registry(RegistryMessage::Consensus(Bytes::from_static(
+        b"from-preboot",
+    )));
+    let answer_preboot = PeerMessage::Registry(RegistryMessage::Consensus(Bytes::from_static(
+        b"answer-preboot",
+    )));
+    let bulk_from_booted = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 101 });
+    let bulk_answer_booted = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 102 });
+    let bulk_from_preboot = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 201 });
+    let bulk_answer_preboot = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 202 });
+
+    n2_booted
+        .peers
+        .try_send(NodeId(1), LinkClass::Control, from_booted.clone())
+        .expect("booted send ctrl");
+    n2_preboot
+        .peers
+        .try_send(NodeId(1), LinkClass::Control, from_preboot.clone())
+        .expect("preboot send ctrl");
+
+    let mut got_booted_ctrl = false;
+    let mut got_preboot_ctrl = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(got_booted_ctrl && got_preboot_ctrl) {
+            match n1.rx.control.recv().await.expect("n1 ctrl open") {
+                PeerEvent::Message {
+                    origin, message, ..
+                } if origin == booted_in_ctrl => {
+                    assert_eq!(message, from_booted);
+                    n1.peers
+                        .reply(origin, answer_booted.clone())
+                        .expect("reply to booted ctrl");
+                    got_booted_ctrl = true;
+                }
+                PeerEvent::Message {
+                    origin, message, ..
+                } if origin == preboot_in_ctrl => {
+                    assert_eq!(message, from_preboot);
+                    n1.peers
+                        .reply(origin, answer_preboot.clone())
+                        .expect("reply to preboot ctrl");
+                    got_preboot_ctrl = true;
+                }
+                PeerEvent::Down { origin, reason }
+                    if origin.link == booted_in_ctrl.link
+                        || origin.link == preboot_in_ctrl.link =>
+                {
+                    panic!("neither link should drop while exchanging messages: {reason:?}");
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("both control messages delivered and answered");
+
+    let (_, recv_booted) = wait_for_message(&mut n2_booted.rx.control).await;
+    assert_eq!(recv_booted, answer_booted);
+    let (_, recv_preboot) = wait_for_message(&mut n2_preboot.rx.control).await;
+    assert_eq!(recv_preboot, answer_preboot);
+
+    // Same isolation on Bulk links.
+    n2_booted
+        .peers
+        .try_send(NodeId(1), LinkClass::Bulk, bulk_from_booted.clone())
+        .expect("booted send bulk");
+    n2_preboot
+        .peers
+        .try_send(NodeId(1), LinkClass::Bulk, bulk_from_preboot.clone())
+        .expect("preboot send bulk");
+
+    let mut got_booted_bulk = false;
+    let mut got_preboot_bulk = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(got_booted_bulk && got_preboot_bulk) {
+            match n1.rx.bulk.recv().await.expect("n1 bulk open") {
+                PeerEvent::Message {
+                    origin, message, ..
+                } if origin == booted_in_bulk => {
+                    assert_eq!(message, bulk_from_booted);
+                    n1.peers
+                        .reply(origin, bulk_answer_booted.clone())
+                        .expect("reply to booted bulk");
+                    got_booted_bulk = true;
+                }
+                PeerEvent::Message {
+                    origin, message, ..
+                } if origin == preboot_in_bulk => {
+                    assert_eq!(message, bulk_from_preboot);
+                    n1.peers
+                        .reply(origin, bulk_answer_preboot.clone())
+                        .expect("reply to preboot bulk");
+                    got_preboot_bulk = true;
+                }
+                PeerEvent::Down { origin, reason }
+                    if origin.link == booted_in_bulk.link
+                        || origin.link == preboot_in_bulk.link =>
+                {
+                    panic!("neither bulk link should drop while exchanging messages: {reason:?}");
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("both bulk messages delivered and answered");
+
+    let (_, recv_booted_bulk) = wait_for_message(&mut n2_booted.rx.bulk).await;
+    assert_eq!(recv_booted_bulk, bulk_answer_booted);
+    let (_, recv_preboot_bulk) = wait_for_message(&mut n2_preboot.rx.bulk).await;
+    assert_eq!(recv_preboot_bulk, bulk_answer_preboot);
+
+    // Once the newcomer's boot (Slot(11)) applies on record, node 1 closes the
+    // first process's old links as Superseded (and the pre-boot links too).
+    let mut nodes_boot11 = (*view.nodes).clone();
+    nodes_boot11.get_mut(&NodeId(2)).expect("node 2").boot = Some(Slot(11));
+    let view_boot11 = build_view(CLUSTER, GEN, Slot(11), nodes_boot11);
+    n1.peers.update(Arc::clone(&view_boot11), local1);
+
+    let mut booted_ctrl_superseded = false;
+    let mut preboot_ctrl_superseded = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(booted_ctrl_superseded && preboot_ctrl_superseded) {
+            if let PeerEvent::Down { origin, reason } =
+                n1.rx.control.recv().await.expect("n1 ctrl open")
+            {
+                if origin.link == booted_in_ctrl.link {
+                    assert_eq!(reason, DisconnectReason::Superseded { by: Slot(11) });
+                    booted_ctrl_superseded = true;
+                } else if origin.link == preboot_in_ctrl.link {
+                    assert_eq!(reason, DisconnectReason::Superseded { by: Slot(11) });
+                    preboot_ctrl_superseded = true;
+                }
+            }
+        }
+    })
+    .await
+    .expect("control links superseded on boot 11");
+
+    let mut booted_bulk_superseded = false;
+    let mut preboot_bulk_superseded = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(booted_bulk_superseded && preboot_bulk_superseded) {
+            if let PeerEvent::Down { origin, reason } =
+                n1.rx.bulk.recv().await.expect("n1 bulk open")
+            {
+                if origin.link == booted_in_bulk.link {
+                    assert_eq!(reason, DisconnectReason::Superseded { by: Slot(11) });
+                    booted_bulk_superseded = true;
+                } else if origin.link == preboot_in_bulk.link {
+                    assert_eq!(reason, DisconnectReason::Superseded { by: Slot(11) });
+                    preboot_bulk_superseded = true;
+                }
+            }
+        }
+    })
+    .await
+    .expect("bulk links superseded on boot 11");
+
+    // Once the newcomer switches to boot 11, its booted link comes up cleanly.
+    let local2_boot11 = PeerId {
+        node: NodeId(2),
+        boot: Some(Slot(11)),
+    };
+    n2_preboot.peers.update(view_boot11, local2_boot11);
+    let new_boot_ctrl = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = n1.rx.control.recv().await {
+            if let PeerEvent::Up { origin } = ev
+                && origin.peer == local2_boot11
+                && !origin.dialed
+            {
+                return origin;
+            }
+        }
+        panic!("n1 ctrl closed before boot 11 Up");
+    })
+    .await
+    .expect("boot 11 control Up");
+    assert_eq!(new_boot_ctrl.peer, local2_boot11);
+
+    n2_booted.stop().await;
+    n2_preboot.stop().await;
+    n1.stop().await;
 }

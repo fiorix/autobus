@@ -754,6 +754,8 @@ pub(crate) fn view(applied: u64, epochs: Vec<EpochView>) -> Arc<RegistryView> {
             cluster_version: 1,
             generations: vec![generation()],
             begins: vec![Slot(0)],
+            destroyed: std::collections::BTreeSet::new(),
+            admins_only: false,
             shard_count: 1,
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,

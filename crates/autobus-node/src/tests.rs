@@ -6,7 +6,7 @@
 //! being submitted and its answer arriving.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -17,12 +17,12 @@ use autobus_core::id::{
     Slot, TokenId,
 };
 use autobus_core::ingress::{
-    AdminError, Publish, PublishAck, PublishError, ReadBatch, ReadError, ReadItem, ReadRequest,
-    ReadStart,
+    AdminError, NotReady, Publish, PublishAck, PublishError, ReadBatch, ReadError, ReadItem,
+    ReadRequest, ReadStart,
 };
 use autobus_core::queue::QueueName;
 use autobus_core::registry::{
-    Applied, Bootstrap, Command, HaltReason, MAX_TOKEN_LIFE_MS, Outcome, Phase, Proposal,
+    Applied, Bootstrap, Command, HaltReason, KeyView, MAX_TOKEN_LIFE_MS, Outcome, Phase, Proposal,
     ProposalId, RegistryClient, RegistryEvent, RegistryView, RequestId, Settings, SettingsChange,
     SubmitError,
 };
@@ -37,6 +37,7 @@ use autobus_shard::sequencer::Limits;
 use autobus_storage::{Memory, Store, Worker};
 use bytes::Bytes;
 
+use crate::host::admitted;
 use crate::{Alert, Clock, Config, Core, ReadId, Status};
 
 mod cluster;
@@ -97,6 +98,8 @@ struct Durable {
     // The registry says that another node's state differs from this
     // one's, and goes on.
     differs: Option<(NodeId, Digest, Digest)>,
+    // Whether the registry is to say next that it dials nobody.
+    dials_nobody: Option<bool>,
     // The same, found only while the handle is being ended.
     differs_at_close: Option<(NodeId, Digest, Digest)>,
     // Proposals of somebody else, which the handle only sees applied.
@@ -205,6 +208,9 @@ impl RegistryClient for Handle {
         }
         if let Some((node, own, theirs)) = self.durable.borrow_mut().differs.take() {
             return Some(RegistryEvent::DigestDiffers { node, own, theirs });
+        }
+        if let Some(nobody) = self.durable.borrow_mut().dials_nobody.take() {
+            return Some(RegistryEvent::DialsNobody(nobody));
         }
         loop {
             let Some(commands) = self.durable.borrow_mut().foreign.pop_front() else {
@@ -802,6 +808,19 @@ fn a_registry_state_that_differs_from_another_nodes_is_an_alert_and_no_stop() {
 }
 
 #[test]
+fn dials_that_reach_nobody_are_told_and_the_node_serves_on() {
+    let mut machine = Machine::init();
+    for nobody in [true, false] {
+        machine.durable.borrow_mut().dials_nobody = Some(nobody);
+        machine.poll();
+        assert_eq!(machine.core().take_alerts(), [Alert::DialsNobody(nobody)]);
+        assert!(machine.core().take_alerts().is_empty());
+        assert_eq!(machine.core().status(), Status::Running);
+    }
+    assert_eq!(machine.publish(1, "orders", None), Ok((1, 1, false)));
+}
+
+#[test]
 fn a_difference_the_registry_had_still_to_say_is_told_after_the_node_is_over() {
     let mut machine = Machine::init();
     let digest = |sha256| Digest {
@@ -854,6 +873,33 @@ fn a_difference_the_registry_finds_while_it_is_ended_is_the_last_thing_told() {
     };
     assert_eq!(machine.core().last_alerts(), [expected]);
     assert!(machine.core().last_alerts().is_empty());
+}
+
+#[test]
+fn after_a_recovery_only_admins_are_let_in() {
+    let mut machine = Machine::init();
+    let mut view = RegistryView::clone(machine.core().view());
+    let [admin, client, revoked, unknown] = [1, 2, 3, 4].map(|n| ClientKey([n; 32]));
+    let known = |permissions| KeyView {
+        permissions,
+        name: None,
+        by: None,
+        changed: Slot(1),
+    };
+    view.keys = Arc::new(BTreeMap::from([
+        (admin, known(Permissions::ADMIN)),
+        (client, known(Permissions::PUBLISH)),
+        (revoked, known(Permissions::NONE)),
+    ]));
+    for admins_only in [false, true] {
+        Arc::make_mut(&mut view.cluster).admins_only = admins_only;
+        let unless = |may| if admins_only { Err(NotReady) } else { Ok(may) };
+        assert_eq!(admitted(&view, &admin), Ok(Permissions::ADMIN));
+        assert_eq!(admitted(&view, &client), unless(Permissions::PUBLISH));
+        for none in [&revoked, &unknown] {
+            assert_eq!(admitted(&view, none), unless(Permissions::NONE));
+        }
+    }
 }
 
 #[test]

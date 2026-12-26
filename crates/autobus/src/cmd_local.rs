@@ -5,10 +5,11 @@
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use autobus_core::id::{NodeId, Permissions, ReplicaId, Roles};
+use autobus_core::id::{ClientKey, NodeId, ReplicaId, Roles, ShardId};
 use autobus_core::range::OffsetRange;
-use autobus_core::registry::{NodeState, RegistryView, Trimmed, keeps_seat};
+use autobus_core::registry::{KeyView, NodeState, RegistryView, Trimmed, keeps_seat};
 use autobus_core::store::{Marker, Survivor};
+use autobus_nats::admin::permissions_to_strings;
 use autobus_nats::nkey::{decode_user_public_key, encode_user_public_key};
 use autobus_node::local::inspect::{Checked, DataFile, EpochOnRecord, Look, Repair, Trouble};
 use autobus_node::local::{self, Inspection, Preparation};
@@ -49,7 +50,9 @@ enum LocalCommand {
 #[derive(Subcommand, Debug)]
 enum RecoverCommand {
     /// Make the new generation, once for the whole cluster, from the latest
-    /// state that any node has left. It changes nothing in the cluster.
+    /// state that any node has left. It changes nothing in the cluster, and
+    /// names the shards that lose something. One whose copies are all left can
+    /// still lose its last records, if a node that has one of them crashed.
     Prepare(PrepareArgs),
     /// Take it in on every node that is left, before any of them starts.
     Install(InstallArgs),
@@ -256,14 +259,10 @@ fn run_prepare(global: &GlobalOpts, args: PrepareArgs) -> u8 {
         }
     };
     let view = &prepared.view;
-    let admins = view.keys.iter();
-    let admins = admins.filter(|(_, known)| known.permissions.contains(Permissions::ADMIN));
-    let admins: Vec<String> = admins
-        .map(|(key, _)| encode_user_public_key(*key))
-        .collect();
     let blocked = view.nodes.iter();
     let blocked = blocked.filter(|(_, node)| node.state == NodeState::Blocked);
     let blocked: Vec<NodeId> = blocked.map(|(node, _)| *node).collect();
+    let numbers = |shards: &[ShardId]| shards.iter().map(|shard| shard.0).collect::<Vec<_>>();
     let mut out = io::stdout().lock();
     let written = match global.json {
         true => writeln!(
@@ -278,13 +277,15 @@ fn run_prepare(global: &GlobalOpts, args: PrepareArgs) -> u8 {
                 "old_voters": prepared.old_voters.iter().map(|node| node.0).collect::<Vec<_>>(),
                 "others": prepared.others.iter().map(|node| node.0).collect::<Vec<_>>(),
                 "blocked": blocked.iter().map(|node| node.0).collect::<Vec<_>>(),
-                "admin_keys": admins,
+                "keys": view.keys.iter().map(key_json).collect::<Vec<_>>(),
+                "shards_losing": numbers(&prepared.losing),
+                "shards_doubtful": numbers(&prepared.doubtful),
             })
         ),
         false => writeln!(
             out,
             "file: {}\ngeneration: {}\nsource_generation: {}\nslot: {}\nwhole: {}\n\
-             old_voters: {}\nblocked: {}\nadmin_keys: {}",
+             old_voters: {}\nblocked: {}\nshards_losing: {}\nshards_doubtful: {}{}",
             args.out.display(),
             prepared.generation,
             prepared.source_generation,
@@ -292,7 +293,9 @@ fn run_prepare(global: &GlobalOpts, args: PrepareArgs) -> u8 {
             prepared.is_whole,
             join(&prepared.old_voters),
             join(&blocked),
-            join(&admins),
+            join(&stretches(&numbers(&prepared.losing))),
+            join(&stretches(&numbers(&prepared.doubtful))),
+            view.keys.iter().map(key_line).collect::<String>(),
         ),
     };
     if let Err(error) = written.and_then(|()| out.flush()) {
@@ -305,9 +308,28 @@ fn run_prepare(global: &GlobalOpts, args: PrepareArgs) -> u8 {
              been decided than what is in it"
         );
     }
+    for (shards, what) in [
+        (
+            &prepared.losing,
+            "lose records that only destroyed nodes had",
+        ),
+        (
+            &prepared.doubtful,
+            "may lose the last records of an epoch, as it has no end on record",
+        ),
+    ] {
+        if !shards.is_empty() {
+            eprintln!(
+                "autobus: {} of {} shards {what}. Readers are told where",
+                shards.len(),
+                view.shards.len()
+            );
+        }
+    }
     eprintln!(
-        "autobus: keys, tokens and blocks are as they were at slot {}: whatever was revoked or \
-         blocked after it is not any more",
+        "autobus: keys and blocks are as they were at slot {}: whatever was revoked or blocked \
+         after it is not any more, and all join tokens are gone. The new generation lets in \
+         admins only, until one of them runs `autobus cluster admit-clients`",
         prepared.through
     );
     let voters = view.cluster.voters.len();
@@ -317,7 +339,8 @@ fn run_prepare(global: &GlobalOpts, args: PrepareArgs) -> u8 {
              more nodes and let them vote as soon as the cluster runs"
         );
     }
-    let copies = view.cluster.settings.replication;
+    let settings = &view.cluster.settings;
+    let copies = settings.replication;
     let nodes = view.nodes.values();
     let store = nodes
         .filter(|node| keeps_seat(node.state, node.roles, node.weight, Roles::STORAGE))
@@ -326,7 +349,11 @@ fn run_prepare(global: &GlobalOpts, args: PrepareArgs) -> u8 {
         eprintln!(
             "autobus: {store} of the nodes that are left take new records, and there are {copies} \
              copies of each: no shard accepts anything before more nodes have joined, and what \
-             was not on {copies} disks before is not repaired either"
+             was not on {copies} disks before is not repaired either. With a lower `replication` \
+             shards accept records again, but until that is repaired only for {} s and {} bytes \
+             each (`unrecovered_write_cap_age_ms`, `unrecovered_write_cap_bytes`)",
+            settings.unrecovered_write_cap_age_ms / 1000,
+            settings.unrecovered_write_cap_bytes
         );
     }
     for node in &prepared.old_voters {
@@ -451,6 +478,31 @@ fn run_inspect(global: &GlobalOpts, args: InspectArgs) -> u8 {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn key_json((key, known): (&ClientKey, &KeyView)) -> Value {
+    json!({
+        "key": encode_user_public_key(*key),
+        "name": known.name,
+        "permissions": permissions_to_strings(known.permissions),
+    })
+}
+
+fn key_line((key, known): (&ClientKey, &KeyView)) -> String {
+    let permissions = join(&permissions_to_strings(known.permissions));
+    let name = known.name.as_deref().unwrap_or("-").escape_debug();
+    let key = encode_user_public_key(*key);
+    format!("\nkey: {key} {permissions} {name}")
+}
+
+// Numbers in ascending order, with those that follow each other as `first-last`.
+fn stretches(numbers: &[u32]) -> Vec<String> {
+    let runs = numbers.chunk_by(|a, b| a + 1 == *b);
+    let run = |run: &[u32]| match run {
+        [only] => only.to_string(),
+        _ => format!("{}-{}", run[0], run[run.len() - 1]),
+    };
+    runs.map(run).collect()
 }
 
 fn join<T: ToString>(items: &[T]) -> String {

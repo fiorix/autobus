@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use autobus_core::codec_struct;
-use autobus_core::id::{GenerationId, Incarnation, NodeId, NodeKey, ReplicaId, Slot};
-use autobus_core::registry::{Genesis, RegistryView};
+use autobus_core::id::{GenerationId, Incarnation, NodeId, NodeKey, ReplicaId, ShardId, Slot};
+use autobus_core::registry::{EpochView, Genesis, RegistryView};
 use autobus_core::wire::Digest;
 use autobus_registry::{LocalRegistry, Plan, rewrite, view_of};
 use autobus_storage::inspect::{Look, Report};
@@ -146,9 +146,16 @@ pub struct Prepared {
     /// The other nodes that nobody declared destroyed and that are not to vote.
     /// From each of them another new generation could be made.
     pub others: Vec<NodeId>,
-    /// The registry that the new generation begins with. Of every key, token
-    /// and block it has what was known at that slot, and not what was changed
-    /// after it.
+    /// The shards of which only destroyed nodes had some records. Those are
+    /// lost, and every reader is told where.
+    pub losing: Vec<ShardId>,
+    /// The shards that may lose the last records of an epoch as well, because
+    /// it has no end on record and a member of it is destroyed, or because the
+    /// voters that are lost may have ended it.
+    pub doubtful: Vec<ShardId>,
+    /// The registry that the new generation begins with. Of every key and
+    /// block it has what was known at that slot, and not what was changed
+    /// after it. It has no token.
     pub view: Arc<RegistryView>,
 }
 
@@ -205,6 +212,7 @@ pub fn prepare(options: &Preparation) -> Result<Prepared, Error> {
         return Err(refused(OUT.to_owned()));
     }
     let (old_voters, others) = source.beside(&plan);
+    let (losing, doubtful) = losses(&source.view, &made.view);
     drop(source);
     let bundle = Bundle {
         source_genesis: export.genesis,
@@ -235,6 +243,8 @@ pub fn prepare(options: &Preparation) -> Result<Prepared, Error> {
         is_whole: export.is_whole,
         old_voters,
         others,
+        losing,
+        doubtful,
         view: made.view,
     })
 }
@@ -367,6 +377,29 @@ struct Source<'a> {
     state: Digest,
     digests: &'a [Digest],
     view: Arc<RegistryView>,
+}
+
+// The shards that lose something in the state `after`, which a new generation
+// begins with, and those that may lose more. `before` is the last state of the
+// generation that ended.
+pub(crate) fn losses(before: &RegistryView, after: &RegistryView) -> (Vec<ShardId>, Vec<ShardId>) {
+    let version = |epoch: &EpochView| epoch.decision.as_ref().map(|decision| decision.version);
+    let is_doubtful = |epoch: &Arc<EpochView>| {
+        let mut members = epoch.replicas.iter().map(|member| member.node);
+        let lacks_one = members.any(|node| after.cluster.destroyed.contains(&node));
+        epoch.decision.is_none() && (lacks_one || !epoch.was_open())
+    };
+    let losing = before.shards.iter().zip(&after.shards);
+    let losing = losing.filter(|(was, is)| {
+        let mut epochs = was.epochs.iter().zip(&is.epochs);
+        epochs.any(|(was, is)| version(was) != version(is))
+    });
+    let doubtful = after.shards.iter();
+    let doubtful = doubtful.filter(|shard| shard.epochs.iter().any(is_doubtful));
+    (
+        losing.map(|(_, is)| is.shard).collect(),
+        doubtful.map(|shard| shard.shard).collect(),
+    )
 }
 
 impl<'a> Source<'a> {

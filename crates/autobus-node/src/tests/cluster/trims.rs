@@ -61,7 +61,7 @@ impl Cluster {
     }
 
     // What a read of "orders" at `node` that begins at `start` is given.
-    fn read_from(&mut self, node: u64, start: ReadStart) -> Vec<String> {
+    pub(super) fn read_from(&mut self, node: u64, start: ReadStart) -> Vec<String> {
         let request = ReadRequest {
             queue: queue("orders"),
             start,

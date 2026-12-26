@@ -1994,7 +1994,8 @@ struct ValidatedForceEndPlan {
 
 enum EpochPlanTrack {
     Fenced,
-    Decided {
+    Range {
+        expected_state: &'static str,
         next_version: u32,
         decided_end: u64,
         loss_ranges: Vec<OffsetRange>,
@@ -2041,7 +2042,10 @@ fn validate_force_end_plan_file(plan: &ForceEndPlanFile) -> Result<ValidatedForc
         if Epoch::new(ex.epoch).is_none() {
             return Err(format!("excluded[{idx}]: invalid epoch {}", ex.epoch));
         }
-        if !matches!(ex.phase.as_str(), "closing" | "fenced" | "decided") {
+        if !matches!(
+            ex.phase.as_str(),
+            "closing" | "fenced" | "decided" | "recovered"
+        ) {
             return Err(format!("excluded[{idx}]: invalid phase {:?}", ex.phase));
         }
         excluded_keys.insert((ex_gen, ex.shard, ex.epoch));
@@ -2078,9 +2082,12 @@ fn validate_force_end_plan_file(plan: &ForceEndPlanFile) -> Result<ValidatedForc
                 entry.shard, entry.epoch
             ));
         }
-        if !matches!(entry.expected_state.as_str(), "fenced" | "decided") {
+        if !matches!(
+            entry.expected_state.as_str(),
+            "fenced" | "decided" | "recovered"
+        ) {
             return Err(format!(
-                "entries[{idx}]: invalid expected_state {:?} (plan entries must be \"fenced\" or \"decided\"; unfenced epochs cannot be force-ended)",
+                "entries[{idx}]: invalid expected_state {:?} (plan entries must be \"fenced\", \"decided\", or \"recovered\"; unfenced epochs cannot be force-ended)",
                 entry.expected_state
             ));
         }
@@ -2171,18 +2178,23 @@ fn validate_force_end_plan_file(plan: &ForceEndPlanFile) -> Result<ValidatedForc
             }
             seen_epochs.insert(ep_key, EpochPlanTrack::Fenced);
         } else {
-            let version = entry
-                .decision_version
-                .ok_or_else(|| format!("entries[{idx}]: decided entry missing decision_version"))?;
-            let decided_end_raw = entry
-                .decided_end
-                .ok_or_else(|| format!("entries[{idx}]: decided entry missing decided_end"))?;
+            let phase_label = if entry.expected_state == "recovered" {
+                "recovered"
+            } else {
+                "decided"
+            };
+            let version = entry.decision_version.ok_or_else(|| {
+                format!("entries[{idx}]: {phase_label} entry missing decision_version")
+            })?;
+            let decided_end_raw = entry.decided_end.ok_or_else(|| {
+                format!("entries[{idx}]: {phase_label} entry missing decided_end")
+            })?;
             let decided_end = Offset::new(decided_end_raw)
                 .filter(|o| *o != Offset::ZERO)
                 .ok_or_else(|| format!("entries[{idx}]: invalid decided_end {decided_end_raw}"))?;
             let raw_range = entry
                 .loss_range
-                .ok_or_else(|| format!("entries[{idx}]: decided entry missing loss_range"))?;
+                .ok_or_else(|| format!("entries[{idx}]: {phase_label} entry missing loss_range"))?;
             let first = Offset::new(raw_range.first)
                 .filter(|o| *o != Offset::ZERO)
                 .ok_or_else(|| format!("entries[{idx}]: invalid loss_range.first"))?;
@@ -2245,7 +2257,8 @@ fn validate_force_end_plan_file(plan: &ForceEndPlanFile) -> Result<ValidatedForc
                 None => {
                     seen_epochs.insert(
                         ep_key,
-                        EpochPlanTrack::Decided {
+                        EpochPlanTrack::Range {
+                            expected_state: phase_label,
                             next_version: version.saturating_add(1),
                             decided_end: decided_end_raw,
                             loss_ranges: vec![loss_range],
@@ -2254,15 +2267,22 @@ fn validate_force_end_plan_file(plan: &ForceEndPlanFile) -> Result<ValidatedForc
                 }
                 Some(EpochPlanTrack::Fenced) => {
                     return Err(format!(
-                        "entries[{idx}]: shard {} epoch {} mixes fenced and decided entries",
+                        "entries[{idx}]: shard {} epoch {} mixes fenced and {phase_label} entries",
                         entry.shard, entry.epoch
                     ));
                 }
-                Some(EpochPlanTrack::Decided {
+                Some(EpochPlanTrack::Range {
+                    expected_state: prev_state,
                     next_version,
                     decided_end: prev_end,
                     loss_ranges,
                 }) => {
+                    if *prev_state != phase_label {
+                        return Err(format!(
+                            "entries[{idx}]: shard {} epoch {} mixes {prev_state} and {phase_label} entries",
+                            entry.shard, entry.epoch
+                        ));
+                    }
                     if *prev_end != decided_end_raw {
                         return Err(format!(
                             "entries[{idx}]: shard {} epoch {} decided_end mismatch ({decided_end_raw} vs {prev_end})",
@@ -8385,5 +8405,102 @@ mod tests {
             ClientError::Server(ref env)
                 if env.error.description == "registry rejected command as invalid"
         ));
+    }
+
+    #[test]
+    fn validate_force_end_plan_file_handles_recovered_entries_and_rejects_mixed_phases() {
+        let gen_id = "11".repeat(16);
+        let destroyed = format!("{gen_id}:2:12");
+        let mk_entry = |req: &str, shard: u32, epoch: u32, state: &str, ver: u32, r: (u64, u64)| {
+            ForceEndPlanFileEntry {
+                request_id: req.into(),
+                generation: gen_id.clone(),
+                shard,
+                epoch,
+                expected_state: state.into(),
+                decision_version: Some(ver),
+                decided_end: Some(100),
+                reviewed: None,
+                loss_range: Some(OffsetRangeInfo {
+                    first: r.0,
+                    last: r.1,
+                }),
+                surviving_ranges: Vec::new(),
+                proposed_losses: vec![LossRangeInfo {
+                    first: r.0,
+                    last: Some(r.1),
+                }],
+                gone: vec![destroyed.clone()],
+                notes: Vec::new(),
+            }
+        };
+
+        let ok_plan = ForceEndPlanFile {
+            plan_version: FORCE_END_PLAN_VERSION,
+            cluster_id: "aa".repeat(16),
+            applied_slot: 50,
+            destroyed_node: destroyed.clone(),
+            entries: vec![
+                mk_entry(&"01".repeat(16), 0, 1, "recovered", 2, (11, 25)),
+                mk_entry(&"02".repeat(16), 0, 1, "recovered", 3, (41, 60)),
+            ],
+            excluded: vec![ForceEndPlanExcluded {
+                generation: gen_id.clone(),
+                shard: 1,
+                epoch: 1,
+                phase: "recovered".into(),
+                reason: "needs_other_holders".into(),
+                detail: "needs another holder".into(),
+            }],
+        };
+        let validated = validate_force_end_plan_file(&ok_plan).expect("valid recovered plan");
+        assert!(validated.all_gone_nodes.contains(&NodeId(2)));
+
+        let mixed_decided_recovered = ForceEndPlanFile {
+            entries: vec![
+                mk_entry(&"01".repeat(16), 0, 1, "decided", 0, (1, 10)),
+                mk_entry(&"02".repeat(16), 0, 1, "recovered", 1, (11, 20)),
+            ],
+            excluded: Vec::new(),
+            ..ok_plan.clone()
+        };
+        let err = validate_force_end_plan_file(&mixed_decided_recovered)
+            .expect_err("must reject mixed decided and recovered");
+        assert!(err.contains("mixes decided and recovered"), "err={err}");
+
+        let mixed_fenced_recovered = ForceEndPlanFile {
+            entries: vec![
+                ForceEndPlanFileEntry {
+                    request_id: "01".repeat(16),
+                    generation: gen_id.clone(),
+                    shard: 0,
+                    epoch: 1,
+                    expected_state: "fenced".into(),
+                    decision_version: None,
+                    decided_end: None,
+                    reviewed: Some(ReviewedEndInfo {
+                        end: 10,
+                        losses: vec![LossRangeInfo {
+                            first: 11,
+                            last: None,
+                        }],
+                    }),
+                    loss_range: None,
+                    surviving_ranges: vec![OffsetRangeInfo { first: 1, last: 10 }],
+                    proposed_losses: vec![LossRangeInfo {
+                        first: 11,
+                        last: None,
+                    }],
+                    gone: vec![destroyed.clone()],
+                    notes: Vec::new(),
+                },
+                mk_entry(&"02".repeat(16), 0, 1, "recovered", 0, (1, 10)),
+            ],
+            excluded: Vec::new(),
+            ..ok_plan
+        };
+        let err = validate_force_end_plan_file(&mixed_fenced_recovered)
+            .expect_err("must reject mixed fenced and recovered");
+        assert!(err.contains("mixes fenced and recovered"), "err={err}");
     }
 }

@@ -12223,3 +12223,363 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
     handle.shutdown();
     task.await.expect("stopped");
 }
+
+#[tokio::test]
+async fn cli_force_end_plan_handles_recovered_epochs_and_confirm_stop_prerequisite() {
+    use autobus_core::id::{
+        Epoch, EpochKey, Incarnation, NodeId, NodeKey, Offset, ReplicaId, Roles, ShardId, Slot,
+    };
+    use autobus_core::range::OffsetRange;
+    use autobus_core::registry::{
+        ClusterView, Decision, EpochEvidence, EpochView, KeyView, Location, MemberEvidence,
+        NodeState, NodeView, Phase, RegistryView, Settings, ShardView, StopEvidence,
+    };
+    use std::collections::BTreeMap;
+
+    let dir = tempdir().expect("tempdir");
+    let admin_seed = NKeySeed::generate_user();
+    let admin_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
+    let admin = admin_path.to_str().expect("utf8");
+
+    let cluster = ClusterId([0xd1; 16]);
+    let gen1 = GenerationId([0xd2; 16]);
+    let gen2 = GenerationId([0xd3; 16]);
+    let off = |n: u64| Offset::new(n).expect("offset");
+    let range = |a: u64, b: u64| OffsetRange::new(off(a), off(b)).expect("range");
+    let inc = |g: GenerationId, node: u64, slot: u64| Incarnation {
+        generation: g,
+        node: NodeId(node),
+        boot_slot: Slot(slot),
+    };
+
+    let n2_g1 = inc(gen1, 2, 12);
+    let n3_g2 = inc(gen2, 3, 53);
+
+    let mut nodes = BTreeMap::new();
+    for (id, boot_slot, up, state) in [
+        (1u64, 51u64, true, NodeState::Active),
+        (2, 12, false, NodeState::Blocked),
+        (3, 53, true, NodeState::Active),
+    ] {
+        nodes.insert(
+            NodeId(id),
+            NodeView {
+                replica: ReplicaId(id as u32),
+                rebind: None,
+                key: NodeKey([id as u8; 32]),
+                url: format!("wss://n{id}.example.com:7422"),
+                zone: None,
+                roles: Roles::ALL,
+                weight: 10,
+                state,
+                changed: Slot(50),
+                full: false,
+                up,
+                boot: Some(Slot(boot_slot)),
+                stopped: !up,
+                suspected_by: BTreeMap::new(),
+                banned: Vec::new(),
+            },
+        );
+    }
+
+    // Shard 0: pre-disaster recovered epoch (stopped=true, StopEvidence::Recovery)
+    // with 11..=30 solely on destroyed node 2 (live node 1 holds 1..=10).
+    let s0 = Arc::new(ShardView {
+        shard: ShardId(0),
+        current: None,
+        epochs: vec![Arc::new(EpochView {
+            key: EpochKey {
+                generation: gen1,
+                shard: ShardId(0),
+                epoch: Epoch::FIRST,
+            },
+            sequencer: inc(gen1, 1, 11),
+            replicas: vec![inc(gen1, 1, 11), n2_g1],
+            dedup_window_ms: 120_000,
+            created: Slot(15),
+            floor: Offset::ZERO,
+            superseded: Some(Slot(30)),
+            phase: Phase::Recovered,
+            last_transition_ms: 1_000,
+            fenced: Vec::new(),
+            committed_prefix: off(30),
+            durable: vec![off(10), off(30)],
+            stopped: true,
+            decision: Some(Decision {
+                decided_at: Slot(32),
+                version: 0,
+                end: off(30),
+                losses: Vec::new(),
+                sources: vec![
+                    Location {
+                        node: NodeId(1),
+                        range: range(1, 10),
+                    },
+                    Location {
+                        node: NodeId(2),
+                        range: range(1, 30),
+                    },
+                ],
+                retained_bytes: Some(3_000),
+            }),
+            recovered: Some(Slot(35)),
+            locations: vec![
+                Location {
+                    node: NodeId(1),
+                    range: range(1, 10),
+                },
+                Location {
+                    node: NodeId(2),
+                    range: range(1, 30),
+                },
+            ],
+            evidence: Arc::new(EpochEvidence {
+                members: vec![MemberEvidence::default(); 2],
+                stop: Some(StopEvidence::Recovery { generation: gen2 }),
+                ..EpochEvidence::default()
+            }),
+        })],
+        high_water: Epoch::new(1),
+        trim: None,
+        earlier_trims: Vec::new(),
+        trim_ms: 0,
+        marks: Vec::new(),
+        store_gate: None,
+        write_cap: None,
+        id_hold: None,
+    });
+
+    // Shard 1: running-generation recovered epoch (stopped=false) solely on node 2 ->
+    // plan includes entry with confirm-stop note; applying before confirm-stop fails
+    // shard 1 with stop_required (while shard 0 applies); after confirm-stop, re-applying
+    // the exact same plan skips shard 0 and applies shard 1 cleanly.
+    let s1 = Arc::new(ShardView {
+        shard: ShardId(1),
+        current: None,
+        epochs: vec![Arc::new(EpochView {
+            key: EpochKey {
+                generation: gen2,
+                shard: ShardId(1),
+                epoch: Epoch::FIRST,
+            },
+            sequencer: n3_g2,
+            replicas: vec![n2_g1, n3_g2],
+            dedup_window_ms: 120_000,
+            created: Slot(55),
+            floor: Offset::ZERO,
+            superseded: Some(Slot(58)),
+            phase: Phase::Recovered,
+            last_transition_ms: 2_000,
+            fenced: Vec::new(),
+            committed_prefix: off(20),
+            durable: vec![off(20), Offset::ZERO],
+            stopped: false,
+            decision: Some(Decision {
+                decided_at: Slot(59),
+                version: 0,
+                end: off(20),
+                losses: Vec::new(),
+                sources: vec![Location {
+                    node: NodeId(2),
+                    range: range(1, 20),
+                }],
+                retained_bytes: Some(2_000),
+            }),
+            recovered: Some(Slot(60)),
+            locations: vec![Location {
+                node: NodeId(2),
+                range: range(1, 20),
+            }],
+            evidence: Arc::new(EpochEvidence {
+                members: vec![MemberEvidence::default(); 2],
+                stop: None,
+                ..EpochEvidence::default()
+            }),
+        })],
+        high_water: Epoch::new(1),
+        trim: None,
+        earlier_trims: Vec::new(),
+        trim_ms: 0,
+        marks: Vec::new(),
+        store_gate: None,
+        write_cap: None,
+        id_hold: None,
+    });
+
+    let mut keys = BTreeMap::new();
+    keys.insert(
+        admin_seed.client_key(),
+        KeyView {
+            permissions: Permissions::ALL,
+            name: Some("admin".into()),
+            by: None,
+            changed: Slot(1),
+        },
+    );
+    let view = RegistryView {
+        applied: Slot(65),
+        time_ms: 30_000,
+        tick_seq: 10,
+        cluster: Arc::new(ClusterView {
+            cluster_id: cluster,
+            cluster_version: 1,
+            generations: vec![gen1, gen2],
+            begins: vec![Slot(0), Slot(50)],
+            shard_count: 2,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            configured: Slot(1),
+            voters: vec![ReplicaId(1), ReplicaId(3)],
+            elected: Slot(50),
+            change: None,
+            rebalance: None,
+            settings: Settings::default(),
+        }),
+        nodes: Arc::new(nodes),
+        keys: Arc::new(keys),
+        tokens: Arc::new(BTreeMap::new()),
+        shards: vec![s0, s1],
+    };
+
+    let backend = StubBackend::new(cluster, gen2);
+    backend.set_registry_view(Some(Arc::new(view)));
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    let plan_path = dir.path().join("recovered-plan.json");
+    let plan_str = plan_path.to_str().expect("utf8");
+    let n2_str = n2_g1.to_string();
+    let gen_out = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "shard",
+            "force-end",
+            "--destroyed-node",
+            &n2_str,
+            "--dry-run",
+            "--plan-out",
+            plan_str,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        gen_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&gen_out.stderr)
+    );
+    let gen_stdout = String::from_utf8_lossy(&gen_out.stdout);
+    assert!(
+        gen_stdout.contains("state=recovered (v0)")
+            && gen_stdout.contains("11:30")
+            && gen_stdout.contains("confirm-stop")
+            && gen_stdout.contains(&n3_g2.to_string()),
+        "stdout={gen_stdout}"
+    );
+
+    // Apply BEFORE confirm-stop: shard 0 applies, shard 1 fails with stop_required.
+    let apply_before = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--json",
+            "shard",
+            "force-end",
+            "--plan",
+            plan_str,
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(apply_before.status.code(), Some(1));
+    let before_json: serde_json::Value =
+        serde_json::from_slice(&apply_before.stdout).expect("before json");
+    assert_eq!(before_json["applied"], 1);
+    assert_eq!(before_json["failed"], 1);
+    assert_eq!(before_json["outcomes"][0]["status"], "applied");
+    assert_eq!(before_json["outcomes"][1]["status"], "failed");
+
+    // Record confirm-stop on shard 1, then re-apply the exact same plan file:
+    // shard 0 is skipped (already advanced) and shard 1 applies cleanly!
+    let confirm = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "shard",
+            "confirm-stop",
+            "1",
+            "--generation",
+            &gen2.to_string(),
+            "--epoch",
+            "1",
+            "--sequencer",
+            &n3_g2.to_string(),
+            "--confirm-fenced",
+            "--reason",
+            "verified externally fenced",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        confirm.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&confirm.stderr)
+    );
+
+    let apply_after = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--json",
+            "shard",
+            "force-end",
+            "--plan",
+            plan_str,
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        apply_after.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&apply_after.stderr)
+    );
+    let after_json: serde_json::Value =
+        serde_json::from_slice(&apply_after.stdout).expect("after json");
+    // Shard 0 replays idempotently via its plan request_id and shard 1 now applies.
+    assert_eq!(after_json["applied"], 2);
+    assert_eq!(after_json["skipped"], 0);
+    assert_eq!(after_json["failed"], 0);
+    let final_view = backend.registry_view_snapshot().expect("final view");
+    let final_s0 = final_view.shards[0].epochs[0]
+        .decision
+        .as_ref()
+        .expect("s0 decision");
+    let final_s1 = final_view.shards[1].epochs[0]
+        .decision
+        .as_ref()
+        .expect("s1 decision");
+    assert_eq!(final_s0.version, 1);
+    assert_eq!(final_s1.version, 1);
+    assert!(final_view.shards[1].epochs[0].stopped);
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
