@@ -28,6 +28,7 @@ impl Scratch {
             advertise: "ws://127.0.0.1:7422".to_owned(),
             admin_key_out: place.0.join("admin.nk"),
             listen: "127.0.0.1:7422".parse().expect("an address"),
+            metrics_listen: None,
             shards: 1,
             replication: 1,
             zone: None,

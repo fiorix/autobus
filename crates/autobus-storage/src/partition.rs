@@ -728,66 +728,133 @@ fn placed(a: &Address, part: u64, offset: u64, alignment: usize) -> bool {
         && a.len as usize <= crate::MAX_BLOCK
 }
 
-/// Goes from header to header, without a look at the records, as far as the
-/// file is confirmed. Returns through where they are whole, and what is there
-/// if that is not all. It does not look for blocks behind that: without the
-/// records nobody can tell whether one of them is what it says.
-pub(crate) fn walk(
+/// Where the blocks of a file are, before anybody looks at their records.
+#[derive(Default)]
+pub(crate) struct Heads {
+    pub len: u64,
+    pub confirmed: u64,
+    /// Through where they are whole and follow each other, up to where the
+    /// file is confirmed, and what is there if that is not all.
+    pub whole: u64,
+    pub trouble: Option<Trouble>,
+    blocks: Vec<Address>,
+    // What they say is in them.
+    file: File,
+    // Where the first block is that nobody can make out.
+    unknown: Option<u64>,
+    unreadable: bool,
+}
+
+// The head of the block that begins here, with so much of the file `left`. The
+// file `is_cut` if it is shorter than what was confirmed of it.
+fn head(
     d: &dyn Reads,
     part: u64,
-    len: u64,
-    confirmed: u64,
-) -> io::Result<(u64, Option<Trouble>)> {
+    offset: u64,
+    left: u64,
+    is_cut: bool,
+) -> io::Result<Result<Header, Trouble>> {
     let path = data_path(part);
     let alignment = d.alignment();
+    let Some(mut page) = d.probe(&path, offset, alignment)? else {
+        return Ok(Err(Trouble::Unreadable));
+    };
+    let Some(len) = block::header_len(&page) else {
+        return Ok(Err(Trouble::NoHeader));
+    };
+    if len > crate::MAX_BLOCK {
+        return Ok(Err(Trouble::BrokenHeader));
+    }
+    let pages = len.next_multiple_of(alignment);
+    if pages as u64 > left {
+        return Ok(Err(match is_cut {
+            true => Trouble::CutShort,
+            false => Trouble::BrokenHeader,
+        }));
+    }
+    if pages > alignment {
+        page = match d.probe(&path, offset, pages)? {
+            Some(page) => page,
+            None => return Ok(Err(Trouble::Unreadable)),
+        };
+    }
+    block::check_format(&page, part, offset)?;
+    let head = block::header(&page).filter(|of| placed(&of.address, part, offset, alignment));
+    Ok(head.ok_or(Trouble::BrokenHeader))
+}
+
+/// Goes from head to head through all files but those that are given up. It
+/// fails if another version wrote one of the blocks.
+pub(crate) fn heads(d: &dyn Reads, state: &State) -> io::Result<BTreeMap<u64, Heads>> {
+    let parts = d.partitions()?.into_iter();
+    let parts = parts.filter(|part| !state.dropped.contains(part));
+    let of = |part| {
+        let confirmed = state.confirmed.get(&part).copied().unwrap_or(0);
+        Ok((part, follow(d, part, confirmed)?))
+    };
+    parts.map(of).collect()
+}
+
+fn follow(d: &dyn Reads, part: u64, confirmed: u64) -> io::Result<Heads> {
+    let path = data_path(part);
+    let mut heads = Heads {
+        len: d.len(&path)?,
+        confirmed,
+        ..Heads::default()
+    };
     let mut offset = 0;
     let mut seq = 0;
-    while offset < confirmed {
-        let left = len.saturating_sub(offset);
-        let ends = |trouble| Ok((offset, Some(trouble)));
-        if left < alignment as u64 {
-            return ends(Trouble::CutShort);
-        }
-        let Some(mut page) = d.probe(&path, offset, alignment)? else {
-            return ends(Trouble::Unreadable);
-        };
-        let Some(hlen) = block::header_len(&page) else {
-            return ends(Trouble::NoHeader);
-        };
-        if hlen > crate::MAX_BLOCK {
-            return ends(Trouble::BrokenHeader);
-        }
-        if hlen > alignment {
-            let n = hlen.next_multiple_of(alignment);
-            if n as u64 > left {
-                // What is confirmed was there to its end.
-                return ends(match len < confirmed {
-                    true => Trouble::CutShort,
-                    false => Trouble::BrokenHeader,
-                });
+    let mut resync = false;
+    while heads.len - offset >= d.alignment() as u64 {
+        let left = heads.len - offset;
+        let found = head(d, part, offset, left, heads.len < confirmed)?;
+        let found = found.and_then(|head| {
+            let a = head.address;
+            if a.seq != seq && !(resync && a.seq > seq) {
+                Err(Trouble::Gap {
+                    expected: seq,
+                    found: a.seq,
+                })
+            } else if u64::from(a.len) > left {
+                Err(Trouble::CutShort)
+            } else {
+                Ok(head)
             }
-            page = match d.probe(&path, offset, n)? {
-                Some(page) => page,
-                None => return ends(Trouble::Unreadable),
-            };
+        });
+        let counts = heads.trouble.is_none() && offset < confirmed;
+        match found {
+            Ok(head) => {
+                let ranges = head.ranges.iter();
+                heads
+                    .file
+                    .holds(ranges.map(|(key, (span, _))| (*key, span.last())));
+                heads.blocks.push(head.address);
+                offset += u64::from(head.address.len);
+                seq = head
+                    .address
+                    .seq
+                    .checked_add(1)
+                    .ok_or_else(|| invalid(format!("block sequence overflow in {path}")))?;
+                resync = false;
+                if counts {
+                    heads.whole = offset;
+                }
+            }
+            Err(trouble) => {
+                resync = true;
+                heads.unreadable |= trouble == Trouble::Unreadable;
+                heads.unknown.get_or_insert(offset);
+                if counts {
+                    heads.trouble = Some(trouble);
+                }
+                offset += d.alignment() as u64;
+            }
         }
-        let head = block::header(&page).map(|head| head.address);
-        let Some(a) = head.filter(|a| placed(a, part, offset, alignment)) else {
-            return ends(Trouble::BrokenHeader);
-        };
-        if a.seq != seq {
-            return ends(Trouble::Gap {
-                expected: seq,
-                found: a.seq,
-            });
-        }
-        if u64::from(a.len) > left {
-            return ends(Trouble::CutShort);
-        }
-        offset += u64::from(a.len);
-        seq += 1;
     }
-    Ok((offset, None))
+    if heads.trouble.is_none() && heads.whole < confirmed {
+        heads.trouble = Some(Trouble::CutShort);
+    }
+    Ok(heads)
 }
 
 /// Whether a file or its index is there, or may be.
@@ -806,7 +873,12 @@ pub(crate) fn allocated(d: &dyn Reads, part: u64) -> Option<u64> {
 }
 
 /// Reads all blocks of all files but those that are given up.
-pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::Result<Scan> {
+pub(crate) fn scan(
+    d: &dyn Reads,
+    state: &State,
+    heads: BTreeMap<u64, Heads>,
+    way: &mut dyn OnTheWay,
+) -> io::Result<Scan> {
     let whole = |key: &EpochKey| state.floors.whole(*key);
     let mut ends = Vec::new();
     let mut estimate = state.estimate;
@@ -822,7 +894,6 @@ pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::
     let mut blocks = Blocks::default();
     let mut last = state.confirmed.keys().next_back().copied().unwrap_or(0);
     last = last.max(state.last);
-    let alignment = d.alignment();
     let mut allocations = Files::new();
     let mut files = Vec::new();
     let mut damaged = Vec::new();
@@ -832,97 +903,45 @@ pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::
             let mut file = File::given_up();
             finish(file.measure(d, part));
             allocations.insert(part, file);
-            continue;
         }
-        let file = allocations.entry(part).or_default();
+    }
+    for (part, heads) in heads {
+        let Heads {
+            len,
+            confirmed,
+            mut file,
+            unknown,
+            mut unreadable,
+            ..
+        } = heads;
         let path = data_path(part);
-        let len = d.len(&path)?;
-        let confirmed = state.confirmed.get(&part).copied().unwrap_or(0);
-        let mut offset = 0;
-        let mut seq = 0;
-        let mut resync = false;
-        // Where the first block is that nobody can make out.
-        let mut unknown = None;
         let mut valid_end = 0;
-        let mut unreadable = false;
-        while len - offset >= alignment as u64 {
-            let Some(first) = d.probe(&path, offset, alignment)? else {
-                unreadable = true;
-                resync = true;
-                unknown.get_or_insert(offset);
-                offset += alignment as u64;
-                continue;
-            };
-            // The pages that its header takes.
-            let Some(n) = block::header_len(&first)
-                .filter(|&n| n <= crate::MAX_BLOCK)
-                .map(|n| n.next_multiple_of(alignment))
-                .filter(|&n| n as u64 <= len - offset)
-            else {
-                resync = true;
-                unknown.get_or_insert(offset);
-                offset += alignment as u64;
-                continue;
-            };
-            let page = if n > alignment {
-                let Some(page) = d.probe(&path, offset, n)? else {
-                    unreadable = true;
-                    resync = true;
-                    unknown.get_or_insert(offset);
-                    offset += alignment as u64;
-                    continue;
-                };
-                page
-            } else {
-                first
-            };
-            let head = block::header(&page).filter(|h| {
-                let a = h.address;
-                placed(&a, part, offset, alignment)
-                    && (a.seq == seq || (resync && a.seq >= seq))
-                    && a.len as u64 <= len - offset
-            });
-            let Some(head) = head else {
-                resync = true;
-                unknown.get_or_insert(offset);
-                offset += alignment as u64;
-                continue;
-            };
-            file.holds(
-                head.ranges
-                    .iter()
-                    .map(|(key, (span, _))| (*key, span.last())),
-            );
-            let addr = head.address;
-            let data = d.probe(&path, offset, addr.len as usize)?;
-            offset += addr.len as u64;
-            seq = addr
-                .seq
-                .checked_add(1)
-                .ok_or_else(|| invalid(format!("block sequence overflow in {path}")))?;
-            resync = false;
-            let Some(data) = data else {
+        for addr in heads.blocks {
+            let next = addr.offset + u64::from(addr.len);
+            let Some(data) = d.probe(&path, addr.offset, addr.len as usize)? else {
                 unreadable = true;
                 damaged.push((part, addr.offset));
                 continue;
             };
             let decoded = block::decode(&data, addr);
             let is_whole = decoded.as_ref().is_ok_and(|of| of.bad.is_empty());
-            if !is_whole && offset <= confirmed {
+            if !is_whole && next <= confirmed {
                 damaged.push((part, addr.offset));
             }
-            let Some(decoded) = decoded.ok().filter(|_| is_whole || offset <= confirmed) else {
+            let Some(decoded) = decoded.ok().filter(|_| is_whole || next <= confirmed) else {
                 continue;
             };
+            let head = &decoded.header;
             if decoded.rebuilt {
                 eprintln!("reconstructed message IDs in {path} at {}", addr.offset);
             }
             let mut entry = Block::new(&decoded.header, decoded.stamp);
-            let mut held: Vec<_> = head.ranges.iter().map(|(k, (of, _))| (*k, *of)).collect();
+            let ranges = head.ranges.iter();
+            let mut held: Vec<_> = ranges.map(|(k, (of, _))| (*k, *of)).collect();
             if let Some(stamp) = decoded.stamp {
                 let (&key, _) = head.ranges.first_key_value().expect("decoded one copy key");
                 if whole(&key) {
-                    valid_end = offset;
+                    valid_end = next;
                     continue;
                 }
                 if decisions
@@ -964,7 +983,7 @@ pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::
                     blocks.add(key, range, &entry);
                 }
             }
-            valid_end = offset;
+            valid_end = next;
         }
         // A read failure is not proof of a torn last write.
         let end = if unreadable {
@@ -992,6 +1011,7 @@ pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::
         // How many blocks there were from there on, nobody knows.
         damaged.extend(unknown.map(|at| (part, at)));
         finish(file.measure(d, part));
+        allocations.insert(part, file);
     }
     let copies = merge_copies(copies);
     // A copy that was on the disk when the last run ended, and of which the
@@ -1062,7 +1082,12 @@ pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::
     })
 }
 
-pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::Result<Recovery> {
+pub(crate) fn recover(
+    d: &Device,
+    config: Config,
+    journal: &mut Journal,
+    heads: BTreeMap<u64, Heads>,
+) -> io::Result<Recovery> {
     let state = &journal.state;
     // One of these can still be there, or be back after a crash.
     let mut removed = Vec::new();
@@ -1084,7 +1109,7 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
         config: &config,
         index: Some(Index::default()),
     };
-    let found = scan(d.reads(), state, &mut repair)?;
+    let found = scan(d.reads(), state, heads, &mut repair)?;
     for (part, file) in &found.allocations {
         if file.unknown {
             let path = data_path(*part);

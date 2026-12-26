@@ -153,11 +153,6 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 self.now.saturating_since(from),
             );
         }
-        page.gauge(
-            "autobus_node_store_full",
-            "Whether the store takes no more records for lack of room.",
-            u64::from(self.full),
-        );
         page.counters(
             "autobus_node_alerts_total",
             "Alerts that were raised.",

@@ -699,6 +699,7 @@ pub(crate) fn with_node(view: &RegistryView, node: u64, boot: u64) -> Arc<Regist
             state: autobus_core::registry::NodeState::Active,
             up: true,
             boot: Some(Slot(boot)),
+            binary: None,
             stopped: false,
             suspected_by: BTreeMap::new(),
             banned: Vec::new(),

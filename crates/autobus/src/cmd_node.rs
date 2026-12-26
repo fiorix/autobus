@@ -40,6 +40,10 @@ pub struct InitArgs {
     /// The address the node listens on.
     #[arg(long, default_value = "127.0.0.1:7422", value_name = "ADDR")]
     listen: SocketAddr,
+    /// Where to show the numbers of the node for Prometheus, as `/metrics`:
+    /// a loopback address, such as `127.0.0.1:9100`. Without it, nowhere.
+    #[arg(long, value_name = "ADDR", value_parser = metrics_address)]
+    metrics_listen: Option<SocketAddr>,
     /// Number of shards, fixed for the life of the cluster.
     #[arg(long, default_value_t = 256)]
     shards: u32,
@@ -105,6 +109,10 @@ pub struct JoinArgs {
     /// The address the node listens on.
     #[arg(long, default_value = "127.0.0.1:7422", value_name = "ADDR")]
     listen: SocketAddr,
+    /// Where to show the numbers of the node for Prometheus, as `/metrics`:
+    /// a loopback address, such as `127.0.0.1:9100`. Without it, nowhere.
+    #[arg(long, value_name = "ADDR", value_parser = metrics_address)]
+    metrics_listen: Option<SocketAddr>,
     /// The zone of this node.
     #[arg(long, value_name = "Z")]
     zone: Option<String>,
@@ -138,6 +146,10 @@ pub struct RunArgs {
     /// Overrides the listen address recorded at init.
     #[arg(long, value_name = "ADDR")]
     listen: Option<SocketAddr>,
+    /// Overrides where the numbers of the node are shown for Prometheus, as
+    /// `/metrics`: a loopback address, such as `127.0.0.1:9100`.
+    #[arg(long, value_name = "ADDR", value_parser = metrics_address)]
+    metrics_listen: Option<SocketAddr>,
     /// The most disk space held for writes behind an epoch that is not
     /// recovered (e.g. `64GiB`). `0` refuses such writes. Without it, the
     /// free space on the disk sets the limit.
@@ -175,6 +187,18 @@ fn partition_span(input: &str) -> Result<Duration, String> {
     }
 }
 
+// The numbers of a node are for whoever is on its machine. A proxy in front of
+// the other address does not see them.
+fn metrics_address(input: &str) -> Result<SocketAddr, String> {
+    let address: SocketAddr = input
+        .parse()
+        .map_err(|_| "not an address, such as 127.0.0.1:9100")?;
+    if address.ip().is_loopback() {
+        return Ok(address);
+    }
+    Err("the metrics are for this machine only: give a loopback address".into())
+}
+
 /// Creates a cluster of one node, and runs the node if asked to.
 pub async fn init(global: &GlobalOpts, args: InitArgs) -> u8 {
     let roles = match parse_roles(&args.roles) {
@@ -198,6 +222,7 @@ pub async fn init(global: &GlobalOpts, args: InitArgs) -> u8 {
         advertise: args.advertise.clone(),
         admin_key_out: args.admin_key_out.clone(),
         listen: args.listen,
+        metrics_listen: args.metrics_listen,
         shards: args.shards,
         replication: args.replication,
         zone: args.zone.clone(),
@@ -222,6 +247,7 @@ pub async fn init(global: &GlobalOpts, args: InitArgs) -> u8 {
                 data: args.data,
                 meta_dir: args.meta_dir,
                 listen: Some(args.listen),
+                metrics_listen: args.metrics_listen,
                 allow_unsafe_fs: args.allow_unsafe_fs,
             };
             run(global, then).await
@@ -275,6 +301,7 @@ pub async fn join(global: &GlobalOpts, args: JoinArgs) -> u8 {
         advertise: args.advertise,
         token,
         listen: args.listen,
+        metrics_listen: args.metrics_listen,
         zone: args.zone,
         roles,
         allow_unsafe_fs: args.allow_unsafe_fs,
@@ -297,6 +324,7 @@ pub async fn join(global: &GlobalOpts, args: JoinArgs) -> u8 {
                 data: args.data,
                 meta_dir: options.meta,
                 listen: Some(options.listen),
+                metrics_listen: options.metrics_listen,
                 allow_unsafe_fs: args.allow_unsafe_fs,
             };
             run(global, then).await
@@ -469,6 +497,7 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
         data: args.data,
         meta: args.meta_dir,
         listen: args.listen,
+        metrics_listen: args.metrics_listen,
         allow_unsafe_fs: args.allow_unsafe_fs,
         max_pinned_partition_bytes: args.max_pinned_partition_bytes,
         partition_bytes: args.partition_size,
@@ -486,6 +515,7 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
             opened.notify_one();
             eprintln!("autobus: listening on {addr}");
         }
+        Notice::Metrics(addr) => eprintln!("autobus: metrics on http://{addr}/metrics"),
         Notice::Stopping => eprintln!("autobus: stopping"),
         Notice::StoppingMajority => eprintln!(
             "autobus: without this node the registry has no majority of its voters: \
@@ -660,5 +690,17 @@ mod tests {
         assert_eq!(partition_size("64MiB"), Ok(MIN_PARTITION_SIZE));
         assert!(partition_span("0s").is_err());
         assert_eq!(partition_span("5s"), Ok(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn the_metrics_are_shown_to_nobody_but_this_machine() {
+        for address in ["0.0.0.0:9100", "[::]:9100", "192.0.2.1:9100"] {
+            let error = metrics_address(address).expect_err(address);
+            assert!(error.contains("loopback"), "{error}");
+        }
+        for address in ["127.0.0.1:9100", "[::1]:9100"] {
+            assert!(metrics_address(address).is_ok(), "{address}");
+        }
+        assert!(metrics_address("9100").is_err());
     }
 }

@@ -10,13 +10,23 @@ use autobus_core::queue::QueueName;
 use autobus_core::range::OffsetRange;
 use autobus_core::record::Record;
 use bytes::Bytes;
-use crc32c::crc32c;
+use crc32c::{crc32c, crc32c_append};
 
 use crate::io::invalid;
+use crate::partition::data_path;
 
-const MAGIC: [u8; 8] = *b"ABDATA01";
-const COPY_MAGIC: [u8; 8] = *b"ABCOPY02";
+// Each ends in the number of its format. When one of them changes, the number
+// of the journal has to count up as well: that is where a version stops which
+// does not know the new one.
+pub(crate) const MAGIC: [u8; 8] = *b"ABDATA02";
+pub(crate) const COPY_MAGIC: [u8; 8] = *b"ABCOPY03";
 const END: [u8; 8] = *b"ABEND001";
+
+// Every version begins a block with the same four things: its format, the
+// length of the head, a CRC of all of the head but itself, and the address.
+// By them a version tells a block that it does not know from a damaged one.
+// The last of them is the first field of `Header`.
+const CRC: usize = 12;
 const PREFIX: usize = 16;
 
 pub(crate) type Keyed = (EpochKey, Record);
@@ -155,21 +165,24 @@ pub(crate) fn encode(
         summary_crc: crc32c(&summary),
     };
     let mut body = Vec::new();
-    if let Some(copy) = stamp {
-        copy.encode(&mut body);
-    }
-    let prefix = body.len();
+    let stamp_into = |body: &mut Vec<u8>| {
+        if let Some(copy) = stamp {
+            copy.encode(body);
+        }
+    };
     header.encode(&mut body);
+    stamp_into(&mut body);
     let len = (PREFIX + body.len() + payload.len() + summary.len() + END.len())
         .next_multiple_of(alignment);
     address.len = len as u32;
     header.address = address;
-    body.truncate(prefix);
+    body.clear();
     header.encode(&mut body);
+    stamp_into(&mut body);
     let mut bytes = Vec::with_capacity(len);
     if stamp.is_some() { COPY_MAGIC } else { MAGIC }.encode(&mut bytes);
     (body.len() as u32).encode(&mut bytes);
-    crc32c(&body).encode(&mut bytes);
+    crc32c_append(crc32c(&bytes), &body).encode(&mut bytes);
     bytes.extend_from_slice(&body);
     bytes.extend_from_slice(&payload);
     bytes.extend_from_slice(&summary);
@@ -178,11 +191,43 @@ pub(crate) fn encode(
     Encoded { header, bytes }
 }
 
+/// How long the head of the block is that begins here, also if it is of a
+/// version that this one does not know. `None` if no block begins here.
 pub(crate) fn header_len(data: &[u8]) -> Option<usize> {
-    if data.len() < PREFIX || (data[..8] != MAGIC && data[..8] != COPY_MAGIC) {
-        return None;
+    let (name, number) = data.first_chunk::<8>()?.split_at(6);
+    let is_format = name.starts_with(b"AB")
+        && name.iter().all(u8::is_ascii_uppercase)
+        && number.iter().all(u8::is_ascii_digit);
+    let len = data.get(8..CRC).filter(|_| is_format)?;
+    PREFIX.checked_add(u32::from_le_bytes(len.try_into().ok()?) as usize)
+}
+
+// What follows the CRC in a head that is whole.
+fn body(data: &[u8]) -> Option<&[u8]> {
+    let body = data.get(PREFIX..header_len(data)?)?;
+    let crc = crc32c_append(crc32c(&data[..CRC]), body);
+    (crc.to_le_bytes() == data[CRC..PREFIX]).then_some(body)
+}
+
+/// Refuses a block of another version. One that is damaged is not refused, and
+/// neither is one that belongs somewhere else: that can be what somebody sent.
+pub(crate) fn check_format(data: &[u8], part: u64, offset: u64) -> io::Result<()> {
+    let Some(body) = body(data).filter(|_| data[..8] != MAGIC && data[..8] != COPY_MAGIC) else {
+        return Ok(());
+    };
+    let address = Address::decode(&mut Reader::new(body));
+    if !address.is_ok_and(|a| (a.part, a.offset) == (part, offset)) {
+        return Ok(());
     }
-    PREFIX.checked_add(u32::from_le_bytes(data[8..12].try_into().ok()?) as usize)
+    let name = |format: &[u8]| String::from_utf8_lossy(format).into_owned();
+    Err(invalid(format!(
+        "{}: another version wrote the block at {offset} in format {}, and this one only reads {} \
+         and {}",
+        data_path(part),
+        name(&data[..8]),
+        name(&MAGIC),
+        name(&COPY_MAGIC),
+    )))
 }
 
 pub(crate) fn header(data: &[u8]) -> Option<Header> {
@@ -190,23 +235,20 @@ pub(crate) fn header(data: &[u8]) -> Option<Header> {
 }
 
 fn parse_header(data: &[u8]) -> Option<(Header, Option<Stamp>)> {
-    let bytes = data.get(PREFIX..header_len(data)?)?;
-    if crc32c(bytes).to_le_bytes() != data[12..16] {
+    let mut reader = Reader::new(body(data)?);
+    let is_copy = data[..8] == COPY_MAGIC;
+    if !is_copy && data[..8] != MAGIC {
         return None;
     }
-    let mut reader = Reader::new(bytes);
-    let stamp = if data[..8] == COPY_MAGIC {
-        let stamp = Stamp::decode(&mut reader).ok()?;
-        if stamp.required_slot < stamp.decided_at {
-            return None;
-        }
-        Some(stamp)
-    } else {
-        None
-    };
     let header = Header::decode(&mut reader).ok()?;
+    let stamp = match is_copy {
+        true => Some(Stamp::decode(&mut reader).ok()?),
+        false => None,
+    };
     reader.finish().ok()?;
-    if stamp.is_some() && header.ranges.len() != 1 {
+    if let Some(stamp) = stamp
+        && (stamp.required_slot < stamp.decided_at || header.ranges.len() != 1)
+    {
         return None;
     }
     Some((header, stamp))

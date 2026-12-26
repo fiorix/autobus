@@ -8,7 +8,7 @@ use autobus_core::range::{OffsetRange, intersect, union};
 use autobus_core::record::Record;
 use autobus_core::store::{IdHit, ReadItems, ReadOp, ReadPage, Select, StoreError};
 
-use crate::block::{self, Decoded};
+use crate::block::{self, Address, Decoded};
 use crate::blocks::Part;
 use crate::index::{Lookup, Told};
 use crate::io::{Device, ReadSlot, step};
@@ -305,6 +305,15 @@ pub(crate) fn empty(op: &ReadOp) -> ReadPage {
     }
 }
 
+/// Passes on what was read of a block, unless another version wrote it. That
+/// is no damage, and nobody may make up for it as if it were.
+pub(crate) fn known(bytes: Option<&[u8]>, at: Address) -> io::Result<Option<&[u8]>> {
+    if let Some(bytes) = bytes {
+        block::check_format(bytes, at.part, at.offset)?;
+    }
+    Ok(bytes)
+}
+
 /// Reads a block with all its records. `None` is one that gives nothing
 /// back. Both that and what else is damaged of it goes to `broken`.
 pub(crate) async fn load(
@@ -321,6 +330,7 @@ pub(crate) async fn load(
     // start, and never make another.
     let bytes = slot
         .probe(d, &path, addr.offset, addr.len as usize)
+        .and_then(|bytes| known(bytes, addr))
         .inspect_err(|e| eprintln!("{e}"))?;
     let mut decoded = match bytes.map(|bytes| block::decode(bytes, addr)) {
         Some(Ok(decoded)) if decoded.stamp == block.stamp => Some(decoded),
