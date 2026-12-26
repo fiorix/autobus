@@ -9,6 +9,10 @@
 # other nodes lose the record that the first one was given back. What they
 # serve and copy can then only be from there.
 #
+# At last one record is damaged on every node. Nobody can read it any more,
+# and nobody passes over it either, until an operator gives it up. What a node
+# still has cannot be given up.
+#
 # The data directories must be on a filesystem the store accepts, so they are
 # created under target/ and not under /tmp. Needs curl, for the numbers that
 # the nodes keep.
@@ -66,21 +70,30 @@ client() {
         || fail "autobus $* at $servers: exit $?: $(cat "$DIR/client.err")"
 }
 
-start() {
+launch() {
     : > "$DIR/run$1.log"
     "$BIN" run --data "$DIR/n$1" >> "$DIR/run$1.log" 2>&1 &
     pid=$!
     PIDS="$PIDS $pid"
     echo "$pid" > "$DIR/pid$1"
+}
+
+# Waits until node $1 answers. It does not before most of the nodes run.
+serving() {
     for _ in $(seq 1 300); do
         if grep -q "listening on" "$DIR/run$1.log" \
             && "$BIN" --server "$(url "$1")" info > /dev/null 2>&1; then
             return 0
         fi
-        kill -0 "$pid" 2> /dev/null || fail "node $1 exited"
+        kill -0 "$(cat "$DIR/pid$1")" 2> /dev/null || fail "node $1 exited"
         sleep 0.1
     done
     fail "node $1 did not start serving"
+}
+
+start() {
+    launch "$1"
+    serving "$1"
 }
 
 stop() {
@@ -209,6 +222,84 @@ done
 all_there
 for n in 1 2 3; do
     expect "$(number "$n" autobus_node_lacking_epochs)" 0 "epochs that node $n lacks something of"
+done
+
+echo "== every node loses the same one, and nobody passes over it"
+LOST=4
+# generation:epoch:offset
+at=$(client "$ALL" read orders --format jsonl | grep "record-$LOST-" \
+    | sed 's/.*"cursor":"\([^"]*\)".*/\1/')
+generation=${at%%:*}
+offset=${at##*:}
+epoch=${at#*:}
+epoch=${epoch%:*}
+for n in 1 2 3; do
+    stop "$n"
+done
+for n in 1 2 3; do
+    damage "$n" "$LOST"
+done
+for n in 1 2 3; do
+    launch "$n"
+done
+for n in 1 2 3; do
+    serving "$n"
+done
+shards_open
+head -n $((LOST - 1)) "$DIR/acked" > "$DIR/before"
+for n in 1 2 3; do
+    code=0
+    "$BIN" --server "$(url "$n")" read orders > "$DIR/read" 2> "$DIR/read.err" || code=$?
+    expect "$code" 3 "read in front of a lost record at node $n ($(cat "$DIR/read.err"))"
+    cmp -s "$DIR/read" "$DIR/before" \
+        || fail "node $n serves something else: $(diff "$DIR/before" "$DIR/read" | head -5)"
+    expect "$(number "$n" autobus_node_lacking_epochs)" 1 "epochs that node $n lacks something of"
+done
+
+# Asks to give up the records $1. Whatever else is said goes with it.
+give_up() {
+    records=$1
+    shift
+    code=0
+    "$BIN" --server "$ALL" shard force-end "$shard" --generation "$generation" \
+        --epoch "$epoch" --expected-state recovered --decision-version 0 \
+        --loss-range "$records" --accept-loss --reason "damaged on every node" "$@" \
+        > "$DIR/review" 2>&1 || code=$?
+}
+
+echo "== it is given up, and only that one"
+shard=
+for at in 0 1 2 3; do
+    client "$ALL" --json shard info "$at" > "$DIR/info"
+    grep -q '"lacking":\[{' "$DIR/info" && shard=$at
+done
+[ -n "$shard" ] || fail "no shard says that a node lacks something"
+# What ran the epoch then has been stopped since, by this script.
+sequencer=$(client "$ALL" --json shard info "$shard" \
+    | grep -o "\"epoch\":$epoch,\"phase\":\"recovered\",\"sequencer\":\"[^\"]*\"" \
+    | sed 's/.*:"\(.*\)"/\1/')
+client "$ALL" shard confirm-stop "$shard" --generation "$generation" --epoch "$epoch" \
+    --sequencer "$sequencer" --confirm-fenced --reason "the process has ended" > "$DIR/out"
+give_up "$offset:$offset"
+expect "$code" 2 "review of a loss ($(cat "$DIR/review"))"
+gone=$(sed -n 's/.*gone: \[\(.*\)\].*/\1/p' "$DIR/review")
+for records in "$((offset - 1)):$((offset - 1))" "$offset:$((offset + 1))"; do
+    give_up "$records" --gone "$gone"
+    expect "$code" 1 "review of $records, which nodes still have ($(cat "$DIR/review"))"
+    grep -q "still has" "$DIR/review" || fail "who has $records is not said: $(cat "$DIR/review")"
+done
+give_up "$offset:$offset" --gone "$gone"
+expect "$code" 2 "review of what no node has ($(cat "$DIR/review"))"
+token=$(sed -n 's/.*--confirm-force-end \(.*\)/\1/p' "$DIR/review")
+give_up "$offset:$offset" --gone "$gone" --confirm-force-end "$token"
+expect "$code" 0 "giving up what no node has ($(cat "$DIR/review"))"
+
+grep -v "record-$LOST-" "$DIR/acked" > "$DIR/rest"
+for n in 1 2 3; do
+    client "$(url "$n")" read orders > "$DIR/read"
+    cmp -s "$DIR/read" "$DIR/rest" \
+        || fail "node $n serves something else: $(diff "$DIR/rest" "$DIR/read" | head -5)"
+    expect "$(grep -c "gap (loss)" "$DIR/client.err")" 1 "gaps that node $n tells of"
 done
 for n in 1 2 3; do
     stop "$n"
