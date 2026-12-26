@@ -28,16 +28,23 @@
 set -eu
 
 cd "$(dirname "$0")/.."
-cargo build --locked -p autobus
-BIN=$PWD/target/debug/autobus
+if [ -n "${AUTOBUS_BIN:-}" ]; then
+    BIN=$AUTOBUS_BIN
+else
+    cargo build --locked -p autobus
+    BIN=$PWD/target/debug/autobus
+fi
 DIR=$(mktemp -d "$PWD/target/e2e-ret.XXXXXX")
 BASE=${AUTOBUS_E2E_PORT:-17570}
 # How long the others go on once node 4 is removed.
 WITH_THREE=${AUTOBUS_E2E_SECONDS:-150}
 RETENTION=122
+PARTITION_SIZE_MIB=64
+PARTITION_SPAN=5
 # At the end (and on node 4 once its copies trim), only sparse unwritten
 # partition files and registry metadata remain (~600 KiB in normal runs).
-SMALL_KIB=$((8 * 1024))
+SMALL_MIB=8
+SMALL_KIB=$((SMALL_MIB * 1024))
 # Longest allowed pause between two consecutive records of one queue.
 MAX_PAUSE_MS=10000
 # Upper bound on how old the first surviving record may be when retention is
@@ -57,7 +64,32 @@ REPORT_PAUSE=5
 TICK_SLACK=3
 SCRIPT_SLACK=5
 MAX_AGE=$((RETENTION + MARK_EVERY + REPORT_PAUSE + TICK_SLACK + SCRIPT_SLACK))
+# Upper bound on how many seconds of acknowledged records may legitimately sit
+# on disk at one node at the same time:
+#   - RETENTION (122 s): age a mark must reach before State::age trims it.
+#   - PARTITION_SPAN (5 s): a partition file is unlinked only as a whole once
+#     every record in it is below the trim floor, so its oldest record stays
+#     up to one --partition-span past its newest record.
+#   - MARK_EVERY (8 s): minimum spacing between release marks.
+#   - REPORT_PAUSE (5 s): sequencer proposal cadence for Command::Released.
+#   - TICK_SLACK (3 s): tick_interval_ms (1 s) and clock quantizations.
+#   - DELETE_SLACK (5 s): registry apply, SetFloors, journal Entry::Dropped
+#     sync, background unlink, partition rotation tick, and 1 s du polling.
+DELETE_SLACK=5
+SPACE_WINDOW=$((RETENTION + PARTITION_SPAN + MARK_EVERY + REPORT_PAUSE + TICK_SLACK + DELETE_SLACK))
+# Per-record on-disk size bound for the 8000-byte payload lines: ~8007 B
+# payload + canonical record/block framing + index entry + 4 KiB O_DIRECT
+# block alignment (~8 KiB/record).
+RECORD_DISK_BYTES=8192
 PIDS=""
+FOLLOWING=0
+# Use block-buffered awk with per-line fflush() instead of `sed -u` (which
+# reads one byte per syscall and falls behind on a busy host). On mawk,
+# `-W interactive` avoids input block holdback; gawk ignores or warns on it.
+FOLLOW_AWK_OPTS=""
+if awk -W version 2>&1 | grep -qi mawk; then
+    FOLLOW_AWK_OPTS="-W interactive"
+fi
 
 cleanup() {
     : > "$DIR/stop" 2> /dev/null || true
@@ -100,7 +132,9 @@ client() {
 
 # Files small enough that some are closed, and deleted, all the time.
 start() {
-    "$BIN" run --data "$DIR/n$1" --partition-size 64MiB --partition-span 5s \
+    "$BIN" run --data "$DIR/n$1" \
+        --partition-size "${PARTITION_SIZE_MIB}MiB" \
+        --partition-span "${PARTITION_SPAN}s" \
         >> "$DIR/run$1.log" 2>&1 &
     pid=$!
     PIDS="$PIDS $pid"
@@ -123,11 +157,35 @@ join() {
     start "$1"
 }
 
+# Fails immediately if any active follower exited on its own, reporting its
+# exit code and stderr before cleanup deletes the working directory.
+check_followers() {
+    [ "$FOLLOWING" = 1 ] || return 0
+    for cf_q in 1 2 3 4; do
+        [ ! -f "$DIR/follow$cf_q.stopping" ] || continue
+        if [ -f "$DIR/follow$cf_q.died" ]; then
+            cf_code=$(cat "$DIR/follow$cf_q.died" 2> /dev/null || echo "?")
+            cf_err=$(cat "$DIR/follow$cf_q.err" 2> /dev/null || true)
+            fail "$(cat "$DIR/queue.$cf_q"): follower exited early (exit $cf_code): ${cf_err:-<no stderr>}"
+        fi
+        if [ -f "$DIR/follow$cf_q.pid" ]; then
+            cf_pid=$(cat "$DIR/follow$cf_q.pid" 2> /dev/null || true)
+            if [ -n "$cf_pid" ] && ! kill -0 "$cf_pid" 2> /dev/null; then
+                sleep 0.1
+                cf_code=$(cat "$DIR/follow$cf_q.died" 2> /dev/null || echo "?")
+                cf_err=$(cat "$DIR/follow$cf_q.err" 2> /dev/null || true)
+                fail "$(cat "$DIR/queue.$cf_q"): follower exited early (exit $cf_code): ${cf_err:-<no stderr>}"
+            fi
+        fi
+    done
+}
+
 # Waits up to $1 tenths of a second for the command that follows to succeed.
 until_ok() {
     left=$1
     shift
     while ! "$@"; do
+        check_followers
         left=$((left - 1))
         [ "$left" -gt 0 ] || return 1
         sleep 0.1
@@ -213,14 +271,38 @@ publish() {
             2> "$DIR/pub$1.err" > "$DIR/acked.$1"
 }
 
+# Block-buffered JSONL filter extracting "<record_num> <timestamp>" per line.
+run_follow_filter() {
+    # shellcheck disable=SC2086
+    awk $FOLLOW_AWK_OPTS -F '"' '{
+        at = ""
+        n[1] = ""
+        for (i = 2; i < NF; i += 2) {
+            if ($i == "timestamp") at = $(i + 2)
+            if ($i == "data") { split($(i + 2), n, " "); break }
+        }
+        if (n[1] != "" && at != "") {
+            print n[1], at
+            fflush()
+        }
+    }'
+}
+
 # Reads queue $1 behind its first record as it grows, through node $2, and
 # notes the number and the time of each record; fails immediately on any gap.
 follow() {
-    as_pid "$DIR/follow$1.pid" "$BIN" --server "$(url "$2")" \
-        read "$(cat "$DIR/queue.$1")" --after "$(cat "$DIR/first.$1")" \
-        --follow --fail-on-gap --format jsonl \
-        2> "$DIR/follow$1.err" \
-        | sed -u 's/.*"timestamp":"\([^"]*\)".*"data":"\([0-9]*\) .*/\2 \1/' > "$DIR/seen.$1"
+    fq=$1
+    fnode=$2
+    (
+        code=0
+        as_pid "$DIR/follow$fq.pid" "$BIN" --server "$(url "$fnode")" \
+            read "$(cat "$DIR/queue.$fq")" --after "$(cat "$DIR/first.$fq")" \
+            --follow --fail-on-gap --format jsonl \
+            2> "$DIR/follow$fq.err" || code=$?
+        if [ ! -f "$DIR/follow$fq.stopping" ]; then
+            printf '%d\n' "$code" > "$DIR/follow$fq.died"
+        fi
+    ) | run_follow_filter > "$DIR/seen.$fq"
 }
 
 echo "== setup: four nodes, retention ${RETENTION} s, files of 5 s"
@@ -258,17 +340,41 @@ done
 
 echo "== 1. publish through every node, 3 MB in a second"
 for n in 1 2 3 4; do
+    : > "$DIR/acked.$n"
+    : > "$DIR/seen.$n"
     follow "$n" $((n % 3 + 1)) &
     publish "$n" &
     eval "PUB$n=$!"
     echo 0 > "$DIR/most.$n"
+    echo "0 0" > "$DIR/lag.$n"
 done
-# Looks at the space and fullness of every node until it is told to stop.
+FOLLOWING=1
+# Looks at space, fullness, and follower lag of every node until told to stop.
 (
     while [ ! -f "$DIR/stop" ]; do
         for n in 1 2 3 4; do
             now=$(held "$n")
             [ "${now:-0}" -le "$(cat "$DIR/most.$n")" ] || echo "$now" > "$DIR/most.$n"
+        done
+        now_s=$(date -u +%s)
+        for q in 1 2 3 4; do
+            acked_n=$(wc -l < "$DIR/acked.$q" 2> /dev/null || echo 0)
+            seen_n=$(wc -l < "$DIR/seen.$q" 2> /dev/null || echo 0)
+            lag_n=$((acked_n - seen_n))
+            [ "$lag_n" -gt 0 ] || lag_n=0
+            last_ts=$(tail -n 1 "$DIR/seen.$q" 2> /dev/null | cut -d ' ' -f 2)
+            lag_s=0
+            if [ -n "$last_ts" ]; then
+                rec_s=$(date -u -d "${last_ts%.*}Z" +%s 2> /dev/null || echo "$now_s")
+                lag_s=$((now_s - rec_s))
+                [ "$lag_s" -gt 0 ] || lag_s=0
+            fi
+            prev_lag=$(cat "$DIR/lag.$q")
+            prev_n=$(printf '%s\n' "$prev_lag" | cut -d ' ' -f 1)
+            prev_s=$(printf '%s\n' "$prev_lag" | cut -d ' ' -f 2)
+            [ "$lag_n" -gt "$prev_n" ] && prev_n=$lag_n
+            [ "$lag_s" -gt "$prev_s" ] && prev_s=$lag_s
+            printf '%d %d\n' "$prev_n" "$prev_s" > "$DIR/lag.$q"
         done
         if "$BIN" --server "$(url 1)" node list > "$DIR/watch.list" 2> "$DIR/watch.tmp"; then
             awk -F '\t' 'NR > 1 && $13 == "yes"' "$DIR/watch.list" >> "$DIR/full"
@@ -317,7 +423,11 @@ grep -q "an operator removed this node from the cluster" "$DIR/run4.log" \
     || fail "removed node 4 log did not explain removal"
 node_small 4 || fail "removed node 4 holds $(held 4) KiB (limit ${SMALL_KIB} KiB)"
 echo "   drained, trimmed ($(held 4) KiB left), removed and exited (code $code4) in $(($(date +%s) - began)) s"
-sleep "$WITH_THREE"
+for _ in $(seq 1 "$WITH_THREE"); do
+    check_followers
+    sleep 1
+done
+check_followers
 
 echo "== 3. every node has the same, and nothing went too early or too late"
 # Formats UTC RFC 3339 timestamp $1 seconds ago to milliseconds by trimming %N
@@ -378,11 +488,13 @@ for q in 1 2 3 4; do
         [ "$(wc -l < "$DIR/seen.$q")" -ge "$count" ]
     }
     until_ok 300 has_seen || fail "$queue: the reader is behind: $(tail -n 1 "$DIR/seen.$q")"
+    check_followers
     fpid=$(cat "$DIR/follow$q.pid")
     kill -0 "$fpid" 2> /dev/null \
         || fail "$queue: follower exited early: $(cat "$DIR/follow$q.err")"
     [ ! -s "$DIR/follow$q.err" ] \
         || fail "$queue: follower wrote stderr: $(cat "$DIR/follow$q.err")"
+    : > "$DIR/follow$q.stopping"
     kill -TERM "$fpid" 2> /dev/null || true
     cut -d ' ' -f 1 "$DIR/seen.$q" > "$DIR/numbers"
     seq 1 "$count" | cmp -s - "$DIR/numbers" \
@@ -494,17 +606,61 @@ for q in 1 2 3 4; do
     ' "$DIR/seen.$q")
     most_ms=$(printf '%s\n' "$pause" | cut -d ' ' -f 1)
     before_num=$(printf '%s\n' "$pause" | cut -d ' ' -f 2)
-    echo "   $queue: at most $most_ms ms between two records, before $before_num"
+    lag_line=$(cat "$DIR/lag.$q")
+    lag_recs=$(printf '%s\n' "$lag_line" | cut -d ' ' -f 1)
+    lag_secs=$(printf '%s\n' "$lag_line" | cut -d ' ' -f 2)
+    echo "   $queue: at most $most_ms ms between two records, before $before_num; follower at most $lag_recs records (${lag_secs} s) behind"
     [ "$most_ms" -le "$MAX_PAUSE_MS" ] \
         || fail "$queue: pause of $most_ms ms between two records before $before_num exceeded $MAX_PAUSE_MS ms"
 done
+# Peak number of acknowledged records across all four queues in any sliding
+# stretch of SPACE_WINDOW seconds of this run, computed from the real
+# sequencer timestamps recorded in seen.1..4.
+peak_window_records=$(LC_ALL=C sort -k2,2 "$DIR"/seen.[1-4] | awk -v win_ms="$((SPACE_WINDOW * 1000))" '
+function to_days(y, m, d) {
+    if (m <= 2) { y -= 1; m += 9 } else { m -= 3 }
+    return int(y * 365) + int(y / 4) - int(y / 100) + int(y / 400) + int((m * 153 + 2) / 5) + d
+}
+function parse_ms(ts,   days, H, M, S, ms) {
+    days = to_days(substr(ts, 1, 4) + 0, substr(ts, 6, 2) + 0, substr(ts, 9, 2) + 0)
+    if (!has_base) { base_days = days; has_base = 1 }
+    H = substr(ts, 12, 2) + 0
+    M = substr(ts, 15, 2) + 0
+    S = substr(ts, 18, 2) + 0
+    ms = substr(ts, 21, 3) + 0
+    return ((((days - base_days) * 24 + H) * 60 + M) * 60 + S) * 1000 + ms
+}
+{
+    t = parse_ms($2)
+    ts[NR] = t
+    if (NR == 1) head = 1
+    while (head <= NR && t - ts[head] > win_ms) {
+        delete ts[head]
+        head++
+    }
+    count = NR - head + 1
+    if (count > best) best = count
+}
+END { print best + 0 }
+')
+[ "$peak_window_records" -gt 0 ] || fail "zero records counted in ${SPACE_WINDOW}s sliding window"
+# Bound on peak disk usage per surviving node (which holds all four shards
+# after node 4 leaves):
+#   - window_mib: peak acknowledged records in any SPACE_WINDOW-second stretch
+#     of this run at RECORD_DISK_BYTES per record (ceil to MiB).
+#   - PARTITION_SIZE_MIB (64 MiB): the one currently open partition file,
+#     preallocated up to --partition-size via fallocate(FALLOC_FL_KEEP_SIZE)
+#     until it closes and truncates at --partition-span.
+#   - SMALL_MIB (8 MiB): registry log/snapshots, storage journal, and index
+#     overhead (same bound enforced at rest in step 4).
+window_mib=$(((peak_window_records * RECORD_DISK_BYTES + 1048575) / 1048576))
+space_limit_mib=$((window_mib + PARTITION_SIZE_MIB + SMALL_MIB))
+echo "   space limit: ${space_limit_mib} MiB (${peak_window_records} peak records in ${SPACE_WINDOW}s = ${window_mib} MiB + ${PARTITION_SIZE_MIB} MiB open file + ${SMALL_MIB} MiB metadata)"
 for n in 1 2 3; do
     most=$(($(cat "$DIR/most.$n") / 1024))
-    # Four shards at three replicas are at least 3/4 of all bytes during the
-    # four-node phase and 4/4 after node 4 leaves; compare MiB against MiB.
-    wrote_mib=$((sent * 8000 * 3 / 4 / 1024 / 1024))
-    echo "   node $n: at least $wrote_mib MiB written, at most $most MiB held, $(held "$n") KiB at the end"
-    [ "$((most * 2))" -lt "$wrote_mib" ] || fail "node $n held $most MiB of $wrote_mib MiB"
+    echo "   node $n: at most $most MiB held (limit ${space_limit_mib} MiB), $(held "$n") KiB at the end"
+    [ "$most" -le "$space_limit_mib" ] \
+        || fail "node $n held $most MiB, exceeding limit $space_limit_mib MiB (${peak_window_records} peak records in ${SPACE_WINDOW}s = ${window_mib} MiB + ${PARTITION_SIZE_MIB} MiB open file + ${SMALL_MIB} MiB metadata)"
 done
 echo "   node 4 (removed): at most $(($(cat "$DIR/most.4") / 1024)) MiB held, $(held 4) KiB at the end"
 echo "e2e-retention: ok"
