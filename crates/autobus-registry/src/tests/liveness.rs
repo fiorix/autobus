@@ -250,6 +250,15 @@ fn only_one_that_votes_can_say_that_it_reaches_nobody() {
     assert_eq!(post.liveness.reaches(), None);
 }
 
+#[test]
+fn a_voter_that_was_in_contact_with_nobody_yet_does_not_look_at_its_dials() {
+    let mut post = Post::new(3, 4);
+    post.connected = false;
+    post.quiet_seconds(150);
+    assert!(post.dials >= 6, "each was dialed twice");
+    assert_eq!(post.liveness.reaches(), None);
+}
+
 /// The links can work again long before anybody tries a new connection.
 #[test]
 fn a_report_waits_for_a_new_connection_made_after_it() {

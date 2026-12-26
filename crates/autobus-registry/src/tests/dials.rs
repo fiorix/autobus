@@ -282,6 +282,46 @@ fn a_path_has_failed_if_somebody_else_is_reached_between_two_that_fail() {
     assert_eq!(caller.works(2), Some(false));
 }
 
+/// Slow answers can come after quick ones to later questions.
+#[test]
+fn an_older_answer_does_not_hide_that_somebody_was_reached_since() {
+    let mut caller = Caller::new(1, &[2, 3, 4]);
+    let ask = |caller: &mut Caller, node| {
+        caller.now = caller.now + SECOND / 10;
+        caller.suspect(node, true);
+        let asked = caller.dial();
+        let question = asked.iter().find(|(asked, _)| *asked == node);
+        question.expect("it is dialed at once").1
+    };
+    let slow = ask(&mut caller, 3);
+    let failed = ask(&mut caller, 2);
+    let quick = ask(&mut caller, 4);
+    caller.dials.answered(quick, Some(boot_1_of(4)));
+    caller.dials.answered(slow, Some(boot_1_of(3)));
+    caller.dials.answered(failed, None);
+    fail(&mut caller, 1);
+    assert_eq!(caller.works(2), Some(false));
+}
+
+#[test]
+fn a_voter_waits_for_an_answer_that_can_be_the_proof() {
+    let mut caller = Caller::new(1, &[2, 3]);
+    fail(&mut caller, 1);
+    caller.now = caller.now + SECOND / 10;
+    caller.suspect(3, true);
+    let asked: BTreeMap<_, _> = caller.dial().into_iter().collect();
+    caller.dials.answered(asked[&2], None);
+    // Whoever is asked twice at once is not heard the first time.
+    caller.now = caller.now + SECOND * 2;
+    assert_eq!(caller.dial(), []);
+    caller.dials.answered(asked[&3], Some(boot_1_of(3)));
+    let [(2, question)] = caller.dial()[..] else {
+        panic!("it is dialed once more");
+    };
+    caller.dials.answered(question, None);
+    assert_eq!(caller.works(2), Some(false));
+}
+
 #[test]
 fn one_that_works_in_between_starts_the_count_over() {
     let mut caller = Caller::new(1, &[2, 3]);
