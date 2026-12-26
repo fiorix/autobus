@@ -2071,10 +2071,11 @@ fn holds(receipts: &[RepairReceipt], node: NodeId, stretch: &OffsetRange) -> boo
 /// of the same node ran. The process that ran it has exited: this boot
 /// holds the lock on the node's original store, which that process held
 /// until it died. Returns `None` when `stop` names any other sequencer.
+///
+/// An earlier boot can be one of an earlier generation. The slots go on from
+/// one to the next.
 pub fn exited(me: Incarnation, stop: &Stop) -> Option<Reply> {
-    let earlier_boot = stop.sequencer.node == me.node
-        && stop.sequencer.generation == me.generation
-        && stop.sequencer.boot_slot < me.boot_slot;
+    let earlier_boot = stop.sequencer.node == me.node && stop.sequencer.boot_slot < me.boot_slot;
     earlier_boot.then_some(Reply::Exited {
         key: stop.key,
         sequencer: stop.sequencer,
@@ -2084,7 +2085,7 @@ pub fn exited(me: Incarnation, stop: &Stop) -> Option<Reply> {
 
 #[cfg(test)]
 mod tests {
-    use autobus_core::id::Offset;
+    use autobus_core::id::{GenerationId, Offset};
     use autobus_core::range::LossRange;
     use autobus_core::registry::{
         Decision, EpochEvidence, Location, MemberEvidence, Settings, TailReport,
@@ -4838,6 +4839,12 @@ mod tests {
             required_slot: Slot(9),
         };
         assert!(exited(me(), &stop(incarnation(1, 5))).is_some());
+        let before = |slot| Incarnation {
+            generation: GenerationId([9; 16]),
+            ..incarnation(1, slot)
+        };
+        assert!(exited(me(), &stop(before(5))).is_some(), "a generation ago");
+        assert!(exited(me(), &stop(before(21))).is_none());
         assert!(
             exited(me(), &stop(me())).is_none(),
             "the running boot must answer itself"

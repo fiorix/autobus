@@ -1,6 +1,7 @@
 //! What can be done with a node that does not run. A look or an export changes
 //! nothing in its directories.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use autobus_core::codec::{Decode, Encode};
@@ -282,7 +283,12 @@ pub fn add_admin_key(data: &Path, key: ClientKey) -> Result<Granted, Error> {
     }
     // Nobody else writes one meanwhile. With two grants for one key, the
     // second could let it in again after it was revoked.
-    let lock = StoreLock::open(data, None, true).map_err(|error| refused(error.to_string()))?;
+    let lock = StoreLock::open(data, None, true).map_err(|error| {
+        refused(match error.kind() {
+            ErrorKind::WouldBlock => "a node runs there, or somebody else changes it".to_owned(),
+            _ => error.to_string(),
+        })
+    })?;
     let itself = Itself::read(lock.node_id(), lock.store_id(), lock.meta_dir());
     let (found, genesis) = itself.registry().map_err(refused)?;
     if let Some(refusal) = &found.refusal {

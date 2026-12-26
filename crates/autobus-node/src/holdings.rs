@@ -301,9 +301,8 @@ impl Holdings {
     // if the epoch is recovered and this node may hold anything of it.
     fn missing(&self, epoch: &EpochView) -> Vec<OffsetRange> {
         let node = self.boot.node;
-        let member = epoch
-            .replica(node)
-            .is_some_and(|member| member.generation == self.boot.generation);
+        // Also in an earlier generation: the store of the node goes on.
+        let member = epoch.replica(node).is_some();
         let Some(retained) = epoch.retained() else {
             return Vec::new();
         };
@@ -664,6 +663,26 @@ mod tests {
         rig.wait(60_000);
         assert_eq!(rig.out, []);
         assert_eq!(rig.holdings.next_deadline(), None);
+    }
+
+    #[test]
+    fn what_a_node_has_from_an_earlier_generation_is_looked_for_too() {
+        let before = GenerationId([9; 16]);
+        let mut epoch = recovered(1);
+        epoch.key.generation = before;
+        epoch.sequencer.generation = before;
+        for replica in &mut epoch.replicas {
+            replica.generation = before;
+        }
+        let key = epoch.key;
+        let mut view = view(vec![epoch]);
+        let cluster = Arc::make_mut(&mut view.cluster);
+        cluster.generations = vec![before, GENERATION];
+        let mut rig = Rig::new(&[], view);
+        let call = rig.call().expect("a call");
+        assert_eq!((call.to, call.key, call.range), (me(), key, range(1, 10)));
+        rig.verified(call);
+        assert_eq!(rig.told(), [(1, vec![range(1, 10)])]);
     }
 
     #[test]

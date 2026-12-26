@@ -596,7 +596,7 @@ fn an_admin_key_waits_beside_a_voter_that_does_not_run() {
         let (done, refused): (Vec<_>, Vec<_>) = both.partition(|run| run.status.success());
         assert!(!done.is_empty(), "{refused:?}");
         for run in refused {
-            assert!(stderr(&run).contains("in use"), "{run:?}");
+            assert!(stderr(&run).contains("somebody else changes it"), "{run:?}");
         }
         let written = fs::read_dir(meta.join("grants")).expect("there").count();
         assert_eq!(written, 1);
