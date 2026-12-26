@@ -42,16 +42,55 @@ pub fn end_of(
             losses: Vec::new(),
         });
     }
-    let missing: Vec<NodeId> = tails
-        .iter()
-        .filter(|(_, tail)| tail.is_none())
-        .map(|(node, _)| *node)
-        .collect();
+    end_within(floor, Offset::MAX, tails)
+}
+
+/// The end that the same tails give an epoch whose generation is over, and
+/// which had none by the state that the next one began with.
+///
+/// The nodes that were lost with the generation may have fixed one, and
+/// nobody is left to say so. What some member knew as committed was in the
+/// epoch wherever that end was, so it stays: `committed` is the highest such
+/// offset on record, and the tails are looked through as well. What a member
+/// has behind it may have been discarded, and comes back for nobody. It may
+/// as well have been kept and read, so all of it is lost, however far it
+/// went.
+///
+/// A member that is silent could prove more. So every one has to report,
+/// also beside a clean tail.
+///
+/// # Errors
+///
+/// The members without a report, in the order given.
+pub fn proved_end_of(
+    floor: Offset,
+    committed: Offset,
+    tails: &[(NodeId, Option<&TailReport>)],
+) -> Result<ReviewedEnd, Vec<NodeId>> {
+    let reports = tails.iter().filter_map(|(_, tail)| *tail);
+    let known = reports.map(|tail| tail.committed).max();
+    end_within(
+        floor,
+        known.map_or(committed, |known| known.max(committed)),
+        tails,
+    )
+}
+
+// The end by what all members hold together, up to `limit`.
+fn end_within(
+    floor: Offset,
+    limit: Offset,
+    tails: &[(NodeId, Option<&TailReport>)],
+) -> Result<ReviewedEnd, Vec<NodeId>> {
+    let silent = tails.iter().filter(|(_, tail)| tail.is_none());
+    let missing: Vec<NodeId> = silent.map(|(node, _)| *node).collect();
     if !missing.is_empty() {
         return Err(missing);
     }
-    let held = reports().flat_map(TailReport::held);
-    let held = union(held.filter_map(|held| above(floor, held)).collect());
+    let counts = OffsetRange::after(floor, limit);
+    let reports = tails.iter().filter_map(|(_, tail)| *tail);
+    let held = reports.flat_map(TailReport::held);
+    let held = union(held.filter_map(|held| intersect(held, counts?)).collect());
     let end = held.last().map_or(floor, OffsetRange::last);
     let all: Vec<OffsetRange> = OffsetRange::after(floor, end).into_iter().collect();
     let holes = without(&all, &held).into_iter().map(LossRange::bounded);
@@ -60,11 +99,6 @@ pub fn end_of(
         end,
         losses: holes.chain(rest).collect(),
     })
-}
-
-// What of `range` lies above `floor`.
-fn above(floor: Offset, range: OffsetRange) -> Option<OffsetRange> {
-    OffsetRange::after(floor, Offset::MAX).and_then(|kept| intersect(range, kept))
 }
 
 impl TailReport {
@@ -179,7 +213,8 @@ impl EpochView {
 
     /// The end that a forced end would fix from the evidence on record,
     /// with the members in `gone` given up. No losses means that a member
-    /// that is left holds everything.
+    /// that is left holds everything. This is for an epoch of the generation
+    /// that runs; one of an earlier generation ends by [`proved_end_of`].
     ///
     /// An operator who names the lost members vouches for the rest, so
     /// even beside a clean tail each of those has to have reported.
@@ -436,6 +471,46 @@ mod tests {
             Err(vec![NodeId(1), NodeId(3)])
         );
         assert_eq!(end_of(Offset::ZERO, &[]), Ok(lost_after(0)));
+    }
+
+    #[test]
+    fn after_its_generation_an_epoch_ends_with_what_is_known_as_committed() {
+        let knows = |clean, tail, committed| TailReport {
+            committed: offset(committed),
+            ..report(clean, tail)
+        };
+        let nodes = |floor, committed, tails: [Option<&TailReport>; 3]| {
+            let numbered = (1..).map(NodeId).zip(tails);
+            let numbered = numbered.collect::<Vec<_>>();
+            proved_end_of(offset(floor), offset(committed), &numbered)
+        };
+        // All of them have five, clean, and one heard that three were
+        // committed. The end can have been anywhere from there on.
+        let (clean, heard) = (knows(true, 5, 2), knows(true, 5, 3));
+        let all = [Some(&clean), Some(&heard), Some(&clean)];
+        assert_eq!(nodes(0, 0, all), Ok(lost_after(3)));
+        // The registry can have heard more than any of them.
+        assert_eq!(nodes(0, 4, all), Ok(lost_after(4)));
+        // One that is silent may have heard more as well.
+        let one = [None, Some(&heard), Some(&clean)];
+        assert_eq!(nodes(0, 0, one), Err(vec![NodeId(1)]));
+        // What was committed and is on no disk any more is lost with the
+        // rest, in the middle or at the end.
+        let mut holed = knows(false, 1, 4);
+        holed.beyond = vec![range(3, 5)];
+        let short = knows(false, 1, 1);
+        let found = nodes(0, 0, [Some(&holed), Some(&short), Some(&short)]);
+        let rest = LossRange::unknown_tail(offset(5)).expect("tail");
+        let hole = LossRange::bounded(range(2, 2));
+        let losses = vec![hole, rest];
+        let end = offset(4);
+        assert_eq!(found, Ok(ReviewedEnd { end, losses }));
+        let found = nodes(0, 4, [Some(&short); 3]);
+        assert_eq!(found, Ok(lost_after(1)));
+        // What is trimmed is not lost, and nobody has to hold it.
+        assert_eq!(nodes(3, 3, all), Ok(lost_after(3)));
+        assert_eq!(nodes(4, 3, all), Ok(lost_after(4)));
+        assert_eq!(proved_end_of(offset(2), offset(9), &[]), Ok(lost_after(2)));
     }
 
     #[test]
