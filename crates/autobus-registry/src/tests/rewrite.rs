@@ -21,7 +21,8 @@ use crate::testing::disk::Memory;
 use crate::testing::network::decided_through;
 use crate::transfer::Snapshot;
 use crate::{
-    Admitted, LocalRegistry, Network, OpenError, Plan, RewriteError, Rewritten, rewrite, view_of,
+    Admitted, LocalRegistry, Network, OpenError, Plan, RewriteError, Rewritten, last_start,
+    rewrite, view_of,
 };
 
 const NEXT: GenerationId = GenerationId([0x22; 16]);
@@ -381,6 +382,12 @@ fn a_destroyed_node_is_blocked_with_the_last_process_that_ran_there() {
     rig.remove(5, true).expect("removed");
     let before = rig.view();
     let last = rig.incarnation(2);
+    // Whoever is not removed can go on, unless it is destroyed.
+    for (destroyed, left) in [(&[][..], vec![1, 2, 3, 4, 6]), (&[2, 6], vec![1, 3, 4])] {
+        let (_, made) = recovered(&rig, &plan(&[1], destroyed));
+        let goes_on = |id: &u64| crate::rewrite::is_left(&made.view, NodeId(*id));
+        assert_eq!((1..=7).filter(goes_on).collect::<Vec<_>>(), left);
+    }
     let (rig, _) = recovered(&rig, &plan(&[1], &[2, 5, 6]));
     let slot = rig.applied();
     let now = rig.view();
@@ -414,11 +421,11 @@ fn a_mark_is_a_commit_as_well() {
         };
         let marks = &rig.shard().marks;
         assert_eq!(marks.last().map(|mark| mark.through), Some(point));
+        rig.edit(|state| {
+            let slot = Slot(state.shards[0].epochs[0].created.0 + 1);
+            state.supersede(slot, S0);
+        });
         if let Some(end) = said_clean {
-            rig.edit(|state| {
-                let slot = Slot(state.shards[0].epochs[0].created.0 + 1);
-                state.supersede(slot, S0);
-            });
             let answers = rig.answers(key, &[(1, tail(true, end, 0))]);
             rig.run(Command::Fenced { key, answers }).expect("fenced");
         }
@@ -579,6 +586,77 @@ fn real_registries_go_on_in_the_new_generation() {
     }
 }
 
+/// It is not out for good, so it has the new registry, and nobody tells it
+/// anything until an admin lets it in.
+#[test]
+fn a_blocked_node_waits_in_the_new_generation() {
+    let mut network = cluster(3, 2, 2, 11);
+    network.boot_all();
+    let (first, blocked) = (NodeId(1), NodeId(5));
+    let expect = network.view(first).nodes[&blocked].changed;
+    let command = super::shut_out::block(blocked.0, expect, true);
+    network.submit(first, command).expect("blocked");
+    network.catch_up(NodeId(4));
+    for node in 1..=5 {
+        network.crash(NodeId(node));
+    }
+    let voters = ids(&[1, 2, 3]);
+    let genesis = genesis_of(GENERATION, voters.clone(), voters);
+    let disk = network.disk(NodeId(4));
+    let seen = crate::inspect::look(disk, &genesis, ReplicaId(4), BTreeSet::new());
+    let export = seen.export().expect("exported");
+    let made = rewrite(&export.bytes, &genesis, &plan(&[3, 4], &[1, 2])).expect("made");
+
+    let mut network = around(Network::recovered(&made, 11));
+    assert_eq!(network.up(), [3, 4, 5].map(NodeId));
+    let seed = NodeId(3);
+    network.boot(seed, 1);
+    network.boot(NodeId(4), 2);
+    for _ in 0..3 {
+        let command = network.tick(seed);
+        network.submit(seed, command).expect("ticks");
+    }
+    assert_eq!(network.view(blocked).applied, made.state.through);
+    let expect = network.view(seed).nodes[&blocked].changed;
+    let command = super::shut_out::unblock(blocked.0, expect);
+    network.submit(seed, command).expect("let in");
+    let boot = network.boot(blocked, 3);
+    assert_eq!((boot.node, boot.generation), (blocked, NEXT));
+    network.level();
+}
+
+/// A node that was killed between its start here and in its store knows by
+/// the nonce that the start was its own.
+#[test]
+fn a_snapshot_tells_of_the_last_start_of_a_node() {
+    let mut rig = Rig::cold(bootstrap(1, 1), vec![plain_node(), plain_node()]);
+    rig.boot(1);
+    rig.boot(2);
+    rig.boot(2);
+    let (snapshot, genesis) = export(&rig);
+    let start = |snapshot: &Bytes, genesis: &Genesis, node| {
+        last_start(snapshot, genesis, NodeId(node)).expect("reads")
+    };
+    for node in [1, 2] {
+        let slot = rig.incarnation(node).boot_slot;
+        let expected = Some((slot, nonce_at(node, slot)));
+        assert_eq!(start(&snapshot, &genesis, node), expected);
+        // A recovery leaves it as it was.
+        let made = rewrite(&snapshot, &genesis, &plan(&[1], &[2])).expect("made");
+        assert_eq!(start(&made.snapshot, &made.genesis, node), expected);
+    }
+    // One that never ran, and one that nobody knows.
+    assert_eq!(
+        [3, 9].map(|node| start(&snapshot, &genesis, node)),
+        [None; 2]
+    );
+    let other = Genesis {
+        generation: NEXT,
+        ..genesis
+    };
+    assert!(last_start(&snapshot, &other, NodeId(1)).is_err());
+}
+
 /// The seat of `replica` in the generation that begins with `made`.
 fn seat_in(made: &Rewritten, replica: u32) -> Seat {
     let seed = [replica as u8; 32];
@@ -601,8 +679,9 @@ fn installable() -> (Rewritten, Bytes, Genesis) {
 fn a_recovery_leaves_a_whole_registry_or_none() {
     let (made, ..) = installable();
     let mut all = Vec::new();
-    // One that votes, one that is new to that, and one that drains.
-    for replica in [1, 4, 5] {
+    // One that votes, one that is new to that, one that drains, and one that
+    // is blocked.
+    for replica in [1, 4, 5, 6] {
         let seat = || seat_in(&made, replica);
         let recover = |memory: &Memory| Engine::recover(memory.clone(), seat(), &made.snapshot);
         let memory = Memory::default();
@@ -647,8 +726,8 @@ fn nobody_begins_with_what_is_not_theirs() {
         );
         assert!(memory.disk().names.is_empty(), "{why}");
     };
-    // Two are destroyed, one is blocked, and there is no seventh.
-    for replica in [2, 3, 6, 7] {
+    // Two are destroyed, and there is no seventh.
+    for replica in [2, 3, 7] {
         unfit(&made.snapshot, seat_in(&made, replica), "not take part");
     }
     let seat = |genesis: &Genesis| {

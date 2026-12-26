@@ -30,6 +30,7 @@ use crate::machine::{Registry, founding};
 #[cfg(test)]
 use crate::peer::Inbox;
 use crate::peer::Outbox;
+use crate::rewrite::is_left;
 use crate::transfer::{PullError, Snapshot, SnapshotPull};
 
 /// What the network between the nodes does to a message.
@@ -204,7 +205,7 @@ impl Network {
         begun.expect("a generation to go on in")
     }
 
-    /// Starts all nodes of `state` that are not shut out, each with the
+    /// Starts all nodes of `state` that are not out for good, each with the
     /// engine that `create` makes on its empty disk.
     fn begin(
         genesis: &Genesis,
@@ -233,10 +234,7 @@ impl Network {
             lag: None,
             genesis: genesis.clone(),
         };
-        let members = state
-            .nodes
-            .iter()
-            .filter(|(_, node)| node.state.is_member());
+        let members = state.nodes.iter().filter(|(id, _)| is_left(state, **id));
         for (id, node) in members {
             let disk = Memory::default();
             let (seat, outbox) = network.seat(node.replica);

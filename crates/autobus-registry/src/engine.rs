@@ -374,8 +374,8 @@ impl<F: Files> Engine<F> {
     pub fn recover(files: F, seat: Seat, snapshot: &Bytes) -> Result<Self, OpenError> {
         let (registry, made) = rewrite::read(snapshot, &seat.genesis)?;
         let takes_part = registry.view().is_some_and(|view| {
-            let mut nodes = view.nodes.values();
-            nodes.any(|node| node.replica == seat.replica && node.state.is_member())
+            let mut nodes = view.nodes.iter();
+            nodes.any(|(id, node)| node.replica == seat.replica && rewrite::is_left(&view, *id))
         });
         if !takes_part {
             return Err(OpenError::Unfit("the node may not take part"));

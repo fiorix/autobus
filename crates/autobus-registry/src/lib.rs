@@ -60,7 +60,7 @@ pub use machine::{
 };
 pub use peer::{Inbox, Outbox};
 pub use record::Settled;
-pub use rewrite::{Plan, RewriteError, Rewritten, rewrite, view_of};
+pub use rewrite::{Plan, RewriteError, Rewritten, last_start, rewrite, view_of};
 pub use state::SCHEMA_VERSION;
 #[cfg(any(test, feature = "testing"))]
 pub use testing::{
