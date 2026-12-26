@@ -16,6 +16,7 @@ use crate::consensus::{Checkpoint, genesis_of};
 use crate::engine::{Engine, Seat};
 use crate::testing::disk::Memory;
 use crate::testing::network::decided_through;
+use crate::log::Log;
 use crate::transfer::Snapshot;
 use crate::{
     Admitted, LocalRegistry, Network, OpenError, Plan, RewriteError, Rewritten, rewrite, view_of,
@@ -614,6 +615,11 @@ fn a_recovery_leaves_a_whole_registry_or_none() {
 
         let mut left = 0;
         for memory in interrupted(&Memory::default(), recover, seat, &expected) {
+        // Consensus goes on in the new group from the first byte on.
+        let (_, contents) = Log::open(memory.clone()).expect("opens");
+        let written = Checkpoint::from_bytes(&contents.snapshot).expect("decodes");
+        assert_eq!(written.state, expected.1);
+        assert_eq!(written.core, expected.2);
             for memory in interrupted(&memory, recover, seat, &expected) {
                 left += 1;
                 drop(recover(&memory).expect("begins at last"));
