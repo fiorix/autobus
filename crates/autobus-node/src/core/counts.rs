@@ -64,6 +64,12 @@ impl Counting {
         self.out.values_mut().map(|(from, ..)| from)
     }
 
+    // The questions about commits it waits for.
+    #[cfg(test)]
+    pub fn asked(&self) -> impl Iterator<Item = u64> {
+        self.asked.keys().copied()
+    }
+
     /// When something is to be done without any answer.
     pub fn due(&self) -> MonoTime {
         let again = (!self.open.is_empty()).then_some(self.again);

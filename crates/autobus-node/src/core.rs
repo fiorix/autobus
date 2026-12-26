@@ -737,10 +737,20 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         }
     }
 
-    // The question about a commit that a read waits on, if one does.
+    // The question about a commit that a read or a count waits on, if one
+    // does.
     #[cfg(test)]
     pub(crate) fn asked_commit(&self) -> Option<u64> {
-        self.asking.values().map(|asking| asking.id).next()
+        let reads = self.asking.values().map(|asking| asking.id);
+        let counts = self.counts.values().flat_map(Counting::asked);
+        reads.chain(counts).next()
+    }
+
+    // Has this node vouch for its own copy of `key` only that far, as after
+    // a start that found the end of its log torn.
+    #[cfg(test)]
+    pub(crate) fn vouch_through(&mut self, key: EpochKey, through: Offset) {
+        self.saved_commits.insert(key, through);
     }
 
     // The page request that a read waits on, if one does, and whom it went

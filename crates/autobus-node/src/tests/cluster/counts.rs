@@ -10,6 +10,11 @@ impl Cluster {
     // What `node` says to a question, and after how many ms.
     fn counted(&mut self, node: u64, about: About) -> (Result<Counted, ReadError>, u64) {
         self.core(node).count(5, about);
+        self.count_ends(node)
+    }
+
+    // The same for one it was asked before.
+    fn count_ends(&mut self, node: u64) -> (Result<Counted, ReadError>, u64) {
         self.settle();
         for waited in (0..40_000).step_by(10) {
             let mut ended = self.core(node).take_counts();
@@ -115,6 +120,8 @@ fn with_queues() -> Cluster {
             }
         }
     }
+    // By then every member has heard of the last commit.
+    cluster.pass(1_000);
     cluster
 }
 
@@ -243,6 +250,119 @@ fn many_counts_at_a_time_all_end() {
         cluster.core(3).count(id, about(0));
     }
     assert_eq!(turned(&mut cluster), [22]);
+}
+
+#[test]
+fn who_is_busy_with_another_count_is_asked_again() {
+    let mut cluster = with_queues();
+    let whole = cluster.list(1, 100);
+    for node in 1..=4 {
+        for busy in 1..=4 {
+            cluster.core(busy).store_mut().busy_with_counts = true;
+        }
+        cluster.core(node).count(5, About::Names(None, 100));
+        for _ in 0..30 {
+            cluster.pass(10);
+        }
+        // One of them has time again, and later all of them.
+        assert!(cluster.core(node).take_counts().is_empty());
+        cluster.core(1 + node % 4).store_mut().busy_with_counts = false;
+        for _ in 0..30 {
+            cluster.pass(10);
+        }
+        for busy in 1..=4 {
+            cluster.core(busy).store_mut().busy_with_counts = false;
+        }
+        let (result, waited) = cluster.count_ends(node);
+        let Ok(Counted::Names(page)) = result else {
+            panic!("node {node} says {result:?}");
+        };
+        let short = |entries: &[QueueEntry]| -> Vec<String> {
+            let entries = entries.iter();
+            entries
+                .map(|e| format!("{} {} {} {}", e.queue, e.first, e.last, e.records))
+                .collect()
+        };
+        assert_eq!(page.uncounted, 0, "node {node}");
+        assert_eq!(short(&page.queues), short(&whole), "node {node}");
+        assert!(waited <= 100, "node {node} took {waited} ms more");
+    }
+}
+
+#[test]
+fn a_node_with_the_start_of_an_epoch_asks_another_for_the_rest() {
+    let (mut cluster, members, _) = with_an_outsider();
+    for _ in 0..3 {
+        cluster
+            .publish(members[0], "orders", None)
+            .expect("acknowledged");
+    }
+    cluster.pass(1_000);
+    let shard = shard_of(&queue("orders"), SHARDS);
+    let key = cluster.view().shard(shard).and_then(|shard| shard.current);
+    let through = Offset::new(1).expect("an offset");
+    cluster
+        .core(members[1])
+        .vouch_through(key.expect("an epoch"), through);
+    let info = cluster.info(members[1], "orders", None);
+    assert_eq!((info.records, info.uncounted), (3, 0));
+}
+
+#[test]
+fn a_report_of_an_epoch_that_is_over_does_not_end_a_count() {
+    let (mut cluster, members, _) = with_an_outsider();
+    cluster
+        .publish(members[0], "orders", None)
+        .expect("acknowledged");
+    let current = |cluster: &Cluster| {
+        let view = cluster.view();
+        let shard = view.shard(shard_of(&queue("orders"), SHARDS));
+        let epoch = shard.and_then(|shard| shard.current());
+        epoch.expect("an epoch").clone()
+    };
+    let old = current(&cluster);
+    cluster.leave(members[0], &mut BTreeMap::new());
+    cluster.start(members[0]);
+    cluster.pass(10_000);
+    let new = current(&cluster);
+    assert!(new.key > old.key);
+    let outsider = (1..=4).find(|node| new.replica(NodeId(*node)).is_none());
+    let outsider = outsider.expect("a node without a copy");
+    cluster
+        .publish(new.sequencer.node.0, "orders", None)
+        .expect("acknowledged");
+    // The other members hear that it is committed.
+    cluster.pass(1_000);
+    cluster.cut(outsider, new.sequencer.node.0);
+    cluster
+        .core(outsider)
+        .count(5, About::Queue(queue("orders"), None));
+    cluster.settle();
+    let id = cluster.core(outsider).asked_commit().expect("a question");
+    let origin = Origin {
+        peer: cluster.peer_id(new.sequencer.node.0),
+        class: LinkClass::Data,
+        dialed: true,
+        link: 9_000,
+    };
+    let mut says = |key, committed| {
+        let report = CommitReport {
+            key,
+            sequencer: new.sequencer,
+            committed: Offset::new(committed).expect("an offset"),
+        };
+        let report = Some(report);
+        let said = PeerMessage::Commits(Commits { id, report });
+        cluster.core(outsider).peer(origin.clone(), said);
+        cluster.settle();
+        cluster.core(outsider).take_counts()
+    };
+    assert_eq!(says(old.key, 1), []);
+    let ended = says(new.key, 1);
+    let [(5, Ok(Counted::Queue(info)))] = &ended[..] else {
+        panic!("{ended:?}");
+    };
+    assert_eq!((info.records, info.uncounted), (2, 0));
 }
 
 #[test]

@@ -321,6 +321,8 @@ struct Stepped {
     instant_ids: bool,
     // How many such pages were handed out.
     instant_pages: u32,
+    // Another count is under way all the time.
+    busy_with_counts: bool,
     // While set, what comes of these operations is kept back.
     keep_back: Option<fn(&StoreOp) -> bool>,
     kept_back: (Vec<Ticket>, Vec<StoreEvent>),
@@ -344,6 +346,7 @@ impl Stepped {
             reads: 0,
             instant_ids: false,
             instant_pages: 0,
+            busy_with_counts: false,
             keep_back: None,
             kept_back: Default::default(),
             disks: Default::default(),
@@ -359,6 +362,9 @@ impl LocalStore for Stepped {
     fn submit(&mut self, op: StoreOp, now: MonoTime) -> Result<Started, StoreError> {
         let closing = matches!(op, StoreOp::Shutdown);
         if closing && self.busy_at_shutdown {
+            return Err(StoreError::Busy);
+        }
+        if matches!(op, StoreOp::Count(_)) && self.busy_with_counts {
             return Err(StoreError::Busy);
         }
         if matches!(op, StoreOp::Read(_)) {
