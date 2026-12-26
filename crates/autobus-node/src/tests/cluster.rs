@@ -4882,7 +4882,7 @@ mod hosts {
         AdminError, Backend, Publish, ReadItem, ReadRequest, ReadStart, ServerInfo,
     };
     use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
-    use autobus_core::registry::{NodeChange, RegistryView, Rejected};
+    use autobus_core::registry::{MAX_TOKEN_LIFE_MS, NodeChange, RegistryView, Rejected};
     use autobus_core::wire::{JoinRequest, RegistryMessage};
     use bytes::Bytes;
     use tokio::sync::mpsc;
@@ -5163,7 +5163,7 @@ mod hosts {
             by,
             token: autobus_core::id::TokenId([7; 16]),
             secret_sha256: [3; 32],
-            expires_ms: u64::MAX,
+            expires_ms: MAX_TOKEN_LIFE_MS,
             uses: 1,
             roles: Roles::STORAGE,
         }
@@ -5236,7 +5236,7 @@ mod hosts {
             };
             assert!(matches!(
                 handle
-                    .admit(NodeKey([2; 32]), asks, [3; 32], u64::MAX, 1)
+                    .admit(NodeKey([2; 32]), asks, [3; 32], MAX_TOKEN_LIFE_MS, 1)
                     .await,
                 Ok(Ok(Applied::Admit { .. }))
             ));

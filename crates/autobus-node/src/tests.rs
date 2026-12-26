@@ -22,8 +22,9 @@ use autobus_core::ingress::{
 };
 use autobus_core::queue::QueueName;
 use autobus_core::registry::{
-    Applied, Bootstrap, Command, HaltReason, Outcome, Phase, Proposal, ProposalId, RegistryClient,
-    RegistryEvent, RegistryView, RequestId, Settings, SettingsChange, SubmitError,
+    Applied, Bootstrap, Command, HaltReason, MAX_TOKEN_LIFE_MS, Outcome, Phase, Proposal,
+    ProposalId, RegistryClient, RegistryEvent, RegistryView, RequestId, Settings, SettingsChange,
+    SubmitError,
 };
 use autobus_core::store::{
     IdHit, LocalStore, ReadItems, ReadPage, Select, Started, Startup, StoreError, StoreEvent,
@@ -1047,7 +1048,7 @@ fn token(by: ClientKey) -> Command {
         by,
         token: TokenId([7; 16]),
         secret_sha256: [3; 32],
-        expires_ms: u64::MAX,
+        expires_ms: MAX_TOKEN_LIFE_MS,
         uses: 1,
         roles: Roles::STORAGE,
     }
