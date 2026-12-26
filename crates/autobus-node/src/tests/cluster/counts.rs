@@ -353,7 +353,7 @@ fn a_report_of_an_epoch_that_is_over_does_not_end_a_count() {
         };
         let report = Some(report);
         let said = PeerMessage::Commits(Commits { id, report });
-        cluster.core(outsider).peer(origin.clone(), said);
+        cluster.core(outsider).peer(origin, said);
         cluster.settle();
         cluster.core(outsider).take_counts()
     };
