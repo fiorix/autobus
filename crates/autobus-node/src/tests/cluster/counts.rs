@@ -680,9 +680,9 @@ fn a_count_says_so_while_nobody_knows_what_was_committed() {
         store.keep_back = Some(|op| matches!(op, StoreOp::Seal { .. } | StoreOp::Fence { .. }));
     }
     cluster.crash(members[0]);
-    while phase_of_the_first(&cluster) == Phase::Open {
-        cluster.pass(100);
-    }
+    cluster.pass_until(100, 10_000, "a close", |cluster| {
+        phase_of_the_first(cluster) != Phase::Open
+    });
     assert_eq!(phase_of_the_first(&cluster), Phase::Closing);
     for node in 1..=4 {
         if cluster.running(node) {
@@ -697,9 +697,9 @@ fn a_count_says_so_while_an_epoch_before_is_not_recovered() {
     let (mut cluster, members, outsider) = with_orders(5);
     cluster.lost.extend(["Verify", "Repair", "Fetch"]);
     cluster.crash(members[0]);
-    while phase_of_the_first(&cluster) != Phase::Decided {
-        cluster.pass(100);
-    }
+    cluster.pass_until(100, 10_000, "an end", |cluster| {
+        phase_of_the_first(cluster) == Phase::Decided
+    });
     let (epoch, ..) = cluster
         .publish(outsider, "orders", None)
         .expect("acknowledged");
@@ -869,12 +869,7 @@ fn wait_for_the_trim(cluster: &mut Cluster) {
         let view = cluster.view();
         view.shard(shard_of(&queue("orders"), SHARDS))?.trim
     };
-    let mut waited = 0;
-    while trim(cluster).is_none() {
-        cluster.pass(100);
-        waited += 100;
-        assert!(waited < 29_000, "nothing is trimmed");
-    }
+    cluster.pass_until(100, 29_000, "a trim", |cluster| trim(cluster).is_some());
 }
 
 fn has_time_for_counts(cluster: &mut Cluster) {
@@ -939,9 +934,9 @@ fn an_epoch_that_closes_while_it_is_counted_is_asked_for_again() {
         .count(5, About::Queue(queue("orders"), None));
     cluster.settle();
     cluster.crash(members[0]);
-    while phase_of_the_first(&cluster) == Phase::Open {
-        cluster.pass(100);
-    }
+    cluster.pass_until(100, 10_000, "a close", |cluster| {
+        phase_of_the_first(cluster) != Phase::Open
+    });
     for node in &members[1..] {
         cluster.core(*node).store_mut().busy_with_counts = false;
     }

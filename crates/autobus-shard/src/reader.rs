@@ -867,7 +867,9 @@ mod tests {
     ) -> Result<ReadBatch, ReadError> {
         let shard = view.shard(autobus_core::id::ShardId(0)).expect("shard");
         let mut reader = Reader::new(request, view, shard, offset(open_committed))?;
+        let mut turns = 0..150;
         loop {
+            assert!(turns.next().is_some(), "the read does not end");
             match reader.step(shard, offset(open_committed), MonoTime::ZERO) {
                 Step::Read(op) => match store.submit(StoreOp::Read(op.clone()), MonoTime::ZERO) {
                     Ok(Started::Ready(StoreReply::Page(page))) => {
@@ -1899,7 +1901,9 @@ mod tests {
         let mut reader = Reader::new(request, &start, shard, Offset::ZERO).expect("valid");
         let mut asked = 0;
         let mut holes = 0;
+        let mut turns = 0..150;
         loop {
+            assert!(turns.next().is_some(), "the read does not end");
             let state = lossy(holes);
             let shard = state.shard(shard_id).expect("shard");
             match reader.step(shard, Offset::ZERO, MonoTime::ZERO) {
@@ -2901,7 +2905,9 @@ mod tests {
                 empty += usize::from(expected.is_empty());
 
                 let (mut found, mut start) = (Vec::new(), ReadStart::Time(LATE + since));
+                let mut turns = 0..40;
                 loop {
+                    assert!(turns.next().is_some(), "seed {seed}: no end");
                     let read = read_from(&mut store, &view, committed, start, max as u32);
                     let (items, next) = read.expect("a batch");
                     assert!(items.len() <= max, "seed {seed}: {items:?}");

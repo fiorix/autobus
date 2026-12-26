@@ -232,7 +232,9 @@ mod tests {
         };
         let mut reader = Reader::new(request, view, shard, committed).expect("a valid read");
         let mut asked = Vec::new();
+        let mut turns = 0..30;
         loop {
+            assert!(turns.next().is_some(), "the read does not end");
             match reader.step(shard, committed, MonoTime::ZERO) {
                 Step::Read(op) => {
                     asked.extend((op.after.get() + 1..=op.through.get()).map(|at| (op.key, at)));

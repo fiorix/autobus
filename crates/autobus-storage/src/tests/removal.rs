@@ -4,6 +4,7 @@ use crate::inspect::{Look, Repair};
 use crate::io::{Device, Reads};
 use crate::journal::Journal;
 use crate::trace::{JournalKind, Operation, Trace};
+use autobus_core::registry::Settings;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -102,6 +103,43 @@ fn a_file_that_cannot_be_removed_is_tried_again() {
         assert_eq!(parts(&d), []);
         assert_eq!(s.pin_usage(), PinUsage::default());
     }
+}
+
+// How long records are kept is not for a store to say. Its time is a guess
+// for as long as it hears nothing, and can be far ahead of the registry's.
+#[test]
+fn no_file_goes_because_the_store_takes_it_for_old() {
+    let (d, mut s) = two_files();
+    let all = StoreOp::Read(ReadOp {
+        deadline: MonoTime::from_millis(u64::MAX),
+        ..read(9)
+    });
+    let kept = call(&mut s, all.clone());
+    assert!(matches!(&kept, Ok(StoreReply::Page(page)) if page.scanned_through == off(9)));
+    let retention_ms = Settings::default().retention_ms;
+    let late = 2 * retention_ms;
+    let look = |s: &mut Store, at, registry_ms| {
+        s.advance(MonoTime::from_millis(at), registry_ms);
+        remove(s);
+        assert!(parts(&d).starts_with(&[1, 2]), "{:?}", parts(&d));
+        assert_eq!(call(s, all.clone()), kept);
+    };
+    look(&mut s, late, 0);
+    // The tick was on its way all the while.
+    look(&mut s, late, 1_000);
+    call(&mut s, append(10, 12)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    assert_eq!(stamps(&d), [0, 0, 0, late]);
+    assert_eq!(parts(&d), [1, 2, 3]);
+    // The next one is ahead of what was guessed.
+    look(&mut s, late, late + retention_ms);
+    // The next process has the time from what is on the disk.
+    let mut s = restart(s, &d);
+    look(&mut s, 1_000, 2_000);
+    // Only this takes them.
+    raise(&mut s, 9);
+    remove(&mut s);
+    assert_eq!(parts(&d), [3]);
 }
 
 // The store looks whether anything in the open file is needed, and goes on
