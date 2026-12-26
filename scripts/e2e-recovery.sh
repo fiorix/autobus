@@ -1,34 +1,49 @@
 #!/bin/sh
-# End-to-end check of disaster recovery for voter majority loss with seven real
-# nodes at three replicas per epoch:
-#   1. Seven nodes (1, 2, 3 vote; 4, 5, 6, 7 do not) at replication 3. Voter 2
-#      restarts once so its last boot in `node list` advances past its earlier
+# End-to-end check of disaster recovery for voter majority loss with eight real
+# nodes at three replicas per epoch, including a single hidden epoch behind an
+# observer's snapshot and an ahead offline survivor:
+#   1. Eight nodes (1, 2, 3 vote; 4, 5, 6, 7, 8 do not) at replication 3. Voter
+#      2 restarts once so its last boot in `node list` advances past its earlier
 #      epoch incarnation. An active non-admin key, a revoked key, and an unspent
 #      join token are created. Node 6 is drained so draining state must carry
 #      over. Publishers run on four queues (one per shard), two with message IDs
-#      and two without, while at least one shard sits on [3, 4, 5] and node 7
-#      holds copies before node 7 is blocked (not destroyed).
-#   2. Nodes 1 and 2 are killed with SIGKILL while publishers run, and their
-#      directories are removed (destroyed). Surviving nodes 3, 4, 5 and 6 lose
-#      quorum, turn clients away, and cannot decide anything.
+#      and two without, while node 7 holds copies before node 7 is blocked (not
+#      destroyed), at least one shard sits solely on [3, 4, 5], and at least one
+#      shard sits on [1, 2, X] with X in {3, 4, 5}. Node 8 joins as an active
+#      storage+sequencer node holding no seats yet. Nodes 3, 4, 5 and 7 are
+#      paused with SIGSTOP, observer node 6 catches up past them and is paused
+#      with SIGSTOP before any epoch changes, and voters 1 and 2 with node 8
+#      open exactly one hidden epoch on [1, 2, 8] and acknowledge records in it.
+#   2. Nodes 1 and 2 are killed with SIGKILL while a publisher runs on the
+#      hidden epoch, and their directories are removed (destroyed). Ahead
+#      survivor node 8 is stopped cleanly and stays off during prepare and
+#      install. Nodes 3, 4, 5, 6 and 7 resume with SIGCONT; surviving unblocked
+#      nodes 3, 4, 5 and 6 lose quorum, turn clients away, and cannot decide
+#      anything.
 #   3. Nodes 3, 5, 6 and 7 are stopped cleanly with SIGTERM while node 4 (one
 #      of the three members of the [3, 4, 5] shards) is killed with SIGKILL to
-#      simulate a crash. `local inspect --verify-crc` runs on each (confirming
-#      node 4 did not stop cleanly), and `local snapshot-export` exports from
-#      the one with the highest applied slot.
+#      simulate a crash. `local inspect --verify-crc` runs on nodes 3..8
+#      (confirming node 4 did not stop cleanly, observer 6 is at least as far as
+#      3, 4, 5 and 7, and offline survivor 8 is strictly ahead of observer 6).
+#      `local snapshot-export` exports from observer node 6.
 #   4. `local recover-cluster prepare` builds the new generation for voters
-#      3,4,5 with 1,2 declared destroyed. Both JSON and plain-text output are
-#      checked (`shards_losing`, `shards_doubtful`, `keys`, `revoked`, no
-#      `admin_keys`, and stderr warning for blocked non-destroyed node 7).
-#      Refusals are checked with reasons: a bundle naming a destroyed voter,
-#      install on a destroyed voter ("it was destroyed or removed"), install on
-#      a running node, install on a node of another cluster, a corrupted byte
-#      in the bundle, a second prepare in the same directory, and a competing
-#      bundle against an existing recovery mark.
-#   5. `local recover-cluster install` runs on 3, 4, 5, 6 and blocked node 7;
-#      node 5's install is cut off with SIGKILL at random moments several times
-#      and repeated until it reports repeat=true.
-#   6. Nodes 3, 4, 5, 6 and 7 start in the new generation. Before
+#      3,4,5 with 1,2 declared destroyed from observer 6's snapshot. Both JSON
+#      and plain-text output are checked (`shards_losing`, `shards_doubtful`,
+#      `keys`, `revoked`, no `admin_keys`, and stderr warning for blocked
+#      non-destroyed node 7). Refusals are checked with reasons: a bundle
+#      naming a destroyed voter, install on a destroyed voter ("it was
+#      destroyed or removed"), install on a running node, install on a node of
+#      another cluster, a corrupted byte in the bundle, a second prepare in the
+#      same directory, a competing bundle against an existing recovery mark,
+#      and install on ahead survivor node 8 ("knows of slot ... and the
+#      snapshot ends at").
+#   5. `local recover-cluster install` runs on 3, 4, 5, 6 and blocked node 7
+#      while ahead survivor node 8 stays off; node 5's install is cut off with
+#      SIGKILL at random moments several times and repeated until repeat=true.
+#   6. Nodes 3, 4, 5, 6 and 7 start in the new generation, and untouched ahead
+#      survivor node 8 is started against the new cluster to verify it stays
+#      quarantined (logs "recovery generation mismatch" on stderr, stays
+#      unready, stays UP=no, and the cluster takes nothing from it). Before
 #      `cluster admit-clients`, `cluster info` and `info` report admins-only,
 #      admin keys work at 3, 4 and 5 while non-admin keys do not, and
 #      `cluster admit-clients` without `--yes` exits 2 with a review. After
@@ -41,8 +56,11 @@
 #      every acknowledged record with zero loss; every shard with a pre-recovery
 #      loss gap is named in `shards_losing` or `shards_doubtful`; every queue
 #      shows one `cluster_recovery` gap at <new_gen>:0:0 before new records;
-#      no-ID publishes proceed immediately while ID publishes wait for the
-#      dedup hold window.
+#      hidden-epoch records never leak into the new cluster and are reported as
+#      a `cluster_recovery` gap both to readers starting over and to readers
+#      resuming from old cursors (inside and before the hidden epoch); no-ID
+#      publishes proceed immediately while ID publishes wait for the dedup hold
+#      window.
 #   7. An old copy of node 4 ends with "runs elsewhere" while the new node 4
 #      runs (leaving no `starts` file in the copy), and once node 4 stops the
 #      post-install copy ends with "has started as this node" while a
@@ -79,12 +97,16 @@ remove_pid() {
 cleanup() {
     : > "$DIR/stop_pubs" 2>/dev/null || true
     for pid in $FEEDER_PIDS $PUB_PIDS $PIDS; do
+        kill -CONT "$pid" 2>/dev/null || true
         kill -KILL "$pid" 2>/dev/null || true
     done
-    for tag in 1 2 3 4 5 6 7 other old4; do
+    for tag in 1 2 3 4 5 6 7 8 other old4 q8; do
         if [ -f "$DIR/pid_$tag" ]; then
             pid=$(cat "$DIR/pid_$tag" 2>/dev/null || true)
-            [ -n "$pid" ] && kill -KILL "$pid" 2>/dev/null || true
+            if [ -n "$pid" ]; then
+                kill -CONT "$pid" 2>/dev/null || true
+                kill -KILL "$pid" 2>/dev/null || true
+            fi
         fi
     done
     wait 2>/dev/null || true
@@ -107,10 +129,11 @@ ready_code() {
 }
 
 dump_logs() {
-    for n in 1 2 3 4 5 6 7; do
+    for n in 1 2 3 4 5 6 7 8; do
         [ -f "$DIR/run$n.old" ] && tail -n 25 "$DIR/run$n.old" | sed "s/^/node $n (old): /" >&2
         [ -f "$DIR/run$n.log" ] && tail -n 35 "$DIR/run$n.log" | sed "s/^/node $n: /" >&2
     done
+    [ -f "$DIR/run8_quarantine.log" ] && tail -n 30 "$DIR/run8_quarantine.log" | sed "s/^/node 8 (quarantined): /" >&2
     [ -f "$DIR/run_old4.log" ] && tail -n 30 "$DIR/run_old4.log" | sed "s/^/node 4 (old copy): /" >&2
     for s in 0 1 2 3; do
         [ -f "$DIR/pub$s.err" ] && [ -s "$DIR/pub$s.err" ] && tail -n 20 "$DIR/pub$s.err" | sed "s/^/pub shard $s: /" >&2
@@ -339,11 +362,49 @@ open_shards_on_345() {
     os3_c=0
     for os3_s in 0 1 2 3; do
         line=$(client "$os3_q" shard info "$os3_s" | grep 'phase=open ' || true)
-        if [ -n "$line" ] && ! printf '%s\n' "$line" | grep -qE '[0-9a-f]:(1|2|6|7):[0-9]'; then
+        if [ -n "$line" ] && ! printf '%s\n' "$line" | grep -qE '[0-9a-f]:(1|2|6|7|8):[0-9]'; then
             os3_c=$((os3_c + 1))
         fi
     done
     echo "$os3_c"
+}
+
+# Prints the first shard index whose open epoch holds both voters 1 and 2 plus
+# one member in {3, 4, 5} (and none of 6, 7, 8), or empty if none.
+find_shard_on_12_and_345() {
+    fs_q=$1
+    for fs_s in 0 1 2 3; do
+        line=$(client "$fs_q" shard info "$fs_s" | grep 'phase=open ' || true)
+        if [ -n "$line" ] \
+            && printf '%s\n' "$line" | grep -qE '[0-9a-f]:1:[0-9]' \
+            && printf '%s\n' "$line" | grep -qE '[0-9a-f]:2:[0-9]' \
+            && printf '%s\n' "$line" | grep -qE '[0-9a-f]:(3|4|5):[0-9]' \
+            && ! printf '%s\n' "$line" | grep -qE '[0-9a-f]:(6|7|8):[0-9]'; then
+            echo "$fs_s"
+            return 0
+        fi
+    done
+}
+
+# Prints the open epoch number of shard $2 as seen by node $1, or empty.
+open_epoch_num() {
+    client "$1" --json shard info "$2" \
+        | awk '{ gsub(/\{"generation":"/, "\n{\"generation\":\""); print }' \
+        | grep '"phase":"open"' \
+        | sed -n 's/.*"epoch":\([0-9][0-9]*\).*/\1/p' \
+        | tail -n 1
+}
+
+# Waits until any active operator rebalance finishes and all 4 shards are open.
+wait_rebalance_done() {
+    wr_q=$1
+    for _ in $(seq 1 400); do
+        if ! client "$wr_q" --json info | grep -q '"rebalance":{[^}]*"running":true'; then
+            break
+        fi
+        sleep 0.1
+    done
+    shards_open "$wr_q"
 }
 
 # Starts a streaming publisher WITH message IDs (`pub --lines --json`) on node
@@ -412,6 +473,45 @@ start_pub_no_id() {
     echo "$sn_fpid" > "$DIR/feederpid.$sn_shard"
 }
 
+# Starts a single-record publisher WITHOUT message IDs on node $1 for queue $2
+# appending `<cursor>\t<data>` to file $3 with payload prefix $4.
+start_pub_hidden_live() {
+    shl_node=$1
+    shl_queue=$2
+    shl_out=$3
+    shl_prefix=$4
+    (
+        seq_no=0
+        while [ ! -f "$DIR/stop_hidden_pub" ]; do
+            seq_no=$((seq_no + 1))
+            payload="${shl_prefix}${seq_no}"
+            if ack=$("$BIN" --server "$(url "$shl_node")" --json --timeout 2s \
+                pub "$shl_queue" "$payload" --retry-timeout 2s 2>> "$DIR/pub_hidden.err"); then
+                cur=$(printf '%s\n' "$ack" | sed -n 's/.*"cursor":"\([^"]*\)".*/\1/p')
+                if [ -n "$cur" ]; then
+                    printf '%s\t%s\n' "$cur" "$payload" >> "$shl_out"
+                fi
+            fi
+            sleep 0.02
+        done
+    ) &
+    shl_fpid=$!
+    FEEDER_PIDS="$FEEDER_PIDS $shl_fpid"
+    echo "$shl_fpid" > "$DIR/feederpid.hidden"
+}
+
+stop_hidden_publisher() {
+    : > "$DIR/stop_hidden_pub"
+    if [ -f "$DIR/feederpid.hidden" ]; then
+        hpid=$(cat "$DIR/feederpid.hidden")
+        kill -TERM "$hpid" 2>/dev/null || true
+        sleep 0.1
+        kill -KILL "$hpid" 2>/dev/null || true
+        wait "$hpid" 2>/dev/null || true
+        rm -f "$DIR/feederpid.hidden"
+    fi
+}
+
 stop_publishers_after_disaster() {
     : > "$DIR/stop_pubs"
     for s in 0 1 2 3; do
@@ -433,6 +533,7 @@ stop_publishers_after_disaster() {
                 pid=$(cat "$pf")
                 kill -KILL "$pid" 2>/dev/null || true
                 wait "$pid" 2>/dev/null || true
+                rm -f "$pf"
             fi
         done
     done
@@ -558,14 +659,15 @@ admit_clients_after_recovery() {
 
     # 8. Verify join token from before the disaster is refused.
     tok_code=0
-    "$BIN" join --data "$DIR/late-joiner" --seed "$(url 3)" --advertise "$(url 8)" \
-        --listen "127.0.0.1:$((BASE + 8))" --token-file "$DIR/pre_token" \
+    "$BIN" join --data "$DIR/late-joiner" --seed "$(url 3)" --advertise "$(url 10)" \
+        --listen "127.0.0.1:$((BASE + 10))" --token-file "$DIR/pre_token" \
         > "$DIR/pretok-join.out" 2> "$DIR/pretok-join.err" || tok_code=$?
     [ "$tok_code" -ne 0 ] || fail "join with pre-disaster token unexpectedly succeeded"
     rm -rf "$DIR/late-joiner"
     echo "   pre-disaster join token refused (exit $tok_code): $(tail -n 1 "$DIR/pretok-join.err")"
 
-    # 9. Undrain node 6 and unblock node 7 so all five surviving nodes are active and up.
+    # 9. Undrain node 6 and unblock node 7 so all five installed surviving nodes are active and up
+    #    (while untouched ahead survivor node 8 remains quarantined and down).
     UNDRAIN_OUT=$(client 3 node undrain 6)
     echo "   $UNDRAIN_OUT"
     expect "$(node_col 3 6 3)" "active" "node 6 state after undrain"
@@ -576,7 +678,9 @@ admit_clients_after_recovery() {
     expect "$(node_col 3 7 3)" "active" "node 7 state after unblock"
     wait_node_ready 7
     nodes_up 3 5
-    echo "   blocked node 7 unblocked, booted in $NEW_GEN, and all 5 survivors (3..7) are up"
+    expect "$(node_col 3 8 4)" "no" "quarantined ahead node 8 must stay UP=no"
+    client 3 config set --max-planned-moves 8 > /dev/null
+    echo "   blocked node 7 unblocked, booted in $NEW_GEN, and all 5 installed survivors (3..7) are up (node 8 stays UP=no)"
 }
 
 # ---------------------------------------------------------------------------
@@ -802,7 +906,84 @@ verify_tail_records_policy() {
         || fail "verify_tail_records_policy failed on shard $vt_shard queue $vt_queue at node $vt_node"
 }
 
-echo "== 1. setup: seven nodes (voters 1,2,3; non-voters 4,5,6,7), R=3, keys, token, drain 6, block 7, publishers"
+# Verifies that reading $2 at node $1 starting `--after $3` (a cursor inside
+# the forgotten hidden epoch) emits `cluster_recovery` at <NEW_GEN>:0:0 as its
+# first item, leaks zero old-generation or hidden-epoch records, and delivers
+# the exact post-recovery records in $4.
+verify_hidden_cursor_read() {
+    vh_node=$1
+    vh_queue=$2
+    vh_after=$3
+    vh_new_file=$4
+    vh_tag=$5
+
+    "$BIN" --server "$(url "$vh_node")" read "$vh_queue" --after "$vh_after" --format jsonl \
+        > "$DIR/read.hidden.${vh_tag}.n${vh_node}.jsonl" \
+        2> "$DIR/read.hidden.${vh_tag}.n${vh_node}.err" \
+        || fail "read $vh_queue --after $vh_after at node $vh_node failed: $(cat "$DIR/read.hidden.${vh_tag}.n${vh_node}.err")"
+
+    awk -v new_gen="$NEW_GEN" -v new_file="$vh_new_file" '
+    function extract_str(line, key,    pat, s, i) {
+        pat = "\"" key "\":\""
+        i = index(line, pat)
+        if (i == 0) return ""
+        s = substr(line, i + length(pat))
+        i = index(s, "\"")
+        if (i == 0) return ""
+        return substr(s, 1, i - 1)
+    }
+    BEGIN {
+        new_n = 0
+        while ((getline line < new_file) > 0) {
+            tab = index(line, "\t")
+            if (tab == 0) continue
+            new_n++
+            new_cur[new_n] = substr(line, 1, tab - 1)
+            new_data[new_n] = substr(line, tab + 1)
+        }
+        close(new_file)
+        item = 0
+        new_seen = 0
+    }
+    {
+        item++
+        kind = extract_str($0, "type")
+        if (item == 1) {
+            if (kind != "gap" || extract_str($0, "gap") != "loss" \
+                || extract_str($0, "reason") != "cluster_recovery" \
+                || extract_str($0, "next_after") != new_gen ":0:0") {
+                printf("expected cluster_recovery gap first, got: %s\n", $0) > "/dev/stderr"
+                exit 1
+            }
+            next
+        }
+        if (kind != "record") {
+            printf("unexpected non-record after cluster_recovery gap: %s\n", $0) > "/dev/stderr"
+            exit 1
+        }
+        cur = extract_str($0, "cursor")
+        data = extract_str($0, "data")
+        new_seen++
+        if (new_seen > new_n || cur != new_cur[new_seen] || data != new_data[new_seen]) {
+            printf("record %d mismatch after hidden cursor: got %s/%s expected %s/%s\n",
+                new_seen, cur, data, new_cur[new_seen], new_data[new_seen]) > "/dev/stderr"
+            exit 1
+        }
+    }
+    END {
+        if (item < 1) {
+            printf("empty stream for hidden cursor (expected cluster_recovery gap)\n") > "/dev/stderr"
+            exit 1
+        }
+        if (new_seen != new_n) {
+            printf("expected %d new-generation records after hidden cursor, got %d\n", new_n, new_seen) > "/dev/stderr"
+            exit 1
+        }
+    }' "$DIR/read.hidden.${vh_tag}.n${vh_node}.jsonl" \
+        || fail "verify_hidden_cursor_read ($vh_tag: --after $vh_after) failed at node $vh_node"
+}
+
+echo "== 1. setup: eight nodes (voters 1,2,3; non-voters 4..8), R=3, keys, token, drain 6, block 7, hidden epoch on [1,2,8]"
 "$BIN" init --data "$DIR/n1" --advertise "$(url 1)" --admin-key-out "$DIR/admin.nk" \
     --listen "127.0.0.1:$((BASE + 1))" --shards 4 --replication 3 2> "$DIR/init.log" \
     || fail "init: $(cat "$DIR/init.log")"
@@ -811,7 +992,7 @@ start_node 1
 nodes_up 1 1
 
 (umask 077 && : > "$DIR/token")
-client 1 token create --ttl 10m --uses 6 > "$DIR/token"
+client 1 token create --ttl 10m --uses 7 > "$DIR/token"
 join_node 2 1
 start_node 2
 join_node 3 1
@@ -983,23 +1164,36 @@ done
 shards_open 1
 echo "   node 7 blocked before disaster (state=blocked, up=no)"
 
-# Ensure at least one open shard sits entirely on surviving nodes [3, 4, 5] so
-# the all-survivors zero-loss tail rule is exercised on a cut-off open epoch,
-# while at least one shard still includes destroyed voter 1 or 2.
-if [ "$(open_shards_on_345 1)" -eq 0 ]; then
-    for n in 3 4 5; do
-        client 1 node update "$n" --weight 3 > /dev/null
+# Ensure at least one open shard sits solely on surviving nodes [3, 4, 5] (for
+# the all-survivors zero-loss tail rule) AND at least one open shard sits on
+# [1, 2, X] with X in {3, 4, 5} (so pausing 3..7 lets {1, 2, 8} decide that
+# epoch and open a single hidden epoch on [1, 2, 8]).
+HIDDEN_SHARD=$(find_shard_on_12_and_345 1 || true)
+if [ "$(open_shards_on_345 1)" -eq 0 ] || [ -z "$HIDDEN_SHARD" ]; then
+    for pair in "1:2" "2:3" "1:3" "2:2" "3:4"; do
+        w12=${pair%:*}
+        w345=${pair#*:}
+        for n in 1 2; do
+            client 1 node update "$n" --weight "$w12" > /dev/null
+        done
+        for n in 3 4 5; do
+            client 1 node update "$n" --weight "$w345" > /dev/null
+        done
+        client 1 shard rebalance > /dev/null
+        wait_rebalance_done 1
+        HIDDEN_SHARD=$(find_shard_on_12_and_345 1 || true)
+        if [ "$(open_shards_on_345 1)" -ge 1 ] && [ -n "$HIDDEN_SHARD" ]; then
+            break
+        fi
     done
-    client 1 shard rebalance > /dev/null
-    for _ in $(seq 1 300); do
-        [ "$(open_shards_on_345 1)" -ge 1 ] && break
-        sleep 0.1
-    done
-    shards_open 1
 fi
 ALL345_COUNT=$(open_shards_on_345 1)
 [ "$ALL345_COUNT" -ge 1 ] || fail "expected at least one open shard on [3, 4, 5] before disaster"
-echo "   $ALL345_COUNT/4 open shard(s) seated solely on surviving nodes [3, 4, 5]"
+[ -n "$HIDDEN_SHARD" ] || fail "expected at least one open shard on [1, 2, X] (X in {3,4,5}) before disaster"
+HIDDEN_QUEUE=$(cat "$DIR/q.$HIDDEN_SHARD")
+HIDDEN_BEFORE_EPOCH=$(open_epoch_num 1 "$HIDDEN_SHARD")
+[ -n "$HIDDEN_BEFORE_EPOCH" ] || fail "could not read open epoch of hidden candidate shard $HIDDEN_SHARD"
+echo "   $ALL345_COUNT/4 open shard(s) solely on [3, 4, 5]; shard $HIDDEN_SHARD ($HIDDEN_QUEUE, epoch $HIDDEN_BEFORE_EPOCH) sits on [1, 2, {3|4|5}]"
 
 # Wait until every queue has at least 20 more acknowledged records in the current layout.
 for s in 0 1 2 3; do
@@ -1028,7 +1222,7 @@ for s in 0 1 2 3; do
             ep_num=$(printf '%s\n' "$ep_line" | sed -n 's/.*"epoch":\([0-9][0-9]*\).*/\1/p')
             reps=$(printf '%s\n' "$ep_line" | sed -n 's/.*"replicas":\[\([^]]*\)\].*/\1/p')
             if [ -n "$ep_num" ] && [ -n "$reps" ]; then
-                if ! printf '%s\n' "$reps" | grep -qE ':(1|2|6|7):'; then
+                if ! printf '%s\n' "$reps" | grep -qE ':(1|2|6|7|8):'; then
                     printf '%s ' "$ep_num" >> "$DIR/allrep_epochs.$s"
                 fi
             fi
@@ -1039,11 +1233,110 @@ for s in 0 1 2 3; do
 done
 [ "$ALLREP_EPOCHS_TOTAL" -ge 1 ] || fail "recorded zero all-survivors epochs on [3, 4, 5]"
 
-echo "== 2. kill voters 1 and 2 with SIGKILL while publishers run; remove their directories"
+# Stop the four step-1 publishers cleanly before pausing observers/survivors,
+# pause planned moves so newly joined node 8 takes zero seats before the
+# snapshot, and join ahead survivor node 8.
+stop_publishers_after_disaster
+BEFORE_EARLY_CUR=$(awk -F '\t' 'NR == 1 { print $1 }' "$DIR/acked.$HIDDEN_SHARD")
+BEFORE_LAST_CUR=$(awk -F '\t' 'END { print $1 }' "$DIR/acked.$HIDDEN_SHARD")
+[ -n "$BEFORE_EARLY_CUR" ] || fail "missing early pre-hidden cursor on shard $HIDDEN_SHARD"
+[ -n "$BEFORE_LAST_CUR" ] || fail "missing last pre-hidden cursor on shard $HIDDEN_SHARD"
+
+client 1 config set --max-planned-moves 0 > /dev/null
+join_node 8 1 --roles storage,sequencer
+start_node 8
+nodes_up 1 7
+expect "$(open_shards_with_node 1 8)" "0" "node 8 open shard seats before observer pause"
+echo "   joined active non-voter node 8 (0 seats at snapshot; max_planned_moves=0 holds trickle)"
+
+# Pause surviving installers (3, 4, 5, 7) with SIGSTOP first, wait for observer
+# node 6 to catch up past the committed slot frozen at SIGSTOP, confirm no
+# epoch has changed yet on observer 6, then pause observer 6 with SIGSTOP.
+for n in 3 4 5 7; do
+    kill -STOP "$(cat "$DIR/pid_$n")"
+done
+SLOT_FLOOR=$(json_num "$(client 1 --json info)" applied_slot)
+case "$SLOT_FLOOR" in
+    '' | *[!0-9]*) fail "could not read applied_slot from node 1 after pausing 3,4,5,7" ;;
+esac
+caught_up=""
+for _ in $(seq 1 80); do
+    slot6=$(json_num "$(client 6 --json info)" applied_slot)
+    if [ -n "$slot6" ] && [ "$slot6" -ge "$SLOT_FLOOR" ]; then
+        caught_up=yes
+        break
+    fi
+    sleep 0.05
+done
+[ -n "$caught_up" ] || fail "observer node 6 did not catch up to slot $SLOT_FLOOR before pause"
+expect "$(open_epoch_num 6 "$HIDDEN_SHARD")" "$HIDDEN_BEFORE_EPOCH" \
+    "observer node 6 open epoch on shard $HIDDEN_SHARD before pause"
+expect "$(node_col 6 3 4)" "yes" "observer node 6 still sees node 3 up before pause"
+kill -STOP "$(cat "$DIR/pid_6")"
+echo "   paused 3,4,5,7 then caught up observer 6 to slot $slot6 (>= $SLOT_FLOOR) and paused observer 6 before hidden epoch"
+
+# With 3,4,5,6,7 paused, voters 1 and 2 with node 8 mark them down, decide the
+# previous epoch on shard $HIDDEN_SHARD, and open exactly one hidden epoch on
+# [1, 2, 8]. Publish records into that hidden epoch so only 1, 2 and 8 hold it.
+HIDDEN_EPOCH=""
+for _ in $(seq 1 250); do
+    cur_ep=$(open_epoch_num 1 "$HIDDEN_SHARD")
+    line=$(client 1 shard info "$HIDDEN_SHARD" | grep 'phase=open ' || true)
+    if [ -n "$cur_ep" ] && [ "$cur_ep" -gt "$HIDDEN_BEFORE_EPOCH" ] \
+        && printf '%s\n' "$line" | grep -qE '[0-9a-f]:1:[0-9]' \
+        && printf '%s\n' "$line" | grep -qE '[0-9a-f]:2:[0-9]' \
+        && printf '%s\n' "$line" | grep -qE '[0-9a-f]:8:[0-9]'; then
+        HIDDEN_EPOCH=$cur_ep
+        break
+    fi
+    sleep 0.1
+done
+[ -n "$HIDDEN_EPOCH" ] || fail "voters 1,2 and node 8 did not open a hidden epoch on shard $HIDDEN_SHARD: $(client 1 shard info "$HIDDEN_SHARD")"
+expect "$HIDDEN_EPOCH" "$((HIDDEN_BEFORE_EPOCH + 1))" "exactly one hidden epoch opened on shard $HIDDEN_SHARD"
+
+: > "$DIR/hidden_acked"
+for i in 1 2 3 4 5; do
+    hnode=1
+    [ "$i" -ge 4 ] && hnode=8
+    hpayload="hidden-s${HIDDEN_SHARD}-m${i}"
+    hpub=$("$BIN" --server "$(url "$hnode")" --json pub "$HIDDEN_QUEUE" "$hpayload" \
+        --retry-timeout 15s 2> "$DIR/hidden_pub.err") \
+        || fail "publish hidden record $i via node $hnode failed: $(cat "$DIR/hidden_pub.err")"
+    hcur=$(json_str "$hpub" cursor)
+    case "$hcur" in
+        "${OLD_GEN}:${HIDDEN_EPOCH}:"*) ;;
+        *) fail "hidden record $i landed at unexpected cursor $hcur (expected ${OLD_GEN}:${HIDDEN_EPOCH}:*)" ;;
+    esac
+    printf '%s\t%s\n' "$hcur" "$hpayload" >> "$DIR/hidden_acked"
+done
+HIDDEN_FIRST_CUR=$(awk -F '\t' 'NR == 1 { print $1 }' "$DIR/hidden_acked")
+HIDDEN_LAST_CUR=$(awk -F '\t' 'NR == 5 { print $1 }' "$DIR/hidden_acked")
+hread8=$(client 8 read "$HIDDEN_QUEUE" --after "$BEFORE_LAST_CUR")
+for i in 1 2 3 4 5; do
+    printf '%s\n' "$hread8" | grep -q "hidden-s${HIDDEN_SHARD}-m${i}" \
+        || fail "ahead survivor node 8 did not serve hidden record $i"
+done
+echo "   opened hidden epoch $HIDDEN_EPOCH on shard $HIDDEN_SHARD ([1, 2, 8]) and committed 5 records ($HIDDEN_FIRST_CUR..$HIDDEN_LAST_CUR)"
+
+# Run a live publisher on the hidden epoch right as voters 1 and 2 are killed.
+start_pub_hidden_live 1 "$HIDDEN_QUEUE" "$DIR/hidden_acked" "hidden-s${HIDDEN_SHARD}-live-"
+sleep 0.3
+
+echo "== 2. kill voters 1 and 2 with SIGKILL while publisher runs; stop ahead node 8; resume 3..7"
 stop_node 1 KILL 137
 stop_node 2 KILL 137
 rm -rf "$DIR/n1" "$DIR/n2"
 [ ! -e "$DIR/n1" ] && [ ! -e "$DIR/n2" ] || fail "destroyed node directories still exist"
+stop_hidden_publisher
+
+# Stop ahead survivor node 8 cleanly BEFORE resuming 3..7 so it stays offline
+# through prepare/install and cannot replicate post-snapshot slots to 3..7.
+stop_node 8 TERM 0
+echo "   stopped ahead survivor node 8 cleanly before resuming 3..7"
+
+for n in 3 4 5 6 7; do
+    kill -CONT "$(cat "$DIR/pid_$n")"
+done
 
 # Wait for surviving unblocked nodes 3, 4, 5 and 6 to lose readiness and say so.
 for n in 3 4 5 6; do
@@ -1072,12 +1365,12 @@ code=0
 [ "$code" -ne 0 ] || fail "node undrain 6 unexpectedly succeeded without voter majority"
 echo "   surviving nodes refuse info (exit 3) and cannot decide node undrain 6 (exit $code): $(tail -n 1 "$DIR/noquorum-undrain.err")"
 
-stop_publishers_after_disaster
 for s in 0 1 2 3; do
-    echo "   shard $s ($(cat "$DIR/q.$s")): $(wc -l < "$DIR/acked.$s") acknowledged record(s) saved"
+    echo "   shard $s ($(cat "$DIR/q.$s")): $(wc -l < "$DIR/acked.$s") pre-pause acked record(s) saved"
 done
+echo "   shard $HIDDEN_SHARD ($HIDDEN_QUEUE): $(wc -l < "$DIR/hidden_acked") hidden-epoch record(s) saved (epoch $HIDDEN_EPOCH)"
 
-echo "== 3. stop nodes 3,5,6,7 (TERM) and crash node 4 (KILL); inspect each; snapshot-export"
+echo "== 3. stop nodes 3,5,6,7 (TERM) and crash node 4 (KILL); inspect 3..8; export from observer 6"
 for n in 3 5 6 7; do
     stop_node "$n" TERM 0
 done
@@ -1089,9 +1382,7 @@ cp -a "$DIR/n3" "$DIR/n3-refusal"
 cp -a "$DIR/n4" "$DIR/n4-refusal"
 cp -a "$DIR/n4" "$DIR/n4-textprep"
 
-SNAP_NODE=""
-SNAP_SLOT=-1
-for n in 3 4 5 6 7; do
+for n in 3 4 5 6 7 8; do
     "$BIN" local inspect --data "$DIR/n$n" --verify-crc \
         > "$DIR/inspect.$n.txt" 2> "$DIR/inspect.$n.err" \
         || fail "local inspect on node $n failed: $(cat "$DIR/inspect.$n.err")"
@@ -1105,6 +1396,7 @@ for n in 3 4 5 6 7; do
     if grep -q '^registry_refused:' "$DIR/inspect.$n.txt"; then
         fail "node $n registry reported a refusal: $(cat "$DIR/inspect.$n.txt")"
     fi
+    echo "$applied" > "$DIR/applied.$n"
     if [ "$n" = 4 ]; then
         grep -q '"stopped_cleanly":false' "$DIR/inspect.4.json" \
             || fail "crashed node 4 inspect did not report stopped_cleanly=false: $(cat "$DIR/inspect.4.json")"
@@ -1112,22 +1404,28 @@ for n in 3 4 5 6 7; do
     else
         echo "   node $n: registry_applied=$applied (clean inspect with --verify-crc)"
     fi
-    if [ "$applied" -gt "$SNAP_SLOT" ]; then
-        SNAP_SLOT=$applied
-        SNAP_NODE=$n
-    fi
 done
-[ -n "$SNAP_NODE" ] || fail "could not choose a snapshot node"
+
+SNAP_NODE=6
+SNAP_SLOT=$(cat "$DIR/applied.6")
+NODE8_SLOT=$(cat "$DIR/applied.8")
+for n in 3 4 5 7; do
+    ap_n=$(cat "$DIR/applied.$n")
+    [ "$SNAP_SLOT" -ge "$ap_n" ] \
+        || fail "observer node 6 (slot $SNAP_SLOT) fell behind node $n (slot $ap_n)"
+done
+[ "$NODE8_SLOT" -gt "$SNAP_SLOT" ] \
+    || fail "ahead survivor node 8 (slot $NODE8_SLOT) is not ahead of observer node 6 (slot $SNAP_SLOT)"
 
 EXPORT_JSON=$("$BIN" --json local snapshot-export --data "$DIR/n$SNAP_NODE" --out "$DIR/snapshot.bin" \
-    2> "$DIR/export.err") || fail "local snapshot-export on node $SNAP_NODE failed: $(cat "$DIR/export.err")"
+    2> "$DIR/export.err") || fail "local snapshot-export on observer node $SNAP_NODE failed: $(cat "$DIR/export.err")"
 EXP_SLOT=$(json_num "$EXPORT_JSON" slot)
 EXP_GEN=$(json_str "$EXPORT_JSON" generation)
 expect "$EXP_SLOT" "$SNAP_SLOT" "exported snapshot slot"
 expect "$EXP_GEN" "$OLD_GEN" "exported snapshot generation"
 printf '%s\n' "$EXPORT_JSON" | grep -q '"whole":true' \
     || fail "exported snapshot is not whole: $EXPORT_JSON"
-echo "   exported snapshot from node $SNAP_NODE at slot $EXP_SLOT (generation $EXP_GEN, whole=true)"
+echo "   exported snapshot from observer node $SNAP_NODE at slot $EXP_SLOT (generation $EXP_GEN, whole=true; offline node 8 is ahead at slot $NODE8_SLOT)"
 
 echo "== 4. prepare new generation (voters 3,4,5; destroyed 1,2) and check outputs & refusals"
 "$BIN" --json local recover-cluster prepare \
@@ -1151,8 +1449,8 @@ printf '%s\n' "$PREP_JSON" | grep -q '"whole":true' \
     || fail "prepare whole is not true: $PREP_JSON"
 printf '%s\n' "$PREP_JSON" | grep -q '"old_voters":\[\]' \
     || fail "prepare old_voters not empty when 1,2 destroyed and 3 votes: $PREP_JSON"
-printf '%s\n' "$PREP_JSON" | grep -q '"others":\[6,7\]' \
-    || fail "prepare others expected [6,7]: $PREP_JSON"
+printf '%s\n' "$PREP_JSON" | grep -q '"others":\[6,7,8\]' \
+    || fail "prepare others expected [6,7,8]: $PREP_JSON"
 printf '%s\n' "$PREP_JSON" | grep -q '"blocked":\[1,2,7\]' \
     || fail "prepare blocked expected [1,2,7]: $PREP_JSON"
 printf '%s\n' "$PREP_JSON" | grep -q '"shards_losing":\[' \
@@ -1236,8 +1534,8 @@ grep -q "it was destroyed or removed" "$DIR/ref-dest-inst.err" \
 echo "   refused install on destroyed voter 3 copy: $(cat "$DIR/ref-dest-inst.err")"
 
 # Refusal 4b & 4c: install on a running node, then (after stopping it) on a node of another cluster.
-"$BIN" init --data "$DIR/other-n1" --advertise "$(url 8)" --admin-key-out "$DIR/other-admin.nk" \
-    --listen "127.0.0.1:$((BASE + 8))" --shards 1 --replication 1 2> "$DIR/other-init.log" \
+"$BIN" init --data "$DIR/other-n1" --advertise "$(url 10)" --admin-key-out "$DIR/other-admin.nk" \
+    --listen "127.0.0.1:$((BASE + 10))" --shards 1 --replication 1 2> "$DIR/other-init.log" \
     || fail "init other cluster: $(cat "$DIR/other-init.log")"
 "$BIN" run --data "$DIR/other-n1" >> "$DIR/run_other.log" 2>&1 &
 other_pid=$!
@@ -1245,7 +1543,7 @@ PIDS="$PIDS $other_pid"
 echo "$other_pid" > "$DIR/pid_other"
 for _ in $(seq 1 300); do
     if grep -q "listening on" "$DIR/run_other.log" \
-        && "$BIN" --server "$(url 8)" --key "$DIR/other-admin.nk" --timeout 2s info > /dev/null 2>&1; then
+        && "$BIN" --server "$(url 10)" --key "$DIR/other-admin.nk" --timeout 2s info > /dev/null 2>&1; then
         break
     fi
     kill -0 "$other_pid" 2>/dev/null || fail "other-n1 exited while starting"
@@ -1317,6 +1615,20 @@ grep -q "two are two clusters" "$DIR/ref-other-bundle.err" \
     || fail "competing bundle refusal missing two-clusters reason: $(cat "$DIR/ref-other-bundle.err")"
 echo "   refused competing bundle on n4-refusal mark: $(cat "$DIR/ref-other-bundle.err")"
 
+# Refusal 4g: install on offline ahead survivor node 8 must be refused because
+# node 8 knows more than observer node 6's snapshot.
+code=0
+"$BIN" local recover-cluster install \
+    --data "$DIR/n8" \
+    --bundle "$DIR/recovery.bundle" \
+    > "$DIR/ref-ahead8.out" 2> "$DIR/ref-ahead8.err" || code=$?
+[ "$code" -ne 0 ] || fail "install on ahead survivor node 8 unexpectedly succeeded"
+grep -q "knows of slot" "$DIR/ref-ahead8.err" \
+    || fail "install on ahead survivor node 8 missing 'knows of slot': $(cat "$DIR/ref-ahead8.err")"
+grep -q "and the snapshot ends at $SNAP_SLOT" "$DIR/ref-ahead8.err" \
+    || fail "install on ahead survivor node 8 missing snapshot end slot $SNAP_SLOT: $(cat "$DIR/ref-ahead8.err")"
+echo "   refused install on ahead survivor node 8 (slot $NODE8_SLOT > $SNAP_SLOT): $(cat "$DIR/ref-ahead8.err")"
+
 echo "== 5. install on 3, 4, 5, 6 and blocked node 7 (SIGKILL node 5 install, then repeat)"
 for n in 3 4 6 7; do
     INST_JSON=$("$BIN" --json local recover-cluster install \
@@ -1365,7 +1677,7 @@ printf '%s\n' "$INST5_REP" | grep -q '"repeat":true' \
     || fail "repeat install on node 5 did not report repeat=true: $INST5_REP"
 echo "   node 5 install finished and repeated cleanly (repeat=true)"
 
-echo "== 6. start 3..7; verify admins-only, unblock 7, auto recovery, zero-loss tails, loss lists, ID hold"
+echo "== 6. start 3..7 and quarantined ahead node 8; verify admins-only, unblock 7, auto recovery, hidden gaps, ID hold"
 for n in 3 4 5 6 7; do
     launch_node "$n"
 done
@@ -1381,8 +1693,60 @@ expect "$(client 3 --json info | sed -n 's/.*"active_generation":"\([^"]*\)".*/\
     "$NEW_GEN" "active_generation after restart"
 echo "   nodes 3, 4, 5 and 6 are up in generation $NEW_GEN with voters 3,4,5; blocked node 7 listens unready"
 
+# Start ahead survivor node 8 untouched against the recovered cluster. It must
+# stay quarantined (log "recovery generation mismatch" on stderr, stay unready
+# and UP=no) while the recovered cluster runs and takes nothing from it.
+"$BIN" run --data "$DIR/n8" > "$DIR/run8_quarantine.log" 2>&1 &
+q8_pid=$!
+PIDS="$PIDS $q8_pid"
+echo "$q8_pid" > "$DIR/pid_q8"
+q8_mismatch=""
+for _ in $(seq 1 200); do
+    if grep -q "listening on" "$DIR/run8_quarantine.log" \
+        && grep -q "recovery generation mismatch" "$DIR/run8_quarantine.log"; then
+        q8_mismatch=yes
+        break
+    fi
+    kill -0 "$q8_pid" 2>/dev/null || fail "quarantined ahead node 8 exited unexpectedly: $(cat "$DIR/run8_quarantine.log")"
+    sleep 0.1
+done
+[ -n "$q8_mismatch" ] \
+    || fail "quarantined ahead node 8 did not log 'recovery generation mismatch': $(cat "$DIR/run8_quarantine.log")"
+if grep -q "autobus: ready: clients are admitted" "$DIR/run8_quarantine.log"; then
+    fail "quarantined ahead node 8 unexpectedly became ready"
+fi
+code=0
+"$BIN" --server "$(url 8)" --timeout 1s info > "$DIR/q8-info.out" 2> "$DIR/q8-info.err" || code=$?
+expect "$code" 3 "quarantined ahead node 8 info exit code (stderr: $(cat "$DIR/q8-info.err"))"
+if command -v curl > /dev/null 2>&1; then
+    expect "$(ready_code 8)" "503" "quarantined ahead node 8 readiness"
+fi
+expect "$(node_col 3 8 4)" "no" "quarantined ahead node 8 UP column on node 3"
+echo "   untouched ahead survivor node 8 started against $NEW_GEN: logged 'recovery generation mismatch', stayed unready (exit 3) and UP=no"
+
 admit_clients_after_recovery
 resolve_destroyed_nodes_for_shards
+
+# Confirm the recovered cluster took no epoch, copy or seat from ahead node 8,
+# and node 8 never booted in the new generation.
+expect "$(node_col 3 8 4)" "no" "quarantined ahead node 8 UP column after shards open"
+q8_boot=$(node_col 3 8 9)
+case "$q8_boot" in
+    '' | *[!0-9]*) fail "could not read node 8 boot column after recovery: $(client 3 node list)" ;;
+esac
+[ "$q8_boot" -le "$SNAP_SLOT" ] \
+    || fail "quarantined ahead node 8 unexpectedly booted in $NEW_GEN at slot $q8_boot (> $SNAP_SLOT)"
+expect "$(open_shards_with_node 3 8)" "0" "quarantined ahead node 8 open shard seats after recovery"
+if client 3 --json shard info "$HIDDEN_SHARD" \
+    | awk '{ gsub(/\{"generation":"/, "\n{\"generation\":\""); print }' \
+    | grep "\"generation\":\"$OLD_GEN\"" \
+    | grep -q "\"epoch\":$HIDDEN_EPOCH,"; then
+    fail "recovered shard $HIDDEN_SHARD unexpectedly contains hidden epoch $HIDDEN_EPOCH from $OLD_GEN"
+fi
+if client 3 shard info "$HIDDEN_SHARD" | grep -qE '[0-9a-f]:8:[0-9]'; then
+    fail "recovered shard $HIDDEN_SHARD unexpectedly references quarantined ahead node 8"
+fi
+echo "   recovered cluster took no seat, epoch or copy from quarantined ahead node 8"
 
 # Confirm non-admin key also reads cleanly on nodes 3, 4 and 5 once shards are open.
 for n in 3 4 5; do
@@ -1462,6 +1826,59 @@ for s in 0 1 2 3; do
             || fail "node 3 and node $n disagree on read stream of $q"
     done
 done
+
+# Verify hidden-epoch handling on shard $HIDDEN_SHARD ($HIDDEN_QUEUE):
+# (a) Readers starting over see zero hidden-epoch payloads (the cluster took
+#     nothing from live quarantined node 8) and already saw the single
+#     cluster_recovery gap covering the hidden epoch above.
+for n in 3 4 5 6 7; do
+    if grep -q "hidden-s${HIDDEN_SHARD}-" "$DIR/read.s${HIDDEN_SHARD}.n${n}.jsonl"; then
+        fail "node $n leaked a hidden-epoch record into start-over read of $HIDDEN_QUEUE"
+    fi
+done
+# (b) Readers resuming from old cursors inside the hidden epoch (first and last)
+#     receive the cluster_recovery gap first, zero hidden payloads, then the
+#     exact new-generation records.
+for n in 3 4 5 6 7; do
+    verify_hidden_cursor_read "$n" "$HIDDEN_QUEUE" "$HIDDEN_FIRST_CUR" "$DIR/new_acked.$HIDDEN_SHARD" "first"
+    verify_hidden_cursor_read "$n" "$HIDDEN_QUEUE" "$HIDDEN_LAST_CUR" "$DIR/new_acked.$HIDDEN_SHARD" "last"
+done
+# (c) Readers resuming from old-generation cursors before the hidden epoch
+#     (both early and last pre-hidden) still get the cluster_recovery gap and
+#     new records with zero hidden payloads leaked.
+for pre_cur in "$BEFORE_EARLY_CUR" "$BEFORE_LAST_CUR"; do
+    "$BIN" --server "$(url 3)" read "$HIDDEN_QUEUE" --after "$pre_cur" --format jsonl \
+        > "$DIR/read.before_hidden.jsonl" 2> "$DIR/read.before_hidden.err" \
+        || fail "read $HIDDEN_QUEUE --after $pre_cur failed: $(cat "$DIR/read.before_hidden.err")"
+    grep -q "\"reason\":\"cluster_recovery\"" "$DIR/read.before_hidden.jsonl" \
+        || fail "read --after $pre_cur missing cluster_recovery reason: $(cat "$DIR/read.before_hidden.jsonl")"
+    grep -q "\"next_after\":\"${NEW_GEN}:0:0\"" "$DIR/read.before_hidden.jsonl" \
+        || fail "read --after $pre_cur missing next_after ${NEW_GEN}:0:0: $(cat "$DIR/read.before_hidden.jsonl")"
+    if grep -q "hidden-s${HIDDEN_SHARD}-" "$DIR/read.before_hidden.jsonl"; then
+        fail "read --after $pre_cur leaked a hidden-epoch record"
+    fi
+    grep -q "post-noid-s${HIDDEN_SHARD}" "$DIR/read.before_hidden.jsonl" \
+        || fail "read --after $pre_cur missing post-recovery record"
+done
+echo "   verified hidden epoch $HIDDEN_EPOCH on $HIDDEN_QUEUE across nodes 3..7: zero leaked payloads; cluster_recovery gap shown to start-over and old-cursor readers ($HIDDEN_FIRST_CUR, $HIDDEN_LAST_CUR, $BEFORE_EARLY_CUR, $BEFORE_LAST_CUR)"
+
+# Confirm quarantined ahead node 8 stayed alive, unready, and excluded through
+# all of step 6, then stop it cleanly before step 7.
+kill -0 "$q8_pid" 2>/dev/null \
+    || fail "quarantined ahead node 8 exited during step 6: $(cat "$DIR/run8_quarantine.log")"
+if grep -q "autobus: ready: clients are admitted" "$DIR/run8_quarantine.log"; then
+    fail "quarantined ahead node 8 became ready during step 6"
+fi
+code=0
+"$BIN" --server "$(url 8)" --timeout 1s info > "$DIR/q8-info-end.out" 2> "$DIR/q8-info-end.err" || code=$?
+expect "$code" 3 "quarantined ahead node 8 info at end of step 6"
+expect "$(node_col 3 8 4)" "no" "quarantined ahead node 8 UP column at end of step 6"
+nodes_up 3 5
+kill -TERM "$q8_pid"
+wait "$q8_pid" 2>/dev/null || true
+remove_pid "$q8_pid"
+rm -f "$DIR/pid_q8"
+echo "   quarantined ahead node 8 stayed out through all of step 6 and stopped cleanly"
 
 echo "== 7. old copies of node 4: 'runs elsewhere' while live (no starts file), 'has started as this node' once stopped"
 # 7a. While real node 4 runs, both the post-install and pre-install copies exit
