@@ -166,6 +166,20 @@ impl Client {
         }
     }
 
+    // Reads until all of `wanted` is there and nothing else. A node that was
+    // told of a record a moment later than others can still be without it.
+    fn read_until(&self, wanted: &[Item]) {
+        let started = Instant::now();
+        loop {
+            let found = self.read_all();
+            if found == wanted {
+                return;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "{found:?}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     // What the cluster says of the node `id`, once that is as `wanted`.
     fn look(&self, id: u64, wanted: &dyn Fn(&serde_json::Value) -> bool) -> serde_json::Value {
         let started = Instant::now();
@@ -791,7 +805,7 @@ fn a_copy_of_a_node_does_not_start_whether_the_original_answers_or_not() {
         at,
         body: body.to_owned(),
     });
-    assert_eq!(through.read_all(), items);
+    through.read_until(&items);
 
     // Nobody answers there any more, and it is still no more than a copy.
     two.stop_gracefully();
@@ -804,7 +818,7 @@ fn a_copy_of_a_node_does_not_start_whether_the_original_answers_or_not() {
         client.look(2, &|node| node["up"] == true && node["boot_slot"] != *last)
     };
     let known = is_after(&known[1])["boot_slot"].clone();
-    assert_eq!(through.read_all(), items);
+    through.read_until(&items);
     // Its store knows of this start, so what says that it may not went before
     // it served anybody. A store that is set back alone is not let in by it.
     assert!(!second.join("starts").exists());
@@ -1055,7 +1069,7 @@ fn a_node_that_lost_its_registry_goes_on_as_the_same_node() {
             body: format!("record-{n}"),
         })
         .collect();
-    assert_eq!(through.read_all(), items);
+    through.read_until(&items);
     // From here on it starts like any other node.
     two.stop_gracefully();
     let two = Node::start(&second);

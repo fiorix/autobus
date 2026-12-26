@@ -2665,9 +2665,10 @@ pub enum SubmitError {
     /// The handle has halted.
     Halted,
     /// A boot was asked for while the node's current boot still answers at
-    /// its registered address. No voter proposed it. The process that asked
-    /// has to end: if it waited for the original to go, a forgotten copy
-    /// would take over with what it had when it was made.
+    /// its registered address. The voter that says so did not propose it, but
+    /// another one still can. The process that asked has to end: if it waited
+    /// for the original to go, a forgotten copy would take over with what it
+    /// had when it was made.
     Running {
         /// The slot of the boot that answered.
         boot: Slot,
