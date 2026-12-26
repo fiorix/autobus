@@ -49,6 +49,9 @@ pub(crate) struct State {
     /// Registry time of the last move that brought a shard closer to an even
     /// spread without anybody asking.
     pub trickled_ms: u64,
+    /// How many shards, from the first one on, lie where a placement from
+    /// nothing would put them. Whoever changes what that goes by sets it back.
+    pub in_place: u32,
     /// Results of the latest accepted admin requests, oldest first, so that
     /// a relay retry returns the first result instead of acting twice.
     pub admin_results: Vec<AdminResult>,
@@ -65,6 +68,7 @@ codec_struct!(State {
     tokens,
     cold_since_ms,
     trickled_ms,
+    in_place,
     admin_results,
     shards
 });
@@ -865,7 +869,8 @@ impl State {
                 last.expected < last.started
                     && last.started <= applied
                     && last.left.is_none_or(is_possible)
-            }) && self.trickled_ms <= self.clock.time_ms,
+            }) && self.trickled_ms <= self.clock.time_ms
+                && self.in_place <= cluster.shard_count,
             "a rebalance that nobody can have begun",
         )?;
         self.check_keys()?;

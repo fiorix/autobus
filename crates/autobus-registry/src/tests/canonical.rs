@@ -542,13 +542,13 @@ const SNAPSHOT: &str = "0100000001010000000000000001c1c1c1c1c1c1c1c1c1c1c1c1c1c1
     00000000000001010100000000000000000100000000000000010000000000000005000000302e312e30\
     01000000000000000000000000000000000000000002000000000000000200000001000000adadadadad\
     adadadadadadadadadadadadadadadadadadadadadadadadadadad070000000000000000000000000000\
-    000000000000000000000000000100000001010000000100000011111111111111111111111111111111\
-    000000000100000011111111111111111111111111111111010000000000000001000000000000000100\
-    000011111111111111111111111111111111010000000000000001000000000000000000000000000000\
-    000000c0d401000000000001000000000000000000000000000000000000000000000000000000000000\
+    000000000000000000000000000000000001000000010100000001000000111111111111111111111111\
+    111111110000000001000000111111111111111111111111111111110100000000000000010000000000\
+    000001000000111111111111111111111111111111110100000000000000010000000000000000000000\
+    00000000000000c0d4010000000000010000000000000000000000000000000000000000000000000000\
     000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
-    00000000";
-const SNAPSHOT_DIGEST: &str = "7aa3e079b067ee27a1b0eb8ad68fe766b35c5084131614be2e3d8a509c0bfc91";
+    0000000000000000";
+const SNAPSHOT_DIGEST: &str = "f1f5dca626de335000905d38817648fec0bb5bef8e81ef464dee2c7e09a3891a";
 
 #[test]
 fn a_fixed_record_has_fixed_bytes() {
@@ -594,7 +594,7 @@ fn a_fixed_trace_has_a_fixed_digest() {
 const TRACE_DIGESTS: [&str; 3] = [
     "5a04ce3c8539a1cfc552b7fa88c59907b037531fae4864b98dc6fde41ee71f2e",
     "f16507ad2511f09188d13617af64d6ca449d23fbb875a9377ee537257d421c39",
-    "3238a0d76bac47b7f4191143fb8ba202efb641ac2574d2b1be7529a5ea1342e4",
+    "2e6bcaab76c120d274f06741f4a7b9986679d83aec96ef308bec2e02f2f80179",
 ];
 
 /// Copies that are told of after the recovery, by a member that was never
@@ -693,7 +693,7 @@ fn what_is_told_after_the_recovery_has_a_fixed_digest_in_any_order() {
     }
 }
 
-const TOLD_DIGEST: &str = "443251645919b83691015c01a1d517c9a38600050bb544643b126a01ed82b96b";
+const TOLD_DIGEST: &str = "6fb5914fb312fb833673ac2d6499b8915f468f2cdb04c7f4d368ae710090caaf";
 
 fn outcomes_bytes(outcomes: &[Outcome]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -921,7 +921,7 @@ fn restore(applied: Slot, state: crate::state::State) -> Result<Registry, Snapsh
 #[test]
 fn impossible_states_are_refused() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [Edit; 71] = [
+    let edits: [Edit; 72] = [
         |s| s.cluster.shard_count += 1,
         |s| s.cluster.settings.liveness_interval_ms = s.cluster.settings.node_timeout_ms,
         |s| s.cluster.generations.clear(),
@@ -1052,6 +1052,7 @@ fn impossible_states_are_refused() {
             (left.next, left.passed, left.again_ms) = (ShardId(1), Some(ShardId(0)), Some(0));
         },
         |s| s.trickled_ms = s.clock.time_ms + 1,
+        |s| s.in_place = s.cluster.shard_count + 1,
     ];
     let (rig, _) = trace(|_| {});
     for (index, edit) in edits.into_iter().enumerate() {

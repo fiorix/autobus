@@ -138,11 +138,17 @@ impl State {
     /// Moves one shard to where a placement from nothing would put it, if
     /// that is due and nothing else is going on. The failures and joins of
     /// nodes leave shards elsewhere, and nobody has to ask for this.
+    ///
+    /// Once every shard is in its place, nothing is compared until something
+    /// changes. A cluster at rest has little else to do in a tick.
     fn trickle(&mut self, slot: Slot, changes: &mut Changes) {
+        // What came earlier in this slot counts already.
+        self.look_again(changes);
         let now = self.clock.time_ms;
         let rate = u64::from(self.cluster.settings.trickle_rebalance_rate);
         let waited_ms = now.saturating_sub(self.trickled_ms);
-        if rate == 0 || waited_ms < MINUTE_MS.div_ceil(rate) {
+        let count = self.cluster.shard_count;
+        if self.in_place == count || rate == 0 || waited_ms < MINUTE_MS.div_ceil(rate) {
             return;
         }
         let is_away = |node: &Node| node.keeps_seat(Roles::STORAGE) && (!node.up || node.full);
@@ -150,18 +156,24 @@ impl State {
         if self.nodes.values().any(is_away) || shards.any(|shard| shard.chain.is_some()) {
             return;
         }
-        // The number of the tick says where to look, so nothing about that
-        // is on record.
-        let count = self.cluster.shard_count;
-        let part = self.clock.seq % u64::from(count.div_ceil(COMPARED_PER_TICK));
-        let looked_at = (0..count).skip(part as usize * COMPARED_PER_TICK as usize);
-        for id in looked_at.take(COMPARED_PER_TICK as usize).map(ShardId) {
+        let end = count.min(self.in_place.saturating_add(COMPARED_PER_TICK));
+        for id in (self.in_place..end).map(ShardId) {
             if let Some(seats) = self.better_seats(id)
                 && self.hand_off(slot, id, &seats, changes)
             {
                 self.trickled_ms = now;
                 return;
             }
+            self.in_place = id.0 + 1;
+        }
+    }
+
+    /// Has the trickle compare every shard again if `changes` can have moved
+    /// the place of any. What only concerns one shard is not in here: it is
+    /// set back for that one where it happens.
+    pub(crate) fn look_again(&mut self, changes: &Changes) {
+        if changes.cluster || !changes.nodes.is_empty() {
+            self.in_place = 0;
         }
     }
 

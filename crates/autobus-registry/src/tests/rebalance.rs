@@ -4,8 +4,8 @@
 
 use autobus_core::registry::{Phase, Rebalance, STALLED_AFTER_MS};
 
-use super::moves::drain;
-use super::nodes::{weight, zone};
+use super::moves::{drain, replicas, set_config};
+use super::nodes::{roles, update, weight, zone};
 use super::*;
 use crate::state::Left;
 
@@ -33,6 +33,10 @@ impl Rig {
     fn left(&self) -> Option<Left> {
         let state = self.registry.state().expect("a cluster");
         state.cluster.rebalance.expect("begun").left
+    }
+
+    fn in_place(&self) -> u32 {
+        self.registry.state().expect("a cluster").in_place
     }
 
     /// Lets the last handoff of `shard` be one that no timeout led to.
@@ -406,6 +410,77 @@ fn a_tick_looks_at_so_many_shards_and_no_more() {
         rig.tick(SECOND_MS).expect("tick");
         assert_eq!(rig.last_rebalance().next, next);
     }
+}
+
+/// The comparison is what a tick of a cluster at rest would cost most.
+#[test]
+fn a_cluster_at_rest_compares_no_shard_twice() {
+    let mut rig = Rig::new(1, 600, 3);
+    let often = 1_000_000;
+    rig.trickle(often);
+    let through = |rig: &mut Rig| {
+        let ticks = (0..5).map(|_| {
+            rig.tick(SECOND_MS).expect("tick");
+            rig.in_place()
+        });
+        ticks.collect::<Vec<_>>()
+    };
+    assert_eq!(rig.in_place(), 0);
+    assert_eq!(through(&mut rig), [256, 512, 600, 600, 600]);
+
+    // Whatever can change the place of every shard has them compared again,
+    // wherever it stands in its slot.
+    let tick = |rig: &Rig| Command::Tick {
+        base_seq: rig.view().tick_seq,
+        delta_ms: SECOND_MS,
+    };
+    let from = Some(rig.incarnation(1));
+    let configured = rig.view().cluster.configured;
+    let expect = rig.changed(3);
+    let changes = [
+        update(3, expect, weight(4), true),
+        update(3, expect, roles(Roles::SEQUENCER), true),
+        update(3, expect, zone(Some("a")), true),
+        drain(3, expect, true),
+        Command::Capacity {
+            incarnation: rig.incarnation(1),
+            full: true,
+        },
+        set_config(configured, replicas(3), true),
+    ];
+    for change in changes {
+        let mut alone = rig.clone();
+        alone.apply(from, change.clone()).expect("changes");
+        assert_eq!(alone.in_place(), 0, "{change:?}");
+        let commands = vec![tick(&rig), change.clone()];
+        let mut after = rig.clone();
+        after.entry(from, commands);
+        assert_eq!(after.in_place(), 0, "a tick, then {change:?}");
+    }
+    let mut booted = rig.clone();
+    booted.boot(3);
+    assert_eq!(booted.in_place(), 0);
+    let heavy = update(3, expect, weight(4), true);
+    let mut before = rig.clone();
+    let commands = vec![heavy, tick(&rig)];
+    before.entry(from, commands);
+    assert_eq!(before.unresolved().len(), 1, "it was compared again");
+    assert_eq!(before.in_place(), 0);
+
+    // What concerns one shard has only that one and those behind it compared.
+    rig.trickle(0);
+    rig.edit(|state| state.in_place = 600);
+    let shard = ShardId(300);
+    rig.reseat_shard(shard, &[], 0).expect("reseat");
+    assert_eq!(rig.in_place(), 300);
+    rig.finish(shard);
+    rig.edit(|state| state.in_place = 600);
+    rig.elapse(29 * SECOND_MS);
+    assert_eq!(rig.in_place(), 600, "it stays where it is for now");
+    rig.tick(SECOND_MS).expect("tick");
+    assert_eq!(rig.in_place(), 300, "and it could go back from here on");
+    rig.elapse(MINUTE_MS);
+    assert_eq!(rig.in_place(), 300);
 }
 
 /// Lets `minutes` pass in ticks of `step_ms` and ends every handoff at once.
