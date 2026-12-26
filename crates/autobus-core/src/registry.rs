@@ -2392,7 +2392,8 @@ pub struct Decision {
     pub sources: Vec<Location>,
     /// Encoded size of the retained records through the end, or `None`
     /// where nobody knows it. A member's report gives the size up to its
-    /// first hole, and there may be no member that has none.
+    /// first hole, and there may be no member that has none. It is more than
+    /// that if every member has records behind the end.
     pub retained_bytes: Option<u64>,
 }
 
