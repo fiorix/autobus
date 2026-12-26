@@ -450,6 +450,8 @@ impl Node {
         self.stopped = self.boot.is_some();
         (self.up, self.full) = (false, false);
         self.reports.clear();
+        // What was on a disk then can be gone, and nobody runs who could say so.
+        self.to_compare = self.boot_slot();
         self.record = Record::default();
         // That a node was slow then was often the fault of those that are lost.
         self.given_up = None;

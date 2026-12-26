@@ -1215,4 +1215,4 @@ fn a_trimmed_shard_has_a_fixed_digest() {
     assert_eq!(hex(&digest), TRIMMED_DIGEST);
 }
 
-const TRIMMED_DIGEST: &str = "8463bd90ff01fba675dbd35a95966f8365a8d0dc436da1e8787cfd652f29ec6f";
+const TRIMMED_DIGEST: &str = "48a4a177a8f848261c482c0a431c2e60d5b3540f4237d788bdb2060401a28a21";

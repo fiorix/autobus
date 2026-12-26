@@ -6,8 +6,8 @@ use std::sync::Arc;
 use autobus_core::id::{ClientKey, GenerationId, Incarnation, NodeId, ShardId, Slot, TokenId};
 use autobus_core::registry::{
     Abandoned, BinaryVersion, Changed, ClusterView, Decision, EpochEvidence, EpochView, ForcedLoss,
-    IdHold, KeyView, Location, NodeView, Rebalance, RegistryView, RepairReceipt, ShardView,
-    Suspicion, TokenView, VoterChange, WriteCap,
+    IdHold, KeyView, Lacking, Location, NodeView, Rebalance, RegistryView, RepairReceipt,
+    ShardView, Suspicion, TokenView, VoterChange, WriteCap,
 };
 
 use crate::apply::Changes;
@@ -199,6 +199,7 @@ fn node_view(generation: GenerationId, node: &Node) -> NodeView {
             max_cluster: boot.max_cluster_version,
         }),
         stopped: node.stopped,
+        compared: node.has_compared(),
         suspected_by: standing.map(suspicion).collect(),
         banned: node.banned.iter().copied().collect(),
     }
@@ -253,6 +254,11 @@ pub(crate) fn epoch_view(epoch: &EpochState) -> EpochView {
             })
             .collect()
     };
+    let lacking = epoch.lacking.iter().map(|said| Lacking {
+        node: said.node,
+        ranges: said.ranges.clone(),
+        at: said.at,
+    });
     EpochView {
         key: epoch.key,
         sequencer: epoch.sequencer,
@@ -282,6 +288,7 @@ pub(crate) fn epoch_view(epoch: &EpochState) -> EpochView {
         stopped: epoch.stop.is_some(),
         recovered: epoch.recovered,
         locations: locations(&epoch.locations),
+        lacking: lacking.collect(),
         evidence: Arc::new(epoch_evidence(epoch)),
     }
 }
