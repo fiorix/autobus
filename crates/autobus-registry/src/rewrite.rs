@@ -188,6 +188,29 @@ pub fn view_of(
     Ok((digest, registry.view().ok_or(OpenError::Missing)?))
 }
 
+/// The last start of `node` in the state of `snapshot`, which was taken from
+/// a node of `genesis`: its slot, and the nonce of the process. `None` if the
+/// cluster knows of none.
+pub fn last_start(
+    snapshot: &Bytes,
+    genesis: &Genesis,
+    node: NodeId,
+) -> Result<Option<(Slot, [u8; 16])>, OpenError> {
+    let (registry, _) = read(snapshot, genesis)?;
+    let state = registry.state().ok_or(OpenError::Missing)?;
+    let known = state.nodes.get(&node);
+    let last = known.and_then(|known| known.boot.as_ref());
+    Ok(last.map(|boot| (boot.slot, boot.nonce)))
+}
+
+/// Whether `node` can go on in a new generation that begins with `view`. One
+/// that is blocked can: it waits there for an admin to let it in again.
+pub(crate) fn is_left(view: &RegistryView, node: NodeId) -> bool {
+    let known = view.nodes.get(&node);
+    known.is_some_and(|known| known.state != NodeState::Removed)
+        && !view.cluster.destroyed.contains(&node)
+}
+
 /// Reads `snapshot` the way a node of `genesis` does that starts from it.
 pub(crate) fn read(snapshot: &Bytes, genesis: &Genesis) -> Result<(Registry, Snapshot), OpenError> {
     if !fits_links(genesis) {

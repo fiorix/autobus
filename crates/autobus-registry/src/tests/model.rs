@@ -1720,8 +1720,11 @@ impl World {
                     tail.filter(|_| !gone.contains(&member.node))
                         .map(|tail| tail.tail)
                 };
-                let members = epoch.replicas.iter().zip(&epoch.evidence.members);
-                let clean: Option<Vec<Offset>> = members.map(clean).collect();
+                let members = || epoch.replicas.iter().zip(&epoch.evidence.members);
+                let mut there = members();
+                let is_whole =
+                    there.all(|(m, known)| known.tail.is_some() && !gone.contains(&m.node));
+                let clean: Option<Vec<Offset>> = members().map(clean).collect();
                 if let Some(lowest) = clean.and_then(|tails| tails.into_iter().min()) {
                     // They have all there ever was. But if somebody can have
                     // ended it, that can have been further on.
@@ -1732,7 +1735,7 @@ impl World {
                         false => "all of it is there",
                     };
                     *self.applied.entry(name).or_default() += 1;
-                } else {
+                } else if !(truth.was_open && is_whole) {
                     // The rest can have been denied before, and consumers can
                     // have gone on behind it.
                     assert!(end <= truth.committed, "nobody proved {end}");

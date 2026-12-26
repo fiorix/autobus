@@ -66,6 +66,29 @@ fn nobody_waits_for_a_destroyed_member() {
     assert!(rig.epoch(old).evidence.forced.is_empty());
 }
 
+/// It had reported before the disaster. Nobody can copy anything from it.
+#[test]
+fn a_destroyed_member_is_no_source_of_copies() {
+    let mut rig = Rig::new(3, 1, 6);
+    let old = rig.current();
+    let nodes = members(&rig, old);
+    rig.reseat(&[], 0).expect("reseat");
+    let dirty = |at: usize, end| (nodes[at], tail(false, end, 4));
+    let answers = rig.answers(old, &[dirty(0, 9)]);
+    rig.run(Command::Fenced { key: old, answers })
+        .expect("fenced");
+    let mut rig = without_nodes(&rig, &nodes[..1]);
+    let command = rig.decided(old, &[dirty(1, 3), dirty(2, 4)]);
+    rig.run(command).expect("decided");
+    let decision = decision(&rig, old);
+    assert_eq!(decision.end, offset(4));
+    let mut from: Vec<_> = decision.sources.iter().map(|copy| copy.node.0).collect();
+    from.sort_unstable();
+    let mut left = nodes[1..].to_vec();
+    left.sort_unstable();
+    assert_eq!(from, left);
+}
+
 #[test]
 fn an_epoch_of_which_nobody_is_left_ends_without_a_word() {
     let mut rig = Rig::new(3, 1, 6);
@@ -135,6 +158,31 @@ fn what_only_destroyed_nodes_have_on_record_is_lost_with_them() {
     // Somebody else has all that these two hold.
     let without = without_nodes(&rig, &nodes[1..]);
     assert_eq!(decision(&without, key), before);
+}
+
+/// The first one is still on record as a holder when the last one goes.
+#[test]
+fn copies_that_go_one_disaster_after_another_are_lost_with_the_last() {
+    let mut rig = Rig::new(3, 1, 6);
+    let key = rig.current();
+    let nodes = members(&rig, key);
+    rig.reseat(&[], 0).expect("reseat");
+    let ends = [9, 9, 5];
+    let tails: Vec<_> = (0..3)
+        .map(|at| (nodes[at], tail(false, ends[at], 2)))
+        .collect();
+    let command = rig.decided(key, &tails);
+    rig.run(command).expect("decided");
+    let before = decision(&rig, key);
+    let first = without_nodes(&rig, &nodes[..1]);
+    assert_eq!(decision(&first, key), before);
+    let again = Plan {
+        generation: THIRD,
+        ..plan(&others(&first, &nodes[..2]), &nodes[1..2])
+    };
+    let after = decision(&begun(&first, &again), key);
+    let lost = vec![LossRange::bounded(range(6, 9)), lost_after(9)];
+    assert_eq!((after.version, after.losses), (1, lost));
 }
 
 #[test]
@@ -272,6 +320,26 @@ fn a_destroyed_node_never_comes_back() {
         rig.unblock(4).expect("let in");
         rig.boot(4);
     }
+}
+
+/// An admin had blocked it before, and that says nothing of its disks.
+#[test]
+fn an_epoch_ends_once_a_blocked_member_is_let_in() {
+    let mut rig = Rig::new(3, 1, 6);
+    let old = rig.current();
+    let nodes = members(&rig, old);
+    rig.block(nodes[0], true).expect("blocked");
+    let mut rig = begun(&rig, &plan(&others(&rig, &nodes[..1]), &[]));
+    let clean = |at: usize| (nodes[at], tail(true, 8, 4));
+    let command = rig.decided(old, &[clean(1), clean(2)]);
+    let missing = vec![NodeId(nodes[0])];
+    let refused = Err(Rejected::IncompleteEvidence { missing });
+    assert_eq!(rig.run(command), refused);
+    rig.unblock(nodes[0]).expect("let in");
+    rig.boot(nodes[0]);
+    let command = rig.decided(old, &[clean(0), clean(1), clean(2)]);
+    rig.run(command).expect("decided");
+    assert_eq!(decision(&rig, old).end, offset(8));
 }
 
 /// The state can be older than what admins changed last. So one of them looks

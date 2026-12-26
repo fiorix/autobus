@@ -119,13 +119,13 @@ fn whatever_changed_last_in_a_slot_that_both_have_is_the_same() {
             let key = ClientKey([0xae; 32]);
             rig.set_key(ADMIN, key, Permissions::ALL).expect("set");
         }),
-        ("node 4 on record", |rig| {
+        ("disagree on node 4", |rig| {
             rig.update(4, weight(7), true).expect("changed");
         }),
-        ("node 5 on record", |rig| {
+        ("disagree on node 5", |rig| {
             rig.drain(5, true).expect("drains");
         }),
-        ("node 6 on record", |rig| {
+        ("disagree on node 6", |rig| {
             let now = rig.view().time_ms;
             for command in [
                 super::admission::token(now + 60_000, 1, Roles::ALL),

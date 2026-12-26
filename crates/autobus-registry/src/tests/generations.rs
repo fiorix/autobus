@@ -34,11 +34,19 @@ fn without_open(mut rig: Rig) -> Rig {
     rig
 }
 
+/// As if the epoch that is open had been superseded in the last slot. So
+/// somebody can have ended it since.
+fn superseded(mut rig: Rig) -> Rig {
+    rig.elapse(1_000);
+    let slot = rig.applied();
+    rig.edit(|state| state.supersede(slot, S0));
+    rig
+}
+
 /// Ends `key`, of an earlier generation. Its members 1 to 3 have everything
-/// through `end`, and know that it is committed. One of them can have had
-/// more.
+/// through `end`, and know that it is committed.
 fn recover(rig: &mut Rig, key: EpochKey, end: u64) {
-    let tails = [1, 2, 3].map(|node| (node, tail(node != 1, end, end)));
+    let tails = [1, 2, 3].map(|node| (node, tail(true, end, end)));
     let command = rig.decided(key, &tails);
     rig.run(command).expect("decided");
     let command = rig.recovered(key, &[]);
@@ -80,7 +88,7 @@ fn a_new_generation_counts_its_epochs_from_the_start() {
 fn an_epoch_without_a_decision_keeps_what_was_committed() {
     let rig = Rig::new(3, 1, 3);
     let old = rig.current();
-    let mut rig = begun(rig, 0x22);
+    let mut rig = begun(superseded(rig), 0x22);
     let tails = [1, 2, 3].map(|node| (node, tail(node != 2, 9, 7)));
     let command = rig.decided(old, &tails);
     rig.run(command).expect("decided");
@@ -141,6 +149,24 @@ fn an_epoch_that_was_superseded_in_the_last_slot_tells_of_a_gap() {
     );
 }
 
+/// The first disaster has decided what can have become of an epoch. It counts
+/// for nothing that none is open when the next one comes.
+#[test]
+fn what_was_open_at_the_first_disaster_is_known_after_the_second() {
+    let mut rig = Rig::new(3, 1, 3);
+    let closed = rig.current();
+    rig.reseat(&[], 0).expect("reseat");
+    let opened = rig.current();
+    let mut rig = begun(begun(rig, 0x22), 0x33);
+    for (key, losses) in [(closed, 1), (opened, 0)] {
+        let tails = [1, 2, 3].map(|node| (node, tail(true, 8, 7)));
+        let command = rig.decided(key, &tails);
+        rig.run(command).expect("decided");
+        let decision = rig.epoch(key).decision.expect("decided");
+        assert_eq!((decision.end, decision.losses.len()), (offset(8), losses));
+    }
+}
+
 /// The end lies within every tail, so nobody has said how much the epoch
 /// keeps. What an unrecovered epoch before it allows to be written would be
 /// nothing without a number.
@@ -149,7 +175,7 @@ fn the_size_of_an_epoch_that_was_cut_off_is_known_at_most() {
     let mut rig = Rig::new(3, 1, 3);
     rig.reseat(&[], 0).expect("handed over");
     let second = rig.current();
-    let mut rig = begun(rig, 0x22);
+    let mut rig = begun(superseded(rig), 0x22);
     let used = |rig: &Rig| rig.shard().write_cap.map(|cap| cap.used_bytes);
     assert_eq!(used(&rig), Some(None));
     let sized = |bytes, end| TailReport {
@@ -208,15 +234,10 @@ fn a_dirty_end_of_the_generation_before_is_repaired_in_the_next_one() {
 
 #[test]
 fn only_boots_of_the_history_answer_for_an_epoch() {
-    let mut rig = Rig::new(3, 1, 3);
+    let rig = Rig::new(3, 1, 3);
     let old = rig.current();
     let first = rig.epoch(old).replicas[0];
-    let mut rig = {
-        rig.elapse(1_000);
-        let slot = rig.applied();
-        rig.edit(|state| state.supersede(slot, S0));
-        begun(rig, 0x22)
-    };
+    let mut rig = begun(superseded(rig), 0x22);
     let current = rig.incarnation(first.node.0);
     let answered_by = |generation, boot_slot| Incarnation {
         generation,
@@ -403,7 +424,7 @@ fn it_is_known_where_the_trimming_of_a_generation_ended() {
     let empty = rig.current();
     let rig = begun(without_open(rig), 0x33);
     let third = rig.current();
-    let mut rig = begun(rig, 0x44);
+    let mut rig = begun(superseded(rig), 0x44);
     recover(&mut rig, third, 1);
     let fourth = rig.current();
     let end = Some(Cursor::EpochEnd {
