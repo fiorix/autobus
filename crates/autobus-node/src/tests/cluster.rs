@@ -2463,7 +2463,8 @@ impl Cluster {
         unreachable!("an epoch has an end")
     }
 
-    // A node leaves in order, however long the others take to let it.
+    // A node leaves in order, however long the others take to let it. One
+    // that hears meanwhile that it is removed stops for that reason.
     fn leave(&mut self, node: u64, seen: &mut BTreeMap<u64, Seen>) {
         self.core(node).stop();
         for _ in 0..20 {
@@ -2476,7 +2477,13 @@ impl Cluster {
                 break;
             }
         }
-        assert_eq!(self.core(node).status(), Status::Stopped, "node {node}");
+        let status = self.core(node).status();
+        let is_removed = !self.in_service().contains(&node);
+        assert!(
+            status == Status::Stopped
+                || is_removed && status == Status::Halted(HaltReason::Removed),
+            "node {node}: {status:?}"
+        );
         self.drop_node(node, false, seen);
     }
 
