@@ -117,16 +117,28 @@ impl Client {
     // a 503 until then. Nothing was sent on a connection that was never
     // made, so that refusal is asked again; any other failure is final.
     fn publish(&self, body: &str) -> (u64, u64) {
+        self.put(body, &[], |_| false)
+    }
+
+    // The same with an ID, for a node that may just have lost its proof of
+    // contact and lets go of its clients. What became of a record that was
+    // on its way then is unknown, and with its ID it can be sent again.
+    fn publish_by_id(&self, body: &str) -> (u64, u64) {
+        self.put(body, &["--id", body], |out| out.status.code() == Some(5))
+    }
+
+    fn put(&self, body: &str, id: &[&str], again: impl Fn(&Output) -> bool) -> (u64, u64) {
         let started = Instant::now();
         loop {
-            let out = self.run(&["pub", QUEUE, body, "--json"]);
+            let out = self.run(&[&["pub", QUEUE, body, "--json"], id].concat());
             let text = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
             if out.status.success() {
                 return position(field(&text, "cursor").expect("a cursor"));
             }
             assert!(
-                stderr.contains("HTTP error: 503") && started.elapsed() < Duration::from_secs(20),
+                (stderr.contains("HTTP error: 503") || again(&out))
+                    && started.elapsed() < Duration::from_secs(20),
                 "publish of {body} failed: {text} {stderr}"
             );
             thread::sleep(Duration::from_millis(100));
@@ -767,7 +779,10 @@ fn a_copy_of_a_node_does_not_start_while_the_original_answers() {
         assert!(why.contains("runs elsewhere"), "{why}");
         assert_eq!(boots(), known);
     }
-    let items = [(at, "record-1"), (through.publish("record-2"), "record-2")];
+    let items = [
+        (at, "record-1"),
+        (through.publish_by_id("record-2"), "record-2"),
+    ];
     let items = items.map(|(at, body)| Item::Record {
         at,
         body: body.to_owned(),
@@ -930,7 +945,7 @@ fn a_node_that_lost_its_registry_goes_on_as_the_same_node() {
         server: url,
         key: client.key.clone(),
     };
-    let after = (through.publish("record-6"), 6);
+    let after = (through.publish_by_id("record-6"), 6);
     let items: Vec<_> = before.into_iter().chain([after]).collect();
     let items: Vec<_> = items
         .into_iter()

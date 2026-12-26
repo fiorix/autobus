@@ -958,4 +958,172 @@ mod tests {
         handle.state.unregister_link(new_out_origin);
         assert_eq!(handle.links_up(), vec![(n2_boot11, LinkClass::Bulk, false)]);
     }
+
+    #[test]
+    fn inbound_preboot_registration_coexists_with_booted_link_and_both_supersede_on_new_boot() {
+        let s1 = NodeSigner::generate();
+        let s2 = NodeSigner::generate();
+        let generation = GenerationId([0x43; 16]);
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            NodeId(1),
+            NodeView {
+                replica: ReplicaId(1),
+                rebind: None,
+                key: s1.node_key(),
+                url: "ws://127.0.0.1:7101".into(),
+                zone: None,
+                roles: Roles::ALL,
+                weight: 1,
+                state: NodeState::Active,
+                changed: Slot(1),
+                full: false,
+                up: true,
+                boot: Some(Slot(5)),
+                stopped: false,
+                suspected_by: BTreeMap::new(),
+                banned: Vec::new(),
+            },
+        );
+        nodes.insert(
+            NodeId(2),
+            NodeView {
+                replica: ReplicaId(2),
+                rebind: None,
+                key: s2.node_key(),
+                url: "ws://127.0.0.1:7102".into(),
+                zone: None,
+                roles: Roles::ALL,
+                weight: 1,
+                state: NodeState::Active,
+                changed: Slot(1),
+                full: false,
+                up: true,
+                boot: Some(Slot(5)),
+                stopped: false,
+                suspected_by: BTreeMap::new(),
+                banned: Vec::new(),
+            },
+        );
+        let view = Arc::new(RegistryView {
+            applied: Slot(10),
+            time_ms: 1_000,
+            tick_seq: 1,
+            cluster: Arc::new(ClusterView {
+                cluster_id: ClusterId([0x41; 16]),
+                cluster_version: 1,
+                generations: vec![generation],
+                begins: vec![Slot(0)],
+                shard_count: 16,
+                max_payload: 1 << 20,
+                max_dedup_window_ms: 120_000,
+                settings: Settings::default(),
+                configured: Slot(1),
+                voters: vec![ReplicaId(1)],
+                elected: Slot(1),
+                change: None,
+                rebalance: None,
+            }),
+            nodes: Arc::new(nodes),
+            keys: Arc::new(BTreeMap::new()),
+            tokens: Arc::new(BTreeMap::new()),
+            shards: Vec::new(),
+        });
+        let local = PeerId {
+            node: NodeId(1),
+            boot: Some(Slot(5)),
+        };
+        let (_runner, handle, _rx, _acceptor) =
+            peer_transport(PeerConfig::new(s1, Arc::clone(&view), local));
+
+        let register = |boot: Option<Slot>, class: LinkClass| {
+            let origin = Origin {
+                peer: PeerId {
+                    node: NodeId(2),
+                    boot,
+                },
+                class,
+                dialed: false,
+                link: handle.state.next_link_id(),
+            };
+            let (max_bytes, max_msgs) = handle.state.limits.queue_bounds(class);
+            let outbound = LinkOutbound::for_test(class, max_bytes, max_msgs);
+            let (close_tx, close_rx) = watch::channel(None);
+            let admission = LinkAdmission {
+                local,
+                generation: Some(generation),
+                dialed_url: None,
+                catch_up_view: None,
+                from_join: false,
+                admitted_through: None,
+            };
+            handle
+                .state
+                .register_link(origin, outbound, close_tx, &admission)
+                .expect("register link");
+            handle.state.mark_link_announced(origin.link);
+            (origin, close_rx)
+        };
+
+        let n2_boot5 = PeerId {
+            node: NodeId(2),
+            boot: Some(Slot(5)),
+        };
+        let n2_preboot = PeerId {
+            node: NodeId(2),
+            boot: None,
+        };
+
+        let (booted_origin, booted_rx) = register(Some(Slot(5)), LinkClass::Control);
+        let (pre1_origin, pre1_rx) = register(None, LinkClass::Control);
+        assert!(
+            booted_rx.borrow().is_none(),
+            "pre-boot must not close booted"
+        );
+        assert!(pre1_rx.borrow().is_none());
+        let up = handle.links_up();
+        assert_eq!(up.len(), 2);
+        assert!(up.contains(&(n2_boot5, LinkClass::Control, false)));
+        assert!(up.contains(&(n2_preboot, LinkClass::Control, false)));
+
+        // A second pre-boot replaces only the previous pre-boot link.
+        let (pre2_origin, pre2_rx) = register(None, LinkClass::Control);
+        assert_eq!(*pre1_rx.borrow(), Some(DisconnectReason::Replaced));
+        assert!(booted_rx.borrow().is_none());
+        assert!(pre2_rx.borrow().is_none());
+        handle.state.unregister_link(pre1_origin);
+        let up = handle.links_up();
+        assert_eq!(up.len(), 2);
+        assert!(up.contains(&(n2_boot5, LinkClass::Control, false)));
+        assert!(up.contains(&(n2_preboot, LinkClass::Control, false)));
+
+        // A same-boot redial replaces only the booted link, leaving pre-boot alone.
+        let (booted2_origin, booted2_rx) = register(Some(Slot(5)), LinkClass::Control);
+        assert_eq!(*booted_rx.borrow(), Some(DisconnectReason::Replaced));
+        assert!(booted2_rx.borrow().is_none());
+        assert!(pre2_rx.borrow().is_none());
+        handle.state.unregister_link(booted_origin);
+
+        // Once a new boot applies in the registry, update() closes both as Superseded.
+        let mut new_nodes = (*view.nodes).clone();
+        new_nodes.get_mut(&NodeId(2)).expect("node 2").boot = Some(Slot(11));
+        let view_boot11 = Arc::new(RegistryView {
+            applied: Slot(11),
+            nodes: Arc::new(new_nodes),
+            ..(*view).clone()
+        });
+        handle.update(view_boot11, local);
+        assert_eq!(
+            *booted2_rx.borrow(),
+            Some(DisconnectReason::Superseded { by: Slot(11) })
+        );
+        assert_eq!(
+            *pre2_rx.borrow(),
+            Some(DisconnectReason::Superseded { by: Slot(11) })
+        );
+        assert!(handle.links_up().is_empty());
+
+        handle.state.unregister_link(booted2_origin);
+        handle.state.unregister_link(pre2_origin);
+    }
 }
