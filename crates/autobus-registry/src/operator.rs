@@ -193,6 +193,7 @@ impl State {
         if holdings.shards > 0 {
             concerns.push(Concern::HasCopies {
                 shards: holdings.shards,
+                left: holdings.fewest,
                 for_ms: holdings.for_ms,
             });
         }
@@ -427,7 +428,7 @@ impl Node {
     }
 }
 
-fn count(of: usize) -> u32 {
+pub(crate) fn count(of: usize) -> u32 {
     u32::try_from(of).unwrap_or(u32::MAX)
 }
 

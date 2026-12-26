@@ -1508,6 +1508,9 @@ pub enum Concern {
     HasCopies {
         /// How many shards have such records.
         shards: u32,
+        /// How many copies stay of the record that has the fewest then.
+        /// Only what is on record counts, and only nodes that are up.
+        left: u32,
         /// How long it takes until the last of them is trimmed, if the shards
         /// go on as they do. Never, if one of these shards has no open epoch:
         /// nothing says of its newest records how old they are.
@@ -1532,7 +1535,7 @@ codec_enum!(Concern {
     5 => Unfinished { shards },
     6 => HidesLastCopy { shards },
     7 => TakesLastCopy { shards },
-    8 => HasCopies { shards, for_ms },
+    8 => HasCopies { shards, left, for_ms },
     9 => FewerZones { left, need },
 });
 
@@ -3082,10 +3085,12 @@ mod tests {
                     Concern::TakesLastCopy { shards: 3 },
                     Concern::HasCopies {
                         shards: 40,
+                        left: 2,
                         for_ms: Some(7_200_000),
                     },
                     Concern::HasCopies {
                         shards: 1,
+                        left: 0,
                         for_ms: None,
                     },
                     Concern::FewerZones { left: 2, need: 3 },

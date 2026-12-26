@@ -5,9 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use autobus_core::id::Paths;
+use autobus_core::range::union;
 use autobus_core::registry::{Concern, Phase};
 use autobus_core::wire::RegistryMessage;
 
+use super::canonical::Random;
 use super::cluster::cluster;
 use super::leaving::{demote, go_on};
 use super::moves::{comes_late, drain, refused, too_few, undrain};
@@ -15,6 +17,7 @@ use super::retention::{AGE_MS, SPACE_MS, hand_over, mark, members, release, shor
 use super::voters::{self, SECOND, has_mark, ids, marked, promote};
 use super::*;
 use crate::SnapshotError;
+use crate::holders::fewest_copies;
 use crate::reports::Report;
 
 pub(super) fn block(node: u64, expect: Slot, force: bool) -> Command {
@@ -466,9 +469,12 @@ fn recovered() -> (Rig, EpochKey, Vec<u64>) {
     (rig, key, nodes)
 }
 
-fn has_copies(for_ms: u64) -> Concern {
-    let for_ms = Some(for_ms);
-    Concern::HasCopies { shards: 1, for_ms }
+fn has_copies(left: u32, for_ms: u64) -> Concern {
+    Concern::HasCopies {
+        shards: 1,
+        left,
+        for_ms: Some(for_ms),
+    }
 }
 
 fn takes_last() -> Concern {
@@ -490,10 +496,7 @@ fn the_last_copy_is_never_removed() {
         let Err(Rejected::Unsafe { concerns }) = rig.clone().remove(node, false) else {
             panic!("it has copies");
         };
-        assert!(matches!(
-            concerns[..],
-            [Concern::HasCopies { shards: 1, .. }]
-        ));
+        assert_eq!(concerns, [has_copies(2, AGE_MS)]);
     }
     // Two are out of reach in one way or another, and the third stays.
     type Way = fn(&mut Rig, u64);
@@ -513,6 +516,11 @@ fn the_last_copy_is_never_removed() {
             let mut rig = rig.clone();
             first(&mut rig, a);
             assert_eq!(concerns(&rig, c), []);
+            let Err(Rejected::Unsafe { concerns: seen }) = rig.clone().remove(c, false) else {
+                panic!("it has copies");
+            };
+            let is_one = |concern| matches!(concern, &Concern::HasCopies { left: 1, .. });
+            assert!(seen.iter().all(is_one), "{seen:?}");
             second(&mut rig, b);
             assert_eq!(concerns(&rig, c)[0], takes_last());
             let mut spared = rig.clone();
@@ -541,7 +549,7 @@ fn the_last_copy_is_never_removed() {
     lost.remove(c, false).expect("nothing is left there");
     // Or when they are trimmed.
     mark(&mut rig, 0);
-    assert_eq!(concerns(&rig, c), [takes_last(), has_copies(AGE_MS)]);
+    assert_eq!(concerns(&rig, c), [takes_last(), has_copies(0, AGE_MS)]);
     rig.elapse(AGE_MS);
     rig.remove(c, false).expect("nothing is left there");
 }
@@ -577,7 +585,11 @@ fn a_member_that_never_told_is_taken_to_have_everything() {
     };
     assert!(matches!(
         concerns[..],
-        [Concern::HasCopies { shards: 1, .. }]
+        [Concern::HasCopies {
+            shards: 1,
+            left: 3,
+            ..
+        }]
     ));
     rig.clone().remove(silent, true).expect("others have it");
     for node in [a, b, others[1]] {
@@ -608,7 +620,7 @@ fn an_operator_reads_how_long_a_node_still_has_copies() {
     };
     let left = |rig: &Rig| match rig.clone().remove(node, false) {
         Err(Rejected::Unsafe { concerns }) => match concerns[..] {
-            [Concern::HasCopies { shards: 1, for_ms }] => for_ms,
+            [Concern::HasCopies { for_ms, .. }] => for_ms,
             _ => panic!("{concerns:?}"),
         },
         other => panic!("{other:?}"),
@@ -654,8 +666,21 @@ fn a_last_copy_counts_in_whichever_epoch_it_is() {
     rig.finish_all();
     let copy = rig.repaired(later, &[(c, &[range(1, 3)])]);
     rig.run_by_voter(copy).expect("it has them as well");
+    let left = |rig: &Rig| {
+        let state = rig.registry.state().expect("a cluster");
+        state.holdings(NodeId(c)).fewest
+    };
+    // Three have the later ones.
+    assert_eq!(left(&rig), 2);
+    let mut others = rig.clone();
+    for node in &members(&rig, later)[..2] {
+        others.down(*node).expect("stops");
+    }
+    assert_eq!(left(&others), 1);
     rig.down(a).expect("stops");
+    assert_eq!(left(&rig), 1);
     rig.down(b).expect("stops");
+    assert_eq!(left(&rig), 0);
     let Err(Rejected::Unsafe { concerns }) = rig.remove(c, true) else {
         panic!("nobody else has the earlier ones");
     };
@@ -696,6 +721,67 @@ fn an_epoch_is_unfinished_until_it_is_recovered() {
     assert_eq!(is_unfinished(&rig), (Phase::Recovered, false));
 }
 
+#[test]
+fn the_shard_with_the_fewest_copies_counts() {
+    let rig = Rig::new(3, 8, 5);
+    let node = 1;
+    let mut is_last = BTreeSet::new();
+    for down in 2..=5 {
+        let mut rig = rig.clone();
+        rig.down(down).expect("stops");
+        // The shards that it led go on in new epochs by now.
+        let copies = |shard: &Arc<ShardView>| {
+            let epochs = shard.epochs.iter().map(|epoch| members(&rig, epoch.key));
+            let epochs = epochs.filter(|members| members.contains(&node));
+            let left = epochs.map(|members| 2 - u32::from(members.contains(&down)));
+            left.min()
+        };
+        let left: Vec<u32> = rig.view().shards.iter().filter_map(copies).collect();
+        let held = rig
+            .registry
+            .state()
+            .expect("a state")
+            .holdings(NodeId(node));
+        assert_eq!(held.shards as usize, left.len());
+        assert_eq!(Some(held.fewest), left.iter().copied().min());
+        is_last.insert(left.last() == left.iter().min());
+    }
+    assert_eq!(is_last, BTreeSet::from([false, true]));
+}
+
+/// Each offset has as many copies as nodes that have it, however their ranges
+/// lie, and the lowest of these numbers counts.
+#[test]
+fn the_offset_with_the_fewest_copies_counts() {
+    let mut random = Random::new(60);
+    let mut seen = BTreeSet::new();
+    for _ in 0..2_000 {
+        let mut ranges = |most: u64| -> Vec<OffsetRange> {
+            let some = 0..random.below(most + 1);
+            let some = some.map(|_| {
+                let first = 1 + random.below(12);
+                range(first, first + random.below(8))
+            });
+            some.collect()
+        };
+        let own = union(ranges(3));
+        if own.is_empty() {
+            continue;
+        }
+        let others: Vec<_> = (0..4).map(|_| ranges(5)).collect();
+        let copies = |at: u64| {
+            let has = |ranges: &&Vec<OffsetRange>| ranges.iter().any(|r| r.contains(offset(at)));
+            others.iter().filter(has).count()
+        };
+        let offsets = own.iter().flat_map(|r| r.first().get()..=r.last().get());
+        let expected = offsets.map(copies).min().expect("not empty");
+        let fewest = fewest_copies(&own, others.iter().cloned());
+        assert_eq!(fewest as usize, expected, "{own:?} in {others:?}");
+        seen.insert(fewest);
+    }
+    assert_eq!(seen, BTreeSet::from([0, 1, 2, 3, 4]));
+}
+
 /// The shard that takes longest says how long it takes, whichever that is.
 /// One that was just marked waits for its next mark, the other one does not.
 #[test]
@@ -708,6 +794,7 @@ fn copies_are_gone_once_the_last_shard_has_trimmed_its_own() {
         let held = rig.registry.state().expect("a state").holdings(NodeId(1));
         assert_eq!((held.shards, held.unfinished), (2, 0));
         assert_eq!(held.for_ms, Some(SPACE_MS + AGE_MS), "shard {marked}");
+        assert_eq!(held.fewest, 2);
     }
 }
 
