@@ -21,7 +21,8 @@
 #
 # Usage: scripts/e2e-foreign.sh [part...]
 #   AUTOBUS_BIN           path to prebuilt autobus binary (otherwise cargo builds it)
-#   AUTOBUS_FOREIGN_LANG  client implementation to run (default: js)
+#   AUTOBUS_FOREIGN_LANG  client implementation to run: js (default) or go
+#   AUTOBUS_GO            path to go binary for AUTOBUS_FOREIGN_LANG=go (otherwise go in PATH)
 #   AUTOBUS_E2E_PORT      base TCP port (default: 17690)
 #
 # Data directories are created under target/ so the store accepts the
@@ -31,6 +32,9 @@ set -eu
 cd "$(dirname "$0")/.."
 LANG_NAME=${AUTOBUS_FOREIGN_LANG:-js}
 JS_DIR=$PWD/crates/autobus-nats/tests/js
+GO_DIR=$PWD/crates/autobus-nats/tests/go
+GO_BIN=""
+GO_EXE=""
 
 if [ "$#" -eq 0 ]; then
     PARTS="1 2 3 4 5"
@@ -67,11 +71,31 @@ case "$LANG_NAME" in
             exit 0
         fi
         ;;
+    go)
+        if [ -n "${AUTOBUS_GO:-}" ]; then
+            if [ ! -x "$AUTOBUS_GO" ]; then
+                echo "e2e-foreign: skipped, nothing was checked: AUTOBUS_GO ($AUTOBUS_GO) is not executable"
+                exit 0
+            fi
+            GO_BIN=$AUTOBUS_GO
+        else
+            GO_BIN=$(command -v go 2>/dev/null || true)
+            if [ -z "$GO_BIN" ]; then
+                echo "e2e-foreign: skipped, nothing was checked: go is not installed"
+                exit 0
+            fi
+        fi
+        ;;
     *)
         echo "e2e-foreign: unsupported AUTOBUS_FOREIGN_LANG '$LANG_NAME'" >&2
         exit 2
         ;;
 esac
+
+if ! command -v python3 > /dev/null && ! command -v node > /dev/null; then
+    echo "e2e-foreign: skipped, nothing was checked: neither python3 nor node is installed"
+    exit 0
+fi
 
 if has_part 2; then
     command -v python3 > /dev/null || {
@@ -101,6 +125,26 @@ BASE=${AUTOBUS_E2E_PORT:-17690}
 PIDS=""
 PLAIN_STARTED=0
 TLS_STARTED=0
+
+if [ "$LANG_NAME" = go ]; then
+    GO_EXE="$DIR/foreign-go"
+    GO_WORK="$PWD/target/go"
+    mkdir -p "$GO_WORK/gocache" "$GO_WORK/tmp" "$GO_WORK/config" "$GO_WORK/cache"
+    (
+        cd "$GO_DIR"
+        GOCACHE="${GOCACHE:-$GO_WORK/gocache}" \
+        GOTMPDIR="${GOTMPDIR:-$GO_WORK/tmp}" \
+        XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$GO_WORK/config}" \
+        XDG_CACHE_HOME="${XDG_CACHE_HOME:-$GO_WORK/cache}" \
+        GOPROXY="${GOPROXY:-off}" \
+        GOFLAGS="${GOFLAGS:--mod=readonly}" \
+        "$GO_BIN" build -o "$GO_EXE" .
+    ) || {
+        echo "e2e-foreign: FAILED: go build failed in crates/autobus-nats/tests/go" >&2
+        rm -rf "$DIR"
+        exit 1
+    }
+fi
 
 cleanup() {
     : > "$DIR/p1.stop" 2>/dev/null || true
@@ -186,6 +230,7 @@ run_foreign() {
     rf_part=$1
     case "$LANG_NAME" in
         js) node "$JS_DIR/cluster.mjs" "$rf_part" ;;
+        go) "$GO_EXE" "$rf_part" ;;
     esac
 }
 
@@ -356,7 +401,41 @@ wait_lines_at_least() {
 
 # Converts `autobus read --format jsonl` to tab-separated lines matching client output.
 jsonl_to_tsv() {
-    node -e '
+    if command -v python3 > /dev/null 2>&1; then
+        python3 -c '
+import base64, hashlib, json, sys
+mode = sys.argv[1]
+for raw_line in sys.stdin:
+    line = raw_line.strip()
+    if not line:
+        continue
+    obj = json.loads(line)
+    if "data" in obj and obj["data"] is not None:
+        raw = obj["data"].encode("utf-8")
+        payload = obj["data"]
+    else:
+        raw = base64.b64decode(obj.get("data_base64") or "")
+        payload = raw.decode("utf-8", errors="replace")
+    if mode == "p1":
+        sys.stdout.write("%s\t%s\t%s\n" % (obj["cursor"], obj.get("msg_id") or "", payload))
+    elif mode == "p2":
+        x_part = ""
+        for k, v in obj.get("headers") or []:
+            if k.lower() == "x-part":
+                x_part = v
+        sys.stdout.write("%s\t%s\t%s\n" % (obj["cursor"], payload, x_part))
+    elif mode == "p2-trim":
+        if obj.get("type") == "gap":
+            sys.stdout.write("gap\t%s\t%s\n" % (obj["gap"], obj["next_after"]))
+        else:
+            sys.stdout.write("record\t%s\t%s\n" % (obj["cursor"], payload))
+    elif mode == "p4":
+        sha = hashlib.sha256(raw).hexdigest()
+        sys.stdout.write("%s\t%d\t%s\n" % (obj["cursor"], len(raw), sha))
+' "$1"
+    else
+        # shellcheck disable=SC2016
+        node -e '
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const mode = process.argv[1];
@@ -391,6 +470,7 @@ for (const line of text.split("\n")) {
   }
 }
 ' "$1"
+    fi
 }
 
 run_part_1() {
@@ -943,19 +1023,20 @@ run_part_5() {
     rm -f "$DIR/p5.events" "$DIR/p5.go" "$DIR/p5.read" "$DIR/foreign.err"
     start_tls_cluster
 
-    # 5a: without NODE_EXTRA_CA_CERTS, private CA must be rejected.
+    # 5a: without custom CA, private CA must be rejected.
     (
-        unset NODE_EXTRA_CA_CERTS
+        unset NODE_EXTRA_CA_CERTS FOREIGN_CA_FILE
         FOREIGN_URL1="$(tls_url 1)" \
         FOREIGN_RW_SEED="$TLS_RW_SEED" \
         run_foreign 5-untrusted
     ) 2> "$DIR/foreign.err" \
         || fail "foreign part 5-untrusted failed: $(cat "$DIR/foreign.err")"
 
-    # 5b: with NODE_EXTRA_CA_CERTS, connect ONLY to proxy 1, discover proxies 2 and 3,
+    # 5b: with private CA, connect ONLY to proxy 1, discover proxies 2 and 3,
     # fail over when TLS node 1 stops, read while down, then publish after node 1 returns.
     : > "$DIR/p5.events"
     NODE_EXTRA_CA_CERTS="$DIR/tls/ca.pem" \
+    FOREIGN_CA_FILE="$DIR/tls/ca.pem" \
     FOREIGN_URL1="$(tls_url 1)" \
     FOREIGN_RW_SEED="$TLS_RW_SEED" \
     FOREIGN_QUEUE="foreign-tls" \
