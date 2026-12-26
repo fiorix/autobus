@@ -543,6 +543,53 @@ fn a_registry_that_lost_the_boot_the_store_began_is_refused() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// The node has read the list of its starts and is about to add this one when the
+// disk stops answering. It has to end, or nobody ever starts it again.
+#[test]
+#[ignore = "waits for the minute after which a disk counts as one that hangs"]
+fn a_node_whose_disk_hangs_while_it_notes_its_start_ends_by_itself() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("node-note-hangs-{}", std::process::id()));
+    let (data, client) = cluster(&dir);
+    let file = data.join("starts");
+    let made = Command::new("mkfifo").arg(&file).status();
+    assert!(made.expect("mkfifo runs").success());
+
+    let mut child = Command::new(BIN)
+        .args(["run", "--data"])
+        .arg(&data)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run starts");
+    let started = Instant::now();
+    // The first read has its answer, and the next one waits for ever. If the
+    // node ends before it reads at all, nothing waits for this thread.
+    let answered = file.clone();
+    thread::spawn(move || std::fs::write(answered, ""));
+    let exit = loop {
+        let exit = child.try_wait().expect("the node can be waited for");
+        if exit.is_some() || started.elapsed() > Duration::from_secs(90) {
+            break exit;
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    let took = started.elapsed();
+    let _ = child.kill();
+    let out = child.wait_with_output().expect("its output");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(exit.and_then(|status| status.code()), Some(1), "{stderr}");
+    assert!(took > Duration::from_secs(55), "after {took:?}: {stderr}");
+    let named = format!("the registry's log in {} answered nothing", data.display());
+    assert!(stderr.contains(&named), "{stderr}");
+
+    // Nothing of that is left once the disk answers.
+    std::fs::remove_file(&file).expect("removed");
+    let node = Node::start(&data);
+    client.publish("after");
+    node.stop_gracefully();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // A read of a pipe that nobody writes to does not return, like one of a
 // disk that hangs.
 #[test]
