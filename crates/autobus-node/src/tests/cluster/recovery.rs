@@ -477,6 +477,56 @@ fn what_was_acknowledged_after_the_latest_state_that_is_left_is_told_to_be_lost(
     }
 }
 
+#[test]
+fn a_position_and_an_id_from_before_a_disaster_are_not_taken_for_new_ones() {
+    let mut cluster = Cluster::mortal(6, Settings::default());
+    let mut seen = BTreeMap::new();
+    assert_eq!(cluster.publish(1, "orders", None), Ok((1, 1, false)));
+    // Epochs that those that are left never hear of.
+    let doomed = set(&[1, 2, 4]);
+    cluster.part(&doomed);
+    for _ in 0..60 {
+        cluster.pass(1_000);
+    }
+    let (epoch, _, _) = cluster
+        .publish(1, "orders", Some("order-7"))
+        .expect("the majority goes on");
+    assert!(epoch > 1);
+    cluster.strike(&doomed, &[3, 5, 6], &set(&[]), false, &mut seen);
+    cluster.mend(&mut seen);
+
+    // Nobody can say whether the ID was taken, until its window is over.
+    let not_yet = Err(PublishError::IdNotReady);
+    assert_eq!(cluster.publish(3, "orders", Some("order-7")), not_yet);
+    assert_eq!(cluster.publish(3, "orders", None), Ok((1, 1, false)));
+    let window_ms = cluster.view().cluster.max_dedup_window_ms;
+    cluster.pass(window_ms - 10_000);
+    assert_eq!(cluster.publish(3, "orders", Some("order-7")), not_yet);
+    cluster.pass(20_000);
+    let taken = cluster.publish(3, "orders", Some("order-7"));
+    assert_eq!(taken, Ok((1, 2, false)));
+    let again = cluster.publish(3, "orders", Some("order-7"));
+    assert_eq!(again, Ok((1, 2, true)));
+
+    // The same numbers in another generation are another place. Whoever saw
+    // the epoch that nobody knows is told of the break as everybody else.
+    cluster.pass(100);
+    let after = |generation, epoch| {
+        ReadStart::After(Cursor::At {
+            generation,
+            epoch: Epoch::new(epoch).expect("an epoch"),
+            offset: Offset::new(1).expect("an offset"),
+        })
+    };
+    for node in [3, 5, 6] {
+        let old = cluster.read_from(node, after(GENERATION, 1));
+        assert_eq!(old[old.len() - 3..], ["gap>0:0", "1:1", "1:2"], "{old:?}");
+        let unknown = cluster.read_from(node, after(GENERATION, epoch));
+        assert_eq!(unknown, ["gap>0:0", "1:1", "1:2"]);
+        assert_eq!(cluster.read_from(node, after(NEXT, 1)), ["1:2"]);
+    }
+}
+
 // What the schedules through a disaster went through, all together.
 #[derive(Debug, Default)]
 struct Struck {
