@@ -30,6 +30,15 @@
 #   8. Stop publishers, read back every acknowledged record from every node,
 #      once and in order, with --fail-on-gap, and verify `queue info`,
 #      `queue info --after`, and `queue list` across all 4 nodes (uncounted=0).
+#   8b. Stop voter node 3, grant a new admin key with `local add-admin-key`,
+#       start node 3, verify the new key lists keys and `key list` attributes
+#       it to `node 3` (`by_node: 3`, no `by`), revoke it, restart node 3,
+#       and confirm it stays revoked.
+#   8c. Stop non-voter node 4, remove its registry directory, confirm `run`
+#       refuses, run `local rebind-registry`, restart node 4, verify same node
+#       with a new `replica_id` and `previous_replica` in JSON, confirm the
+#       same on voter node 3 is refused with "demote it first", and rebalance
+#       so rebound node 4 takes shards again.
 #   9. Drain node 4, verify `node remove 4` refuses naming how many copies stay
 #      and how long it still holds them, shorten retention (above the default
 #      2-minute dedup window), remove node 4 once its copies trim, verify its
@@ -1176,6 +1185,161 @@ VOTER_MS=$(printf '%s\n' "$VOTER_MAX" | awk '{ print $1 }')
 VOTER_PHASE=$(printf '%s\n' "$VOTER_MAX" | awk '{ print $2 }')
 VOTER_NODE=$(printf '%s\n' "$VOTER_MAX" | awk '{ print $3 }')
 VOTER_SHARD=$(printf '%s\n' "$VOTER_MAX" | awk '{ print $4 }')
+
+echo "== 8b. local add-admin-key on voter node 3, verify by_node, revoke, restart"
+"$BIN" key gen --json --out "$DIR/grant.nk" > "$DIR/grant-gen.json" 2> "$DIR/grant-gen.err" \
+    || fail "key gen for local add-admin-key failed: $(cat "$DIR/grant-gen.err")"
+GRANT_PUB=$(sed -n 's/.*"public_key":"\([^"]*\)".*/\1/p' "$DIR/grant-gen.json")
+[ -n "$GRANT_PUB" ] || fail "missing public_key in $(cat "$DIR/grant-gen.json")"
+
+code=0
+"$BIN" --server "$(url 1)" --key "$DIR/grant.nk" key list > /dev/null 2> "$DIR/grant-pre.err" || code=$?
+expect "$code" 4 "ungranted key list exit code"
+
+stop 3 TERM 0
+env -u AUTOBUS_KEY "$BIN" --json local add-admin-key --data "$DIR/n3" --pubkey "$GRANT_PUB" \
+    > "$DIR/grant-add.json" 2> "$DIR/grant-add.err" \
+    || fail "local add-admin-key failed: $(cat "$DIR/grant-add.err")"
+grep -q '"node":3' "$DIR/grant-add.json" \
+    || fail "local add-admin-key json missing node:3: $(cat "$DIR/grant-add.json")"
+grep -q '"state":"pending"' "$DIR/grant-add.json" \
+    || fail "local add-admin-key json missing pending state: $(cat "$DIR/grant-add.json")"
+
+start 3
+nodes_up 1 4
+nodes_up 3 4
+
+grant_active=""
+for _ in $(seq 1 200); do
+    if "$BIN" --server "$(url 1)" --key "$DIR/grant.nk" key list \
+        > "$DIR/grant-klist.out" 2> "$DIR/grant-klist.err"; then
+        grant_active=yes
+        break
+    fi
+    sleep 0.1
+done
+[ -n "$grant_active" ] \
+    || fail "granted admin key did not become active on node 3 restart: $(cat "$DIR/grant-klist.err")"
+
+GRANT_BY=$(awk -F '\t' -v k="$GRANT_PUB" 'NR > 1 && $1 == k { print $4 }' "$DIR/grant-klist.out")
+expect "$GRANT_BY" "node 3" "key list BY column for voter-granted key"
+
+"$BIN" --server "$(url 1)" --key "$DIR/grant.nk" --json key list \
+    > "$DIR/grant-klist.json" 2> "$DIR/grant-klist-json.err" \
+    || fail "key list --json with granted key failed: $(cat "$DIR/grant-klist-json.err")"
+GRANT_JSON_OBJ=$(tr '{}' '\n' < "$DIR/grant-klist.json" | grep "\"key\":\"${GRANT_PUB}\"" || true)
+[ -n "$GRANT_JSON_OBJ" ] || fail "granted key missing from key list --json: $(cat "$DIR/grant-klist.json")"
+printf '%s\n' "$GRANT_JSON_OBJ" | grep -q '"by_node":3' \
+    || fail "granted key json missing by_node:3: $GRANT_JSON_OBJ"
+if printf '%s\n' "$GRANT_JSON_OBJ" | grep -q '"by":'; then
+    fail "granted key json unexpectedly included by field: $GRANT_JSON_OBJ"
+fi
+
+client 1 key revoke "$GRANT_PUB" > /dev/null
+code=0
+"$BIN" --server "$(url 1)" --key "$DIR/grant.nk" key list > /dev/null 2> "$DIR/grant-rev.err" || code=$?
+expect "$code" 4 "revoked granted key list exit code"
+
+stop 3 TERM 0
+start 3
+nodes_up 1 4
+nodes_up 3 4
+client 3 key list > "$DIR/grant-post.out"
+if grep -q "$GRANT_PUB" "$DIR/grant-post.out"; then
+    fail "revoked granted key reappeared in key list after node 3 restart: $(cat "$DIR/grant-post.out")"
+fi
+code=0
+"$BIN" --server "$(url 3)" --key "$DIR/grant.nk" key list > /dev/null 2> "$DIR/grant-post.err" || code=$?
+expect "$code" 4 "revoked granted key stayed out after node 3 restart"
+echo "   verified local add-admin-key on voter node 3 (by_node=3 / 'node 3'), revoke, and restart"
+
+echo "== 8c. local rebind-registry on non-voter node 4 and voter refusal on node 3"
+OLD_REP4=$(node_col 1 4 2)
+[ -n "$OLD_REP4" ] || fail "could not read node 4 replica_id before rebind"
+NL_PRE=$(client 1 --json node list)
+if printf '%s\n' "$NL_PRE" | grep -q '"previous_replica"'; then
+    fail "node list --json unexpectedly included previous_replica before rebind: $NL_PRE"
+fi
+
+stop 4 TERM 0
+n4_down=""
+for _ in $(seq 1 200); do
+    if [ "$(node_col 1 4 4)" = "no" ]; then
+        n4_down=yes
+        break
+    fi
+    sleep 0.1
+done
+[ -n "$n4_down" ] || fail "cluster still sees stopped node 4 as up before rebind"
+
+rm -rf "$DIR/n4/registry"
+code=0
+"$BIN" run --data "$DIR/n4" > "$DIR/run4-missing-reg.out" 2> "$DIR/run4-missing-reg.err" || code=$?
+[ "$code" -ne 0 ] || fail "autobus run unexpectedly succeeded on node 4 with registry removed"
+
+env -u AUTOBUS_KEY "$BIN" --json local rebind-registry --data "$DIR/n4" --seed "$(url 1)" \
+    > "$DIR/rebind4.json" 2> "$DIR/rebind4.err" \
+    || fail "local rebind-registry on node 4 failed: $(cat "$DIR/rebind4.err")"
+REBIND4_NODE=$(sed -n 's/.*"node":\([0-9][0-9]*\).*/\1/p' "$DIR/rebind4.json")
+REBIND4_PREV=$(sed -n 's/.*"previous_replica":\([0-9][0-9]*\).*/\1/p' "$DIR/rebind4.json")
+NEW_REP4=$(sed -n 's/.*"replica":\([0-9][0-9]*\).*/\1/p' "$DIR/rebind4.json")
+expect "$REBIND4_NODE" "4" "rebind-registry node id"
+expect "$REBIND4_PREV" "$OLD_REP4" "rebind-registry previous_replica"
+[ -n "$NEW_REP4" ] && [ "$NEW_REP4" != "$OLD_REP4" ] \
+    || fail "rebind-registry did not assign a new replica_id (old=$OLD_REP4, out=$(cat "$DIR/rebind4.json"))"
+
+start 4
+nodes_up 1 4
+nodes_up 4 4
+shards_open 1
+expect "$(node_col 1 4 2)" "$NEW_REP4" "node 4 replica_id after rebind"
+expect "$(node_col 1 4 3)" "active" "node 4 state after rebind"
+expect "$(node_col 1 4 4)" "yes" "node 4 up column after rebind"
+expect "$(node_col 1 4 5)" "no" "node 4 voter column after rebind"
+
+NL_POST=$(client 1 --json node list)
+N4_POST_OBJ=$(printf '%s\n' "$NL_POST" | tr '{}' '\n' | grep '"node_id":4,' || true)
+[ -n "$N4_POST_OBJ" ] || fail "node 4 missing from node list --json after rebind: $NL_POST"
+printf '%s\n' "$N4_POST_OBJ" | grep -q "\"replica_id\":${NEW_REP4}" \
+    || fail "node 4 json missing new replica_id $NEW_REP4: $N4_POST_OBJ"
+printf '%s\n' "$N4_POST_OBJ" | grep -q "\"previous_replica\":${OLD_REP4}" \
+    || fail "node 4 json missing previous_replica $OLD_REP4: $N4_POST_OBJ"
+N1_POST_OBJ=$(printf '%s\n' "$NL_POST" | tr '{}' '\n' | grep '"node_id":1,' || true)
+if printf '%s\n' "$N1_POST_OBJ" | grep -q '"previous_replica"'; then
+    fail "non-rebound node 1 json unexpectedly included previous_replica: $N1_POST_OBJ"
+fi
+
+stop 3 TERM 0
+n3_down=""
+for _ in $(seq 1 200); do
+    if [ "$(node_col 1 3 4)" = "no" ]; then
+        n3_down=yes
+        break
+    fi
+    sleep 0.1
+done
+[ -n "$n3_down" ] || fail "cluster still sees stopped voter node 3 as up before rebind refusal check"
+
+code=0
+env -u AUTOBUS_KEY "$BIN" local rebind-registry --data "$DIR/n3" --seed "$(url 1)" \
+    > "$DIR/rebind3.out" 2> "$DIR/rebind3.err" || code=$?
+expect "$code" 1 "rebind-registry on voter node 3 exit code"
+grep -q "demote it first" "$DIR/rebind3.err" \
+    || fail "rebind-registry on voter node 3 did not say 'demote it first': $(cat "$DIR/rebind3.err")"
+
+start 3
+nodes_up 1 4
+nodes_up 3 4
+shards_open 1
+
+# Rebalance so rebound node 4 takes open shards again before step 9 drains it.
+REBAL3_OUT=$(client 1 shard rebalance)
+REBAL3_SLOT=$(printf '%s\n' "$REBAL3_OUT" | sed -n 's/.*started_slot=\([0-9][0-9]*\).*/\1/p')
+[ -n "$REBAL3_SLOT" ] || fail "post-rebind rebalance missing started_slot: $REBAL3_OUT"
+wait_rebalance_finished 1 "$REBAL3_SLOT"
+[ "$(open_shards_on_node 1 4)" -ge 1 ] \
+    || fail "rebound node 4 did not receive any open shard after rebalance"
+echo "   verified local rebind-registry on node 4 (replica $OLD_REP4 -> $NEW_REP4, previous_replica=$OLD_REP4) and voter refusal on node 3"
 
 echo "== 9. drain node 4, check remove refusal with copy lifetime, shorten retention, remove node 4"
 N4_BEFORE=$(open_shards_on_node 1 4)
