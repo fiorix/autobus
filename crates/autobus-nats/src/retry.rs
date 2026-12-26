@@ -8,6 +8,18 @@ use crate::envelope::{
     ERR_CODE_INVALID_REQUEST, ERR_CODE_PERMISSION_DENIED, ERR_CODE_UNKNOWN_OUTCOME, ErrorEnvelope,
 };
 
+/// Maximum backoff delay in milliseconds between retries for
+/// `recovery_in_progress` and `id_not_ready`, which report that a shard is
+/// briefly warming up cluster-wide.
+pub const FAST_READY_MAX_BACKOFF_MS: u64 = 200;
+
+/// Returns whether `reason` indicates a brief cluster-wide shard transition to
+/// ready (`recovery_in_progress` or `id_not_ready`) that should stay on the
+/// current node with capped short backoff.
+pub fn is_shard_warming_reason(reason: &str) -> bool {
+    reason == "recovery_in_progress" || reason == "id_not_ready"
+}
+
 /// Outcome of one publish attempt observed by the client.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AttemptOutcome {
@@ -165,13 +177,21 @@ impl PublishRetryState {
         match outcome {
             AttemptOutcome::TransportUncertain => {
                 self.uncertain = true;
-                self.schedule_uncertain_retry(elapsed_ms, jitter_permille)
+                self.schedule_uncertain_retry(
+                    elapsed_ms,
+                    jitter_permille,
+                    self.policy.max_backoff_ms,
+                )
             }
             AttemptOutcome::ServerError(env) => {
                 let err = &env.error;
                 if err.err_code == ERR_CODE_UNKNOWN_OUTCOME || err.reason == "unknown_outcome" {
                     self.uncertain = true;
-                    return self.schedule_uncertain_retry(elapsed_ms, jitter_permille);
+                    return self.schedule_uncertain_retry(
+                        elapsed_ms,
+                        jitter_permille,
+                        self.policy.max_backoff_ms,
+                    );
                 }
                 if err.err_code == ERR_CODE_PERMISSION_DENIED || err.code == 403 {
                     return if self.uncertain {
@@ -201,10 +221,15 @@ impl PublishRetryState {
                     };
                 }
                 if err.retryable {
-                    return if self.uncertain {
-                        self.schedule_uncertain_retry(elapsed_ms, jitter_permille)
+                    let cap_ms = if is_shard_warming_reason(&err.reason) {
+                        self.policy.max_backoff_ms.min(FAST_READY_MAX_BACKOFF_MS)
                     } else {
-                        self.schedule_explicit_retry(elapsed_ms, jitter_permille)
+                        self.policy.max_backoff_ms
+                    };
+                    return if self.uncertain {
+                        self.schedule_uncertain_retry(elapsed_ms, jitter_permille, cap_ms)
+                    } else {
+                        self.schedule_explicit_retry(elapsed_ms, jitter_permille, cap_ms)
                     };
                 }
                 if self.uncertain {
@@ -221,11 +246,16 @@ impl PublishRetryState {
         }
     }
 
-    fn schedule_explicit_retry(&self, elapsed_ms: u64, jitter_permille: u64) -> RetryAction {
+    fn schedule_explicit_retry(
+        &self,
+        elapsed_ms: u64,
+        jitter_permille: u64,
+        max_backoff_ms: u64,
+    ) -> RetryAction {
         if elapsed_ms >= self.policy.retry_timeout_ms {
             return RetryAction::ExhaustedTransient;
         }
-        let delay = self.compute_backoff(jitter_permille);
+        let delay = self.compute_backoff(jitter_permille, max_backoff_ms);
         let remaining = self.policy.retry_timeout_ms.saturating_sub(elapsed_ms);
         let clamped = delay.min(remaining);
         if clamped == 0 && remaining == 0 {
@@ -235,7 +265,12 @@ impl PublishRetryState {
         }
     }
 
-    fn schedule_uncertain_retry(&self, elapsed_ms: u64, jitter_permille: u64) -> RetryAction {
+    fn schedule_uncertain_retry(
+        &self,
+        elapsed_ms: u64,
+        jitter_permille: u64,
+        max_backoff_ms: u64,
+    ) -> RetryAction {
         if !self.policy.has_msg_id {
             return RetryAction::Ambiguous;
         }
@@ -249,20 +284,20 @@ impl PublishRetryState {
         if elapsed_ms >= safe_deadline {
             return RetryAction::Ambiguous;
         }
-        let delay = self.compute_backoff(jitter_permille);
+        let delay = self.compute_backoff(jitter_permille, max_backoff_ms);
         if elapsed_ms.saturating_add(delay) >= safe_deadline {
             return RetryAction::Ambiguous;
         }
         RetryAction::RetryAfterMs(delay)
     }
 
-    fn compute_backoff(&self, jitter_permille: u64) -> u64 {
+    fn compute_backoff(&self, jitter_permille: u64, max_backoff_ms: u64) -> u64 {
         let shift = self.attempts.saturating_sub(1).min(10);
         let exp = self
             .policy
             .base_backoff_ms
             .saturating_mul(1u64 << shift)
-            .min(self.policy.max_backoff_ms);
+            .min(max_backoff_ms);
         // Full jitter in [exp/2, exp].
         let half = exp / 2;
         let frac = jitter_permille.min(1000);
@@ -364,6 +399,65 @@ mod tests {
         assert_eq!(
             state.check_before_resend(11_000),
             Err(RetryAction::Ambiguous)
+        );
+    }
+
+    #[test]
+    fn shard_warming_refusals_cap_backoff_at_200ms_while_other_refusals_keep_full_cap() {
+        let rec = AttemptOutcome::ServerError(ErrorEnvelope::from_publish_error(
+            PublishError::RecoveryInProgress,
+        ));
+        let id = AttemptOutcome::ServerError(ErrorEnvelope::from_publish_error(
+            PublishError::IdNotReady,
+        ));
+        let unavail = AttemptOutcome::ServerError(ErrorEnvelope::from_publish_error(
+            PublishError::ShardUnavailable,
+        ));
+
+        let mut warming =
+            PublishRetryState::new(RetryPolicy::new(30_000, Some(120_000), true, false));
+        let expected_max = [50, 100, 200, 200, 200, 200, 200];
+        for (i, want_max) in expected_max.into_iter().enumerate() {
+            let err = if i % 2 == 0 { &rec } else { &id };
+            assert_eq!(
+                warming.on_failure(err, 100, 1000),
+                RetryAction::RetryAfterMs(want_max),
+                "attempt {}",
+                i + 1
+            );
+        }
+        // Jitter still operates inside [100, 200] at the 200 ms cap.
+        assert_eq!(
+            warming.on_failure(&rec, 100, 0),
+            RetryAction::RetryAfterMs(100)
+        );
+        assert_eq!(
+            warming.on_failure(&id, 100, 500),
+            RetryAction::RetryAfterMs(150)
+        );
+        // Still bounded by --retry-timeout.
+        assert_eq!(
+            warming.on_failure(&id, 29_950, 1000),
+            RetryAction::RetryAfterMs(50)
+        );
+        assert_eq!(
+            warming.on_failure(&id, 30_000, 1000),
+            RetryAction::ExhaustedTransient
+        );
+
+        // Other retryable refusals and lost connections keep the full 2000 ms cap.
+        let mut other =
+            PublishRetryState::new(RetryPolicy::new(30_000, Some(120_000), true, false));
+        for _ in 0..6 {
+            let _ = other.on_failure(&unavail, 100, 1000);
+        }
+        assert_eq!(
+            other.on_failure(&unavail, 100, 1000),
+            RetryAction::RetryAfterMs(2_000)
+        );
+        assert_eq!(
+            other.on_failure(&AttemptOutcome::TransportUncertain, 100, 1000),
+            RetryAction::RetryAfterMs(2_000)
         );
     }
 }

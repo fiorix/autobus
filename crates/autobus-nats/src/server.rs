@@ -50,15 +50,15 @@ use crate::admin::{
     NodeUnblockResponse, NodeUndrainRequest, NodeUndrainResponse, NodeUpdateRequest,
     NodeUpdateResponse, OffsetRangeInfo, ParsedKeyAdd, ParsedKeyRevoke, ParsedNodePromote,
     ParsedNodeRoles, ParsedShardConfirmStop, ParsedTokenCreate, ParsedTokenRevoke,
-    ShardAbandonEpochRequest, ShardAbandonEpochResponse, ShardConfirmStopRequest,
-    ShardConfirmStopResponse, ShardForceEndPlanRequest, ShardForceEndRequest,
-    ShardForceEndResponse, ShardInfoRequest, ShardListRequest, ShardRebalanceRequest,
-    ShardRebalanceResponse, TokenCreateRequest, TokenCreateResponse, TokenListRequest,
-    TokenRevokeRequest, TokenRevokeResponse, build_cluster_info, build_force_end_plan,
-    build_force_end_review, build_key_list, build_node_list, build_shard_info, build_shard_list,
-    build_token_list, format_missing_gone_description, parse_canonical_u32,
-    parse_empty_json_request, parse_optional_json_request, permissions_to_strings, phase_str,
-    roles_to_strings,
+    QueueInfoRequest, QueueInfoResponse, QueueListRequest, ShardAbandonEpochRequest,
+    ShardAbandonEpochResponse, ShardConfirmStopRequest, ShardConfirmStopResponse,
+    ShardForceEndPlanRequest, ShardForceEndRequest, ShardForceEndResponse, ShardInfoRequest,
+    ShardListRequest, ShardRebalanceRequest, ShardRebalanceResponse, TokenCreateRequest,
+    TokenCreateResponse, TokenListRequest, TokenRevokeRequest, TokenRevokeResponse,
+    build_cluster_info, build_force_end_plan, build_force_end_review, build_key_list,
+    build_node_list, build_shard_info, build_shard_list, build_token_list, encode_queue_list_page,
+    format_missing_gone_description, parse_canonical_u32, parse_empty_json_request,
+    parse_optional_json_request, permissions_to_strings, phase_str, roles_to_strings,
 };
 use crate::envelope::{
     ERR_CODE_CONFLICT, ErrorBody, ErrorEnvelope, PublishInfoResponse, PublishReply,
@@ -101,6 +101,8 @@ const API_SHARD_CONFIRM_STOP: &str = "$AB.API.SHARD.CONFIRM_STOP";
 const API_SHARD_FORCE_END: &str = "$AB.API.SHARD.FORCE_END";
 const API_SHARD_ABANDON_EPOCH: &str = "$AB.API.SHARD.ABANDON_EPOCH";
 const API_SHARD_REBALANCE: &str = "$AB.API.SHARD.REBALANCE";
+const API_QUEUE_LIST: &str = "$AB.API.QUEUE.LIST";
+const API_QUEUE_INFO_PREFIX: &str = "$AB.API.QUEUE.INFO.";
 const API_TOKEN_CREATE: &str = "$AB.API.TOKEN.CREATE";
 const API_TOKEN_LIST: &str = "$AB.API.TOKEN.LIST";
 const API_TOKEN_REVOKE: &str = "$AB.API.TOKEN.REVOKE";
@@ -1713,6 +1715,201 @@ fn handle_publish_op<B: Backend>(
         return DispatchResult::Continue;
     }
 
+    // $AB.API.QUEUE.INFO.<queue>
+    if let Some(queue_str) = subject.strip_prefix(API_QUEUE_INFO_PREFIX) {
+        if !perms.contains(Permissions::READ) {
+            return refuse_publish_permission(rt.inboxes, rt.out, &subject, reply.as_deref());
+        }
+        let Some(reply_subj) = reply else {
+            if verbose && !rt.out.send_wire(encode_ok()) {
+                rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                return DispatchResult::Fatal;
+            }
+            return DispatchResult::Continue;
+        };
+        let queue = match QueueName::new(queue_str) {
+            Ok(q) => q,
+            Err(_) => {
+                if verbose && !rt.out.send_wire(encode_ok()) {
+                    rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                    return DispatchResult::Fatal;
+                }
+                let env = ErrorEnvelope::from_read_error(ReadError::InvalidRequest);
+                return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+            }
+        };
+        let req: QueueInfoRequest = if payload.iter().all(u8::is_ascii_whitespace) {
+            QueueInfoRequest::default()
+        } else {
+            match serde_json::from_slice(&payload) {
+                Ok(req) => req,
+                Err(_) => {
+                    if verbose && !rt.out.send_wire(encode_ok()) {
+                        rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                        return DispatchResult::Fatal;
+                    }
+                    let env = ErrorEnvelope::from_read_error(ReadError::InvalidRequest);
+                    return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+                }
+            }
+        };
+        let after_cursor = match req.parse_and_validate() {
+            Ok(cursor) => cursor,
+            Err(err) => {
+                if verbose && !rt.out.send_wire(encode_ok()) {
+                    rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                    return DispatchResult::Fatal;
+                }
+                let env = ErrorEnvelope::from_read_error(err);
+                return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+            }
+        };
+        if !try_reserve_inflight(
+            &rt.shared.limits,
+            rt.inflight_msgs,
+            rt.inflight_bytes,
+            op_bytes,
+        ) {
+            return DispatchResult::Backpressured(reconstruct_pub_op(
+                subject,
+                Some(reply_subj),
+                raw_headers,
+                payload,
+                is_hpub,
+            ));
+        }
+        if verbose && !rt.out.send_wire(encode_ok()) {
+            rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+            return DispatchResult::Fatal;
+        }
+        let caller = rt.auth.as_ref().expect("authenticated").key;
+        let backend = Arc::clone(&rt.shared.backend);
+        let max_payload = rt.shared.backend.server_info().max_payload as usize;
+        let after_echo = req.after;
+        rt.spawn_inflight(async move {
+            let body = match fresh_authorized_view_or(
+                &*backend,
+                caller,
+                &subject,
+                Permissions::READ,
+                read_unavailable_envelope,
+            )
+            .await
+            {
+                Ok(_view) => match backend.queue_info(queue.clone(), after_cursor).await {
+                    Ok(info) => {
+                        let resp = QueueInfoResponse::from_queue_info(&queue, info, after_echo);
+                        let bytes = serde_json::to_vec(&resp)
+                            .expect("QueueInfoResponse serialization cannot fail");
+                        if bytes.len() > max_payload {
+                            ErrorEnvelope::from_read_error(ReadError::TooLarge {
+                                required: bytes.len() as u64,
+                            })
+                            .to_json_bytes()
+                        } else {
+                            bytes
+                        }
+                    }
+                    Err(err) => ErrorEnvelope::from_read_error(err).to_json_bytes(),
+                },
+                Err(body) => body,
+            };
+            CompletedOp {
+                reply: reply_subj,
+                inflight_bytes: op_bytes,
+                messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+            }
+        });
+        return DispatchResult::Continue;
+    }
+
+    // $AB.API.QUEUE.LIST
+    if subject == API_QUEUE_LIST {
+        if !perms.contains(Permissions::READ) {
+            return refuse_publish_permission(rt.inboxes, rt.out, &subject, reply.as_deref());
+        }
+        let Some(reply_subj) = reply else {
+            if verbose && !rt.out.send_wire(encode_ok()) {
+                rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                return DispatchResult::Fatal;
+            }
+            return DispatchResult::Continue;
+        };
+        let req: QueueListRequest = if payload.iter().all(u8::is_ascii_whitespace) {
+            QueueListRequest::default()
+        } else {
+            match serde_json::from_slice(&payload) {
+                Ok(req) => req,
+                Err(_) => {
+                    if verbose && !rt.out.send_wire(encode_ok()) {
+                        rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                        return DispatchResult::Fatal;
+                    }
+                    let env = ErrorEnvelope::from_read_error(ReadError::InvalidRequest);
+                    return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+                }
+            }
+        };
+        let (after_queue, max_items) = match req.parse_and_validate() {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                if verbose && !rt.out.send_wire(encode_ok()) {
+                    rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                    return DispatchResult::Fatal;
+                }
+                let env = ErrorEnvelope::from_read_error(err);
+                return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+            }
+        };
+        if !try_reserve_inflight(
+            &rt.shared.limits,
+            rt.inflight_msgs,
+            rt.inflight_bytes,
+            op_bytes,
+        ) {
+            return DispatchResult::Backpressured(reconstruct_pub_op(
+                subject,
+                Some(reply_subj),
+                raw_headers,
+                payload,
+                is_hpub,
+            ));
+        }
+        if verbose && !rt.out.send_wire(encode_ok()) {
+            rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+            return DispatchResult::Fatal;
+        }
+        let caller = rt.auth.as_ref().expect("authenticated").key;
+        let backend = Arc::clone(&rt.shared.backend);
+        let max_payload = rt.shared.backend.server_info().max_payload as usize;
+        rt.spawn_inflight(async move {
+            let body = match fresh_authorized_view_or(
+                &*backend,
+                caller,
+                API_QUEUE_LIST,
+                Permissions::READ,
+                read_unavailable_envelope,
+            )
+            .await
+            {
+                Ok(_view) => match backend.queues(after_queue, max_items).await {
+                    Ok(page) => match encode_queue_list_page(page, max_payload) {
+                        Ok(bytes) => bytes,
+                        Err(err) => ErrorEnvelope::from_read_error(err).to_json_bytes(),
+                    },
+                    Err(err) => ErrorEnvelope::from_read_error(err).to_json_bytes(),
+                },
+                Err(body) => body,
+            };
+            CompletedOp {
+                reply: reply_subj,
+                inflight_bytes: op_bytes,
+                messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+            }
+        });
+        return DispatchResult::Continue;
+    }
+
     // Standard request-reply $AB.API.* subjects sharing the same permission,
     // decode, in-flight reservation, +OK, and single-reply dispatch pipeline.
     let frame = PublishFrame {
@@ -2679,11 +2876,16 @@ where
     DispatchResult::Continue
 }
 
-async fn fresh_authorized_view<B: Backend>(
+fn read_unavailable_envelope() -> ErrorEnvelope {
+    ErrorEnvelope::from_read_error(ReadError::Unavailable)
+}
+
+async fn fresh_authorized_view_or<B: Backend>(
     backend: &B,
     caller: ClientKey,
     subject: &str,
     required_perm: Permissions,
+    on_not_ready: fn() -> ErrorEnvelope,
 ) -> Result<Arc<autobus_core::registry::RegistryView>, Vec<u8>> {
     match backend.registry().await {
         Ok(view) => {
@@ -2696,8 +2898,24 @@ async fn fresh_authorized_view<B: Backend>(
                 .to_json_bytes())
             }
         }
-        Err(_) => Err(ErrorEnvelope::ingress_not_ready().to_json_bytes()),
+        Err(_) => Err(on_not_ready().to_json_bytes()),
     }
+}
+
+async fn fresh_authorized_view<B: Backend>(
+    backend: &B,
+    caller: ClientKey,
+    subject: &str,
+    required_perm: Permissions,
+) -> Result<Arc<autobus_core::registry::RegistryView>, Vec<u8>> {
+    fresh_authorized_view_or(
+        backend,
+        caller,
+        subject,
+        required_perm,
+        ErrorEnvelope::ingress_not_ready,
+    )
+    .await
 }
 
 async fn handle_api_info<B: Backend>(caller: ClientKey, backend: Arc<B>, _req: ()) -> Vec<u8> {
@@ -3464,6 +3682,11 @@ async fn handle_api_token_create<B: Backend>(
         ))
         .to_json_bytes(),
         Ok(Err(Rejected::TokenRefused)) => ErrorEnvelope::token_expired().to_json_bytes(),
+        Ok(Err(Rejected::Invalid)) => ErrorEnvelope::invalid_request(format!(
+            "token create rejected as invalid (expires_ms must be at most {} ms / 365 days ahead of registry time, uses >= 1, and token_id must not conflict with an existing token)",
+            autobus_core::registry::MAX_TOKEN_LIFE_MS
+        ))
+        .to_json_bytes(),
         Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
         Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
     }

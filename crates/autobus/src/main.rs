@@ -12,6 +12,7 @@ mod duration;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use autobus_nats::{ClientConfig, NKeySeed};
 use clap::{Args, Parser, Subcommand};
@@ -32,6 +33,8 @@ pub const EXIT_AUTH: u8 = 4;
 pub const EXIT_AMBIGUOUS: u8 = 5;
 /// Exit code: gap encountered during read with `--fail-on-gap`.
 pub const EXIT_GAP: u8 = 6;
+/// Default per-request timeout when `--timeout` / `AUTOBUS_TIMEOUT` is omitted.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -68,15 +71,9 @@ pub struct GlobalOpts {
     #[arg(long, global = true, env = "AUTOBUS_CA", value_name = "FILE")]
     pub ca: Option<PathBuf>,
 
-    /// Per-request timeout (e.g. `10s`).
-    #[arg(
-        long,
-        global = true,
-        env = "AUTOBUS_TIMEOUT",
-        default_value = "10s",
-        value_name = "DUR"
-    )]
-    pub timeout: String,
+    /// Per-request timeout (e.g. `10s`; defaults to 10s, or 60s for `queue list`).
+    #[arg(long, global = true, env = "AUTOBUS_TIMEOUT", value_name = "DUR")]
+    pub timeout: Option<String>,
 
     /// Emit machine-readable JSON or streaming JSONL on stdout.
     #[arg(long, global = true)]
@@ -109,12 +106,25 @@ enum Commands {
     Node(cmd_admin::NodeArgs),
     /// Inspect cluster shards and epoch recovery state.
     Shard(cmd_admin::ShardArgs),
+    /// Inspect queues and record counts.
+    Queue(cmd_admin::QueueArgs),
     /// Manage cluster join tokens.
     Token(cmd_admin::TokenArgs),
     /// Manage client NKeys.
     Key(cmd_admin::KeyArgs),
     /// Look into the directories of a node that does not run.
     Local(cmd_local::LocalArgs),
+}
+
+/// Resolves `--timeout` / `AUTOBUS_TIMEOUT`, falling back to `default` when
+/// omitted.
+pub fn resolve_timeout(global: &GlobalOpts, default: Duration) -> Result<Duration, (u8, String)> {
+    match global.timeout.as_deref() {
+        Some(raw) => {
+            parse_duration(raw).map_err(|e| (EXIT_INVALID_ARG, format!("invalid --timeout: {e}")))
+        }
+        None => Ok(default),
+    }
 }
 
 /// Builds a [`ClientConfig`] from global CLI flags and environment variables.
@@ -158,8 +168,7 @@ pub fn build_client_config(global: &GlobalOpts) -> Result<ClientConfig, (u8, Str
         None => None,
     };
 
-    let request_timeout = parse_duration(&global.timeout)
-        .map_err(|e| (EXIT_INVALID_ARG, format!("invalid --timeout: {e}")))?;
+    let request_timeout = resolve_timeout(global, DEFAULT_REQUEST_TIMEOUT)?;
 
     Ok(ClientConfig {
         servers,
@@ -207,6 +216,7 @@ fn main() -> ExitCode {
             Commands::Cluster(args) => cmd_admin::run_cluster(&cli.global, args).await,
             Commands::Node(args) => cmd_admin::run_node(&cli.global, args).await,
             Commands::Shard(args) => cmd_admin::run_shard(&cli.global, args).await,
+            Commands::Queue(args) => cmd_admin::run_queue(&cli.global, args).await,
             Commands::Token(args) => cmd_admin::run_token(&cli.global, args).await,
             Commands::Key(args) => cmd_admin::run_key(&cli.global, args).await,
             Commands::Local(args) => cmd_local::run(&cli.global, args),

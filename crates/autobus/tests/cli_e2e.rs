@@ -328,7 +328,7 @@ async fn pub_streaming_concurrency_dedup_refresh_and_exit_codes() {
             "orders",
             "x",
             "--retry-timeout",
-            "400ms",
+            "1s",
         ],
         None,
     )
@@ -355,7 +355,7 @@ async fn pub_streaming_concurrency_dedup_refresh_and_exit_codes() {
             "--id",
             "ambig-42",
             "--retry-timeout",
-            "400ms",
+            "1s",
         ],
         None,
     )
@@ -2216,7 +2216,7 @@ async fn pub_and_read_retry_503_on_connect_and_treat_other_http_refusals_as_fina
             "bootq",
             "stuck",
             "--retry-timeout",
-            "500ms",
+            "1s",
         ],
         None,
     )
@@ -2235,7 +2235,7 @@ async fn pub_and_read_retry_503_on_connect_and_treat_other_http_refusals_as_fina
             "--key",
             key,
             "--timeout",
-            "500ms",
+            "1s",
             "read",
             "bootq",
         ],
@@ -2962,7 +2962,7 @@ async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
     .await;
     assert_eq!(retried_ok.status.code(), Some(0));
 
-    for _ in 0..8 {
+    for _ in 0..16 {
         backend.script_admin(Err(AdminError::NotReady));
     }
     let retry_exhausted = run_cli(
@@ -2972,7 +2972,7 @@ async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
             "--key",
             admin_key,
             "--timeout",
-            "150ms",
+            "1s",
             "shard",
             "confirm-stop",
             "0",
@@ -2990,6 +2990,11 @@ async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
     )
     .await;
     assert_eq!(retry_exhausted.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&retry_exhausted.stderr).contains("not ready"),
+        "stderr={}",
+        String::from_utf8_lossy(&retry_exhausted.stderr)
+    );
 
     handle.shutdown();
     task.await.expect("stopped");
@@ -8964,7 +8969,7 @@ async fn ops_cli_commands_text_json_dry_run_concerns_force_listings_and_exit_cod
     assert!(ch_err.contains("inspect"), "stderr={ch_err}");
 
     // 8. Exit 3 (retryable cluster error) when NotReady persists past --timeout.
-    for _ in 0..8 {
+    for _ in 0..16 {
         backend.script_admin(Err(AdminError::NotReady));
     }
     let retry_out = run_cli(
@@ -8974,7 +8979,7 @@ async fn ops_cli_commands_text_json_dry_run_concerns_force_listings_and_exit_cod
             "--key",
             admin,
             "--timeout",
-            "150ms",
+            "1s",
             "node",
             "drain",
             "3",
@@ -8983,6 +8988,11 @@ async fn ops_cli_commands_text_json_dry_run_concerns_force_listings_and_exit_cod
     )
     .await;
     assert_eq!(retry_out.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&retry_out.stderr).contains("not ready"),
+        "stderr={}",
+        String::from_utf8_lossy(&retry_out.stderr)
+    );
     backend.clear_scripts();
 
     // Exit 1 on UnknownNode (404).
@@ -9731,7 +9741,7 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
     assert!(backend.recorded_admin_commands().is_empty());
 
     // Persistent `NotReached { node: 3 }` exits 3 and names node 3.
-    for _ in 0..8 {
+    for _ in 0..16 {
         backend.script_admin(Err(AdminError::NotReached { node: NodeId(3) }));
     }
     let nr_fail = run_cli(
@@ -9741,7 +9751,7 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
             "--key",
             admin,
             "--timeout",
-            "150ms",
+            "1s",
             "node",
             "remove",
             "4",
@@ -9757,7 +9767,7 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
     backend.clear_scripts();
 
     // Persistent `NotReady` on `node remove` exits 3 and explains voters holding prior slots.
-    for _ in 0..8 {
+    for _ in 0..16 {
         backend.script_admin(Err(AdminError::NotReady));
     }
     let nready_fail = run_cli(
@@ -9767,7 +9777,7 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
             "--key",
             admin,
             "--timeout",
-            "150ms",
+            "1s",
             "node",
             "remove",
             "4",
@@ -10106,7 +10116,7 @@ async fn cli_node_update_roles_keys_tokens_rebalance_and_multipage_lists() {
             "--key",
             admin,
             "--timeout",
-            "350ms",
+            "1s",
             "node",
             "update",
             "1",
@@ -10352,7 +10362,55 @@ async fn cli_node_update_roles_keys_tokens_rebalance_and_multipage_lists() {
             .contains(&format!("key {} revoked", second_admin_seed.public_key()))
     );
 
-    // 6. `autobus token list` shows BY, `autobus token revoke` handles lost-answer retry and unknown token.
+    // 6. `autobus token create` refuses --ttl > 365d locally (exit 2 before connecting)
+    //    and documents the limit in `--help`; `autobus token list` shows BY, and
+    //    `autobus token revoke` handles lost-answer retry and unknown token.
+    let tc_help = run_cli(&["token", "create", "--help"], None).await;
+    assert_eq!(tc_help.status.code(), Some(0));
+    let tc_help_out = String::from_utf8_lossy(&tc_help.stdout);
+    assert!(
+        tc_help_out.contains("365d"),
+        "token create --help must name 365d limit: {tc_help_out}"
+    );
+
+    backend.clear_admin_commands();
+    let tc_too_long = run_cli(
+        &[
+            "--server",
+            "ws://127.0.0.1:1",
+            "--key",
+            admin,
+            "token",
+            "create",
+            "--ttl",
+            "366d",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(tc_too_long.status.code(), Some(2));
+    let tc_long_err = String::from_utf8_lossy(&tc_too_long.stderr);
+    assert!(
+        tc_long_err.contains("365d")
+            && tc_long_err.contains(&autobus_core::registry::MAX_TOKEN_LIFE_MS.to_string()),
+        "stderr={tc_long_err}"
+    );
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    let tc_max_ok = run_cli(
+        &[
+            "--server", &url, "--key", admin, "--json", "token", "create", "--ttl", "365d",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        tc_max_ok.status.code(),
+        Some(0),
+        "365d boundary must succeed; stderr={}",
+        String::from_utf8_lossy(&tc_max_ok.stderr)
+    );
+
     let tl_text_out = run_cli(&["--server", &url, "--key", admin, "token", "list"], None).await;
     assert_eq!(tl_text_out.status.code(), Some(0));
     let tl_text = String::from_utf8_lossy(&tl_text_out.stdout);
@@ -10510,7 +10568,7 @@ async fn cli_node_update_roles_keys_tokens_rebalance_and_multipage_lists() {
     .await;
     assert_eq!(tl_multi.status.code(), Some(0));
     let tl_resp: TokenListResponse = serde_json::from_slice(&tl_multi.stdout).expect("tl json");
-    assert_eq!(tl_resp.tokens.len(), 3);
+    assert_eq!(tl_resp.tokens.len(), 4);
     assert_eq!(tl_resp.next_cursor, None);
 
     let kl_multi = run_cli(
@@ -10525,6 +10583,548 @@ async fn cli_node_update_roles_keys_tokens_rebalance_and_multipage_lists() {
     assert_eq!(kl_resp.keys.len(), 4);
     assert_eq!(kl_resp.next_cursor, None);
     backend.set_max_payload(1 << 20);
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn pub_recovery_and_id_not_ready_cap_backoff_without_rotating_nodes() {
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x84; 16]);
+    let gen_id = GenerationId([0x85; 16]);
+    let seed = NKeySeed::generate_user();
+    let key_path = write_seed_file(dir.path(), "rw.nk", &seed);
+    let key = key_path.to_str().expect("utf8");
+
+    let b1 = StubBackend::new(cluster, gen_id);
+    let b2 = StubBackend::new(cluster, gen_id);
+    b1.grant_key(seed.client_key(), Permissions::ALL);
+    b2.grant_key(seed.client_key(), Permissions::ALL);
+
+    let (addr1, h1, t1) = spawn_server(Arc::clone(&b1)).await;
+    let (addr2, h2, t2) = spawn_server(Arc::clone(&b2)).await;
+    let url1 = format!("ws://{addr1}");
+    let url2 = format!("ws://{addr2}");
+    b1.set_connect_urls(vec![addr2.to_string()]);
+
+    // 1. Six consecutive recovery_in_progress / id_not_ready refusals on node 1
+    //    must stay on node 1 (zero writes on node 2, zero reconnects in verbose
+    //    stderr) and cap every retry pause at <= 200 ms.
+    for i in 0..6 {
+        let err = if i % 2 == 0 {
+            PublishError::RecoveryInProgress
+        } else {
+            PublishError::IdNotReady
+        };
+        b1.script_publish(Err(err));
+    }
+    let out = run_cli(
+        &[
+            "-v",
+            "--server",
+            &url1,
+            "--key",
+            key,
+            "pub",
+            "orders",
+            "warm-ok",
+            "--retry-timeout",
+            "10s",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(b1.record_count("orders"), 1);
+    assert_eq!(b2.record_count("orders"), 0);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains(&format!("connecting to {url2}")),
+        "must not rotate nodes for recovery_in_progress/id_not_ready: {stderr}"
+    );
+    assert!(
+        !stderr.contains("reconnect=true"),
+        "reconnect must stay false: {stderr}"
+    );
+    for line in stderr.lines() {
+        if let Some(rest) = line.split("retry in ").nth(1)
+            && let Some(ms_str) = rest.split("ms").next()
+            && let Ok(ms) = ms_str.parse::<u64>()
+        {
+            assert!(ms <= 200, "backoff exceeded 200ms: {line}");
+        }
+    }
+
+    // 2. Two consecutive shard_unavailable refusals still rotate to node 2.
+    b1.script_publish(Err(PublishError::ShardUnavailable));
+    b1.script_publish(Err(PublishError::ShardUnavailable));
+    let rotated = run_cli(
+        &[
+            "-v",
+            "--server",
+            &url1,
+            "--key",
+            key,
+            "pub",
+            "orders",
+            "rotate-ok",
+            "--retry-timeout",
+            "10s",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        rotated.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&rotated.stderr)
+    );
+    assert_eq!(b2.record_count("orders"), 1);
+
+    h1.shutdown();
+    h2.shutdown();
+    t1.await.expect("t1");
+    t2.await.expect("t2");
+}
+
+#[tokio::test]
+async fn cli_queue_list_and_info_text_json_paging_uncounted_errors_and_retries() {
+    use autobus_core::id::Slot;
+    use autobus_core::ingress::{QueueEntry, QueueInfo, QueuePage};
+    use autobus_core::registry::KeyView;
+    use autobus_nats::{MAX_QUEUE_LIST_LIMIT, QueueInfoResponse, QueueListResponse};
+
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x91; 16]);
+    let gen_id = GenerationId([0x92; 16]);
+    let read_seed = NKeySeed::generate_user();
+    let pub_seed = NKeySeed::generate_user();
+    let read_key_path = write_seed_file(dir.path(), "read.nk", &read_seed);
+    let pub_key_path = write_seed_file(dir.path(), "pub.nk", &pub_seed);
+    let read_key = read_key_path.to_str().expect("utf8");
+    let pub_key = pub_key_path.to_str().expect("utf8");
+
+    let backend = StubBackend::new(cluster, gen_id);
+    let mut view = build_cli_ops_view(cluster, gen_id);
+    {
+        let keys = Arc::make_mut(&mut view.keys);
+        keys.insert(
+            read_seed.client_key(),
+            KeyView {
+                permissions: Permissions::READ,
+                name: Some("reader".into()),
+                by: None,
+                changed: Slot(1),
+            },
+        );
+        keys.insert(
+            pub_seed.client_key(),
+            KeyView {
+                permissions: Permissions::PUBLISH,
+                name: Some("publisher".into()),
+                by: None,
+                changed: Slot(1),
+            },
+        );
+    }
+    backend.set_registry_view(Some(Arc::new(view)));
+    backend.grant_key(read_seed.client_key(), Permissions::READ);
+    backend.grant_key(pub_seed.client_key(), Permissions::PUBLISH);
+
+    let pos = |off: u64| {
+        Position::new(gen_id, Epoch::FIRST, Offset::new(off).expect("off")).expect("pos")
+    };
+    let q_alpha = QueueName::new("alpha.q").expect("q");
+    for off in [1u64, 2, 3] {
+        backend.push_record_explicit(
+            q_alpha.clone(),
+            pos(off),
+            1_700_000_000_000 + off,
+            None,
+            Bytes::new(),
+            Bytes::from_static(b"rec"),
+        );
+    }
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // 1. `queue info` empty and populated (text and --json), plus `--after`.
+    let info_empty = run_cli(
+        &[
+            "--server", &url, "--key", read_key, "queue", "info", "empty.q",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        info_empty.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&info_empty.stderr)
+    );
+    let empty_text = String::from_utf8_lossy(&info_empty.stdout);
+    assert_eq!(
+        empty_text,
+        "queue: empty.q\nfirst: -\nlast: -\nrecords: 0\nuncounted: 0\n"
+    );
+    assert!(info_empty.stderr.is_empty());
+
+    let info_empty_json = run_cli(
+        &[
+            "--server", &url, "--key", read_key, "--json", "queue", "info", "empty.q",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(info_empty_json.status.code(), Some(0));
+    let empty_raw = String::from_utf8_lossy(&info_empty_json.stdout);
+    assert!(!empty_raw.contains("\"first\""));
+    assert!(!empty_raw.contains("\"last\""));
+    assert!(!empty_raw.contains("\"after\""));
+
+    let after_first = pos(1).to_string();
+    let info_after = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            read_key,
+            "queue",
+            "info",
+            "alpha.q",
+            "--after",
+            &after_first,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(info_after.status.code(), Some(0));
+    let after_text = String::from_utf8_lossy(&info_after.stdout);
+    assert!(after_text.contains("queue: alpha.q\n"), "out={after_text}");
+    assert!(
+        after_text.contains(&format!("first: {}\n", pos(1))),
+        "out={after_text}"
+    );
+    assert!(
+        after_text.contains(&format!("last: {}\n", pos(3))),
+        "out={after_text}"
+    );
+    assert!(after_text.contains("records: 2\n"), "out={after_text}");
+    assert!(
+        after_text.contains(&format!("after: {after_first}\n")),
+        "out={after_text}"
+    );
+    assert!(after_text.contains("uncounted: 0\n"), "out={after_text}");
+
+    let info_after_json = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            read_key,
+            "--json",
+            "queue",
+            "info",
+            "alpha.q",
+            "--after",
+            &after_first,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(info_after_json.status.code(), Some(0));
+    let parsed_info: QueueInfoResponse =
+        serde_json::from_slice(&info_after_json.stdout).expect("info json");
+    assert_eq!(parsed_info.queue, "alpha.q");
+    assert_eq!(parsed_info.records, 2);
+    assert_eq!(parsed_info.after.as_deref(), Some(after_first.as_str()));
+
+    // 2. `queue info` with uncounted > 0 warns on stderr and still exits 0.
+    for is_json in [false, true] {
+        backend.script_queue_info(Ok(QueueInfo {
+            first: Some(pos(1)),
+            last: Some(pos(3)),
+            records: 3,
+            uncounted: 7,
+        }));
+        let mut args = vec!["--server", &url, "--key", read_key];
+        if is_json {
+            args.push("--json");
+        }
+        args.extend(["queue", "info", "alpha.q"]);
+        let out = run_cli(&args, None).await;
+        assert_eq!(out.status.code(), Some(0));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("7") && stderr.contains("too low") && stderr.contains("no holder"),
+            "missing uncounted warning: {stderr}"
+        );
+        if is_json {
+            let resp: QueueInfoResponse =
+                serde_json::from_slice(&out.stdout).expect("clean json on stdout");
+            assert_eq!(resp.uncounted, 7);
+        }
+    }
+
+    // 3. `queue list` follows multiple pages including an empty middle page,
+    //    requests MAX_QUEUE_LIST_LIMIT, takes max uncounted across pages (never
+    //    summing), warns on uncounted > 0, and exits 0.
+    //    3a. Three pages each reporting uncounted=7 -> combined uncounted is 7.
+    let script_pages_with_uncounted = |u1: u64, u2: u64, u3: u64| {
+        backend.script_queues(Ok(QueuePage {
+            queues: vec![QueueEntry {
+                queue: QueueName::new("alpha.q").expect("q"),
+                first: pos(1),
+                last: pos(3),
+                records: 3,
+            }],
+            next_after: Some(QueueName::new("alpha.q").expect("q")),
+            uncounted: u1,
+        }));
+        backend.script_queues(Ok(QueuePage {
+            queues: Vec::new(),
+            next_after: Some(QueueName::new("mid.marker").expect("q")),
+            uncounted: u2,
+        }));
+        backend.script_queues(Ok(QueuePage {
+            queues: vec![QueueEntry {
+                queue: QueueName::new("zeta.q").expect("q"),
+                first: pos(10),
+                last: pos(15),
+                records: 6,
+            }],
+            next_after: None,
+            uncounted: u3,
+        }));
+    };
+
+    script_pages_with_uncounted(7, 7, 7);
+    let list_text = run_cli(
+        &["--server", &url, "--key", read_key, "queue", "list"],
+        None,
+    )
+    .await;
+    assert_eq!(list_text.status.code(), Some(0));
+    let lt_stdout = String::from_utf8_lossy(&list_text.stdout);
+    let lt_lines: Vec<&str> = lt_stdout.lines().collect();
+    assert_eq!(lt_lines.len(), 3, "out={lt_stdout}");
+    assert_eq!(lt_lines[0], "QUEUE\tFIRST\tLAST\tRECORDS");
+    assert_eq!(lt_lines[1], format!("alpha.q\t{}\t{}\t3", pos(1), pos(3)));
+    assert_eq!(lt_lines[2], format!("zeta.q\t{}\t{}\t6", pos(10), pos(15)));
+    let lt_stderr = String::from_utf8_lossy(&list_text.stderr);
+    assert!(
+        lt_stderr.contains("warning: 7 offset(s)")
+            && lt_stderr.contains("too low")
+            && lt_stderr.contains("no holder"),
+        "stderr={lt_stderr}"
+    );
+    assert_eq!(
+        backend.queues_log().first().map(|(_, lim)| *lim),
+        Some(MAX_QUEUE_LIST_LIMIT)
+    );
+
+    // 3b. Three pages reporting 7, 0, 9 -> combined uncounted is max = 9.
+    script_pages_with_uncounted(7, 0, 9);
+    let list_json = run_cli(
+        &[
+            "--server", &url, "--key", read_key, "--json", "queue", "list",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(list_json.status.code(), Some(0));
+    let parsed_list: QueueListResponse =
+        serde_json::from_slice(&list_json.stdout).expect("list json");
+    assert_eq!(parsed_list.queues.len(), 2);
+    assert_eq!(parsed_list.queues[0].queue, "alpha.q");
+    assert_eq!(parsed_list.queues[1].queue, "zeta.q");
+    assert_eq!(parsed_list.next_after, None);
+    assert_eq!(parsed_list.uncounted, 9);
+    let lj_stderr = String::from_utf8_lossy(&list_json.stderr);
+    assert!(
+        lj_stderr.contains("warning: 9 offset(s)") && lj_stderr.contains("too low"),
+        "stderr={lj_stderr}"
+    );
+
+    // 3c. Non-advancing cursor (next_after == after and next_after < after)
+    //     fails with exit 1 and prints nothing to stdout.
+    for bad_next in ["beta.q", "alpha.q"] {
+        backend.script_queues(Ok(QueuePage {
+            queues: vec![QueueEntry {
+                queue: QueueName::new("beta.q").expect("q"),
+                first: pos(1),
+                last: pos(2),
+                records: 2,
+            }],
+            next_after: Some(QueueName::new("beta.q").expect("q")),
+            uncounted: 0,
+        }));
+        backend.script_queues(Ok(QueuePage {
+            queues: Vec::new(),
+            next_after: Some(QueueName::new(bad_next).expect("q")),
+            uncounted: 0,
+        }));
+        let stuck = run_cli(
+            &["--server", &url, "--key", read_key, "queue", "list"],
+            None,
+        )
+        .await;
+        assert_eq!(
+            stuck.status.code(),
+            Some(1),
+            "bad_next={bad_next} stderr={}",
+            String::from_utf8_lossy(&stuck.stderr)
+        );
+        assert!(
+            stuck.stdout.is_empty(),
+            "non-advancing page must not emit partial output: {}",
+            String::from_utf8_lossy(&stuck.stdout)
+        );
+        let stuck_err = String::from_utf8_lossy(&stuck.stderr);
+        assert!(
+            stuck_err.contains("non-advancing cursor"),
+            "stderr={stuck_err}"
+        );
+    }
+
+    // 4. `queue list` transparently resumes across max_payload-cut pages.
+    for i in 0..5u64 {
+        let q = QueueName::new(&format!("long-{i:02}.{}", "m".repeat(45))).expect("q");
+        backend.push_record_explicit(
+            q,
+            pos(20 + i),
+            1_700_000_000_200 + i,
+            None,
+            Bytes::new(),
+            Bytes::from_static(b"v"),
+        );
+    }
+    backend.set_max_payload(600);
+    let cut_out = run_cli(
+        &[
+            "--server", &url, "--key", read_key, "--json", "queue", "list",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        cut_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&cut_out.stderr)
+    );
+    let cut_resp: QueueListResponse = serde_json::from_slice(&cut_out.stdout).expect("cut json");
+    assert_eq!(cut_resp.queues.len(), 6);
+    assert_eq!(cut_resp.queues[0].queue, "alpha.q");
+    assert_eq!(cut_resp.next_after, None);
+    assert!(cut_out.stderr.is_empty());
+    backend.set_max_payload(1 << 20);
+
+    // 5. Permission denied (exit 4), invalid args/cursor (exit 2),
+    //    HistoryUnavailable (exit 1), transient Unavailable retry (exit 0),
+    //    persistent Unavailable timeout (exit 3).
+    let no_perm_list = run_cli(&["--server", &url, "--key", pub_key, "queue", "list"], None).await;
+    assert_eq!(no_perm_list.status.code(), Some(4));
+    let no_perm_info = run_cli(
+        &[
+            "--server", &url, "--key", pub_key, "queue", "info", "alpha.q",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(no_perm_info.status.code(), Some(4));
+
+    let bad_q = run_cli(
+        &[
+            "--server", &url, "--key", read_key, "queue", "info", "bad.*",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(bad_q.status.code(), Some(2));
+    let bad_cur = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            read_key,
+            "queue",
+            "info",
+            "alpha.q",
+            "--after",
+            "not-a-cursor",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(bad_cur.status.code(), Some(2));
+
+    backend.script_queue_info(Err(ReadError::InvalidCursor));
+    let server_bad_cur = run_cli(
+        &[
+            "--server", &url, "--key", read_key, "queue", "info", "alpha.q",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(server_bad_cur.status.code(), Some(2));
+
+    backend.script_queue_info(Err(ReadError::HistoryUnavailable));
+    let hist_out = run_cli(
+        &[
+            "--server", &url, "--key", read_key, "queue", "info", "alpha.q",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(hist_out.status.code(), Some(1));
+
+    // Transient Unavailable retries and succeeds for both info and list.
+    backend.script_queue_info(Err(ReadError::Unavailable));
+    let retry_info = run_cli(
+        &[
+            "--server", &url, "--key", read_key, "queue", "info", "alpha.q",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(retry_info.status.code(), Some(0));
+
+    backend.script_queues(Err(ReadError::Unavailable));
+    let retry_list = run_cli(
+        &["--server", &url, "--key", read_key, "queue", "list"],
+        None,
+    )
+    .await;
+    assert_eq!(retry_list.status.code(), Some(0));
+
+    // Persistent Unavailable exhausts --timeout 1s and exits 3.
+    for _ in 0..16 {
+        backend.script_queues(Err(ReadError::Unavailable));
+    }
+    let unavail_out = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            read_key,
+            "--timeout",
+            "1s",
+            "queue",
+            "list",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(unavail_out.status.code(), Some(3));
 
     handle.shutdown();
     task.await.expect("stopped");

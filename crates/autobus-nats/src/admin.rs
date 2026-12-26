@@ -8,6 +8,9 @@ use autobus_core::id::{
     ClientKey, Epoch, EpochKey, GenerationId, Incarnation, JoinToken, NodeId, Offset, Paths,
     Permissions, Roles, ShardId, Slot, TokenId,
 };
+use autobus_core::ingress::{QueueEntry, QueueInfo, QueuePage, ReadError};
+use autobus_core::position::Cursor;
+use autobus_core::queue::QueueName;
 use autobus_core::range::{LossRange, OffsetRange, retained, union, without};
 use autobus_core::registry::{
     Abandoned, Concern, Decision, EpochView, ExpectedState, FenceReceipt, ForcedLoss, IdHold,
@@ -4909,6 +4912,216 @@ pub fn encode_lower_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Default page size for `$AB.API.QUEUE.LIST` when `limit` is omitted.
+pub const DEFAULT_QUEUE_LIST_LIMIT: u32 = 1_000;
+
+/// Maximum `limit` accepted for a single `$AB.API.QUEUE.LIST` page (and the
+/// page size requested by `autobus queue list`).
+pub const MAX_QUEUE_LIST_LIMIT: u32 = 4_096;
+
+/// JSON request payload for `$AB.API.QUEUE.INFO.<queue>`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueInfoRequest {
+    /// Optional exclusive starting cursor; when set, `records` counts only
+    /// released records strictly after this cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+impl QueueInfoRequest {
+    /// Validates the optional `after` cursor and returns the parsed [`Cursor`].
+    pub fn parse_and_validate(&self) -> Result<Option<Cursor>, ReadError> {
+        match &self.after {
+            Some(raw) => raw
+                .parse::<Cursor>()
+                .map(Some)
+                .map_err(|_| ReadError::InvalidCursor),
+            None => Ok(None),
+        }
+    }
+}
+
+/// JSON reply payload for `$AB.API.QUEUE.INFO.<queue>`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct QueueInfoResponse {
+    /// Queue name.
+    pub queue: String,
+    /// Position of the first released record (`generation:epoch:offset`),
+    /// omitted when the queue has no released records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<String>,
+    /// Position of the last released record (`generation:epoch:offset`),
+    /// omitted when the queue has no released records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<String>,
+    /// Number of released records (after `after` when supplied, or all
+    /// released records otherwise).
+    pub records: u64,
+    /// Offsets on the queue's shard that could not be counted because no
+    /// holder answered.
+    pub uncounted: u64,
+    /// Echo of the `after` cursor as sent in the request, omitted when none
+    /// was supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+impl QueueInfoResponse {
+    /// Builds a [`QueueInfoResponse`] from a backend [`QueueInfo`].
+    pub fn from_queue_info(queue: &QueueName, info: QueueInfo, after: Option<String>) -> Self {
+        Self {
+            queue: queue.as_str().to_owned(),
+            first: info.first.map(|pos| pos.to_string()),
+            last: info.last.map(|pos| pos.to_string()),
+            records: info.records,
+            uncounted: info.uncounted,
+            after,
+        }
+    }
+}
+
+/// JSON request payload for `$AB.API.QUEUE.LIST`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueListRequest {
+    /// Resume strictly after this queue name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Maximum number of queues to return in this page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+impl QueueListRequest {
+    /// Validates `after` and `limit`, applying the default and maximum page
+    /// sizes.
+    pub fn parse_and_validate(&self) -> Result<(Option<QueueName>, u32), ReadError> {
+        let after = match &self.after {
+            Some(raw) => Some(QueueName::new(raw).map_err(|_| ReadError::InvalidRequest)?),
+            None => None,
+        };
+        let limit = match self.limit {
+            Some(0) => return Err(ReadError::InvalidRequest),
+            Some(n) => n.min(MAX_QUEUE_LIST_LIMIT),
+            None => DEFAULT_QUEUE_LIST_LIMIT,
+        };
+        Ok((after, limit))
+    }
+}
+
+/// One queue summary in a [`QueueListResponse`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct QueueEntryInfo {
+    /// Queue name.
+    pub queue: String,
+    /// Position of the first released record (`generation:epoch:offset`).
+    pub first: String,
+    /// Position of the last released record (`generation:epoch:offset`).
+    pub last: String,
+    /// Number of released records in this queue.
+    pub records: u64,
+}
+
+impl From<QueueEntry> for QueueEntryInfo {
+    fn from(entry: QueueEntry) -> Self {
+        Self {
+            queue: entry.queue.as_str().to_owned(),
+            first: entry.first.to_string(),
+            last: entry.last.to_string(),
+            records: entry.records,
+        }
+    }
+}
+
+/// JSON reply payload for `$AB.API.QUEUE.LIST`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct QueueListResponse {
+    /// Queues in ascending name order. A page may contain fewer queues than
+    /// requested, or none, and still have more pages when `next_after` is set.
+    pub queues: Vec<QueueEntryInfo>,
+    /// Queue name after which the next page begins, omitted on the final page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_after: Option<String>,
+    /// Offsets across all shards that could not be counted because no holder
+    /// answered.
+    pub uncounted: u64,
+}
+
+/// Encodes a backend [`QueuePage`] as JSON fitting within `max_payload` bytes.
+///
+/// If the full page exceeds `max_payload`, trailing queues are cut and
+/// `next_after` is set to the last kept queue name (even if the backend's
+/// `next_after` was `None`). Returns [`ReadError::TooLarge`] if even a single
+/// queue (or an empty envelope) cannot fit.
+pub fn encode_queue_list_page(page: QueuePage, max_payload: usize) -> Result<Vec<u8>, ReadError> {
+    let entries: Vec<QueueEntryInfo> = page.queues.into_iter().map(QueueEntryInfo::from).collect();
+    let original_next = page.next_after.map(|q| q.as_str().to_owned());
+    let uncounted = page.uncounted;
+
+    let full = QueueListResponse {
+        queues: entries,
+        next_after: original_next,
+        uncounted,
+    };
+    let full_bytes =
+        serde_json::to_vec(&full).expect("QueueListResponse serialization cannot fail");
+    if full_bytes.len() <= max_payload {
+        return Ok(full_bytes);
+    }
+
+    let entries = full.queues;
+    if entries.is_empty() {
+        return Err(ReadError::TooLarge {
+            required: full_bytes.len() as u64,
+        });
+    }
+
+    // Measure the static wrapper with an empty `queues` array and empty
+    // `next_after` string (`""`), then accumulate exact serialized entry sizes
+    // so alternating long and short queue names cannot mislead a binary search.
+    let wrapper_overhead = serde_json::to_vec(&QueueListResponse {
+        queues: Vec::new(),
+        next_after: Some(String::new()),
+        uncounted,
+    })
+    .expect("QueueListResponse serialization cannot fail")
+    .len();
+
+    let mut entries_bytes = 0usize;
+    let mut best_keep: Option<usize> = None;
+    let mut min_required = usize::MAX;
+    for (idx, entry) in entries.iter().enumerate() {
+        let entry_len = serde_json::to_vec(entry)
+            .expect("QueueEntryInfo serialization cannot fail")
+            .len();
+        entries_bytes += usize::from(idx > 0) + entry_len;
+        let next_len = serde_json::to_vec(&entry.queue)
+            .expect("queue string serialization cannot fail")
+            .len();
+        let total = wrapper_overhead + entries_bytes + next_len - 2;
+        min_required = min_required.min(total);
+        if total <= max_payload {
+            best_keep = Some(idx + 1);
+        }
+    }
+
+    let Some(keep) = best_keep else {
+        return Err(ReadError::TooLarge {
+            required: min_required as u64,
+        });
+    };
+    let last_name = entries[keep - 1].queue.clone();
+    let cut = QueueListResponse {
+        queues: entries.into_iter().take(keep).collect(),
+        next_after: Some(last_name),
+        uncounted,
+    };
+    let bytes = serde_json::to_vec(&cut).expect("QueueListResponse serialization cannot fail");
+    debug_assert!(bytes.len() <= max_payload);
+    Ok(bytes)
+}
+
 /// Decodes exactly `2 * N` lowercase hexadecimal digits into `[u8; N]`.
 pub fn parse_lower_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
     let digits = text.as_bytes();
@@ -9804,5 +10017,246 @@ mod tests {
                 total_shards: 3,
             }
         );
+    }
+
+    #[test]
+    fn queue_info_and_list_validation_page_cutting_and_1000_queue_wire_size() {
+        use autobus_core::position::Position;
+
+        let generation = GenerationId([0xab; 16]);
+        let pos = |ep: u32, off: u64| {
+            Position::new(
+                generation,
+                Epoch::new(ep).expect("ep"),
+                Offset::new(off).expect("off"),
+            )
+            .expect("pos")
+        };
+
+        // QueueInfoRequest validation.
+        assert_eq!(QueueInfoRequest::default().parse_and_validate(), Ok(None));
+        let cur = format!("{generation}:2:42");
+        assert_eq!(
+            QueueInfoRequest {
+                after: Some(cur.clone())
+            }
+            .parse_and_validate(),
+            Ok(Some(cur.parse::<Cursor>().expect("cursor")))
+        );
+        assert_eq!(
+            QueueInfoRequest {
+                after: Some("not-a-cursor".into())
+            }
+            .parse_and_validate(),
+            Err(ReadError::InvalidCursor)
+        );
+
+        // QueueInfoResponse omits first/last/after when None and echoes after verbatim.
+        let q_empty = QueueName::new("empty.q").expect("q");
+        let empty_resp = QueueInfoResponse::from_queue_info(
+            &q_empty,
+            QueueInfo {
+                first: None,
+                last: None,
+                records: 0,
+                uncounted: 5,
+            },
+            None,
+        );
+        let empty_json = serde_json::to_string(&empty_resp).expect("json");
+        assert!(!empty_json.contains("\"first\""));
+        assert!(!empty_json.contains("\"last\""));
+        assert!(!empty_json.contains("\"after\""));
+        assert!(empty_json.contains("\"uncounted\":5"));
+
+        let populated_resp = QueueInfoResponse::from_queue_info(
+            &q_empty,
+            QueueInfo {
+                first: Some(pos(1, 3)),
+                last: Some(pos(2, 99)),
+                records: 17,
+                uncounted: 0,
+            },
+            Some(cur.clone()),
+        );
+        assert_eq!(
+            populated_resp.first.as_deref(),
+            Some(format!("{generation}:1:3").as_str())
+        );
+        assert_eq!(
+            populated_resp.last.as_deref(),
+            Some(format!("{generation}:2:99").as_str())
+        );
+        assert_eq!(populated_resp.after.as_deref(), Some(cur.as_str()));
+
+        // QueueListRequest validation & limit clamping.
+        assert_eq!(
+            QueueListRequest::default().parse_and_validate(),
+            Ok((None, DEFAULT_QUEUE_LIST_LIMIT))
+        );
+        assert_eq!(
+            QueueListRequest {
+                after: None,
+                limit: Some(0),
+            }
+            .parse_and_validate(),
+            Err(ReadError::InvalidRequest)
+        );
+        assert_eq!(
+            QueueListRequest {
+                after: Some("bad.*".into()),
+                limit: Some(10),
+            }
+            .parse_and_validate(),
+            Err(ReadError::InvalidRequest)
+        );
+        assert_eq!(
+            QueueListRequest {
+                after: Some("orders.a".into()),
+                limit: Some(99_999),
+            }
+            .parse_and_validate(),
+            Ok((
+                Some(QueueName::new("orders.a").expect("q")),
+                MAX_QUEUE_LIST_LIMIT
+            ))
+        );
+
+        // Empty middle page preserves next_after untouched.
+        let empty_mid = encode_queue_list_page(
+            QueuePage {
+                queues: Vec::new(),
+                next_after: Some(QueueName::new("mid.marker").expect("q")),
+                uncounted: 3,
+            },
+            1024,
+        )
+        .expect("empty mid fits");
+        let empty_mid_resp: QueueListResponse =
+            serde_json::from_slice(&empty_mid).expect("parse empty mid");
+        assert!(empty_mid_resp.queues.is_empty());
+        assert_eq!(empty_mid_resp.next_after.as_deref(), Some("mid.marker"));
+        assert_eq!(empty_mid_resp.uncounted, 3);
+
+        // Page cutting under tight max_payload sets next_after to last kept entry
+        // even when the backend's next_after was None.
+        let entries: Vec<QueueEntry> = (0..5)
+            .map(|i| QueueEntry {
+                queue: QueueName::new(&format!("q-{i:02}.{}", "a".repeat(40))).expect("q"),
+                first: pos(1, 1),
+                last: pos(1, 10 + i),
+                records: 10 + i,
+            })
+            .collect();
+        let cut_bytes = encode_queue_list_page(
+            QueuePage {
+                queues: entries.clone(),
+                next_after: None,
+                uncounted: 2,
+            },
+            500,
+        )
+        .expect("cut fits");
+        assert!(cut_bytes.len() <= 500, "len={}", cut_bytes.len());
+        let cut_resp: QueueListResponse = serde_json::from_slice(&cut_bytes).expect("parse cut");
+        assert!(!cut_resp.queues.is_empty() && cut_resp.queues.len() < 5);
+        assert_eq!(
+            cut_resp.next_after.as_deref(),
+            Some(cut_resp.queues.last().expect("last").queue.as_str())
+        );
+        assert_eq!(cut_resp.uncounted, 2);
+
+        // Alternating long/short queue names: a 2-entry prefix ending on a short
+        // name can be smaller than a 1-entry prefix whose next_after repeats a
+        // 250-byte name; linear prefix scanning still finds the fitting prefix.
+        let long_first = QueueEntry {
+            queue: QueueName::new(&format!("a.{}", "x".repeat(248))).expect("q"),
+            first: pos(1, 1),
+            last: pos(1, 2),
+            records: 2,
+        };
+        let short_second = QueueEntry {
+            queue: QueueName::new("b").expect("q"),
+            first: pos(1, 1),
+            last: pos(1, 3),
+            records: 3,
+        };
+        let long_third = QueueEntry {
+            queue: QueueName::new(&format!("c.{}", "z".repeat(248))).expect("q"),
+            first: pos(1, 1),
+            last: pos(1, 4),
+            records: 4,
+        };
+        let one_prefix_len = serde_json::to_vec(&QueueListResponse {
+            queues: vec![QueueEntryInfo::from(long_first.clone())],
+            next_after: Some(long_first.queue.as_str().to_owned()),
+            uncounted: 0,
+        })
+        .expect("ser")
+        .len();
+        let two_prefix_len = serde_json::to_vec(&QueueListResponse {
+            queues: vec![
+                QueueEntryInfo::from(long_first.clone()),
+                QueueEntryInfo::from(short_second.clone()),
+            ],
+            next_after: Some(short_second.queue.as_str().to_owned()),
+            uncounted: 0,
+        })
+        .expect("ser")
+        .len();
+        assert!(
+            two_prefix_len < one_prefix_len,
+            "expected two-entry prefix ({two_prefix_len}) < one-entry prefix ({one_prefix_len})"
+        );
+        let alt_cut = encode_queue_list_page(
+            QueuePage {
+                queues: vec![long_first, short_second, long_third],
+                next_after: None,
+                uncounted: 0,
+            },
+            two_prefix_len,
+        )
+        .expect("two-entry prefix fits exact cap");
+        let alt_resp: QueueListResponse = serde_json::from_slice(&alt_cut).expect("parse alt");
+        assert_eq!(alt_resp.queues.len(), 2);
+        assert_eq!(alt_resp.next_after.as_deref(), Some("b"));
+
+        // Single oversized entry returns ReadError::TooLarge.
+        let too_big = encode_queue_list_page(
+            QueuePage {
+                queues: vec![entries[0].clone()],
+                next_after: None,
+                uncounted: 0,
+            },
+            80,
+        )
+        .expect_err("must be too large");
+        assert!(matches!(too_big, ReadError::TooLarge { required } if required > 80));
+
+        // 1000 and 4096 queues with ordinary names (23 bytes each) fit comfortably in 1 MiB.
+        let make_ordinary_page = |count: u64| -> Vec<u8> {
+            let items: Vec<QueueEntry> = (0..count)
+                .map(|i| QueueEntry {
+                    queue: QueueName::new(&format!("orders.svc-{i:04}.events")).expect("q"),
+                    first: pos(1, 1),
+                    last: pos(1, 100 + i),
+                    records: 100 + i,
+                })
+                .collect();
+            let next_name = format!("orders.svc-{:04}.events", count - 1);
+            encode_queue_list_page(
+                QueuePage {
+                    queues: items,
+                    next_after: Some(QueueName::new(&next_name).expect("q")),
+                    uncounted: 0,
+                },
+                1 << 20,
+            )
+            .expect("ordinary queue page fits in 1 MiB")
+        };
+        let bytes_1000 = make_ordinary_page(1_000);
+        let bytes_4096 = make_ordinary_page(MAX_QUEUE_LIST_LIMIT as u64);
+        assert_eq!(bytes_1000.len(), 144_264);
+        assert_eq!(bytes_4096.len(), 596_280);
     }
 }

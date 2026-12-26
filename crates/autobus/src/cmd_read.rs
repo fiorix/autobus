@@ -701,6 +701,7 @@ async fn read_batch_with_retry(
     let start = Instant::now();
     let mut attempt: u32 = 0;
     let mut consecutive_503: u32 = 0;
+    let mut last_server_desc: Option<String> = None;
 
     loop {
         let mut need_reconnect = false;
@@ -742,6 +743,7 @@ async fn read_batch_with_retry(
                 if consecutive_503 >= 2 {
                     need_reconnect = true;
                 }
+                last_server_desc = Some(err.description.clone());
                 reason_text = format!("{} ({})", err.code, err.description);
                 if !follow && start.elapsed() >= op_timeout {
                     eprintln!("autobus read: retryable error: {}", err.description);
@@ -762,7 +764,11 @@ async fn read_batch_with_retry(
                 need_reconnect = true;
                 reason_text = msg.clone();
                 if !follow && start.elapsed() >= op_timeout {
-                    eprintln!("autobus read: disconnected: {msg}");
+                    if let Some(ref last) = last_server_desc {
+                        eprintln!("autobus read: disconnected ({msg}); last response: {last}");
+                    } else {
+                        eprintln!("autobus read: disconnected: {msg}");
+                    }
                     return Err(EXIT_RETRYABLE);
                 }
             }
@@ -771,7 +777,11 @@ async fn read_batch_with_retry(
                 need_reconnect = true;
                 reason_text = "timed out".into();
                 if !follow && start.elapsed() >= op_timeout {
-                    eprintln!("autobus read: timed out");
+                    if let Some(ref last) = last_server_desc {
+                        eprintln!("autobus read: timed out; last response: {last}");
+                    } else {
+                        eprintln!("autobus read: timed out");
+                    }
                     return Err(EXIT_RETRYABLE);
                 }
             }

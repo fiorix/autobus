@@ -681,10 +681,12 @@ async fn fetch_pub_info_with_retry(
     let deadline = TokioInstant::now() + retry_timeout;
     let mut attempt: u32 = 0;
     let mut consecutive_503: u32 = 0;
+    let mut last_server_desc: Option<String> = None;
 
     loop {
         let client = shared_client.get();
         let mut need_reconnect = false;
+        let mut shard_warming = false;
         match client.publish_info(queue).await {
             Ok(info) => {
                 if verbose {
@@ -716,10 +718,16 @@ async fn fetch_pub_info_with_retry(
                     eprintln!("autobus pub: {}", env.error.description);
                     return Err(EXIT_ERR);
                 }
-                consecutive_503 += 1;
-                if consecutive_503 >= 2 {
-                    need_reconnect = true;
+                if autobus_nats::is_shard_warming_reason(&env.error.reason) {
+                    consecutive_503 = 0;
+                    shard_warming = true;
+                } else {
+                    consecutive_503 += 1;
+                    if consecutive_503 >= 2 {
+                        need_reconnect = true;
+                    }
                 }
+                last_server_desc = Some(env.error.description.clone());
                 if start.elapsed() >= retry_timeout {
                     eprintln!(
                         "autobus pub: timed out fetching pub info: {}",
@@ -731,14 +739,26 @@ async fn fetch_pub_info_with_retry(
             Err(ClientError::Disconnected(msg)) => {
                 need_reconnect = true;
                 if start.elapsed() >= retry_timeout {
-                    eprintln!("autobus pub: disconnected fetching pub info: {msg}");
+                    if let Some(ref last) = last_server_desc {
+                        eprintln!(
+                            "autobus pub: disconnected fetching pub info ({msg}); last response: {last}"
+                        );
+                    } else {
+                        eprintln!("autobus pub: disconnected fetching pub info: {msg}");
+                    }
                     return Err(EXIT_RETRYABLE);
                 }
             }
             Err(ClientError::Timeout) => {
                 need_reconnect = true;
                 if start.elapsed() >= retry_timeout {
-                    eprintln!("autobus pub: timed out fetching pub info");
+                    if let Some(ref last) = last_server_desc {
+                        eprintln!(
+                            "autobus pub: timed out fetching pub info; last response: {last}"
+                        );
+                    } else {
+                        eprintln!("autobus pub: timed out fetching pub info");
+                    }
                     return Err(EXIT_RETRYABLE);
                 }
             }
@@ -749,7 +769,16 @@ async fn fetch_pub_info_with_retry(
         }
 
         attempt = attempt.saturating_add(1);
-        let delay = backoff_ms(attempt);
+        let delay = if shard_warming {
+            let exp = backoff_ms(attempt).min(autobus_nats::FAST_READY_MAX_BACKOFF_MS);
+            let half = exp / 2;
+            let remaining =
+                u64::try_from(retry_timeout.saturating_sub(start.elapsed()).as_millis())
+                    .unwrap_or(u64::MAX);
+            (half + ((exp - half) * random_permille()) / 1000).min(remaining)
+        } else {
+            backoff_ms(attempt)
+        };
         if verbose {
             eprintln!(
                 "autobus pub: retrying PUB.INFO in {delay}ms (elapsed={}ms reconnect={need_reconnect})",
@@ -908,8 +937,13 @@ async fn publish_one_with_retry(
                         env.error.code, env.error.reason, env.error.description
                     );
                     let rotate = if env.error.retryable {
-                        consecutive_503 += 1;
-                        consecutive_503 >= 2
+                        if autobus_nats::is_shard_warming_reason(&env.error.reason) {
+                            consecutive_503 = 0;
+                            false
+                        } else {
+                            consecutive_503 += 1;
+                            consecutive_503 >= 2
+                        }
                     } else {
                         consecutive_503 = 0;
                         false

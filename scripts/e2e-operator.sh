@@ -5,30 +5,42 @@
 #      real): node list counts down to 0 shards to leave while the node stays
 #      up and still serves reads and publishes; a second drain without --force
 #      is refused.
-#   2. Undrain it: shows active again and receives shards on later placement.
+#   2. Undrain it and run `shard rebalance` (--dry-run then real) while
+#      publishers keep running: verify the rebalance finishes and moves shards
+#      back onto the undrained node.
 #   3. Settings: --max-planned-moves 0 pauses a drain (nothing moves); setting
-#      it back lets the shards leave and places shards back on the undrained
-#      node.
-#   4. Voter demote and promote: demote a voter (node 1, first in leader order)
+#      it back lets the shards leave, then undrain that node.
+#   4. Node weight and storage role: update node 4's weight (--dry-run then
+#      real), take its storage role away so its storage replicas leave (and
+#      confirm removing storage from a second node refuses without --force),
+#      give storage back and rebalance so it takes replicas again, then restore
+#      its weight.
+#   5. Keys and join tokens: generate and add a client key, use it to publish
+#      and read across nodes, revoke it and verify every node turns it away;
+#      create and revoke a join token and verify nobody can join with it.
+#   6. Voter demote and promote: demote a voter (node 1, first in leader order)
 #      so info shows two voters, verify cluster continues and node 1 still
 #      serves, promote it back to three voters, and check cluster cancel-voters
 #      with no pending change refuses cleanly saying no voter change is pending.
-#   5. Block and unblock both a non-voter (node 4, which cannot learn of its
+#   7. Block and unblock both a non-voter (node 4, which cannot learn of its
 #      block from the registry) and a voter holding shards: verify voter demote
 #      reminder only on the voter, confirm each blocked node takes no clients
 #      (HTTP 503) while publishers keep moving via failover, then unblock each
 #      and confirm it rejoins and serves directly again.
-#   6. Stop publishers and read back every acknowledged record from every node,
+#   8. Stop publishers and read back every acknowledged record from every node,
 #      once and in order, with --fail-on-gap.
-#   7. Drain node 4, verify `node remove 4` refuses naming how long it still
-#      holds copies, shorten retention (above the default 2-minute dedup
-#      window), remove node 4 once its copies trim, verify its daemon exits on
-#      its own and logs why, then start node 4 again and verify it exits
-#      non-zero by itself with the same reason.
+#   9. Drain node 4, verify `node remove 4` refuses naming how many copies stay
+#      and how long it still holds them, shorten retention (above the default
+#      2-minute dedup window), remove node 4 once its copies trim, verify its
+#      daemon exits on its own and logs why, then start node 4 again and verify
+#      it exits non-zero by itself with the same reason.
+#  10. `local inspect`: verify a running node refuses inspection (with and
+#      without --verify-crc), stop node 3 cleanly, and inspect it without
+#      --verify-crc, with --verify-crc, and as JSON.
 #
 # Measures and prints:
 #   - Longest publish acknowledgement wait by phase (and overall)
-#   - Drain durations (from command to 0 shards leaving)
+#   - Drain and rebalance durations
 #   - Time until each blocked node refuses direct reads (must be <= 7 s)
 #
 # The data directories must be on a filesystem the store accepts, so they
@@ -107,10 +119,42 @@ client() {
 }
 
 # Column $3 of node $2 in `node list` as shown by node $1:
-#   3=STATE 4=UP 5=VOTER 13=FULL 14=TO_LEAVE
+#   3=STATE 4=UP 5=VOTER 6=ROLES 7=WEIGHT 13=FULL 14=TO_LEAVE
 node_col() {
     "$BIN" --server "$(url "$1")" node list 2> /dev/null \
         | awk -F '\t' -v n="$2" -v col="$3" 'NR > 1 && $1 == n { print $col }'
+}
+
+# Counts how many open epochs across shards 0..3 currently assign node $2
+# as a storage replica (excluding sequencer-only assignments).
+open_replica_shards_on_node() {
+    qnode=$1
+    target=$2
+    count=0
+    for s in 0 1 2 3; do
+        line=$("$BIN" --server "$(url "$qnode")" shard info "$s" 2> /dev/null \
+            | grep 'phase=open ' | tail -n 1 || true)
+        if printf '%s\n' "$line" | grep -qE "replicas=\[[^]]*:${target}:"; then
+            count=$((count + 1))
+        fi
+    done
+    echo "$count"
+}
+
+# Waits until `info` at node $1 reports the rebalance started at slot $2 as
+# finished (checked=4/4) and all 4 shards are open with 0 unresolved epochs.
+wait_rebalance_finished() {
+    wr_node=$1
+    wr_slot=$2
+    for _ in $(seq 1 600); do
+        if "$BIN" --server "$(url "$wr_node")" info 2> /dev/null \
+            | grep -q "rebalance: finished (started_slot=${wr_slot}, checked=4/4)"; then
+            shards_open "$wr_node"
+            return 0
+        fi
+        sleep 0.05
+    done
+    fail "rebalance started_slot=$wr_slot did not finish: $("$BIN" --server "$(url "$wr_node")" info 2>&1)"
 }
 
 start() {
@@ -241,7 +285,8 @@ wait_blocked_read_refusal() {
 }
 
 set_phase() {
-    printf '%s\n' "$1" > "$DIR/phase"
+    printf '%s\n' "$1" > "$DIR/phase.tmp"
+    mv -f "$DIR/phase.tmp" "$DIR/phase"
 }
 
 # Starts a persistent `autobus pub --lines --json` worker attached to node $1
@@ -325,6 +370,31 @@ check_publishers_alive() {
         kill -0 "$ppid" 2>/dev/null || fail "publisher $n died early: $(cat "$DIR/pub$n.err")"
         [ ! -f "$DIR/pub$n.fail" ] || fail "publisher $n failed: $(cat "$DIR/pub$n.fail")"
     done
+}
+
+# Waits until every background publisher observes at least one new ack.
+wait_publishers_progress() {
+    wp_tag=$1
+    check_publishers_alive
+    for n in 1 2 3 4; do
+        wc -l < "$DIR/lat.$n" > "$DIR/before_${wp_tag}.$n"
+    done
+    for n in 1 2 3 4; do
+        before_cnt=$(cat "$DIR/before_${wp_tag}.$n")
+        progressed=""
+        for _ in $(seq 1 100); do
+            check_publishers_alive
+            after_cnt=$(wc -l < "$DIR/lat.$n")
+            if [ "$after_cnt" -gt "$before_cnt" ]; then
+                progressed=yes
+                break
+            fi
+            sleep 0.1
+        done
+        [ -n "$progressed" ] \
+            || fail "publisher on node $n (shard $((n - 1))) made no progress for 10s ($wp_tag: $before_cnt -> $after_cnt)"
+    done
+    check_publishers_alive
 }
 
 # Checks that node $1 ITSELF serves a read on $2 and an ID-bearing publish on
@@ -514,10 +584,32 @@ grep -q -- "--force" "$DIR/drain2-refuse.err" \
 expect "$(node_col "$OTHER_NODE" "$OTHER_NODE" 3)" "active" "node $OTHER_NODE stayed active after refusal"
 echo "   second drain (node $OTHER_NODE) refused without --force as expected"
 
-echo "== 2. undrain node $DRAIN_NODE"
+echo "== 2. undrain node $DRAIN_NODE and rebalance with publishers running"
 UNDRAIN_OUT=$(client "$OTHER_NODE" node undrain "$DRAIN_NODE")
 expect "$(node_col "$OTHER_NODE" "$DRAIN_NODE" 3)" "active" "node $DRAIN_NODE state after undrain"
+expect "$(open_shards_on_node "$OTHER_NODE" "$DRAIN_NODE")" "0" "node $DRAIN_NODE open shards before rebalance"
 echo "   $UNDRAIN_OUT"
+
+DRY_REBAL=$(client "$OTHER_NODE" shard rebalance --dry-run)
+expect "$(printf '%s\n' "$DRY_REBAL" | head -n 1)" "dry run: nothing was changed" "shard rebalance --dry-run first line"
+if client "$OTHER_NODE" info | grep -q "^rebalance:"; then
+    fail "info unexpectedly reported a rebalance after --dry-run"
+fi
+
+set_phase "move:rebalance"
+rebal1_start=$(date +%s%N)
+REBAL1_OUT=$(client "$OTHER_NODE" shard rebalance)
+echo "   $REBAL1_OUT"
+REBAL1_SLOT=$(printf '%s\n' "$REBAL1_OUT" | sed -n 's/.*started_slot=\([0-9][0-9]*\).*/\1/p')
+[ -n "$REBAL1_SLOT" ] || fail "shard rebalance output missing started_slot: $REBAL1_OUT"
+wait_rebalance_finished "$OTHER_NODE" "$REBAL1_SLOT"
+rebal1_ms=$((($(date +%s%N) - rebal1_start) / 1000000))
+set_phase "steady"
+REBAL1_SHARDS=$(open_shards_on_node "$OTHER_NODE" "$DRAIN_NODE")
+[ "$REBAL1_SHARDS" -ge 1 ] \
+    || fail "rebalance did not move any shard back onto undrained node $DRAIN_NODE"
+wait_publishers_progress "rebal1"
+echo "   rebalance finished in ${rebal1_ms}ms; undrained node $DRAIN_NODE now holds $REBAL1_SHARDS open shard(s)"
 
 echo "== 3. settings: --max-planned-moves 0 pauses drain, restoring it lets shards leave"
 OUT=$(client "$OTHER_NODE" config set --max-planned-moves 0)
@@ -555,16 +647,187 @@ shards_open "$OTHER_NODE"
 set_phase "steady"
 echo "   node $OTHER_NODE drained to 0 shards in ${drain2_ms}ms after restoring max-planned-moves=8"
 
-# Undrained node $DRAIN_NODE must now hold shards again (replication 3 across the 3 active nodes).
 REGAINED=$(open_shards_on_node "$OTHER_NODE" "$DRAIN_NODE")
-[ "$REGAINED" -ge 1 ] || fail "undrained node $DRAIN_NODE did not receive any shards after draining node $OTHER_NODE"
-echo "   undrained node $DRAIN_NODE now holds $REGAINED open shard(s) again"
+[ "$REGAINED" -ge 1 ] || fail "undrained node $DRAIN_NODE did not hold shards after draining node $OTHER_NODE"
+echo "   undrained node $DRAIN_NODE now holds $REGAINED open shard(s)"
 
 OUT=$(client "$OTHER_NODE" node undrain "$OTHER_NODE")
 expect "$(node_col "$OTHER_NODE" "$OTHER_NODE" 3)" "active" "node $OTHER_NODE active after undrain"
 check_publishers_alive
 
-echo "== 4. voter demote (node 1, first in leader order), continue, promote back, cancel-voters refusal"
+echo "== 4. node weight update and storage role off/on (node 4, publishers running)"
+ORIG_WEIGHT=$(node_col 1 4 7)
+[ "$(open_replica_shards_on_node 1 4)" -ge 1 ] \
+    || fail "node 4 holds no open storage replicas before weight/roles check"
+
+DRY_WT=$(client 1 node update 4 --weight 20 --dry-run)
+expect "$(printf '%s\n' "$DRY_WT" | head -n 1)" "dry run: nothing was changed" "node update --weight --dry-run first line"
+expect "$(node_col 1 4 7)" "$ORIG_WEIGHT" "node 4 weight unchanged after --dry-run"
+
+WT_UP=$(client 1 node update 4 --weight 20)
+echo "   $WT_UP"
+expect "$(node_col 1 4 7)" "20" "node 4 weight after update to 20"
+
+DRY_ROLES=$(client 1 node roles 4 --roles sequencer --dry-run)
+expect "$(printf '%s\n' "$DRY_ROLES" | head -n 1)" "dry run: nothing was changed" "node roles --dry-run first line"
+expect "$(node_col 1 4 6)" "storage,sequencer" "node 4 roles unchanged after --dry-run"
+
+set_phase "move:roles"
+roles_off_start=$(date +%s%N)
+ROLES_OFF=$(client 1 node roles 4 --roles sequencer)
+echo "   $ROLES_OFF"
+expect "$(node_col 1 4 6)" "sequencer" "node 4 roles after taking storage away"
+seen_roles_zero=""
+for _ in $(seq 1 600); do
+    left=$(node_col 1 4 14)
+    if [ "$left" = "0" ] && [ "$(open_replica_shards_on_node 1 4)" = "0" ]; then
+        seen_roles_zero=yes
+        break
+    fi
+    sleep 0.05
+done
+roles_off_ms=$((($(date +%s%N) - roles_off_start) / 1000000))
+[ -n "$seen_roles_zero" ] || fail "node 4 storage replicas did not leave after removing storage role"
+shards_open 1
+set_phase "steady"
+expect "$(node_col 1 4 3)" "active" "node 4 stayed active without storage role"
+expect "$(node_col 1 4 4)" "yes" "node 4 stayed up without storage role"
+expect "$(open_replica_shards_on_node 1 4)" "0" "node 4 holds 0 storage replicas"
+echo "   node 4 storage replicas vacated in ${roles_off_ms}ms (roles=sequencer)"
+
+# Removing storage from a second node without --force must refuse (TooFewStores).
+code=0
+"$BIN" --server "$(url 1)" node roles "$OTHER_NODE" --roles sequencer \
+    > "$DIR/roles-refuse.out" 2> "$DIR/roles-refuse.err" || code=$?
+expect "$code" 1 "second storage-role removal without --force exit code (stderr: $(cat "$DIR/roles-refuse.err"))"
+grep -q -- "--force" "$DIR/roles-refuse.err" \
+    || fail "second storage-role removal refusal missing --force hint: $(cat "$DIR/roles-refuse.err")"
+expect "$(node_col 1 "$OTHER_NODE" 6)" "storage,sequencer" "node $OTHER_NODE kept storage role after refusal"
+
+# Give storage role back to node 4 and rebalance (with weight 20) so it receives
+# storage replicas again, then restore its original weight.
+ROLES_ON=$(client 1 node roles 4 --roles storage,sequencer)
+echo "   $ROLES_ON"
+expect "$(node_col 1 4 6)" "storage,sequencer" "node 4 roles after giving storage back"
+
+set_phase "move:rebalance_weight"
+rebal2_start=$(date +%s%N)
+REBAL2_OUT=$(client 1 shard rebalance)
+echo "   $REBAL2_OUT"
+REBAL2_SLOT=$(printf '%s\n' "$REBAL2_OUT" | sed -n 's/.*started_slot=\([0-9][0-9]*\).*/\1/p')
+[ -n "$REBAL2_SLOT" ] || fail "second shard rebalance output missing started_slot: $REBAL2_OUT"
+wait_rebalance_finished 1 "$REBAL2_SLOT"
+rebal2_ms=$((($(date +%s%N) - rebal2_start) / 1000000))
+set_phase "steady"
+N4_REGAINED_REPLICAS=$(open_replica_shards_on_node 1 4)
+[ "$N4_REGAINED_REPLICAS" -ge 1 ] \
+    || fail "node 4 did not regain storage replicas after restoring storage role and rebalancing"
+WT_RESTORE=$(client 1 node update 4 --weight "$ORIG_WEIGHT")
+echo "   $WT_RESTORE"
+expect "$(node_col 1 4 7)" "$ORIG_WEIGHT" "node 4 weight restored to $ORIG_WEIGHT"
+wait_publishers_progress "roles"
+echo "   node 4 regained $N4_REGAINED_REPLICAS storage replica(s) in ${rebal2_ms}ms and weight restored to $ORIG_WEIGHT"
+
+echo "== 5. client keys (add, use, revoke across every node) and join token revocation"
+"$BIN" key gen --out "$DIR/app.nk" > "$DIR/keygen.out" 2> "$DIR/keygen.err" \
+    || fail "key gen failed: $(cat "$DIR/keygen.err")"
+APP_PUBKEY=$(awk '$1 == "public_key:" { print $2 }' "$DIR/keygen.out")
+[ -n "$APP_PUBKEY" ] || fail "key gen did not print public_key: $(cat "$DIR/keygen.out")"
+
+DRY_KADD=$(client 1 key add "$APP_PUBKEY" --perms publish,read --name e2e-app --dry-run)
+expect "$(printf '%s\n' "$DRY_KADD" | head -n 1)" "dry run: nothing was changed" "key add --dry-run first line"
+if client 1 key list | grep -q "$APP_PUBKEY"; then
+    fail "key list unexpectedly contained $APP_PUBKEY after --dry-run"
+fi
+code=0
+"$BIN" --server "$(url 1)" --key "$DIR/app.nk" info > /dev/null 2> "$DIR/key-pre.err" || code=$?
+expect "$code" 4 "unadded key info exit code (stderr: $(cat "$DIR/key-pre.err"))"
+
+KADD_OUT=$(client 1 key add "$APP_PUBKEY" --perms publish,read --name e2e-app)
+echo "   $KADD_OUT"
+client 1 key list | awk -F '\t' -v k="$APP_PUBKEY" 'NR > 1 && $1 == k && $2 == "publish,read" && $3 == "e2e-app" { found = 1 } END { exit(found ? 0 : 1) }' \
+    || fail "key list missing added key $APP_PUBKEY: $(client 1 key list)"
+
+# Use the new key across different nodes (publish via node 2, read via node 4)
+# and confirm it is refused on admin-only commands.
+"$BIN" --server "$(url 2)" --key "$DIR/app.nk" pub ops-key-test "hello-from-app-key" --id "app-key-1" \
+    > /dev/null 2> "$DIR/key-pub.err" \
+    || fail "added key failed to publish via node 2: $(cat "$DIR/key-pub.err")"
+APP_READ=$("$BIN" --server "$(url 4)" --key "$DIR/app.nk" read ops-key-test --fail-on-gap 2> "$DIR/key-read.err") \
+    || fail "added key failed to read via node 4: $(cat "$DIR/key-read.err")"
+expect "$APP_READ" "hello-from-app-key" "record read back with added key"
+code=0
+"$BIN" --server "$(url 1)" --key "$DIR/app.nk" key list > /dev/null 2> "$DIR/key-noadmin.err" || code=$?
+expect "$code" 4 "non-admin key on key list exit code (stderr: $(cat "$DIR/key-noadmin.err"))"
+
+DRY_KREV=$(client 1 key revoke "$APP_PUBKEY" --dry-run)
+expect "$(printf '%s\n' "$DRY_KREV" | head -n 1)" "dry run: nothing was changed" "key revoke --dry-run first line"
+"$BIN" --server "$(url 1)" --key "$DIR/app.nk" read ops-key-test --limit 1 > /dev/null 2> "$DIR/key-dryrev.err" \
+    || fail "key stopped working after key revoke --dry-run: $(cat "$DIR/key-dryrev.err")"
+
+KREV_OUT=$(client 1 key revoke "$APP_PUBKEY")
+echo "   $KREV_OUT"
+if client 1 key list | grep -q "$APP_PUBKEY"; then
+    fail "active key list still contained revoked key $APP_PUBKEY"
+fi
+client 1 key list --all | awk -F '\t' -v k="$APP_PUBKEY" 'NR > 1 && $1 == k && $2 == "revoked" { found = 1 } END { exit(found ? 0 : 1) }' \
+    || fail "key list --all missing revoked entry for $APP_PUBKEY: $(client 1 key list --all)"
+
+# Every node (1..4) must turn the revoked key away on info (read barrier), read, and pub.
+for n in 1 2 3 4; do
+    code=0
+    "$BIN" --server "$(url "$n")" --key "$DIR/app.nk" info \
+        > /dev/null 2> "$DIR/rev-info-$n.err" || code=$?
+    expect "$code" 4 "revoked key info at node $n (stderr: $(cat "$DIR/rev-info-$n.err"))"
+
+    code=0
+    "$BIN" --server "$(url "$n")" --key "$DIR/app.nk" read ops-key-test --limit 1 \
+        > /dev/null 2> "$DIR/rev-read-$n.err" || code=$?
+    expect "$code" 4 "revoked key read at node $n (stderr: $(cat "$DIR/rev-read-$n.err"))"
+
+    code=0
+    "$BIN" --server "$(url "$n")" --key "$DIR/app.nk" pub ops-key-test "after-revoke-$n" --id "after-revoke-$n" \
+        > /dev/null 2> "$DIR/rev-pub-$n.err" || code=$?
+    expect "$code" 4 "revoked key pub at node $n (stderr: $(cat "$DIR/rev-pub-$n.err"))"
+done
+# Confirm none of the rejected publishes wrote anything.
+AFTER_REV_READ=$(client 1 read ops-key-test --fail-on-gap)
+expect "$AFTER_REV_READ" "hello-from-app-key" "ops-key-test unchanged after revoked publishes"
+echo "   added key $APP_PUBKEY used across nodes, revoked, and turned away (exit 4) on all 4 nodes"
+
+# Create a join token, revoke it, and confirm nobody can join with it.
+TOK_JSON=$("$BIN" --server "$(url 1)" --json token create --ttl 10m --uses 2 2> "$DIR/tok2.err") \
+    || fail "token create for revoke test failed: $(cat "$DIR/tok2.err")"
+TOK_RAW=$(printf '%s\n' "$TOK_JSON" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+TOK_ID=$(printf '%s\n' "$TOK_JSON" | sed -n 's/.*"token_id":"\([^"]*\)".*/\1/p')
+[ -n "$TOK_RAW" ] && [ -n "$TOK_ID" ] || fail "could not parse token create JSON: $TOK_JSON"
+(umask 077 && printf '%s\n' "$TOK_RAW" > "$DIR/revoked.token")
+
+client 1 token list | awk -F '\t' -v t="$TOK_ID" 'NR > 1 && $1 == t && $2 == "2" { found = 1 } END { exit(found ? 0 : 1) }' \
+    || fail "token list missing new token $TOK_ID with uses_left=2: $(client 1 token list)"
+
+DRY_TREV=$(client 1 token revoke "$TOK_ID" --dry-run)
+expect "$(printf '%s\n' "$DRY_TREV" | head -n 1)" "dry run: nothing was changed" "token revoke --dry-run first line"
+client 1 token list | awk -F '\t' -v t="$TOK_ID" 'NR > 1 && $1 == t && $2 == "2" { found = 1 } END { exit(found ? 0 : 1) }' \
+    || fail "token $TOK_ID uses_left changed after --dry-run"
+
+TREV_OUT=$(client 1 token revoke "$TOK_ID")
+echo "   $TREV_OUT"
+client 1 token list | awk -F '\t' -v t="$TOK_ID" 'NR > 1 && $1 == t && $2 == "0" { found = 1 } END { exit(found ? 0 : 1) }' \
+    || fail "token list did not show uses_left=0 for revoked token $TOK_ID: $(client 1 token list)"
+
+jcode=0
+"$BIN" join --data "$DIR/n5-revoked" --seed "$(url 1)" --advertise "$(url 5)" \
+    --listen "127.0.0.1:$((BASE + 5))" --token-file "$DIR/revoked.token" \
+    > "$DIR/join5.out" 2> "$DIR/join5.err" || jcode=$?
+[ "$jcode" -ne 0 ] || fail "join with revoked token $TOK_ID unexpectedly succeeded"
+NODE_CNT=$(client 1 node list | awk -F '\t' 'NR > 1 { c++ } END { print c + 0 }')
+expect "$NODE_CNT" "4" "node count after refused join with revoked token"
+[ ! -f "$DIR/n5-revoked/node.json" ] || fail "refused join unexpectedly wrote node.json"
+echo "   revoked token $TOK_ID refused join (exit $jcode): $(tail -n 1 "$DIR/join5.err")"
+check_publishers_alive
+
+echo "== 6. voter demote (node 1, first in leader order), continue, promote back, cancel-voters refusal"
 set_phase "voter:demote"
 demote_start=$(date +%s%N)
 DEMOTE_OUT=$(client 2 node demote 1)
@@ -601,7 +864,7 @@ grep -q "no voter change is pending" "$DIR/cancel.err" \
     || fail "cluster cancel-voters refusal did not say no voter change is pending: $(cat "$DIR/cancel.err")"
 echo "   cluster cancel-voters with no pending change refused (exit $code): $(cat "$DIR/cancel.err")"
 
-echo "== 5. block and unblock non-voter node 4 and voter node $DRAIN_NODE (both hold shards)"
+echo "== 7. block and unblock non-voter node 4 and voter node $DRAIN_NODE (both hold shards)"
 # 5a. Non-voter node 4 (cannot learn of its block from the registry; stops
 #     admitting clients once freshness runs out, then rejoins after unblock).
 N4_BLOCK_SHARDS=$(open_shards_on_node "$OTHER_NODE" 4)
@@ -749,7 +1012,7 @@ set_phase "steady"
 check_publishers_alive
 echo "   node $BLOCK_NODE unblocked, rejoined cluster (4 up), and serves directly again"
 
-echo "== 6. stop publishers, read every acknowledged record from every node with --fail-on-gap"
+echo "== 8. stop publishers, read every acknowledged record from every node with --fail-on-gap"
 stop_publishers
 
 total_acked=0
@@ -797,7 +1060,7 @@ VOTER_PHASE=$(printf '%s\n' "$VOTER_MAX" | awk '{ print $2 }')
 VOTER_NODE=$(printf '%s\n' "$VOTER_MAX" | awk '{ print $3 }')
 VOTER_SHARD=$(printf '%s\n' "$VOTER_MAX" | awk '{ print $4 }')
 
-echo "== 7. drain node 4, check remove refusal with copy lifetime, shorten retention, remove node 4"
+echo "== 9. drain node 4, check remove refusal with copy lifetime, shorten retention, remove node 4"
 N4_BEFORE=$(open_shards_on_node 1 4)
 [ "$N4_BEFORE" -ge 1 ] || fail "node 4 holds no open shards before step 7"
 echo "   node 4 holds $N4_BEFORE open shard(s) before drain"
@@ -918,7 +1181,10 @@ shards_open 1
 echo "== metrics"
 echo "   total acknowledged records: $total_acked"
 echo "   drain 1 (node $DRAIN_NODE) duration to 0 shards: ${drain1_ms} ms"
+echo "   rebalance 1 (after undrain of node $DRAIN_NODE) duration: ${rebal1_ms} ms"
 echo "   drain 2 (node $OTHER_NODE) duration to 0 shards: ${drain2_ms} ms"
+echo "   roles off (node 4 storage removed) duration: ${roles_off_ms} ms"
+echo "   rebalance 2 (node 4 storage restored, weight 20) duration: ${rebal2_ms} ms"
 echo "   block (node 4, non-voter) duration to 4 shards open: ${block4_ms} ms (read refused after ${read4_refuse_ms} ms)"
 echo "   block (node $BLOCK_NODE, voter) duration to 4 shards open: ${block_ms} ms (read refused after ${read_refuse_ms} ms)"
 echo "   drain 4 (node 4) duration to 0 shards: ${drain4_ms} ms"
@@ -963,8 +1229,77 @@ if [ "$MOVE_MS" -gt 1000 ] && [ "$MOVE_SHARD" != "-" ]; then
     "$BIN" --server "$(url 1)" shard info "$MOVE_SHARD" >&2 || true
 fi
 
-echo "== stop"
+echo "== 10. local inspect (running node refused; stopped node with and without --verify-crc)"
+# While node 3 is still running, local inspect must refuse both with and without --verify-crc.
+lcode=0
+env -u AUTOBUS_KEY "$BIN" local inspect --data "$DIR/n3" \
+    > "$DIR/inspect-run.out" 2> "$DIR/inspect-run.err" || lcode=$?
+expect "$lcode" 1 "local inspect on running node 3 exit code (stderr: $(cat "$DIR/inspect-run.err"))"
+echo "   running node 3 refused local inspect: $(cat "$DIR/inspect-run.err")"
+
+lcode=0
+env -u AUTOBUS_KEY "$BIN" local inspect --data "$DIR/n3" --verify-crc \
+    > "$DIR/inspect-run-crc.out" 2> "$DIR/inspect-run-crc.err" || lcode=$?
+expect "$lcode" 1 "local inspect --verify-crc on running node 3 exit code (stderr: $(cat "$DIR/inspect-run-crc.err"))"
+
+# Stop node 3 cleanly and run local inspect without --verify-crc, with --verify-crc, and as JSON.
 stop 3 TERM 0
+
+env -u AUTOBUS_KEY "$BIN" local inspect --data "$DIR/n3" \
+    > "$DIR/inspect-fast.out" 2> "$DIR/inspect-fast.err" \
+    || fail "local inspect on stopped node 3 failed: $(cat "$DIR/inspect-fast.err")"
+grep -qx "node: 3" "$DIR/inspect-fast.out" \
+    || fail "local inspect output missing node: 3: $(cat "$DIR/inspect-fast.out")"
+grep -qx "stopped_cleanly: true" "$DIR/inspect-fast.out" \
+    || fail "local inspect output missing stopped_cleanly: true: $(cat "$DIR/inspect-fast.out")"
+grep -q "^registry_applied: " "$DIR/inspect-fast.out" \
+    || fail "local inspect output missing registry_applied: $(cat "$DIR/inspect-fast.out")"
+grep -q "^records: not read\." "$DIR/inspect-fast.out" \
+    || fail "local inspect without --verify-crc did not note records not read: $(cat "$DIR/inspect-fast.out")"
+
+env -u AUTOBUS_KEY "$BIN" local inspect --data "$DIR/n3" --verify-crc \
+    > "$DIR/inspect-crc.out" 2> "$DIR/inspect-crc.err" \
+    || fail "local inspect --verify-crc on stopped node 3 failed: $(cat "$DIR/inspect-crc.err")"
+grep -qx "node: 3" "$DIR/inspect-crc.out" \
+    || fail "local inspect --verify-crc missing node: 3: $(cat "$DIR/inspect-crc.out")"
+grep -qx "stopped_cleanly: true" "$DIR/inspect-crc.out" \
+    || fail "local inspect --verify-crc missing stopped_cleanly: true: $(cat "$DIR/inspect-crc.out")"
+grep -qx "journal_torn_bytes: 0" "$DIR/inspect-crc.out" \
+    || fail "local inspect --verify-crc reported torn journal bytes: $(cat "$DIR/inspect-crc.out")"
+grep -qx "missing_files: -" "$DIR/inspect-crc.out" \
+    || fail "local inspect --verify-crc reported missing files: $(cat "$DIR/inspect-crc.out")"
+grep -qx "unknown_files: -" "$DIR/inspect-crc.out" \
+    || fail "local inspect --verify-crc reported unknown files: $(cat "$DIR/inspect-crc.out")"
+grep -qx "records: read and checked" "$DIR/inspect-crc.out" \
+    || fail "local inspect --verify-crc missing records checked: $(cat "$DIR/inspect-crc.out")"
+grep -q "^found " "$DIR/inspect-crc.out" \
+    || fail "local inspect --verify-crc found no epochs: $(cat "$DIR/inspect-crc.out")"
+if grep -qE "^(registry_refused:|registry_torn:)" "$DIR/inspect-crc.out"; then
+    fail "local inspect --verify-crc reported registry issue: $(cat "$DIR/inspect-crc.out")"
+fi
+if grep -E "^file " "$DIR/inspect-crc.out" | grep -q "trouble:"; then
+    fail "local inspect --verify-crc reported data file trouble: $(cat "$DIR/inspect-crc.out")"
+fi
+if grep -E "^next_start: " "$DIR/inspect-crc.out" \
+    | grep -qv "^next_start: give back the space behind the end of file "; then
+    fail "cleanly stopped node 3 unexpectedly needed repairs: $(cat "$DIR/inspect-crc.out")"
+fi
+if grep -E "^found " "$DIR/inspect-crc.out" | grep -qv "damaged=-"; then
+    fail "local inspect --verify-crc reported damaged records: $(cat "$DIR/inspect-crc.out")"
+fi
+
+env -u AUTOBUS_KEY "$BIN" --json local inspect --data "$DIR/n3" --verify-crc \
+    > "$DIR/inspect-crc.json" 2> "$DIR/inspect-crc-json.err" \
+    || fail "local inspect --json --verify-crc failed: $(cat "$DIR/inspect-crc-json.err")"
+grep -q '"node":3' "$DIR/inspect-crc.json" \
+    || fail "local inspect --json missing node:3: $(cat "$DIR/inspect-crc.json")"
+grep -q '"stopped_cleanly":true' "$DIR/inspect-crc.json" \
+    || fail "local inspect --json missing stopped_cleanly:true: $(cat "$DIR/inspect-crc.json")"
+grep -q '"checked":{' "$DIR/inspect-crc.json" \
+    || fail "local inspect --json missing checked block: $(cat "$DIR/inspect-crc.json")"
+echo "   stopped node 3 passed local inspect (headers-only, --verify-crc, and --json)"
+
+echo "== stop"
 stop 2 TERM 0
 stop 1 TERM 0
 echo "e2e-operator: ok"
