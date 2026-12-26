@@ -2292,28 +2292,59 @@ mod tests {
         answer
     }
 
+    // What is proposed for the epoch in `view` once these answers are in.
+    fn proposed_for(view: Arc<RegistryView>, answers: &[SealAnswer]) -> &'static str {
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        for answer in answers {
+            coordinator.on_reply(at(10), Reply::Sealed(answer.clone()), &mut out);
+        }
+        coordinator.on_timeout(at(510), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        let [command] = &commands[..] else {
+            panic!("expected one command, got {commands:?}");
+        };
+        match command {
+            Command::Fenced { .. } => "fenced",
+            Command::Decided { .. } => "decided",
+            Command::SealClean { .. } => "in one step",
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_loss_is_not_told_in_one_step() {
+        // The only member there is comes back with a copy of its disk, and
+        // what it once held is on record.
+        let ends = |proven: u64, tail: u64| {
+            let view = handoff(1, Phase::Closing, 22, |epoch| {
+                epoch.durable = vec![offset(proven)];
+            });
+            proposed_for(view, &[answer_since(1, true, tail)])
+        };
+        assert_eq!(ends(100, 50), "decided");
+        assert_eq!(ends(100, 100), "in one step");
+    }
+
+    #[test]
+    fn a_later_boot_can_be_clean_after_one_that_was_dirty() {
+        let ends = |later: u64| {
+            let mut back = answer_since(1, true, 100);
+            back.fence.answered_by = incarnation(1, later);
+            let answers = [answer_since(1, false, 40), back, answer_since(2, true, 100)];
+            proposed_for(handoff(3, Phase::Closing, 22, |_| {}), &answers)
+        };
+        // The disk that was there before the copy is back.
+        assert_eq!(ends(31), "decided");
+        // One boot does not become clean.
+        assert_eq!(ends(21), "fenced");
+    }
+
     #[test]
     fn a_clean_tail_of_a_later_process_waits_for_another_one() {
-        let ends = |answers: &[SealAnswer]| {
-            let view = handoff(3, Phase::Closing, 22, |_| {});
-            let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
-            let mut out = Vec::new();
-            coordinator.on_view(at(0), view, &mut out);
-            for answer in answers {
-                coordinator.on_reply(at(10), Reply::Sealed(answer.clone()), &mut out);
-            }
-            coordinator.on_timeout(at(510), &mut out);
-            let commands = proposals(&out).pop().expect("a proposal");
-            let [command] = &commands[..] else {
-                panic!("expected one command, got {commands:?}");
-            };
-            match command {
-                Command::Fenced { .. } => "fenced",
-                Command::Decided { .. } => "decided",
-                Command::SealClean { .. } => "in one step",
-                other => panic!("unexpected {other:?}"),
-            }
-        };
+        let ends =
+            |answers: &[SealAnswer]| proposed_for(handoff(3, Phase::Closing, 22, |_| {}), answers);
         // It can be a copy of the disk from before the last records.
         assert_eq!(ends(&[answer_since(1, true, 0)]), "fenced");
         let two = [answer_since(1, true, 0), answer_since(2, true, 100)];
