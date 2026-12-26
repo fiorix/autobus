@@ -2,7 +2,6 @@ use super::schedules::{SHARDS, record_of, small};
 use super::*;
 use crate::inspect::{Look, Repair};
 use crate::io::{Device, Reads};
-use crate::journal::Journal;
 use crate::trace::{JournalKind, Operation, Trace};
 use autobus_core::registry::Settings;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1022,7 +1021,7 @@ fn an_epoch_does_not_come_back_by_going_to_rest() {
     remove(&mut s);
     assert_eq!(parts(&d), [2]);
     drop(s);
-    let journal = Journal::recover(&Device(Arc::new(d)), 1 << 20).unwrap();
+    let journal = journal::scan(&d).unwrap();
     assert!(journal.state.epochs.is_empty());
 }
 
@@ -1103,7 +1102,7 @@ fn an_epoch_can_be_forgotten_while_a_file_still_has_its_blocks() {
             [JournalKind::Removed, JournalKind::Dropped]
         );
         drop(s);
-        let journal = Journal::recover(&Device(Arc::new(d)), 4_096).unwrap();
+        let journal = journal::scan(&d).unwrap();
         assert!(journal.state.copies.is_empty());
     }
 }
