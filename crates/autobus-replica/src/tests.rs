@@ -91,6 +91,8 @@ fn view(epoch: EpochView, applied: u64) -> Arc<RegistryView> {
             cluster_version: 1,
             generations: vec![GENERATION],
             begins: vec![Slot(0)],
+            destroyed: Default::default(),
+            admins_only: false,
             shard_count: 1,
             max_payload: 512,
             max_dedup_window_ms: 120_000,
