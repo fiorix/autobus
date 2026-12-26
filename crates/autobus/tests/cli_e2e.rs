@@ -11703,3 +11703,523 @@ async fn cli_config_set_explains_out_of_range_settings_and_defers_to_registry() 
     handle.shutdown();
     task.await.expect("stopped");
 }
+
+#[tokio::test]
+async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations() {
+    use std::collections::BTreeMap;
+
+    use autobus_core::id::{
+        Epoch, EpochKey, Incarnation, NodeId, NodeKey, Offset, ReplicaId, ShardId, Slot,
+    };
+    use autobus_core::range::OffsetRange;
+    use autobus_core::registry::{
+        ClusterView, Decision, EpochEvidence, EpochView, FenceReceipt, KeyView, Location,
+        MemberEvidence, NodeState, NodeView, Phase, RegistryView, Settings, ShardView,
+        StopEvidence, TailReport,
+    };
+
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x99; 16]);
+    let gen1 = GenerationId([0x9a; 16]);
+    let gen2 = GenerationId([0x9b; 16]);
+    let admin_seed = NKeySeed::generate_user();
+    let admin_key = write_seed_file(dir.path(), "admin.nk", &admin_seed);
+    let admin = admin_key.to_str().expect("utf8");
+
+    let off = |v: u64| Offset::new(v).expect("offset");
+    let range = |a: u64, b: u64| OffsetRange::new(off(a), off(b)).expect("range");
+    let inc = |generation: GenerationId, node: u64, slot: u64| Incarnation {
+        generation,
+        node: NodeId(node),
+        boot_slot: Slot(slot),
+    };
+    let mk_fence = |key: EpochKey, member: Incarnation, answered_by: Incarnation| FenceReceipt {
+        key,
+        member,
+        answered_by,
+        applied: Slot(58),
+    };
+
+    let mut nodes = BTreeMap::new();
+    for (id, boot_slot, up, state) in [
+        (1u64, 51u64, true, NodeState::Active),
+        (2, 12, false, NodeState::Blocked),
+        (3, 53, true, NodeState::Active),
+        (5, 55, false, NodeState::Active),
+    ] {
+        nodes.insert(
+            NodeId(id),
+            NodeView {
+                replica: ReplicaId(id as u32),
+                rebind: None,
+                key: NodeKey([id as u8; 32]),
+                url: format!("ws://127.0.0.1:{}", 18_200 + id),
+                zone: None,
+                roles: autobus_core::id::Roles::ALL,
+                weight: 10,
+                state,
+                changed: Slot(50),
+                full: false,
+                up,
+                boot: Some(Slot(boot_slot)),
+                stopped: !up,
+                suspected_by: BTreeMap::new(),
+                banned: Vec::new(),
+            },
+        );
+    }
+
+    // Shard 0: cut-off gen1 Fenced epoch with clean survivor (tail=100, committed=60).
+    let k0 = EpochKey {
+        generation: gen1,
+        shard: ShardId(0),
+        epoch: Epoch::FIRST,
+    };
+    let s0 = Arc::new(ShardView {
+        shard: ShardId(0),
+        current: None,
+        epochs: vec![Arc::new(EpochView {
+            key: k0,
+            sequencer: inc(gen1, 2, 12),
+            replicas: vec![inc(gen1, 1, 11), inc(gen1, 2, 12), inc(gen1, 3, 13)],
+            dedup_window_ms: 120_000,
+            created: Slot(15),
+            floor: Offset::ZERO,
+            superseded: Some(Slot(50)),
+            phase: Phase::Fenced,
+            last_transition_ms: 1_000,
+            fenced: vec![NodeId(1), NodeId(3)],
+            committed_prefix: off(50),
+            durable: vec![off(100), Offset::ZERO, off(80)],
+            stopped: true,
+            decision: None,
+            recovered: None,
+            locations: Vec::new(),
+            evidence: Arc::new(EpochEvidence {
+                members: vec![
+                    MemberEvidence {
+                        fence: Some(mk_fence(k0, inc(gen1, 1, 11), inc(gen2, 1, 51))),
+                        tail: Some(TailReport {
+                            clean: true,
+                            floor: Offset::ZERO,
+                            tail: off(100),
+                            beyond: Vec::new(),
+                            unavailable: Vec::new(),
+                            committed: off(60),
+                            retained_bytes: 10_000,
+                            newest_ms: 0,
+                        }),
+                        reported_by: Some(Slot(51)),
+                    },
+                    MemberEvidence::default(),
+                    MemberEvidence {
+                        fence: Some(mk_fence(k0, inc(gen1, 3, 13), inc(gen2, 3, 53))),
+                        tail: Some(TailReport {
+                            clean: false,
+                            floor: Offset::ZERO,
+                            tail: off(80),
+                            beyond: Vec::new(),
+                            unavailable: Vec::new(),
+                            committed: off(50),
+                            retained_bytes: 8_000,
+                            newest_ms: 0,
+                        }),
+                        reported_by: Some(Slot(53)),
+                    },
+                ],
+                stop: Some(StopEvidence::Recovery { generation: gen2 }),
+                ..EpochEvidence::default()
+            }),
+        })],
+        high_water: Epoch::new(1),
+        trim: None,
+        earlier_trims: Vec::new(),
+        trim_ms: 0,
+        marks: Vec::new(),
+        store_gate: None,
+        write_cap: None,
+        id_hold: None,
+    });
+
+    // Shard 1: cut-off empty gen1 Fenced epoch.
+    let k1 = EpochKey {
+        generation: gen1,
+        shard: ShardId(1),
+        epoch: Epoch::FIRST,
+    };
+    let s1 = Arc::new(ShardView {
+        shard: ShardId(1),
+        current: None,
+        epochs: vec![Arc::new(EpochView {
+            key: k1,
+            sequencer: inc(gen1, 2, 12),
+            replicas: vec![inc(gen1, 1, 11), inc(gen1, 2, 12), inc(gen1, 3, 13)],
+            dedup_window_ms: 120_000,
+            created: Slot(15),
+            floor: Offset::ZERO,
+            superseded: Some(Slot(50)),
+            phase: Phase::Fenced,
+            last_transition_ms: 1_000,
+            fenced: vec![NodeId(1), NodeId(3)],
+            committed_prefix: Offset::ZERO,
+            durable: vec![Offset::ZERO, Offset::ZERO, Offset::ZERO],
+            stopped: true,
+            decision: None,
+            recovered: None,
+            locations: Vec::new(),
+            evidence: Arc::new(EpochEvidence {
+                members: vec![
+                    MemberEvidence {
+                        fence: Some(mk_fence(k1, inc(gen1, 1, 11), inc(gen2, 1, 51))),
+                        tail: Some(TailReport {
+                            clean: true,
+                            floor: Offset::ZERO,
+                            tail: Offset::ZERO,
+                            beyond: Vec::new(),
+                            unavailable: Vec::new(),
+                            committed: Offset::ZERO,
+                            retained_bytes: 0,
+                            newest_ms: 0,
+                        }),
+                        reported_by: Some(Slot(51)),
+                    },
+                    MemberEvidence::default(),
+                    MemberEvidence {
+                        fence: Some(mk_fence(k1, inc(gen1, 3, 13), inc(gen2, 3, 53))),
+                        tail: Some(TailReport {
+                            clean: true,
+                            floor: Offset::ZERO,
+                            tail: Offset::ZERO,
+                            beyond: Vec::new(),
+                            unavailable: Vec::new(),
+                            committed: Offset::ZERO,
+                            retained_bytes: 0,
+                            newest_ms: 0,
+                        }),
+                        reported_by: Some(Slot(53)),
+                    },
+                ],
+                stop: Some(StopEvidence::Recovery { generation: gen2 }),
+                ..EpochEvidence::default()
+            }),
+        })],
+        high_water: Epoch::new(1),
+        trim: None,
+        earlier_trims: Vec::new(),
+        trim_ms: 0,
+        marks: Vec::new(),
+        store_gate: None,
+        write_cap: None,
+        id_hold: None,
+    });
+
+    // Shard 2: gen1 Decided epoch where non-member node 5 (gen2:5:55) solely holds 41..=60.
+    let k2 = EpochKey {
+        generation: gen1,
+        shard: ShardId(2),
+        epoch: Epoch::FIRST,
+    };
+    let s2 = Arc::new(ShardView {
+        shard: ShardId(2),
+        current: None,
+        epochs: vec![Arc::new(EpochView {
+            key: k2,
+            sequencer: inc(gen1, 1, 11),
+            replicas: vec![inc(gen1, 1, 11), inc(gen1, 2, 12), inc(gen1, 3, 13)],
+            dedup_window_ms: 120_000,
+            created: Slot(15),
+            floor: Offset::ZERO,
+            superseded: Some(Slot(30)),
+            phase: Phase::Decided,
+            last_transition_ms: 1_000,
+            fenced: vec![NodeId(1), NodeId(2), NodeId(3)],
+            committed_prefix: off(40),
+            durable: vec![off(40), off(40), off(40)],
+            stopped: true,
+            decision: Some(Decision {
+                decided_at: Slot(32),
+                version: 0,
+                end: off(60),
+                losses: Vec::new(),
+                sources: vec![Location {
+                    node: NodeId(1),
+                    range: range(1, 40),
+                }],
+                retained_bytes: Some(6_000),
+            }),
+            recovered: None,
+            locations: vec![Location {
+                node: NodeId(5),
+                range: range(41, 60),
+            }],
+            evidence: Arc::new(EpochEvidence {
+                members: vec![
+                    MemberEvidence {
+                        fence: None,
+                        tail: Some(TailReport {
+                            clean: false,
+                            floor: Offset::ZERO,
+                            tail: off(40),
+                            beyond: Vec::new(),
+                            unavailable: Vec::new(),
+                            committed: off(40),
+                            retained_bytes: 4_000,
+                            newest_ms: 0,
+                        }),
+                        reported_by: Some(Slot(31)),
+                    },
+                    MemberEvidence {
+                        fence: None,
+                        tail: Some(TailReport {
+                            clean: false,
+                            floor: Offset::ZERO,
+                            tail: off(40),
+                            beyond: Vec::new(),
+                            unavailable: Vec::new(),
+                            committed: off(40),
+                            retained_bytes: 4_000,
+                            newest_ms: 0,
+                        }),
+                        reported_by: Some(Slot(31)),
+                    },
+                    MemberEvidence {
+                        fence: None,
+                        tail: Some(TailReport {
+                            clean: false,
+                            floor: Offset::ZERO,
+                            tail: off(40),
+                            beyond: Vec::new(),
+                            unavailable: Vec::new(),
+                            committed: off(40),
+                            retained_bytes: 4_000,
+                            newest_ms: 0,
+                        }),
+                        reported_by: Some(Slot(31)),
+                    },
+                ],
+                stop: Some(StopEvidence::Recovery { generation: gen2 }),
+                ..EpochEvidence::default()
+            }),
+        })],
+        high_water: Epoch::new(1),
+        trim: None,
+        earlier_trims: Vec::new(),
+        trim_ms: 0,
+        marks: Vec::new(),
+        store_gate: None,
+        write_cap: None,
+        id_hold: None,
+    });
+
+    let mut keys = BTreeMap::new();
+    keys.insert(
+        admin_seed.client_key(),
+        KeyView {
+            permissions: Permissions::ALL,
+            name: Some("admin".into()),
+            by: None,
+            changed: Slot(1),
+        },
+    );
+    let view = RegistryView {
+        applied: Slot(60),
+        time_ms: 30_000,
+        tick_seq: 10,
+        cluster: Arc::new(ClusterView {
+            cluster_id: cluster,
+            cluster_version: 1,
+            generations: vec![gen1, gen2],
+            begins: vec![Slot(0), Slot(50)],
+            shard_count: 3,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            configured: Slot(1),
+            voters: vec![ReplicaId(1), ReplicaId(3)],
+            elected: Slot(50),
+            change: None,
+            rebalance: None,
+            settings: Settings::default(),
+        }),
+        nodes: Arc::new(nodes),
+        keys: Arc::new(keys),
+        tokens: Arc::new(BTreeMap::new()),
+        shards: vec![s0, s1, s2],
+    };
+
+    let backend = StubBackend::new(cluster, gen2);
+    backend.set_registry_view(Some(Arc::new(view)));
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    let gen1_s = gen1.to_string();
+    let n2 = inc(gen1, 2, 12).to_string();
+    let n5 = inc(gen2, 5, 55).to_string();
+
+    // 1. Single-shard CLI review + apply on cut-off empty shard 1.
+    let empty_rev = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "shard",
+            "force-end",
+            "1",
+            "--generation",
+            &gen1_s,
+            "--epoch",
+            "1",
+            "--expected-state",
+            "fenced",
+            "--gone",
+            &n2,
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(empty_rev.status.code(), Some(2));
+    let empty_stderr = String::from_utf8_lossy(&empty_rev.stderr);
+    let empty_tok = format!("shard-1/{gen1_s}/e1:fenced:end=0:losses=1:end:gone=2:12");
+    assert!(
+        empty_stderr.contains("end: 0") && empty_stderr.contains(&empty_tok),
+        "stderr={empty_stderr}"
+    );
+    let empty_apply = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "shard",
+            "force-end",
+            "1",
+            "--generation",
+            &gen1_s,
+            "--epoch",
+            "1",
+            "--expected-state",
+            "fenced",
+            "--gone",
+            &n2,
+            "--accept-loss",
+            "--confirm-force-end",
+            &empty_tok,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        empty_apply.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&empty_apply.stderr)
+    );
+
+    // 2. Destroyed-node plan CLI generate + apply for node 2 ends cut-off clean-survivor shard 0
+    //    at proved end=60, losses=[61:end].
+    let plan2_path = dir.path().join("plan2.json");
+    let plan2_str = plan2_path.to_str().expect("utf8");
+    let gen_plan2 = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "shard",
+            "force-end",
+            "--destroyed-node",
+            &n2,
+            "--dry-run",
+            "--plan-out",
+            plan2_str,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        gen_plan2.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&gen_plan2.stderr)
+    );
+    let plan2_stdout = String::from_utf8_lossy(&gen_plan2.stdout);
+    assert!(
+        plan2_stdout.contains("plan shard 0") && plan2_stdout.contains("61:end"),
+        "stdout={plan2_stdout}"
+    );
+    let apply_plan2 = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "shard",
+            "force-end",
+            "--plan",
+            plan2_str,
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        apply_plan2.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&apply_plan2.stderr)
+    );
+
+    // 3. Destroyed-node plan CLI generate + apply for non-member node 5 (booted in gen2)
+    //    validates and applies the earlier-generation gen1 stretch 41:60 on shard 2.
+    let plan5_path = dir.path().join("plan5.json");
+    let plan5_str = plan5_path.to_str().expect("utf8");
+    let gen_plan5 = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "shard",
+            "force-end",
+            "--destroyed-node",
+            &n5,
+            "--dry-run",
+            "--plan-out",
+            plan5_str,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        gen_plan5.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&gen_plan5.stderr)
+    );
+    let apply_plan5 = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "shard",
+            "force-end",
+            "--plan",
+            plan5_str,
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        apply_plan5.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&apply_plan5.stderr)
+    );
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
