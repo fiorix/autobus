@@ -80,7 +80,7 @@ fn point(key: EpochKey, at: u64) -> LogPoint {
     }
 }
 
-fn cursor(key: EpochKey, at: u64) -> Option<Cursor> {
+pub(super) fn cursor(key: EpochKey, at: u64) -> Option<Cursor> {
     Some(Cursor::At {
         generation: key.generation,
         epoch: key.epoch,
@@ -565,6 +565,81 @@ fn a_mark_covers_the_timestamps_of_all_before_it() {
     assert_eq!(newest(&rig), [1_000]);
 }
 
+/// An epoch can end before anything of it is marked, and the clock of the next
+/// sequencer be behind.
+#[test]
+fn a_mark_covers_what_was_stamped_in_an_epoch_without_one() {
+    let said = |clean, end, newest_ms| TailReport {
+        newest_ms,
+        ..tail(clean, end, 0)
+    };
+    let newest_at = |mut rig: Rig, first: EpochKey| {
+        let key = rig.current();
+        release_at(&mut rig, key, &[(1, 10_000)]).expect("marked");
+        let marked = rig.shard().marks[0].newest_ms;
+        rig.tick(1).expect("ticks");
+        rig.elapse(AGE_MS);
+        let shard = rig.shard();
+        assert_eq!(
+            (shard.epochs.len(), shard.trim),
+            (1, cursor(key, 1)),
+            "{first:?}"
+        );
+        assert_eq!(shard.trim_ms, marked);
+        marked
+    };
+
+    let mut rig = short_lived(3, 1, 3);
+    let first = rig.current();
+    rig.reseat(&[], 0).expect("reseat");
+    let sealed = [1, 2, 3].map(|node| (node, said(true, 50, 10_050)));
+    let command = rig.seal_clean(first, &sealed);
+    rig.run(command).expect("sealed");
+    assert_eq!(newest_at(rig, first), 10_050);
+
+    // One member has the latest record, and has lost it once the others have
+    // a copy.
+    let mut rig = short_lived(3, 1, 3);
+    let first = rig.current();
+    let nodes = members(&rig, first);
+    rig.reseat(&[], 0).expect("reseat");
+    let tails = [(50, 10_050), (30, 10_030), (0, 0)];
+    let tails = tails.map(|(end, newest_ms)| said(false, end, newest_ms));
+    let tails: Vec<_> = nodes.iter().copied().zip(tails).collect();
+    let command = rig.decided(first, &tails);
+    rig.run(command).expect("decided");
+    let command = rig.stop(first, 0);
+    rig.run(command).expect("stopped");
+    let whole = [range(1, 50)];
+    let holders: Vec<_> = nodes.iter().map(|node| (*node, &whole[..])).collect();
+    let command = rig.recovered(first, &holders);
+    rig.run(command).expect("recovered");
+    assert_eq!(newest_at(rig, first), 10_050);
+
+    // Nobody can read what was given up.
+    let mut rig = short_lived(3, 1, 3);
+    let first = rig.current();
+    rig.reseat(&[], 0).expect("reseat");
+    let command = abandon(&rig, first);
+    rig.run(command).expect("given up");
+    for node in 1..=3 {
+        rig.boot(node);
+    }
+    for key in rig
+        .shard()
+        .unresolved()
+        .map(|epoch| epoch.key)
+        .collect::<Vec<_>>()
+    {
+        let tails = members(&rig, key)
+            .into_iter()
+            .map(|node| (node, tail(true, 0, 0)));
+        let command = rig.seal_clean(key, &tails.collect::<Vec<_>>());
+        rig.run(command).expect("sealed");
+    }
+    assert_eq!(newest_at(rig, first), 10_000);
+}
+
 #[test]
 fn a_time_is_told_only_of_what_is_gone() {
     let mut rig = short_lived(3, 1, 3);
@@ -817,7 +892,7 @@ fn a_copy_of_what_is_trimmed_comes_on_no_record() {
 }
 
 /// Restores the state of `rig` with an `edit`.
-fn restore_with(rig: &Rig, edit: impl Fn(&mut State)) -> Result<(), SnapshotError> {
+pub(super) fn restore_with(rig: &Rig, edit: impl Fn(&mut State)) -> Result<(), SnapshotError> {
     let mut state = rig.registry.state().expect("a cluster").clone();
     edit(&mut state);
     let mut snapshot = 1_u32.to_bytes();
@@ -836,9 +911,12 @@ fn what_is_trimmed_is_of_a_generation_that_came_before() {
         generation: other,
         epoch: first.epoch,
     };
+    // All of the epochs are of the last one.
+    let begins = Slot(0);
     let restore = |generations: &[GenerationId]| {
         restore_with(&rig, |state| {
-            state.cluster.generations = generations.to_vec();
+            let all = generations.iter().map(|id| Generation { id: *id, begins });
+            state.cluster.generations = all.collect();
             state.shards[0].trim = Some(end);
         })
     };
@@ -846,7 +924,6 @@ fn what_is_trimmed_is_of_a_generation_that_came_before() {
     let what = "a trim position that is not at the floor";
     let refused = Err(SnapshotError::Inconsistent(what));
     assert_eq!(restore(&[GENERATION]), refused);
-    assert_eq!(restore(&[GENERATION, other]), refused);
 }
 
 #[test]
@@ -1134,4 +1211,4 @@ fn a_trimmed_shard_has_a_fixed_digest() {
     assert_eq!(hex(&digest), TRIMMED_DIGEST);
 }
 
-const TRIMMED_DIGEST: &str = "4f351540ef150f3b77d2c9038b0ac81023f9e4d7c26f5d9ea918908095394337";
+const TRIMMED_DIGEST: &str = "8463bd90ff01fba675dbd35a95966f8365a8d0dc436da1e8787cfd652f29ec6f";

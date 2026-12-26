@@ -1276,6 +1276,7 @@ mod tests {
                     unavailable: Vec::new(),
                     committed: offset(38),
                     retained_bytes: 2_048,
+                    newest_ms: 0,
                 }),
             }),
             Reply::StopBehind {

@@ -129,6 +129,41 @@ fn what_reaches_below_a_floor_is_refused_and_the_rest_is_served() {
     }
 }
 
+/// What the next sequencer stamps can be earlier than this.
+#[test]
+fn a_tail_is_reported_with_the_time_of_its_last_record() {
+    let last = |n| record(n).timestamp_ms();
+    // Without a restart, also of what is still in memory, and of what is left
+    // once some of it is trimmed.
+    let (_, mut s) = blocks();
+    call(&mut s, append(10, 11)).unwrap();
+    assert_eq!(report(&mut s).newest_ms, last(11));
+    raise(&mut s, 4);
+    assert_eq!(report(&mut s).newest_ms, last(11));
+    raise(&mut s, 11);
+    assert_eq!(report(&mut s).newest_ms, 0);
+
+    // After one the records say it, also behind a hole. Of those that are
+    // gone nobody knows it.
+    for (broken, newest_ms) in [
+        (&[][..], last(9)),
+        (&[0], last(9)),
+        (&[1], last(9)),
+        (&[2], last(6)),
+        (&[1, 2], last(3)),
+        (&[0, 1, 2], 0),
+    ] {
+        let (d, s) = blocks();
+        corrupt(&d, broken);
+        let mut s = restart(s, &d);
+        let said = report(&mut s);
+        assert_eq!(said.newest_ms, newest_ms, "{broken:?}: {said:?}");
+        // The next process finds the same.
+        let mut s = restart(s, &d);
+        assert_eq!(report(&mut s), said);
+    }
+}
+
 #[test]
 fn a_floor_is_checked_and_never_falls() {
     let mut s = Memory::default().open(config()).unwrap();

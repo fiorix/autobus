@@ -277,6 +277,10 @@ pub struct TailReport {
     /// be more than that, as nobody reads what goes. It is zero exactly
     /// when there is none.
     pub retained_bytes: u64,
+    /// No record of the epoch that the member has is stamped later. Zero
+    /// when it has none. The sequencer of the next epoch can have a clock
+    /// that is behind.
+    pub newest_ms: u64,
 }
 
 codec_struct!(TailReport {
@@ -286,7 +290,8 @@ codec_struct!(TailReport {
     beyond,
     unavailable,
     committed,
-    retained_bytes
+    retained_bytes,
+    newest_ms
 });
 
 /// One member's answer to a seal: its fence receipt and, once the tail is
@@ -1772,6 +1777,18 @@ impl RegistryView {
         self.cluster.generations.last().copied()
     }
 
+    /// The last boot of `node`, if it is known and ever ran. If that was in
+    /// an earlier generation, the node has not run since the cluster was
+    /// recovered.
+    pub fn incarnation(&self, node: NodeId) -> Option<Incarnation> {
+        let boot_slot = self.nodes.get(&node)?.boot?;
+        Some(Incarnation {
+            generation: self.cluster.generation_at(boot_slot)?,
+            node,
+            boot_slot,
+        })
+    }
+
     /// Whether `boot` is banned for good, because an epoch it held was
     /// abandoned. Nothing that boot says is taken, whoever passes it on.
     pub fn is_banned(&self, boot: Incarnation) -> bool {
@@ -1798,6 +1815,10 @@ pub struct ClusterView {
     pub cluster_version: u32,
     /// Every generation in history order, the active one last.
     pub generations: Vec<GenerationId>,
+    /// The first slot of each of them, in the same order. Slots go on from
+    /// one generation to the next, so [`generation_at`](Self::generation_at)
+    /// tells which one decided a slot.
+    pub begins: Vec<Slot>,
     /// Number of shards.
     pub shard_count: u32,
     /// Largest client message, headers and payload together.
@@ -1818,6 +1839,18 @@ pub struct ClusterView {
     pub change: Option<VoterChange>,
     /// The last rebalance that an operator asked for.
     pub rebalance: Option<Rebalance>,
+}
+
+impl ClusterView {
+    /// The generation that decided `slot`, or `None` for a slot from before
+    /// the first one. A boot, a fence or a decision of the history is of the
+    /// generation of its slot. One that only the lost part of an earlier
+    /// generation knew of can have a slot that a later one decided anew.
+    pub fn generation_at(&self, slot: Slot) -> Option<GenerationId> {
+        let all = self.generations.iter().zip(&self.begins);
+        let begun = all.take_while(|(_, begins)| **begins <= slot);
+        begun.last().map(|(generation, _)| *generation)
+    }
 }
 
 /// What of a node is to change. Two admins who change different things do not
@@ -2027,6 +2060,10 @@ pub struct ShardView {
     /// Where the floor is the start of an epoch, this is the end of what the
     /// epochs before it had, which nobody else knows by then.
     pub trim: Option<Cursor>,
+    /// The same for each generation before the one of [`trim`](Self::trim)
+    /// of which anything is trimmed, in history order. Nothing changes these
+    /// any more.
+    pub earlier_trims: Vec<Cursor>,
     /// No record that is trimmed has a later timestamp. A read that starts
     /// at a later time has missed nothing. Zero while nothing is trimmed.
     /// It never goes back.
@@ -2076,7 +2113,8 @@ impl ShardView {
     /// The cursor right after what is trimmed of `generation`, or `None` if
     /// nothing of it is. Whoever has read this far of it missed nothing.
     pub fn trimmed_in(&self, generation: GenerationId) -> Option<Cursor> {
-        self.trim.filter(|trim| trim.generation() == generation)
+        let mut all = self.earlier_trims.iter().chain(&self.trim);
+        all.find(|trim| trim.generation() == generation).copied()
     }
 
     /// Superseded epochs that are not yet recovered, oldest first.
@@ -2657,6 +2695,7 @@ mod tests {
                 unavailable: Vec::new(),
                 committed: offset(tail),
                 retained_bytes: 4_096,
+                newest_ms: 0,
             }),
         }
     }
@@ -3382,6 +3421,7 @@ mod tests {
                 epochs,
                 high_water: Epoch::new(7),
                 trim: None,
+                earlier_trims: Vec::new(),
                 trim_ms: 0,
                 marks: Vec::new(),
                 store_gate: None,
@@ -3398,6 +3438,7 @@ mod tests {
                 cluster_id: ClusterId([0x22; 16]),
                 cluster_version: 1,
                 generations: vec![generation()],
+                begins: vec![Slot(0)],
                 shard_count: 1,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,
@@ -3598,6 +3639,7 @@ mod tests {
             epochs: vec![Arc::new(older), Arc::new(current)],
             high_water: Epoch::new(7),
             trim: None,
+            earlier_trims: Vec::new(),
             trim_ms: 0,
             marks: Vec::new(),
             store_gate: Some(Slot(8)),
@@ -3624,6 +3666,7 @@ mod tests {
                 cluster_id: ClusterId([0x22; 16]),
                 cluster_version: 1,
                 generations: vec![GenerationId([0; 16]), generation()],
+                begins: vec![Slot(2), Slot(5)],
                 shard_count: 1,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,
@@ -3672,5 +3715,64 @@ mod tests {
         let mut wanted = key();
         wanted.shard = ShardId(0);
         assert!(view.epoch(wanted).is_some());
+        let before = GenerationId([0; 16]);
+        for (slot, decided_by) in [
+            (1, None),
+            (2, Some(before)),
+            (4, Some(before)),
+            (5, Some(generation())),
+            (900, Some(generation())),
+        ] {
+            assert_eq!(view.cluster.generation_at(Slot(slot)), decided_by);
+        }
+        // A boot is of the generation that decided it.
+        let mut view = view;
+        for (boot, of) in [
+            (None, None),
+            (Some(4), Some(before)),
+            (Some(5), Some(generation())),
+        ] {
+            let node = NodeView {
+                boot: boot.map(Slot),
+                ..node_view(1, NodeState::Active)
+            };
+            view.nodes = Arc::new(BTreeMap::from([(NodeId(1), node)]));
+            let expected = of.zip(boot).map(|(generation, slot)| Incarnation {
+                generation,
+                node: NodeId(1),
+                boot_slot: Slot(slot),
+            });
+            assert_eq!(view.incarnation(NodeId(1)), expected);
+        }
+        assert_eq!(view.incarnation(NodeId(2)), None);
+    }
+
+    #[test]
+    fn each_generation_was_trimmed_as_far_as_its_own_end_says() {
+        let mut shard = ShardView {
+            shard: ShardId(0),
+            current: None,
+            epochs: Vec::new(),
+            high_water: None,
+            trim: None,
+            earlier_trims: Vec::new(),
+            trim_ms: 0,
+            marks: Vec::new(),
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        };
+        let [first, second, third] = [1, 2, 3].map(|id| GenerationId([id; 16]));
+        let end = |generation| Cursor::EpochEnd {
+            generation,
+            epoch: Epoch::FIRST,
+        };
+        let trims = |shard: &ShardView| [first, second, third].map(|of| shard.trimmed_in(of));
+        assert_eq!(trims(&shard), [None; 3]);
+        shard.trim = Some(end(first));
+        assert_eq!(trims(&shard), [Some(end(first)), None, None]);
+        shard.earlier_trims = vec![end(first)];
+        shard.trim = Some(end(third));
+        assert_eq!(trims(&shard), [Some(end(first)), None, Some(end(third))]);
     }
 }

@@ -100,8 +100,14 @@ impl Shard {
     /// has no later timestamp than `newest_ms`.
     fn mark(&mut self, key: EpochKey, committed: Offset, newest_ms: u64) {
         // The clock of this sequencer can be behind that of an earlier one,
-        // whose records the mark covers as well.
+        // whose records the mark covers as well. Not all of them were marked
+        // before their epoch ended.
         let before = self.marks.last().map_or(self.trim_ms, |m| m.newest_ms);
+        let decisions = self
+            .epochs
+            .iter()
+            .filter_map(|epoch| epoch.decision.as_ref());
+        let before = decisions.map(|end| end.newest_ms).fold(before, u64::max);
         self.marks.push(Mark {
             through: LogPoint {
                 generation: key.generation,
@@ -149,11 +155,10 @@ impl Shard {
             return true;
         };
         // All of these are recovered: a mark is taken only then.
-        let gone = self.epochs.drain(..at);
-        self.trim = gone
-            .rev()
-            .find_map(|epoch| epoch.end_cursor())
-            .or(self.trim);
+        let gone: Vec<_> = self.epochs.drain(..at).collect();
+        for end in gone.iter().filter_map(|epoch| epoch.end_cursor()) {
+            self.trimmed_to(end);
+        }
 
         let epoch = &self.epochs[0];
         let (most, is_reached) = match (epoch.phase, &epoch.decision) {
@@ -167,7 +172,7 @@ impl Shard {
         if most > epoch.floor {
             let key = epoch.key;
             Arc::make_mut(&mut self.epochs[0]).raise_floor(most);
-            self.trim = Some(Cursor::At {
+            self.trimmed_to(Cursor::At {
                 generation: key.generation,
                 epoch: key.epoch,
                 offset: most,
@@ -179,6 +184,14 @@ impl Shard {
             self.trim_ms = mark.newest_ms;
         }
         is_reached
+    }
+
+    /// Moves the trim position on to `end`. Where it leaves a generation it
+    /// stays on record: nobody else knows how far that one went.
+    fn trimmed_to(&mut self, end: Cursor) {
+        let before = self.trim.replace(end);
+        let left = before.filter(|before| before.generation() != end.generation());
+        self.earlier_trims.extend(left);
     }
 
     /// Checks what [`mark`](Self::mark) and [`age`](Self::age) maintain.
@@ -217,6 +230,20 @@ impl Shard {
         ensure(
             first.map_or(self.trim.is_none(), trim),
             "a trim position that is not at the floor",
+        )?;
+        let is_end = |trim: &&Cursor| match trim {
+            Cursor::At { offset, .. } => *offset > Offset::ZERO,
+            Cursor::EpochEnd { .. } => true,
+            Cursor::GenerationStart(_) => false,
+        };
+        let trims = self.earlier_trims.iter().filter(is_end).chain(&self.trim);
+        let places: Vec<_> = trims.map(|trim| cluster.place(trim.generation())).collect();
+        ensure(
+            places.len() == self.earlier_trims.len() + usize::from(self.trim.is_some())
+                && places.iter().all(Option::is_some)
+                && places.is_sorted_by(|a, b| a < b)
+                && (self.earlier_trims.is_empty() || self.trim.is_some()),
+            "the end of a generation that was not trimmed",
         )?;
         ensure(
             self.trim.is_some() || self.trim_ms == 0,

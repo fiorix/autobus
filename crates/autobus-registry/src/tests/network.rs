@@ -1507,7 +1507,7 @@ fn a_voter_goes_on_only_from_a_state_of_its_own_cluster() {
         ),
         (
             "another generation",
-            Some(|s| s.cluster.generations.push(GenerationId([0xee; 16]))),
+            Some(|s| s.cluster.generations[0].id = GenerationId([0xee; 16])),
             false,
         ),
     ];

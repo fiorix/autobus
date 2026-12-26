@@ -99,7 +99,8 @@ fn cluster_view(state: &State) -> ClusterView {
     ClusterView {
         cluster_id: cluster.id,
         cluster_version: cluster.version,
-        generations: cluster.generations.clone(),
+        generations: cluster.generations.iter().map(|g| g.id).collect(),
+        begins: cluster.generations.iter().map(|g| g.begins).collect(),
         shard_count: cluster.shard_count,
         max_payload: cluster.max_payload,
         max_dedup_window_ms: cluster.max_dedup_window_ms,
@@ -153,7 +154,8 @@ fn node_views(state: &State) -> BTreeMap<NodeId, NodeView> {
         .collect()
 }
 
-/// Whether the boot of `node` at `slot` is banned.
+/// Whether the boot of `node` at `slot` is banned. The slot is enough: every
+/// ban is of a boot on record.
 pub(crate) fn is_banned(node: &NodeView, slot: Slot) -> bool {
     node.banned.iter().any(|banned| banned.boot_slot == slot)
 }
@@ -212,6 +214,7 @@ fn shard_view(
             .collect(),
         high_water: shard.high_water,
         trim: shard.trim,
+        earlier_trims: shard.earlier_trims.clone(),
         trim_ms: shard.trim_ms,
         marks: shard.marks.clone(),
         store_gate: shard.store_gate(),

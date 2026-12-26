@@ -12,6 +12,7 @@ use super::*;
 use crate::engine::{Engine, Seat};
 use crate::state::Key;
 use crate::testing::disk::{Memory, aftermaths};
+use crate::testing::next_generation;
 use crate::{Admitted, OpenError, PullError, Snapshot, Weather, token_hash};
 
 const TOKEN: TokenId = TokenId([0x70; 16]);
@@ -648,7 +649,8 @@ fn a_node_joins_only_from_a_registry_whose_parts_agree() {
     let edits: [(&str, Edit); 8] = [
         ("another cluster", |s| s.cluster.id.0[0] ^= 1),
         ("another generation", |s| {
-            s.cluster.generations.push(GenerationId([0x22; 16]));
+            let last = s.nodes.values().map(|node| node.changed).max();
+            next_generation(s, last.expect("a node"), GenerationId([0x22; 16]));
         }),
         ("another registry", |s| {
             s.cluster.voters = vec![ReplicaId(3)];
