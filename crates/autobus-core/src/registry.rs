@@ -2781,13 +2781,14 @@ pub enum RegistryEvent {
         /// What the other one reported, for the same slot.
         theirs: Digest,
     },
-    /// New connections of this voter reach fewer than half of the other
-    /// nodes, or, with `None`, no longer so few. The fault is then as likely
-    /// here as there, or one that all share, such as certificates that expire
-    /// one after the other. As long as it lasts this voter holds no node for
-    /// down because of such dials, and takes back what it said for that
-    /// reason alone. Links that are up go on, and what they do counts as
-    /// before. It comes again when the number changes.
+    /// New connections of this voter fail to more than half of the other
+    /// nodes, or, with `None`, half of them were reached again for a whole
+    /// `fresh_dial_interval`. The fault is as likely here as there, or one
+    /// that all share, such as certificates that expire one after the other.
+    /// Until it is over this voter holds no node for down because of such
+    /// dials, and takes back what it said for that reason alone. Links that
+    /// are up go on, and what they do counts as before. It comes again when
+    /// the number changes, which can be half already.
     DialsFew(Option<Reached>),
     /// The handle stopped serving for good.
     Halted(HaltReason),

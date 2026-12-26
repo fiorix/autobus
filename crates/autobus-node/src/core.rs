@@ -270,8 +270,8 @@ pub enum Alert {
         /// What the other one reported.
         theirs: Digest,
     },
-    /// New connections of this node reach fewer than half of the others, or,
-    /// with `None`, no longer so few.
+    /// New connections of this node reach too few of the others, or, with
+    /// `None`, enough again.
     DialsFew(Option<Reached>),
 }
 

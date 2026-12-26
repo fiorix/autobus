@@ -524,7 +524,7 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
         }
         Notice::Alert(Alert::DialsFew(Some(Reached { nodes, of }))) => eprintln!(
             "autobus: ALERT: new connections of this node reach only {nodes} of {of} other \
-             nodes. Links that are up go on, and as long as fewer than half are reached \
+             nodes. Links that are up go on, and until half are reached again for a while \
              this node holds nobody for down because of it. Look at the certificates of \
              all nodes, and at the name server and the network of this one"
         ),
