@@ -15,7 +15,7 @@ use crate::id::{
 use crate::range::OffsetRange;
 use crate::record::Record;
 use crate::registry::{FenceReceipt, Genesis, ProposalId, RepairReceipt, SealAnswer};
-use crate::store::{ReadPage, Select};
+use crate::store::{CountOf, CountPage, ReadPage, Select};
 use crate::{codec_enum, codec_struct};
 
 /// A sequencer asks a replica to store records.
@@ -248,6 +248,21 @@ codec_struct!(Fetch {
     max_bytes
 });
 
+/// Asks a node that holds a stretch of an epoch what it has there of one
+/// queue, or of each.
+///
+/// The answer is bound to what a [`Fetch`] is bound to, and like a page it
+/// goes no further than the node knows as released.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Count {
+    /// The stretch and what it is bound to.
+    pub call: RangeCall,
+    /// Which queues to count.
+    pub of: CountOf,
+}
+
+codec_struct!(Count { call, of });
+
 /// Asks a node to make itself a holder of a stretch of a decided epoch:
 /// to read it page by page from `source`, write and check each page, and
 /// answer with a statement that it holds the stretch.
@@ -347,11 +362,14 @@ pub enum RangeDone {
     Verified(RepairReceipt),
     /// One page of the stretch.
     Page(ReadPage),
+    /// What the stretch has of the queues that were asked for.
+    Counted(CountPage),
 }
 
 codec_enum!(RangeDone {
     0 => Verified(receipt),
     1 => Page(page),
+    2 => Counted(page),
 });
 
 /// The answer to a [`RangeCall`]. It repeats the call, the boot asked
@@ -387,6 +405,8 @@ pub enum Request {
     /// The answer is a [`RangeDone::Verified`] for what the node then
     /// holds, as for a [`Request::Verify`].
     Repair(Repair),
+    /// Reader to a holder: what a stretch has of the queues.
+    Count(Count),
 }
 
 codec_enum!(Request {
@@ -397,6 +417,7 @@ codec_enum!(Request {
     4 => Verify(call),
     5 => Fetch(fetch),
     6 => Repair(repair),
+    7 => Count(count),
 });
 
 impl Request {
@@ -406,7 +427,7 @@ impl Request {
         match self {
             Self::Store(_) | Self::Commit(_) => LinkClass::Data,
             Self::Seal(_) | Self::Stop(_) | Self::Verify(_) | Self::Repair(_) => LinkClass::Control,
-            Self::Fetch(_) => LinkClass::Bulk,
+            Self::Fetch(_) | Self::Count(_) => LinkClass::Bulk,
         }
     }
 }
@@ -862,7 +883,7 @@ mod tests {
     use crate::queue::QueueName;
     use crate::record::RecordFields;
     use crate::registry::TailReport;
-    use crate::store::{IdHit, ReadItems};
+    use crate::store::{IdHit, QueueCount, ReadItems};
 
     fn generation() -> GenerationId {
         GenerationId([0x11; 16])
@@ -968,6 +989,14 @@ mod tests {
                 call: call(9),
                 source: incarnation(3, 7),
             }),
+            Request::Count(Count {
+                call: call(11),
+                of: CountOf::Names {
+                    after: Some(QueueName::new("orders").expect("valid")),
+                    max_items: 100,
+                    max_bytes: 1 << 20,
+                },
+            }),
         ];
         let classes: Vec<LinkClass> = requests.iter().map(Request::class).collect();
         assert_eq!(
@@ -979,7 +1008,8 @@ mod tests {
                 LinkClass::Control,
                 LinkClass::Control,
                 LinkClass::Bulk,
-                LinkClass::Control
+                LinkClass::Control,
+                LinkClass::Bulk
             ]
         );
         for (tag, request) in requests.into_iter().enumerate() {
@@ -1016,6 +1046,17 @@ mod tests {
                 scanned_through: offset(43),
             })),
         ];
+        results.push(Ok(RangeDone::Counted(CountPage {
+            queues: vec![QueueCount {
+                queue: QueueName::new("orders").expect("valid"),
+                span: range,
+                records: 2,
+            }],
+            more: true,
+            trimmed: None,
+            missing: vec![range],
+            scanned_through: offset(43),
+        })));
         let reasons = [
             RangeError::Behind { applied: Slot(40) },
             RangeError::Busy,
