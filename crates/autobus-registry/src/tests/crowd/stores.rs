@@ -5,6 +5,7 @@
 //! on, and nothing that was acknowledged may be missing without a word.
 
 use autobus_core::id::Paths;
+use autobus_core::range::{union, without};
 use autobus_core::registry::{ExpectedState, Release, StopEvidence};
 
 use super::*;
@@ -35,6 +36,11 @@ struct Stores {
     known: BTreeMap<u64, Slot>,
     /// The state that somebody still has when the others are lost.
     saved: Option<Rig>,
+    /// The epochs that a disaster cut off, and whether they were open by the
+    /// state that the next generation began with.
+    cut_off: BTreeMap<EpochKey, bool>,
+    /// The nodes that were destroyed in any disaster.
+    destroyed: BTreeSet<u64>,
     /// Numbers what voters say, and names what nodes ask for.
     asked: u64,
     seen: BTreeMap<&'static str, u32>,
@@ -52,6 +58,8 @@ impl Stores {
             held: BTreeMap::new(),
             known: BTreeMap::new(),
             saved: None,
+            cut_off: BTreeMap::new(),
+            destroyed: BTreeSet::new(),
             asked: 0,
             seen: BTreeMap::new(),
         }
@@ -274,8 +282,59 @@ impl Stores {
             commits: Vec::new(),
             durable: Vec::new(),
         });
-        let is_fine = matches!(outcome, Ok(_) | Err(Rejected::IncompleteEvidence { .. }));
-        assert!(is_fine, "{outcome:?} of {epoch:?}");
+        match outcome {
+            Ok(_) => self.check_end(key, &BTreeSet::new()),
+            Err(Rejected::IncompleteEvidence { .. }) => {}
+            Err(_) => panic!("{outcome:?} of {epoch:?}"),
+        }
+    }
+
+    /// An epoch that a disaster cut off ends by what its members hold, if it
+    /// was open and all of them are left. Nobody has ended it before then, and
+    /// nothing is told as lost that one of them has. Otherwise somebody can
+    /// have, and what follows the end is told as lost.
+    fn check_end(&mut self, key: EpochKey, gone: &BTreeSet<NodeId>) {
+        let Some(was_open) = self.cut_off.get(&key) else {
+            return;
+        };
+        let epoch = self.crowd.rig.epoch(key);
+        let decision = epoch.decision.as_ref().expect("it has just got one");
+        let (end, floor) = (decision.end.get(), epoch.floor.get());
+        let held = self.held.get(&key);
+        let left = epoch.replicas.iter().map(|member| member.node);
+        let left = left.filter(|id| !gone.contains(id) && !self.destroyed.contains(&id.0));
+        let words = left.filter_map(|id| held?.words.get(&id.0));
+        let words: Vec<&TailReport> = words.collect();
+        let is_whole = words.len() == epoch.replicas.len();
+        let clean = words.iter().filter(|word| word.clean);
+        let clean: Vec<u64> = clean.map(|word| word.tail.get()).collect();
+        let are_clean = clean.len() == epoch.replicas.len();
+        let lowest = clean.into_iter().min().map(|tail| tail.max(floor));
+        let highest = words.iter().map(|word| word.tail.get().max(floor)).max();
+        let is_told = decision
+            .losses
+            .iter()
+            .any(|loss| loss.contains(offset(end + 1)));
+        let what = match lowest {
+            Some(lowest) if *was_open && is_whole => {
+                assert!(end == lowest && decision.losses.is_empty(), "{epoch:?}");
+                "cut off, and nothing is lost"
+            }
+            None if *was_open && is_whole => {
+                assert!(Some(end) == highest && is_told, "{epoch:?}");
+                "cut off, and all have crashed"
+            }
+            Some(lowest) if are_clean => {
+                assert!(end == lowest && is_told, "{epoch:?}");
+                "cut off after others had taken over"
+            }
+            _ => {
+                let committed = held.map_or(0, |held| held.committed).max(floor);
+                assert!(end <= committed && is_told, "{committed} of {epoch:?}");
+                "cut off, and only what is proved is kept"
+            }
+        };
+        self.note(what);
     }
 
     /// An operator ends the epoch without the members that are not `heard`,
@@ -311,6 +370,7 @@ impl Stores {
             reason: "gone".to_owned(),
         };
         self.apply(command).expect("as it was shown");
+        self.check_end(key, &gone);
         self.note("an end without some members");
     }
 
@@ -625,12 +685,19 @@ impl Stores {
         if self.view().cluster.change.is_some() {
             self.note("a disaster while voters change");
         }
+        self.destroyed.extend(&destroyed);
         let destroyed: Vec<u64> = destroyed.into_iter().collect();
         let plan = Plan {
             generation: GenerationId([generation; 16]),
             ..plan(&voters, &destroyed)
         };
-        let ended = self.view().active_generation();
+        let last = self.view();
+        let ended = last.active_generation();
+        let epochs = last.shards.iter().flat_map(|shard| &shard.epochs);
+        let of_this = epochs.filter(|epoch| Some(epoch.key.generation) == ended);
+        let of_this = of_this.filter(|epoch| epoch.decision.is_none());
+        let cut_off = of_this.map(|epoch| (epoch.key, epoch.phase == Phase::Open));
+        self.cut_off.extend(cut_off);
         self.crowd.rig = recovered(&self.crowd.rig, &plan).0;
         let view = self.view();
         let epochs = view.shards.iter().flat_map(|shard| &shard.epochs);
@@ -690,6 +757,7 @@ impl Stores {
             }
         }
         self.end_all();
+        self.tell_copies();
         self.check_records();
 
         let running = (1..=NODES).filter(|id| self.speaks(*id)).count();
@@ -723,6 +791,39 @@ impl Stores {
         }
     }
 
+    /// A member that runs says what it has of epochs that recovered without it.
+    fn tell_copies(&mut self) {
+        let view = self.view();
+        for epoch in view.shards.iter().flat_map(|shard| &shard.epochs) {
+            let retained = epoch.retained().unwrap_or_default();
+            if epoch.phase != Phase::Recovered || retained.is_empty() {
+                continue;
+            }
+            let held = self.held.get(&epoch.key);
+            let members = epoch.replicas.iter().map(|member| member.node.0);
+            let news = members.filter(|id| self.speaks(*id)).filter_map(|id| {
+                let tail = held?.words.get(&id)?.tail;
+                let kept = retained.iter().filter(|range| range.first() <= tail);
+                let kept = kept.map(|range| {
+                    let last = range.last().min(tail);
+                    OffsetRange::new(range.first(), last).expect("not empty")
+                });
+                let listed = epoch.locations.iter().filter(|copy| copy.node.0 == id);
+                let listed: Vec<_> = listed.map(|copy| copy.range).collect();
+                let news = without(&kept.collect::<Vec<_>>(), &union(listed));
+                (!news.is_empty()).then_some((id, news))
+            });
+            let news: Vec<(u64, Vec<OffsetRange>)> = news.collect();
+            if news.is_empty() {
+                continue;
+            }
+            let receipts: Vec<_> = news.iter().map(|(id, held)| (*id, &held[..])).collect();
+            let command = self.crowd.rig.repaired(epoch.key, &receipts);
+            self.apply(command).expect("it has them");
+            self.note("a copy that nobody knew of");
+        }
+    }
+
     /// Whatever was acknowledged or read in an epoch that is still on record is
     /// within its end, or told as lost. This holds also if it was read by an
     /// end that a disaster has undone.
@@ -736,6 +837,17 @@ impl Stores {
             for at in known.filter(|at| *at > epoch.floor.get()).map(offset) {
                 let is_told = decision.losses.iter().any(|loss| loss.contains(at));
                 assert!(at <= decision.end || is_told, "{at:?} of {epoch:?}");
+            }
+            if epoch.phase != Phase::Recovered {
+                continue;
+            }
+            // A copy that was destroyed in any disaster is none.
+            let there = epoch.locations.iter();
+            let there = there.filter(|copy| !self.destroyed.contains(&copy.node.0));
+            for at in (epoch.floor.get() + 1..=decision.end.get()).map(offset) {
+                let is_told = decision.losses.iter().any(|loss| loss.contains(at));
+                let is_there = there.clone().any(|copy| copy.range.contains(at));
+                assert!(is_there || is_told, "no copy of {at:?} of {epoch:?}");
             }
         }
     }
@@ -807,6 +919,10 @@ fn every_epoch_ends_whatever_was_going_on() {
         "an end that was read up to is undone",
         "an end without some members",
         "back to an earlier state",
+        "cut off after others had taken over",
+        "cut off, and all have crashed",
+        "cut off, and nothing is lost",
+        "cut off, and only what is proved is kept",
         "given up as a whole",
     ];
     each_seed(24, &all, |seed| {
