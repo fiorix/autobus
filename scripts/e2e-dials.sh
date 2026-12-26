@@ -180,21 +180,31 @@ reload_proxy() {
         || fail "nginx reload failed: $(cat "$DIR/nginx.err")"
 }
 
+# Waits until 10 consecutive TLS handshakes agree on $2 (ok|expired), ensuring
+# the old nginx worker has stopped accepting new connections after a reload.
 wait_tls_state() {
     node=$1
     want=$2
-    for _ in $(seq 1 200); do
+    streak=0
+    for _ in $(seq 1 300); do
+        matched=0
         if openssl s_client -connect "$(tls_addr "$node")" -CAfile "$DIR/ca.pem" \
             -verify_return_error < /dev/null > "$DIR/tls.$node.out" 2>&1; then
-            [ "$want" = "ok" ] && return 0
+            [ "$want" = "ok" ] && matched=1
         else
             if [ "$want" = "expired" ] && grep -qi "expired" "$DIR/tls.$node.out"; then
-                return 0
+                matched=1
             fi
         fi
-        sleep 0.05
+        if [ "$matched" = 1 ]; then
+            streak=$((streak + 1))
+            [ "$streak" -ge 10 ] && return 0
+        else
+            streak=0
+            sleep 0.05
+        fi
     done
-    fail "proxy of node $node did not reach TLS state '$want': $(cat "$DIR/tls.$node.out")"
+    fail "proxy of node $node did not reach 10 consecutive TLS checks in state '$want': $(cat "$DIR/tls.$node.out")"
 }
 
 nginx_workers() {
@@ -260,6 +270,20 @@ wait_matches_gt() {
         sleep 0.1
     done
     fail "node $node did not log another match for: $pattern (count stayed $before)"
+}
+
+wait_new_log() {
+    node=$1
+    base=$2
+    pattern=$3
+    limit=${4:-200}
+    for _ in $(seq 1 "$limit"); do
+        if tail -n "+$((base + 1))" "$DIR/run$node.log" | grep -q "$pattern"; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    fail "node $node did not log after line $base: $pattern"
 }
 
 node_field_plain() {
@@ -665,6 +689,15 @@ wait_traffic_advances 5 200
 ACKS_S2=$(count_lines "$DIR/pub.acks")
 verify_prefix_no_loss 1 "$ACKS_S2" "step 2"
 
+# Verify operator log lines: each peer and node 4 say why node 4 counts as down,
+# and each voter reports the TLS error on new connections to node 4.
+for v in 1 2 3; do
+    eval "base=\$S2_LINE_$v"
+    wait_new_log "$v" "$base" "node 4 counts as down: new connections to it fail from nodes " 200
+    wait_new_log "$v" "$base" "new connections to node 4 fail: .*certificate expired" 200
+done
+wait_new_log 4 "$S2_LINE_4" "this node counts as down: new connections to it fail from nodes " 200
+
 for v in 1 2 3; do
     expect "$(count_matches "ALERT: no new connection" "$DIR/run$v.log")" 0 \
         "no dials-nobody alert on voter $v in step 2"
@@ -694,6 +727,11 @@ T3_UP_MS=$(elapsed_ms "$T3_START")
 expect "$(node_field_plain 1 4 9)" "$BOOT4_S3" "step 3: node 4 boot slot unchanged (no restart)"
 wait_ready 4 200 200
 T3_READY_MS=$(elapsed_ms "$T3_START")
+for v in 1 2 3; do
+    eval "base=\$S3_LINE_$v"
+    wait_new_log "$v" "$base" "node 4 is up again" 200
+done
+wait_new_log 4 "$S3_LINE_4" "this node counts as up again" 200
 OUT=$(client 4 info)
 wait_traffic_advances 5 200
 echo "step 3: ok (node 4 up without restart in ${T3_UP_MS}ms, ready 200 in ${T3_READY_MS}ms, boot=$BOOT4_S3, suspects=$(node_field_plain 1 4 10))"
@@ -727,13 +765,18 @@ fi
 grep -qi "certificate\|expired" "$DIR/s4_tls.err" \
     || fail "step 4: new connection failed for unexpected reason: $(cat "$DIR/s4_tls.err")"
 
-# Every voter must print its ALERT within a bounded time (20s).
+# Every voter must print its ALERT and the TLS error on failed new connections to every other node within a bounded time (20s).
 S4_ALERT_TIMES=""
 for v in 1 2 3; do
     eval "before=\$S4_ALERT_BEFORE_$v"
+    eval "base=\$S4_LINE_$v"
     wait_matches_gt "$v" "$ALERT_PAT" "$before" 200
     t=$(elapsed_ms "$T4_START")
     S4_ALERT_TIMES="$S4_ALERT_TIMES v$v=${t}ms"
+    for other in 1 2 3 4; do
+        [ "$other" = "$v" ] && continue
+        wait_new_log "$v" "$base" "new connections to node $other fail: .*certificate expired" 200
+    done
 done
 
 # Hold for at least three dial intervals (4000ms > 3 * 1000ms) after all alerts:

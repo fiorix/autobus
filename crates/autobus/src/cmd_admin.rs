@@ -5507,36 +5507,16 @@ fn format_suspects_cell(suspected_by: &[SuspicionInfo]) -> String {
     if suspected_by.is_empty() {
         return "0".to_owned();
     }
-    let mut known = [false; 3];
-    let mut extra = BTreeSet::new();
-    for s in suspected_by {
-        for path in &s.failed_paths {
-            match path.as_str() {
-                "heartbeat" => known[0] = true,
-                "probe" => known[1] = true,
-                "fresh_dial" => known[2] = true,
-                other if !other.is_empty() => {
-                    extra.insert(other);
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut paths: Vec<&str> = Vec::new();
-    if known[0] {
-        paths.push("heartbeat");
-    }
-    if known[1] {
-        paths.push("probe");
-    }
-    if known[2] {
-        paths.push("fresh_dial");
-    }
-    paths.extend(extra);
+    let paths: BTreeSet<&str> = suspected_by
+        .iter()
+        .flat_map(|s| s.failed_paths.iter().map(String::as_str))
+        .filter(|path| !path.is_empty())
+        .collect();
     if paths.is_empty() {
         suspected_by.len().to_string()
     } else {
-        format!("{} {}", suspected_by.len(), paths.join(","))
+        let joined: Vec<&str> = paths.into_iter().collect();
+        format!("{} {}", suspected_by.len(), joined.join(","))
     }
 }
 
@@ -8901,7 +8881,7 @@ mod tests {
         assert_eq!(lines[2].split('\t').nth(9), Some("3 fresh_dial"));
         assert_eq!(
             lines[3].split('\t').nth(9),
-            Some("2 heartbeat,probe,fresh_dial,custom")
+            Some("2 custom,fresh_dial,heartbeat,probe")
         );
         assert_eq!(lines[4].split('\t').nth(9), Some("1"));
     }
