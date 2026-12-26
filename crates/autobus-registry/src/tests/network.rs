@@ -480,6 +480,71 @@ fn a_frame_counts_only_from_the_node_that_its_link_proves() {
     }
 }
 
+/// Nobody else tells a process that its node has another member ID by now.
+#[test]
+fn only_a_frame_from_a_retired_id_is_answered_with_the_present_one() {
+    let sent = Sent::default();
+    let [mut answering, mut asking, mut other] = three_engines(&sent).map(|(_, engine)| engine);
+    let mut events = Vec::new();
+    let request = Request::Barrier {
+        id: RequestId(1),
+        started: MonoTime::ZERO,
+    };
+    asking.request(MonoTime::ZERO, request, &mut events);
+    asking.run(MonoTime::ZERO, &mut events).expect("goes on");
+    let question = sent.take(NODES[0]).pop().expect("the leader is asked");
+
+    let mut answer = |replica, state, origin: Origin| {
+        answering.edit(|known| {
+            let node = known.nodes.get_mut(&NODES[1]).expect("known");
+            (node.replica, node.state) = (ReplicaId(replica), state);
+        });
+        answering.deliver(MonoTime::ZERO, origin, question.clone());
+        sent.take(NODES[1])
+    };
+    let right = link_from(NODES[1], &question);
+    let bulk = Origin {
+        class: LinkClass::Bulk,
+        ..right
+    };
+    let dialed = Origin {
+        dialed: true,
+        ..right
+    };
+    let (active, blocked) = (NodeState::Active, NodeState::Blocked);
+    let present = |replica| {
+        let replica = ReplicaId(replica);
+        vec![RegistryMessage::Rebound { replica }]
+    };
+    assert_eq!(answer(4, active, right), present(4));
+    assert_eq!(answer(9, active, right), present(9));
+    // An ID that this state does not know of yet.
+    assert_eq!(answer(1, active, right), []);
+    assert_eq!(answer(4, blocked, right), []);
+    assert_eq!(answer(4, active, bulk), []);
+    assert_eq!(answer(4, active, dialed), []);
+
+    let hears = |engine: &mut Engine<Memory>, replica, class, dialed| {
+        let origin = Origin {
+            class,
+            dialed,
+            ..link_from(NODES[0], &question)
+        };
+        let replica = ReplicaId(replica);
+        engine.deliver(MonoTime::ZERO, origin, RegistryMessage::Rebound { replica });
+        engine.run(MonoTime::ZERO, &mut Vec::new())
+    };
+    let control = LinkClass::Control;
+    assert_eq!(hears(&mut asking, 4, control, false), Ok(()));
+    // Of the ID that it has, and of one from before that.
+    assert_eq!(hears(&mut asking, 2, control, true), Ok(()));
+    assert_eq!(hears(&mut asking, 1, control, true), Ok(()));
+    let replica = ReplicaId(4);
+    let ended = Err(HaltReason::Rebound { replica });
+    assert_eq!(hears(&mut asking, 4, control, true), ended);
+    assert_eq!(hears(&mut other, 4, LinkClass::Bulk, true), ended);
+}
+
 #[test]
 fn a_promise_is_kept_on_disk_before_it_leaves() {
     let sent = Sent::default();

@@ -77,6 +77,11 @@ impl<F: Files> Engine<F> {
                 | RegistryMessage::HeartbeatSeen(_)
                 | RegistryMessage::Probe(_)
                 | RegistryMessage::ProbeSeen(_) => self.hear(origin, &message),
+                RegistryMessage::Rebound { replica } => {
+                    if replica > ReplicaId(self.replica.id().0) {
+                        return Err(HaltReason::Rebound { replica });
+                    }
+                }
                 RegistryMessage::Consensus(_) => {}
             }
         }
@@ -458,6 +463,16 @@ impl<F: Files> Engine<F> {
         others.filter_map(|m| self.node_of(m.id)).collect()
     }
 
+    /// The member ID that this node has by now, if its own state shows that it
+    /// got another one than the one that this process runs with.
+    pub(super) fn successor(&self) -> Option<ReplicaId> {
+        let own = ReplicaId(self.replica.id().0);
+        let view = self.registry.view()?;
+        let mut nodes = view.nodes.values();
+        let node = nodes.find(|node| node.rebind.is_some_and(|last| last.previous == own))?;
+        Some(node.replica)
+    }
+
     pub(super) fn node_of(&self, replica: quepaxa::NodeId) -> Option<NodeId> {
         let view = self.registry.view()?;
         let mut nodes = view.nodes.iter();
@@ -558,8 +573,9 @@ fn belongs(origin: &Origin, message: &RegistryMessage) -> bool {
         RegistryMessage::SnapshotPart { .. } | RegistryMessage::SnapshotGone { .. } => {
             (LinkClass::Bulk, true)
         }
-        // Its class depends on what is inside.
+        // Its class depends on what is inside, and that of the answer on it.
         RegistryMessage::Consensus(_) => (origin.class, false),
+        RegistryMessage::Rebound { .. } => (origin.class, true),
     };
     (origin.class, origin.dialed) == (class, dialed)
 }

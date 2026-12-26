@@ -5469,6 +5469,9 @@ fn write_shard_info_text(out: &mut impl Write, info: &ShardInfoResponse) -> io::
         (Some(trim), None) => writeln!(out, "trim: {trim}")?,
         (None, _) => writeln!(out, "trim: -")?,
     }
+    if !info.earlier_trims.is_empty() {
+        writeln!(out, "earlier_trims: {}", info.earlier_trims.join(", "))?;
+    }
     if let Some(hold) = &info.trim_hold {
         if let Some(mark) = &hold.oldest_mark {
             writeln!(
@@ -6732,6 +6735,7 @@ mod tests {
             current_epoch: None,
             high_water: Some(2),
             trim: None,
+            earlier_trims: Vec::new(),
             trim_ms: None,
             trim_hold: None,
             store_gate: None,
@@ -6907,6 +6911,7 @@ mod tests {
             current_epoch: Some(1),
             high_water: Some(1),
             trim: Some(format!("{gen_id}:1:5")),
+            earlier_trims: Vec::new(),
             trim_ms: Some(8_000),
             trim_hold: Some(TrimHoldInfo {
                 reason: "no_mark".to_owned(),
@@ -7123,6 +7128,18 @@ mod tests {
                 "trim_hold: not old enough (awaiting first tick after mark, retention_ms=60000, trim_after_ms=121875)\n"
             ),
             "text={dedup_unticked}"
+        );
+        assert!(
+            !dedup_unticked.contains("earlier_trims:"),
+            "empty earlier_trims should be omitted: {dedup_unticked}"
+        );
+
+        let old_gen = GenerationId([0x22; 16]).to_string();
+        info.earlier_trims = vec![format!("{old_gen}:1:end"), format!("{old_gen}:2:9")];
+        let with_earlier = render(&info);
+        assert!(
+            with_earlier.contains(&format!("earlier_trims: {old_gen}:1:end, {old_gen}:2:9\n")),
+            "text={with_earlier}"
         );
     }
 

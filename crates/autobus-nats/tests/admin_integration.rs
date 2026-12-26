@@ -159,6 +159,7 @@ fn build_rich_view() -> Arc<RegistryView> {
             epoch: Epoch::FIRST,
             offset: off(10),
         }),
+        earlier_trims: Vec::new(),
         trim_ms: 8_000,
         marks: vec![Mark {
             through: LogPoint {
@@ -242,6 +243,7 @@ fn build_rich_view() -> Arc<RegistryView> {
         ],
         high_water: Epoch::new(2),
         trim: None,
+        earlier_trims: Vec::new(),
         trim_ms: 0,
         marks: Vec::new(),
         store_gate: Some(Slot(32)),
@@ -286,6 +288,7 @@ fn build_rich_view() -> Arc<RegistryView> {
         })],
         high_water: Some(Epoch::FIRST),
         trim: None,
+        earlier_trims: Vec::new(),
         trim_ms: 0,
         marks: Vec::new(),
         store_gate: Some(Slot(20)),
@@ -300,6 +303,7 @@ fn build_rich_view() -> Arc<RegistryView> {
         epochs: Vec::new(),
         high_water: None,
         trim: None,
+        earlier_trims: Vec::new(),
         trim_ms: 0,
         marks: Vec::new(),
         store_gate: None,
@@ -379,6 +383,7 @@ fn build_rich_view() -> Arc<RegistryView> {
             cluster_id: CLUSTER,
             cluster_version: 1,
             generations: vec![GEN1, GEN2],
+            begins: vec![Slot(0), Slot(1)],
             shard_count: 4,
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,
@@ -1560,6 +1565,7 @@ async fn shard_info_and_list_evidence_redacts_operator_details_for_read_and_show
                     unavailable: vec![OffsetRange::new(off(140), off(149)).expect("unavail")],
                     committed: off(200),
                     retained_bytes: 16_384,
+                    newest_ms: 0,
                 }),
                 ..MemberEvidence::default()
             },
@@ -2395,6 +2401,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
                                 unavailable: Vec::new(),
                                 committed: off(100),
                                 retained_bytes: 8_192,
+                                newest_ms: 0,
                             }),
                             ..MemberEvidence::default()
                         },
@@ -2413,6 +2420,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
                                 unavailable: Vec::new(),
                                 committed: off(80),
                                 retained_bytes: 4_096,
+                                newest_ms: 0,
                             }),
                             ..MemberEvidence::default()
                         },
@@ -2499,6 +2507,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
                             unavailable: Vec::new(),
                             committed: off(60),
                             retained_bytes: 4_096,
+                            newest_ms: 0,
                         }),
                         ..MemberEvidence::default()
                     },
@@ -2517,6 +2526,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
                             unavailable: Vec::new(),
                             committed: off(10),
                             retained_bytes: 512,
+                            newest_ms: 0,
                         }),
                         ..MemberEvidence::default()
                     },
@@ -3135,6 +3145,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
                             unavailable: vec![OffsetRange::new(off(5), off(5)).expect("5:5")],
                             committed: off(4),
                             retained_bytes: 400,
+                            newest_ms: 0,
                         }),
                         ..MemberEvidence::default()
                     },
@@ -3148,6 +3159,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
                             unavailable: Vec::new(),
                             committed: off(4),
                             retained_bytes: 400,
+                            newest_ms: 0,
                         }),
                         ..MemberEvidence::default()
                     },
@@ -3161,6 +3173,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
                             unavailable: Vec::new(),
                             committed: off(4),
                             retained_bytes: 400,
+                            newest_ms: 0,
                         }),
                         ..MemberEvidence::default()
                     },
@@ -3379,6 +3392,7 @@ async fn shard_force_end_plan_api_enforces_admin_dry_run_live_guard_and_exclusio
                             unavailable: Vec::new(),
                             committed: off(70),
                             retained_bytes: 7_000,
+                            newest_ms: 0,
                         }),
                         ..MemberEvidence::default()
                     },
@@ -3397,6 +3411,7 @@ async fn shard_force_end_plan_api_enforces_admin_dry_run_live_guard_and_exclusio
                             unavailable: Vec::new(),
                             committed: off(50),
                             retained_bytes: 5_000,
+                            newest_ms: 0,
                         }),
                         ..MemberEvidence::default()
                     },
@@ -3469,6 +3484,7 @@ async fn shard_force_end_plan_api_enforces_admin_dry_run_live_guard_and_exclusio
                             unavailable: Vec::new(),
                             committed: off(40),
                             retained_bytes: 4_000,
+                            newest_ms: 0,
                         }),
                         ..MemberEvidence::default()
                     },
@@ -3487,6 +3503,7 @@ async fn shard_force_end_plan_api_enforces_admin_dry_run_live_guard_and_exclusio
                             unavailable: Vec::new(),
                             committed: off(40),
                             retained_bytes: 4_000,
+                            newest_ms: 0,
                         }),
                         ..MemberEvidence::default()
                     },
@@ -3505,6 +3522,7 @@ async fn shard_force_end_plan_api_enforces_admin_dry_run_live_guard_and_exclusio
                             unavailable: Vec::new(),
                             committed: off(60),
                             retained_bytes: 6_000,
+                            newest_ms: 0,
                         }),
                         ..MemberEvidence::default()
                     },
@@ -3729,6 +3747,7 @@ fn build_ops_view() -> RegistryView {
         })],
         high_water: Some(Epoch::FIRST),
         trim: None,
+        earlier_trims: Vec::new(),
         trim_ms: 0,
         marks: Vec::new(),
         store_gate: Some(Slot(20)),
@@ -3765,6 +3784,7 @@ fn build_ops_view() -> RegistryView {
         })],
         high_water: Some(Epoch::FIRST),
         trim: None,
+        earlier_trims: Vec::new(),
         trim_ms: 0,
         marks: Vec::new(),
         store_gate: Some(Slot(21)),
@@ -3780,6 +3800,7 @@ fn build_ops_view() -> RegistryView {
             cluster_id: CLUSTER,
             cluster_version: 1,
             generations: vec![GEN2],
+            begins: vec![Slot(0)],
             shard_count: 2,
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,
@@ -6390,6 +6411,7 @@ async fn fresh_view_permissions_govern_every_view_backed_api_subject() {
                             unavailable: Vec::new(),
                             committed: off(70),
                             retained_bytes: 7_000,
+                            newest_ms: 0,
                         }),
                         ..MemberEvidence::default()
                     },
@@ -6408,6 +6430,7 @@ async fn fresh_view_permissions_govern_every_view_backed_api_subject() {
                             unavailable: Vec::new(),
                             committed: off(50),
                             retained_bytes: 5_000,
+                            newest_ms: 0,
                         }),
                         ..MemberEvidence::default()
                     },
