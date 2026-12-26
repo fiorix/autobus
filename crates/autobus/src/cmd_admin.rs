@@ -14,8 +14,9 @@ use autobus_core::queue::QueueName;
 use autobus_core::range::{LossRange, OffsetRange, intersect, retained};
 use autobus_core::registry::{Rejected, ReviewedEnd, Settings, SettingsChange};
 use autobus_nats::{
-    Client, ClientError, ClusterCancelVotersRequest, ClusterCancelVotersResponse,
-    ClusterInfoResponse, ClusterSettingsInfo, ConcernInfo, ConfigSetRequest, ConfigSetResponse,
+    Client, ClientError, ClusterAdmitClientsRequest, ClusterAdmitClientsResponse,
+    ClusterCancelVotersRequest, ClusterCancelVotersResponse, ClusterInfoResponse,
+    ClusterSettingsInfo, ConcernInfo, ConfigSetRequest, ConfigSetResponse,
     DEFAULT_QUEUE_LIST_TIMEOUT, ErrorEnvelope, ForceEndPlanEntry, ForceEndPlanExcluded,
     KeyAddRequest, KeyAddResponse, KeyInfo, KeyListRequest, KeyListResponse, KeyRevokeRequest,
     KeyRevokeResponse, LossRangeInfo, MAX_OPERATOR_REASON_BYTES, MAX_QUEUE_LIST_LIMIT, NKeySeed,
@@ -167,14 +168,36 @@ pub struct ClusterArgs {
 
 #[derive(Subcommand, Debug)]
 enum ClusterCommand {
+    /// Show cluster overview, settings, voters, and applied registry slot.
+    Info(InfoArgs),
     /// Call off a recorded voter change that has not yet been decided.
     CancelVoters(ClusterCancelVotersArgs),
+    /// Let non-admin clients back into the cluster after recovery.
+    AdmitClients(ClusterAdmitClientsArgs),
 }
 
 /// Arguments for `autobus cluster cancel-voters`.
 #[derive(Args, Debug)]
 pub struct ClusterCancelVotersArgs {
     /// Rehearse the cancellation against the registry without proposing anything.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// Arguments for `autobus cluster admit-clients`.
+#[derive(Args, Debug)]
+pub struct ClusterAdmitClientsArgs {
+    /// Active recovery generation (32 lowercase hex digits) reviewed by the
+    /// operator; pins the command so a later disaster refuses it.
+    #[arg(long, value_name = "G")]
+    pub generation: Option<String>,
+
+    /// Confirm that you have rechecked keys, tokens, and blocked nodes and are
+    /// ready to admit non-admin clients.
+    #[arg(long)]
+    pub yes: bool,
+
+    /// Rehearse the command against the registry without proposing anything.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -989,8 +1012,103 @@ async fn run_config_set(global: &GlobalOpts, args: ConfigSetArgs) -> u8 {
 /// Runs `autobus cluster ...` and returns the process exit code.
 pub async fn run_cluster(global: &GlobalOpts, args: ClusterArgs) -> u8 {
     match args.command {
+        ClusterCommand::Info(info) => run_info(global, info).await,
         ClusterCommand::CancelVoters(cancel) => run_cluster_cancel_voters(global, cancel).await,
+        ClusterCommand::AdmitClients(admit) => run_cluster_admit_clients(global, admit).await,
     }
+}
+
+async fn run_cluster_admit_clients(global: &GlobalOpts, args: ClusterAdmitClientsArgs) -> u8 {
+    let preflight_req = ClusterAdmitClientsRequest {
+        generation: args.generation.clone(),
+        dry_run: args.dry_run,
+    };
+    if let Err(msg) = preflight_req.parse_and_validate() {
+        eprintln!("autobus cluster admit-clients: {msg}");
+        return EXIT_INVALID_ARG;
+    }
+
+    let (mut client, op_timeout) = match connect_admin_client(global, "cluster admit-clients").await
+    {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    let info =
+        match fetch_cluster_info(&mut client, global, "cluster admit-clients", op_timeout).await {
+            Ok(info) => info,
+            Err(code) => {
+                client.close().await;
+                return code;
+            }
+        };
+    let Some(active_generation) = info.active_generation.clone() else {
+        eprintln!("autobus cluster admit-clients: cluster has no active generation");
+        client.close().await;
+        return EXIT_ERR;
+    };
+
+    if !args.yes && !args.dry_run {
+        let keys = match fetch_all_keys(
+            &mut client,
+            global,
+            "cluster admit-clients",
+            op_timeout,
+            false,
+        )
+        .await
+        {
+            Ok(keys) => keys,
+            Err(code) => {
+                client.close().await;
+                return code;
+            }
+        };
+        let nodes =
+            match fetch_all_nodes(&mut client, global, "cluster admit-clients", op_timeout).await {
+                Ok(nodes) => nodes,
+                Err(code) => {
+                    client.close().await;
+                    return code;
+                }
+            };
+        client.close().await;
+
+        let mut stderr = io::stderr().lock();
+        let _ = write_cluster_admit_clients_review_text(&mut stderr, &info, &keys, &nodes);
+        return EXIT_INVALID_ARG;
+    }
+
+    let pinned_generation = args.generation.unwrap_or(active_generation);
+    let req = ClusterAdmitClientsRequest {
+        generation: Some(pinned_generation),
+        dry_run: args.dry_run,
+    };
+    let resp = match retry_admin(
+        &mut client,
+        global,
+        "cluster admit-clients",
+        op_timeout,
+        write_retry_policy(args.dry_run),
+        async |c| c.admit_clients(&req).await,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    client.close().await;
+
+    write_stdout("cluster admit-clients", |out| {
+        if global.json {
+            write_json_line(out, &resp)
+        } else {
+            write_cluster_admit_clients_text(out, &resp)
+        }
+    })
 }
 
 async fn run_cluster_cancel_voters(global: &GlobalOpts, args: ClusterCancelVotersArgs) -> u8 {
@@ -5224,6 +5342,75 @@ fn write_cluster_cancel_voters_text(
     }
 }
 
+fn write_cluster_admit_clients_review_text(
+    out: &mut impl Write,
+    info: &ClusterInfoResponse,
+    keys: &[KeyInfo],
+    nodes: &[NodeInfo],
+) -> io::Result<()> {
+    let gen_str = info.active_generation.as_deref().unwrap_or("-");
+    writeln!(
+        out,
+        "autobus cluster admit-clients: review required before admitting clients (nothing was proposed):"
+    )?;
+    writeln!(out, "  generation: {gen_str}")?;
+    if info.admins_only {
+        writeln!(out, "  clients: admins only")?;
+    } else {
+        writeln!(out, "  clients: already admitted")?;
+    }
+    writeln!(out, "  active_tokens: {}", info.active_tokens)?;
+    writeln!(
+        out,
+        "  WARNING: keys revoked, blocks added, or other administrative changes made shortly before the disaster may be back or missing from this snapshot; recheck before admitting clients."
+    )?;
+    let active_keys: Vec<&KeyInfo> = keys.iter().filter(|k| !k.permissions.is_empty()).collect();
+    if active_keys.is_empty() {
+        writeln!(out, "  client_keys (0): none")?;
+    } else {
+        writeln!(out, "  client_keys ({}):", active_keys.len())?;
+        for k in active_keys {
+            let perms = k.permissions.join(",");
+            match &k.name {
+                Some(name) if !name.is_empty() => {
+                    writeln!(out, "    {}  {perms}  ({name})", k.key)?
+                }
+                _ => writeln!(out, "    {}  {perms}", k.key)?,
+            }
+        }
+    }
+    let blocked: Vec<&NodeInfo> = nodes.iter().filter(|n| n.state == "blocked").collect();
+    if blocked.is_empty() {
+        writeln!(out, "  blocked_nodes (0): none")?;
+    } else {
+        writeln!(out, "  blocked_nodes ({}):", blocked.len())?;
+        for n in blocked {
+            let tag = if n.destroyed { "destroyed" } else { "blocked" };
+            writeln!(out, "    node {} ({tag})", n.node_id)?;
+        }
+    }
+    writeln!(
+        out,
+        "To admit clients for this generation, re-run with:\n  autobus cluster admit-clients --generation {gen_str} --yes"
+    )
+}
+
+fn write_cluster_admit_clients_text(
+    out: &mut impl Write,
+    resp: &ClusterAdmitClientsResponse,
+) -> io::Result<()> {
+    if resp.dry_run {
+        writeln!(out, "dry run: nothing was changed")?;
+        writeln!(
+            out,
+            "clients would be admitted for generation {}",
+            resp.generation
+        )
+    } else {
+        writeln!(out, "clients admitted for generation {}", resp.generation)
+    }
+}
+
 fn write_stdout(cmd: &str, f: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Result<()>) -> u8 {
     let mut stdout = io::stdout().lock();
     if let Err(err) = f(&mut stdout).and_then(|()| stdout.flush()) {
@@ -5246,6 +5433,12 @@ fn write_cluster_info_text(out: &mut impl Write, info: &ClusterInfoResponse) -> 
         "active_generation: {}",
         info.active_generation.as_deref().unwrap_or("-")
     )?;
+    if info.admins_only {
+        writeln!(
+            out,
+            "clients: admins only (run `autobus cluster admit-clients` after rechecking keys and blocked nodes)"
+        )?;
+    }
     writeln!(out, "applied_slot: {}", info.applied_slot)?;
     writeln!(out, "registry_time_ms: {}", info.registry_time_ms)?;
     writeln!(out, "tick_seq: {}", info.tick_seq)?;
@@ -5316,12 +5509,17 @@ fn write_node_list_text(out: &mut impl Write, resp: &NodeListResponse) -> io::Re
         "NODE\tREPLICA\tSTATE\tUP\tVOTER\tROLES\tWEIGHT\tZONE\tBOOT\tSUSPECTS\tBANNED\tURL\tFULL\tTO_LEAVE"
     )?;
     for n in &resp.nodes {
+        let state_cell = if n.destroyed {
+            format!("{}(destroyed)", n.state)
+        } else {
+            n.state.clone()
+        };
         writeln!(
             out,
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             n.node_id,
             n.replica_id,
-            n.state,
+            state_cell,
             if n.up { "yes" } else { "no" },
             if n.voter { "yes" } else { "no" },
             if n.roles.is_empty() {
@@ -6010,6 +6208,7 @@ mod tests {
             voter,
             suspected_by: Vec::new(),
             banned: Vec::new(),
+            destroyed: false,
         }
     }
 
@@ -7402,6 +7601,7 @@ mod tests {
             rebalance: None,
             node_count: 4,
             active_tokens: 0,
+            admins_only: false,
         };
         let mut buf = Vec::new();
         write_cluster_info_text(&mut buf, &info).expect("info text");
@@ -8354,6 +8554,7 @@ mod tests {
             rebalance: None,
             node_count: 1,
             active_tokens: 0,
+            admins_only: false,
         };
         let change = SettingsChange {
             node_timeout_ms: Some(999),
@@ -8502,5 +8703,119 @@ mod tests {
         let err = validate_force_end_plan_file(&mixed_fenced_recovered)
             .expect_err("must reject mixed fenced and recovered");
         assert!(err.contains("mixes fenced and recovered"), "err={err}");
+    }
+
+    #[test]
+    fn cluster_info_admins_only_node_list_destroyed_and_admit_clients_review_text() {
+        let gen_id = "ab".repeat(16);
+        let mut info = ClusterInfoResponse {
+            cluster_id: "01".repeat(16),
+            cluster_version: 1,
+            active_generation: Some(gen_id.clone()),
+            generations: vec![gen_id.clone()],
+            applied_slot: 50,
+            registry_time_ms: 10_000,
+            tick_seq: 5,
+            shard_count: 4,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            configured_slot: 1,
+            elected_slot: 50,
+            voters: vec![3, 4, 5],
+            voter_nodes: vec![3, 4, 5],
+            voter_change: None,
+            settings: ClusterSettingsInfo::from(&Settings::default()),
+            moves: autobus_nats::MovesInfo {
+                waiting: 0,
+                running: 0,
+                stalled: 0,
+                unresolved: 0,
+                blocked: 0,
+                may_start: 8,
+                has_place: true,
+            },
+            rebalance: None,
+            node_count: 5,
+            active_tokens: 0,
+            admins_only: false,
+        };
+
+        // Text omits `clients:` when clients are admitted, shows it when admins_only=true.
+        let mut buf_open = Vec::new();
+        write_cluster_info_text(&mut buf_open, &info).expect("open text");
+        let open_text = String::from_utf8(buf_open).expect("utf8");
+        assert!(
+            !open_text.contains("clients: admins only"),
+            "open text must omit admins_only line: {open_text}"
+        );
+
+        info.admins_only = true;
+        let mut buf_closed = Vec::new();
+        write_cluster_info_text(&mut buf_closed, &info).expect("closed text");
+        let closed_text = String::from_utf8(buf_closed).expect("utf8");
+        assert!(
+            closed_text.contains("clients: admins only")
+                && closed_text.contains("autobus cluster admit-clients"),
+            "closed text={closed_text}"
+        );
+
+        // Node list marks destroyed nodes in column 3 while keeping 14 TSV columns.
+        let mut n_destroyed = mk_node(2, false, Some(12), false);
+        n_destroyed.state = "blocked".into();
+        n_destroyed.destroyed = true;
+        let mut n_blocked = mk_node(4, false, Some(54), false);
+        n_blocked.state = "blocked".into();
+        let mut nbuf = Vec::new();
+        write_node_list_text(
+            &mut nbuf,
+            &NodeListResponse {
+                applied_slot: 50,
+                nodes: vec![n_destroyed.clone(), n_blocked.clone()],
+                next_cursor: None,
+            },
+        )
+        .expect("node list text");
+        let ntext = String::from_utf8(nbuf).expect("utf8");
+        let nlines: Vec<&str> = ntext.lines().collect();
+        assert_eq!(nlines[1].split('\t').count(), 14);
+        assert_eq!(nlines[1].split('\t').nth(2), Some("blocked(destroyed)"));
+        assert_eq!(nlines[2].split('\t').count(), 14);
+        assert_eq!(nlines[2].split('\t').nth(2), Some("blocked"));
+
+        // Admit-clients review shows generation, revoked-key warning, keys, blocked/destroyed nodes.
+        let keys = vec![
+            KeyInfo {
+                key: "UADMIN".into(),
+                permissions: vec!["publish".into(), "read".into(), "admin".into()],
+                name: Some("root".into()),
+                by: None,
+                by_node: None,
+                changed_slot: 1,
+            },
+            KeyInfo {
+                key: "UAPP".into(),
+                permissions: vec!["publish".into(), "read".into()],
+                name: None,
+                by: Some("UADMIN".into()),
+                by_node: None,
+                changed_slot: 2,
+            },
+        ];
+        let mut rbuf = Vec::new();
+        write_cluster_admit_clients_review_text(&mut rbuf, &info, &keys, &[n_destroyed, n_blocked])
+            .expect("review text");
+        let rtext = String::from_utf8(rbuf).expect("utf8");
+        assert!(
+            rtext.contains(&format!("generation: {gen_id}"))
+                && rtext.contains("keys revoked")
+                && rtext.contains("UADMIN  publish,read,admin  (root)")
+                && rtext.contains("UAPP  publish,read")
+                && rtext.contains("node 2 (destroyed)")
+                && rtext.contains("node 4 (blocked)")
+                && rtext.contains(&format!(
+                    "autobus cluster admit-clients --generation {gen_id} --yes"
+                )),
+            "review={rtext}"
+        );
     }
 }

@@ -816,14 +816,18 @@ impl Backend for StubBackend {
         if self.authorize_not_ready.load(AtomicOrdering::Acquire) || !self.is_ready() {
             return Err(NotReady);
         }
-        let perms = self
-            .state
-            .lock()
-            .expect("stub lock")
-            .keys
-            .get(&key)
-            .copied()
-            .unwrap_or(Permissions::NONE);
+        let (perms, admins_only) = {
+            let s = self.state.lock().expect("stub lock");
+            let perms = s.keys.get(&key).copied().unwrap_or(Permissions::NONE);
+            let admins_only = s
+                .registry_view
+                .as_ref()
+                .is_some_and(|v| v.cluster.admins_only);
+            (perms, admins_only)
+        };
+        if admins_only && !perms.contains(Permissions::ADMIN) {
+            return Err(NotReady);
+        }
         if self.authorize_hold.load(AtomicOrdering::Acquire) {
             self.authorize_entered_count
                 .fetch_add(1, AtomicOrdering::AcqRel);
@@ -1363,7 +1367,6 @@ impl StubBackend {
                     else {
                         return Ok(Err(Rejected::UnknownEpoch));
                     };
-                    let active_gen = view_arc.active_generation();
                     let epoch = &view_arc.shards[shard_idx].epochs[epoch_idx];
                     let cur_version = epoch.decision.as_ref().map(|d| d.version);
                     if !matches!(
@@ -1387,7 +1390,7 @@ impl StubBackend {
 
                     match (epoch.phase, range, reviewed) {
                         (Phase::Fenced, None, Some(reviewed_end)) => {
-                            let derived = match epoch.review(&gone_nodes, active_gen) {
+                            let derived = match view_arc.review(epoch, &gone_nodes) {
                                 Ok(r) => r,
                                 Err(err) => return Ok(Err(err)),
                             };
@@ -1396,6 +1399,10 @@ impl StubBackend {
                             {
                                 return Ok(Err(Rejected::ReviewChanged { now: derived }));
                             }
+                            let all_gone: BTreeSet<NodeId> = gone_nodes
+                                .union(&view_arc.cluster.destroyed)
+                                .copied()
+                                .collect();
                             let view = Arc::make_mut(view_arc);
                             view.applied = Slot(view.applied.0 + 1);
                             let slot = view.applied;
@@ -1404,7 +1411,7 @@ impl StubBackend {
                             let kept = retained(Offset::ZERO, derived.end, &derived.losses);
                             let mut sources: Vec<Location> = Vec::new();
                             for member in &epoch_mut.replicas {
-                                if gone_nodes.contains(&member.node) {
+                                if all_gone.contains(&member.node) {
                                     continue;
                                 }
                                 let Some(tail) = epoch_mut
@@ -1436,7 +1443,7 @@ impl StubBackend {
                                 epoch_mut
                                     .replicas
                                     .iter()
-                                    .filter(|m| !gone_nodes.contains(&m.node))
+                                    .filter(|m| !all_gone.contains(&m.node))
                                     .filter_map(|m| epoch_mut.evidence_of(m.node)?.tail.as_ref())
                                     .filter(|t| {
                                         t.tail >= derived.end
@@ -1762,6 +1769,7 @@ impl StubBackend {
             cmd @ (Command::Promote { .. }
             | Command::Demote { .. }
             | Command::CancelVoters { .. }
+            | Command::AdmitClients { .. }
             | Command::Drain { .. }
             | Command::Undrain { .. }
             | Command::Block { .. }
@@ -1982,6 +1990,17 @@ fn eval_ops_command(view_opt: &mut Option<Arc<RegistryView>>, command: Command) 
                 }
             }
             Ok(Applied::CancelVoters)
+        }
+        Command::AdmitClients { generation, .. } => {
+            if let Some(view_arc) = view_opt {
+                if view_arc.active_generation() != Some(generation) {
+                    return Err(Rejected::Invalid);
+                }
+                let view = Arc::make_mut(view_arc);
+                view.applied = Slot(view.applied.0 + 1);
+                Arc::make_mut(&mut view.cluster).admins_only = false;
+            }
+            Ok(Applied::AdmitClients)
         }
         Command::Drain {
             node,
