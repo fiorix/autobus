@@ -1770,10 +1770,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     let request = self.registry.rehearse(*command);
                     self.rehearsed.insert(request, ask);
                 }
-                // The registry refuses it. What it would have to wait for is
-                // nothing to tell somebody who may not ask.
+                // What it would have to wait for is nothing to tell somebody
+                // who may not ask. Nor is it proposed for the registry to
+                // refuse: the key can be an admin's by the time it lands, and
+                // nobody has looked at the voters then.
                 Question::Removal(ask, command) if proved && !self.is_by_admin(&command) => {
-                    self.propose(ask, *command);
+                    let refused = Answer::Outcome(Ok(Err(Rejected::NotPermitted)));
+                    self.answers.push((ask, refused));
                 }
                 // The command can land in the very slot from which on it is
                 // no voter any more, and the registry then has nothing
