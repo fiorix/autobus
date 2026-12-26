@@ -65,7 +65,7 @@ pub(crate) fn compare_counts(registry: &Registry) {
 }
 
 /// The numbers on the page of `registry`, without the prefix of their names.
-struct Shown(BTreeMap<String, String>);
+pub(super) struct Shown(BTreeMap<String, String>);
 
 impl Shown {
     fn by(registry: &impl RegistryClient) -> Self {
@@ -81,7 +81,7 @@ impl Shown {
         Self(numbers.collect())
     }
 
-    fn get(&self, name: &str) -> u64 {
+    pub(super) fn get(&self, name: &str) -> u64 {
         let value = self.0.get(name).unwrap_or_else(|| panic!("no {name}"));
         value
             .parse()
@@ -95,7 +95,7 @@ impl Shown {
     }
 }
 
-fn shown(network: &mut Cluster, node: u64) -> Shown {
+pub(super) fn shown(network: &mut Cluster, node: u64) -> Shown {
     Shown::by(network.registry(NodeId(node)).expect("it runs"))
 }
 
@@ -115,6 +115,9 @@ fn what_was_asked_and_applied_is_on_the_page() {
         answer(&mut registry, request);
     }
     let request = registry.read_barrier(MonoTime::ZERO);
+    answer(&mut registry, request);
+    // Nothing is decided about a command that is only tried out.
+    let request = registry.rehearse(tick(&registry));
     answer(&mut registry, request);
 
     let page = Shown::by(&registry);
@@ -350,17 +353,38 @@ fn a_leader_that_is_gone_shows_with_whoever_relied_on_it() {
     let mut network = cluster(3, 0, 1, 23);
     network.boot_all();
     network.pass(SECOND);
-    let repeated = |network: &mut Cluster| {
+    let timeouts = |network: &mut Cluster| {
         let page = shown(network, 2);
-        let of =
-            |reason: &str| page.get(&format!("proposals_repeated_total{{reason=\"{reason}\"}}"));
-        of("leader_slow") + of("leader_silent")
+        // It has a vote itself, and hands nothing to another voter.
+        assert_eq!(page.sum("proposals_repeated_total"), 0);
+        page.sum("leader_timeouts_total")
     };
-    let before = repeated(&mut network);
+    let before = timeouts(&mut network);
     network.crash(NodeId(1));
     let tick = network.tick(NodeId(2));
     network.submit(NodeId(2), tick).expect("two are enough");
-    assert!(repeated(&mut network) > before);
+    assert!(timeouts(&mut network) > before);
+}
+
+/// The log only gets shorter when a new one begins.
+#[test]
+fn a_new_log_shows_with_the_time_that_it_took() {
+    let mut network = cluster(1, 0, 1, 24);
+    network.compact_after(3, 0);
+    network.boot_all();
+    let mut before = shown(&mut network, 1);
+    let mut replaced = 0;
+    for _ in 0..20 {
+        let tick = network.tick(NodeId(1));
+        network.submit(NodeId(1), tick).expect("applies");
+        let page = shown(&mut network, 1);
+        let is_new = page.get("log_bytes") < before.get("log_bytes");
+        let count = "log_replace_seconds_count";
+        assert_eq!(page.get(count) - before.get(count), u64::from(is_new));
+        replaced += u64::from(is_new);
+        before = page;
+    }
+    assert!((4..=7).contains(&replaced), "{replaced}");
 }
 
 #[test]
@@ -369,38 +393,78 @@ fn an_errand_counts_why_it_goes_to_another_voter() {
     let at = |seconds: u32| MonoTime::ZERO + seconds * SECOND;
     let mut errands = Errands::default();
     errands.add(at(0), ID, Bytes::new());
+    // Nothing was wrong before the first try.
     errands.run(at(0), &voters, |_, _, _| false);
-    let mut expected = Repeated {
-        no_link: 1,
-        ..Repeated::default()
-    };
+    let mut expected = Repeated::default();
+    assert_eq!(errands.repeated(), expected);
+    errands.run(at(1), &voters, |_, _, _| false);
+    expected.no_link = 1;
+    assert_eq!(errands.repeated(), expected);
+    errands.run(at(2), &voters, |_, _, _| true);
+    expected.no_link = 2;
     assert_eq!(errands.repeated(), expected);
 
-    // Nothing was wrong with anybody yet when the first one is asked.
-    errands.run(at(1), &voters, |_, _, _| true);
-    assert_eq!(errands.repeated(), expected);
-    errands.answered(at(1), voters[0], &ID, Err(RelayRefusal::Busy));
+    errands.answered(at(2), voters[0], &ID, Err(RelayRefusal::Busy));
+    errands.run(at(2), &voters, |_, _, _| true);
     expected.busy = 1;
     assert_eq!(errands.repeated(), expected);
     // An answer is not missed, whatever it is.
-    errands.run(at(1), &voters, |_, _, _| true);
-    errands.answered(at(1), voters[1], &ID, Err(RelayRefusal::Unknown));
-    errands.run(at(2), &voters, |_, _, _| true);
+    errands.answered(at(2), voters[1], &ID, Err(RelayRefusal::Unknown));
+    errands.run(at(3), &voters, |_, _, _| true);
     expected.refused = 1;
     assert_eq!(errands.repeated(), expected);
-    errands.run(at(3), &voters, |_, _, _| true);
+    errands.answered(at(3), voters[2], &ID, Err(RelayRefusal::NotVoter));
+    errands.run(at(4), &voters, |_, _, _| true);
+    expected.refused = 2;
+    assert_eq!(errands.repeated(), expected);
+    errands.run(at(5), &voters, |_, _, _| true);
     expected.no_answer = 1;
     assert_eq!(errands.repeated(), expected);
-    // Somebody whose turn is over does not answer for who is asked now.
-    errands.answered(at(3), voters[2], &ID, Err(RelayRefusal::NotVoter));
-    expected.refused = 2;
-    errands.run(at(3), &voters, |_, _, _| true);
-    expected.no_answer = 2;
-    assert_eq!(errands.repeated(), expected);
     // Once it is decided nobody is asked again.
-    errands.answered(at(3), voters[1], &ID, Ok(Slot(9)));
+    errands.answered(at(5), voters[0], &ID, Ok(Slot(9)));
     errands.run(at(9), &voters, |_, _, _| panic!("asked again"));
     assert_eq!(errands.repeated(), expected);
+}
+
+/// The second voter is asked when the time of the first one is up, and then
+/// the first one says that it had no room. That is no news about the second.
+#[test]
+fn a_late_refusal_does_not_end_the_wait_for_somebody_else() {
+    let voters = [1, 2, 3].map(NodeId);
+    let at = |millis| MonoTime::ZERO + Duration::from_millis(millis);
+    let late = [
+        RelayRefusal::Busy,
+        RelayRefusal::NotVoter,
+        RelayRefusal::WrongSender,
+        RelayRefusal::Unknown,
+    ];
+    for refusal in late {
+        let mut errands = Errands::default();
+        errands.add(at(0), ID, Bytes::new());
+        errands.run(at(0), &voters, |_, _, _| true);
+        errands.run(at(1_000), &voters, |_, _, _| true);
+        let mut expected = Repeated {
+            no_answer: 1,
+            ..Repeated::default()
+        };
+        errands.answered(at(1_100), voters[0], &ID, Err(refusal));
+        assert_eq!(errands.deadline(), Some(at(2_000)), "{refusal:?}");
+        if refusal != RelayRefusal::Unknown {
+            // It said that it did not propose this, and is not asked again yet.
+            let decided = errands.answered(at(1_100), voters[0], &ID, Ok(Slot(9)));
+            assert_eq!(decided, None, "{refusal:?}");
+        }
+        // The answer of the second one still counts, and for itself.
+        errands.answered(at(1_200), voters[1], &ID, Err(RelayRefusal::Busy));
+        let mut asked = Vec::new();
+        errands.run(at(1_200), &voters, |to, _, _| {
+            asked.push(to);
+            true
+        });
+        assert_eq!(asked, [voters[2]], "{refusal:?}");
+        expected.busy = 1;
+        assert_eq!(errands.repeated(), expected, "{refusal:?}");
+    }
 }
 
 #[test]
