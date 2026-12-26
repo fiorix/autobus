@@ -962,7 +962,7 @@ mod tests {
         let one = suspected(&up, &[1], dials);
         assert_eq!(
             log.changes(&one, NodeId(1), &refused, false),
-            [unreachable.clone()]
+            std::slice::from_ref(&unreachable)
         );
         let two = suspected(&up, &[1, 3], dials);
         assert_eq!(
@@ -1002,7 +1002,7 @@ mod tests {
         assert!(log.changes(&up, NodeId(1), &refused, false).is_empty());
         assert_eq!(
             log.changes(&up, NodeId(1), &refused, true),
-            [unreachable.clone()]
+            std::slice::from_ref(&unreachable)
         );
         assert!(log.changes(&up, NodeId(1), &refused, true).is_empty());
         assert!(log.changes(&up, NodeId(1), &none, false).is_empty());
