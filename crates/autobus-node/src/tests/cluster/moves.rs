@@ -758,10 +758,11 @@ fn the_removal_of_a_voter_is_not_even_proposed() {
     for hold_all in [false, true] {
         all(hold_all);
         cluster.settle();
-        let before = cluster.proposed().len();
+        // Also a command that the registry refuses is in its log.
+        let before = cluster.log.borrow().applied.len();
         cluster.core(2).admin(53, other, theirs.clone());
         cluster.settle();
-        assert_eq!(cluster.proposed().len(), before);
+        assert_eq!(cluster.log.borrow().applied.len(), before);
         let answers = cluster.core(2).take_answers();
         let [(53, Answer::Outcome(refused))] = &answers[..] else {
             panic!("{answers:?}");

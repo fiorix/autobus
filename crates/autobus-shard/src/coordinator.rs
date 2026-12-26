@@ -7870,6 +7870,32 @@ mod tests {
         nothing_stays_due(&coordinator, at(60_000));
     }
 
+    // The same for a node that copies in the place of one that is away.
+    #[test]
+    fn a_spare_for_an_old_epoch_is_a_boot_of_today() {
+        let before = GenerationId([9; 16]);
+        let mut view = (*with_others(24, false)).clone();
+        let mut cluster = (*view.cluster).clone();
+        cluster.generations = vec![before, me().generation];
+        view.cluster = Arc::new(cluster);
+        let mut shard = (*view.shards[0]).clone();
+        let epoch = Arc::make_mut(&mut shard.epochs[0]);
+        epoch.key.generation = before;
+        epoch.sequencer.generation = before;
+        for replica in &mut epoch.replicas {
+            replica.generation = before;
+        }
+        view.shards = vec![Arc::new(shard)];
+        let view = Arc::new(view);
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        assert_eq!(asked_nodes(&out), [1, 2, 3, 4]);
+        for call in verifications(&out) {
+            assert_eq!(call.to.generation, me().generation, "{call:?}");
+        }
+    }
+
     // An epoch of the generation before, decided, and members that run in the
     // one of today.
     #[test]
