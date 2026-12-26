@@ -57,8 +57,9 @@ use crate::admin::{
     TokenCreateResponse, TokenListRequest, TokenRevokeRequest, TokenRevokeResponse,
     build_cluster_info, build_force_end_plan, build_force_end_review, build_key_list,
     build_node_list, build_shard_info, build_shard_list, build_token_list, encode_queue_list_page,
-    format_missing_gone_description, parse_canonical_u32, parse_empty_json_request,
-    parse_optional_json_request, permissions_to_strings, phase_str, roles_to_strings,
+    explain_invalid_settings, format_missing_gone_description, parse_canonical_u32,
+    parse_empty_json_request, parse_optional_json_request, permissions_to_strings, phase_str,
+    roles_to_strings,
 };
 use crate::envelope::{
     ERR_CODE_CONFLICT, ErrorBody, ErrorEnvelope, PublishInfoResponse, PublishReply,
@@ -3022,12 +3023,17 @@ async fn handle_api_config_set<B: Backend>(
     backend: Arc<B>,
     req: ConfigSetRequest,
 ) -> Vec<u8> {
+    let mut cached_view = None;
     let expect = match req.expect {
         Some(slot) => Slot(slot),
         None => {
             match fresh_authorized_view(&*backend, caller, API_CONFIG_SET, Permissions::ADMIN).await
             {
-                Ok(view) => view.cluster.configured,
+                Ok(view) => {
+                    let configured = view.cluster.configured;
+                    cached_view = Some(view);
+                    configured
+                }
                 Err(body) => return body,
             }
         }
@@ -3038,7 +3044,7 @@ async fn handle_api_config_set<B: Backend>(
     let cmd = Command::SetConfig {
         by: caller,
         expect,
-        change: Box::new(change),
+        change: Box::new(change.clone()),
         force: req.force,
     };
     match run_admin_command(&*backend, caller, cmd, dry_run).await {
@@ -3056,6 +3062,30 @@ async fn handle_api_config_set<B: Backend>(
             "unexpected registry outcome for SetConfig: {other:?}"
         ))
         .to_json_bytes(),
+        Ok(Err(Rejected::Invalid)) => {
+            let view = match cached_view {
+                Some(view) => Some(view),
+                None => {
+                    fresh_authorized_view(&*backend, caller, API_CONFIG_SET, Permissions::ADMIN)
+                        .await
+                        .ok()
+                }
+            };
+            let explanation = view
+                .as_ref()
+                .filter(|view| view.cluster.configured == expect)
+                .and_then(|view| {
+                    explain_invalid_settings(
+                        &view.cluster.settings,
+                        view.cluster.max_dedup_window_ms,
+                        &change,
+                    )
+                });
+            match explanation {
+                Some(description) => ErrorEnvelope::invalid_request(description).to_json_bytes(),
+                None => ErrorEnvelope::from_rejected(Rejected::Invalid).to_json_bytes(),
+            }
+        }
         Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
         Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
     }
