@@ -29,7 +29,7 @@ use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset, Roles, Slo
 use autobus_core::range::{OffsetRange, retained, union, without};
 use autobus_core::registry::{
     Command, Decision, EpochView, FenceReceipt, NodeState, NodeView, Phase, RegistryView,
-    RepairReceipt, SealAnswer, ShardView, StopEvidence,
+    RepairReceipt, SealAnswer, ShardView, StopEvidence, TailReport,
 };
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{
@@ -1282,7 +1282,9 @@ impl Coordinator {
         // its word still counts towards an end. One that was destroyed
         // before the cluster was recovered is given up for every epoch.
         let destroyed = &self.view.cluster.destroyed;
-        let (all_answered, any_clean, any_dirty) = {
+        let active = self.view.active_generation();
+        let end = epoch.end_with(&answers, destroyed, active).ok();
+        let (all_answered, any_dirty) = {
             let members = epoch.replicas.iter();
             let left: Vec<_> = members
                 .filter(|member| !destroyed.contains(&member.node))
@@ -1300,19 +1302,22 @@ impl Coordinator {
                 .collect();
             (
                 tails.len() == left.len(),
-                tails.iter().any(|tail| tail.clean),
                 tails.iter().any(|tail| !tail.clean),
             )
         };
         // The handoff in one step takes every member's own clean answer,
-        // and nobody verifies anything after it. One of a boot that is over
-        // says nothing of what the store has now, and what is on a node that
-        // was blocked or removed is no copy for anybody.
+        // and nobody verifies anything after it, so none of them may lack
+        // anything through the end. One of a boot that is over says nothing
+        // of what the store has now, and what is on a node that was blocked
+        // or removed is no copy for anybody.
         let clean_here = answers
             .iter()
             .filter(|answer| {
                 let node = self.view.nodes.get(&answer.fence.member.node);
-                answer.tail.as_ref().is_some_and(|tail| tail.clean)
+                let holds_all = |tail: &TailReport| {
+                    tail.clean && end.as_ref().is_some_and(|end| end.end <= tail.tail)
+                };
+                answer.tail.as_ref().is_some_and(holds_all)
                     && self.is_from_now(answer)
                     && !node.is_some_and(is_shut_out)
             })
@@ -1320,7 +1325,7 @@ impl Coordinator {
         // The nodes that were lost with an earlier generation may have ended
         // the epoch elsewhere. Then no clean tail says where, and the end
         // takes the word of every member.
-        let is_over = self.view.active_generation() != Some(epoch.key.generation);
+        let is_over = active != Some(epoch.key.generation);
         let command = if clean_here == epoch.replicas.len() && !is_over {
             // Every member is clean: the handoff completes in one step, and
             // there is nobody left to wait for.
@@ -1354,8 +1359,8 @@ impl Coordinator {
                 }
             }
             recovery.waited = true;
-            if (any_clean && !is_over) || all_answered {
-                // One clean tail supplies the end. So do R dirty ones: the
+            if end.is_some() {
+                // A clean tail can supply the end. So do R dirty ones: the
                 // longest verified prefix, with the rest declared lost.
                 Command::Decided {
                     key: epoch.key,
@@ -2100,9 +2105,7 @@ pub fn exited(me: Incarnation, stop: &Stop) -> Option<Reply> {
 mod tests {
     use autobus_core::id::{GenerationId, Offset};
     use autobus_core::range::LossRange;
-    use autobus_core::registry::{
-        Decision, EpochEvidence, Location, MemberEvidence, Settings, TailReport,
-    };
+    use autobus_core::registry::{Decision, EpochEvidence, Location, MemberEvidence, Settings};
 
     use super::*;
     use crate::model::{epoch_view, incarnation, key, offset, view};
@@ -2229,7 +2232,10 @@ mod tests {
         assert_eq!(seals(&out), [(1, 9), (2, 9), (3, 9)]);
 
         out.clear();
-        coordinator.on_reply(at(10), Reply::Sealed(answer(1, true, 101)), &mut out);
+        // The first accepted one more, which was never committed.
+        let mut longer = answer(1, true, 101);
+        longer.tail.as_mut().expect("a tail").committed = offset(100);
+        coordinator.on_reply(at(10), Reply::Sealed(longer), &mut out);
         coordinator.on_reply(at(11), Reply::Sealed(answer(2, true, 100)), &mut out);
         assert!(proposals(&out).is_empty());
         coordinator.on_reply(at(12), Reply::Sealed(answer(3, true, 100)), &mut out);
@@ -2274,6 +2280,52 @@ mod tests {
         // The silent members were asked again meanwhile, the clean one was
         // not.
         assert_eq!(seals(&out), [(2, 9), (3, 9)]);
+    }
+
+    // `answer` from a process that the node started after the epoch.
+    fn answer_since(node: u64, clean: bool, tail: u64) -> SealAnswer {
+        let mut answer = answer(node, clean, tail);
+        answer.fence.answered_by = incarnation(node, 20 + node);
+        answer
+    }
+
+    #[test]
+    fn a_clean_tail_of_a_later_process_waits_for_another_one() {
+        let ends = |answers: &[SealAnswer]| {
+            let view = handoff(3, Phase::Closing, 22, |_| {});
+            let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+            let mut out = Vec::new();
+            coordinator.on_view(at(0), view, &mut out);
+            for answer in answers {
+                coordinator.on_reply(at(10), Reply::Sealed(answer.clone()), &mut out);
+            }
+            coordinator.on_timeout(at(510), &mut out);
+            let commands = proposals(&out).pop().expect("a proposal");
+            let [command] = &commands[..] else {
+                panic!("expected one command, got {commands:?}");
+            };
+            match command {
+                Command::Fenced { .. } => "fenced",
+                Command::Decided { .. } => "decided",
+                Command::SealClean { .. } => "in one step",
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        // It can be a copy of the disk from before the last records.
+        assert_eq!(ends(&[answer_since(1, true, 0)]), "fenced");
+        let two = [answer_since(1, true, 0), answer_since(2, true, 100)];
+        assert_eq!(ends(&two), "decided");
+        let with_own = [answer_since(1, true, 0), answer(2, true, 100)];
+        assert_eq!(ends(&with_own), "decided");
+        // The one that lacks records has to get them first.
+        let mut all = vec![
+            answer_since(1, true, 0),
+            answer_since(2, true, 100),
+            answer_since(3, true, 100),
+        ];
+        assert_eq!(ends(&all), "decided");
+        all[0] = answer_since(1, true, 100);
+        assert_eq!(ends(&all), "in one step");
     }
 
     // `view` with a generation after that of all its epochs.
