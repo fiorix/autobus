@@ -228,6 +228,7 @@ impl PeerMessage {
                     | RegistryMessage::SnapshotRead { .. }
                     | RegistryMessage::SnapshotPart { .. }
                     | RegistryMessage::SnapshotGone { .. }
+                    | RegistryMessage::Rebound { .. }
             )
         )
     }
@@ -239,7 +240,7 @@ mod tests {
 
     use super::*;
     use crate::codec::{Decode, Encode};
-    use crate::id::{Epoch, Member, Offset, ShardId};
+    use crate::id::{Epoch, Member, Offset, ReplicaId, ShardId};
     use crate::ingress::InvalidPublish;
     use crate::position::Position;
     use crate::queue::QueueName;
@@ -357,6 +358,10 @@ mod tests {
     fn only_registry_traffic_precedes_a_boot() {
         let gone = RegistryMessage::SnapshotGone { read: 4 };
         assert!(PeerMessage::Registry(gone).allowed_before_boot());
+        let rebound = RegistryMessage::Rebound {
+            replica: ReplicaId(7),
+        };
+        assert!(PeerMessage::Registry(rebound).allowed_before_boot());
         let frame = RegistryMessage::Consensus(Bytes::from_static(b"opaque"));
         assert!(PeerMessage::Registry(frame).allowed_before_boot());
         // Health is the word of an incarnation, which such a process is

@@ -2,7 +2,8 @@
 
 use std::time::Duration;
 
-use autobus_core::registry::{NodeView, Rebind, RegistryEvent};
+use autobus_core::registry::{HaltReason, NodeView, Rebind, RegistryEvent};
+use autobus_core::time::MonoTime;
 
 use super::admission::{admitted, decide, second};
 use super::cluster::{Cluster, LONG, cluster};
@@ -10,7 +11,7 @@ use super::durable::seat;
 use super::inspect::open_as_seen;
 use super::voters::{change, ids, promote, settle};
 use super::*;
-use crate::engine::Engine;
+use crate::engine::{Engine, Seat};
 use crate::testing::disk::Memory;
 use crate::{Admitted, OpenError, Snapshot, Weather};
 
@@ -340,44 +341,70 @@ fn a_node_goes_on_and_votes_after_its_registry_was_lost() {
 }
 
 /// The voters lose sight of a node that still runs, so it gets another member
-/// ID. The process that has the old one does no harm once it is back, and
-/// what comes after it goes on.
+/// ID. Once the process that has the old one is back it is told so, however
+/// many IDs came since, and what comes after it goes on.
 #[test]
-fn a_process_with_the_old_id_is_not_heard() {
-    let mut network = cluster(3, 2, 4, 9);
-    network.boot_all();
-    let node = NodeId(4);
-    let others = [1, 2, 3, 5].map(NodeId);
-    for other in others {
-        network.cut(node, other);
-        network.cut(other, node);
-    }
-    let is_down = |network: &mut Cluster| !network.view(FIRST).nodes[&node].up;
-    assert!(network.wait(3 * LONG, is_down), "nobody misses it");
-    let boot_slot = network.view(FIRST).nodes[&node].boot.expect("booted");
-    let generation = GENERATION;
-    let last_boot = Incarnation {
-        generation,
-        node,
-        boot_slot,
-    };
-    let request = lost(4, 4, 1, Some(last_boot));
-    assert_eq!(network.submit(FIRST, request.clone()), has(6));
-    assert_eq!(network.view(node).nodes[&node].replica, ReplicaId(4));
-    network.heal();
-    for _ in 0..20 {
-        network.pass(SECOND);
-        let command = network.tick(FIRST);
-        network.send(FIRST, command);
-    }
-    assert!(network.is_up(node), "it has not halted");
-    assert_eq!(network.submit(FIRST, request), has(6));
+fn a_process_with_an_old_id_is_told_so_and_ends() {
+    for rebinds in 1..=2 {
+        let mut network = cluster(3, 2, 4, 9);
+        network.boot_all();
+        let node = NodeId(4);
+        let others = [1, 2, 3, 5].map(NodeId);
+        for other in others {
+            network.cut(node, other);
+            network.cut(other, node);
+        }
+        let is_down = |network: &mut Cluster| !network.view(FIRST).nodes[&node].up;
+        assert!(network.wait(3 * LONG, is_down), "nobody misses it");
+        let boot_slot = network.view(FIRST).nodes[&node].boot.expect("booted");
+        let generation = GENERATION;
+        let last_boot = Some(Incarnation {
+            generation,
+            node,
+            boot_slot,
+        });
+        let mut replica = 4;
+        for operation in 1..=rebinds {
+            let request = lost(4, replica, operation, last_boot);
+            replica = 5 + u32::from(operation);
+            assert_eq!(network.submit(FIRST, request), has(replica));
+        }
+        assert_eq!(network.view(node).nodes[&node].replica, ReplicaId(4));
+        assert!(network.is_up(node));
+        network.heal();
+        let has_ended = |network: &mut Cluster| !network.is_up(node);
+        assert!(network.wait(LONG, has_ended), "it is told nothing");
+        let events = network.events(node);
+        let Some(RegistryEvent::Halted(reason)) = events.last() else {
+            panic!("{events:?}");
+        };
+        let replica = ReplicaId(replica);
+        assert_eq!(*reason, HaltReason::Rebound { replica });
 
-    network.crash(node);
-    assert!(network.wait(3 * LONG, is_down), "nobody misses it");
-    assert_eq!(bring_back(&mut network, node, FIRST, 2), ReplicaId(7));
-    network.boot(node, 11);
-    network.level();
+        network.crash(node);
+        assert!(network.wait(3 * LONG, is_down), "nobody misses it");
+        let next = ReplicaId(replica.0 + 1);
+        assert_eq!(bring_back(&mut network, node, FIRST, 3), next);
+        network.boot(node, 11);
+        network.level();
+    }
+}
+
+/// A node can come by a snapshot that shows it with another ID, or start from
+/// one.
+#[test]
+fn a_process_whose_own_state_shows_another_id_ends() {
+    let (memory, _, admitted) = rebound();
+    let snapshot = open_as_seen(&memory, seat(4)).expect("opens").export();
+    let run_as = |replica| {
+        let seat = Seat::new(admitted.genesis.clone(), replica, [5; 32], Box::new(()));
+        let engine = Engine::adopt(Memory::default(), seat, snapshot.clone());
+        engine.expect("starts").run(MonoTime::ZERO, &mut Vec::new())
+    };
+    let replica = admitted.replica;
+    assert_eq!(run_as(replica), Ok(()));
+    let ended = Err(HaltReason::Rebound { replica });
+    assert_eq!(run_as(ReplicaId(2)), ended);
 }
 
 /// A registry in which node 2 ran and has another member ID, and who it is.

@@ -657,6 +657,13 @@ pub enum RegistryMessage {
         /// The transfer.
         read: u64,
     },
+    /// The answer to a frame of consensus from a member ID that the node had
+    /// before it got another one. Nobody takes in what comes from the old ID,
+    /// and it never comes back.
+    Rebound {
+        /// The ID that the node has now.
+        replica: ReplicaId,
+    },
 }
 
 codec_enum!(RegistryMessage {
@@ -670,6 +677,7 @@ codec_enum!(RegistryMessage {
     7 => SnapshotRead { read, through, at_least, offset, max_bytes },
     8 => SnapshotPart { read, through, total, sha256, offset, bytes },
     9 => SnapshotGone { read },
+    10 => Rebound { replica },
 });
 
 /// What a new node sends the seed it joins through, on a link that proved
@@ -1135,6 +1143,9 @@ mod tests {
                 bytes: Bytes::from_static(b"part"),
             },
             RegistryMessage::SnapshotGone { read: 4 },
+            RegistryMessage::Rebound {
+                replica: ReplicaId(7),
+            },
         ];
         for (tag, message) in messages.into_iter().enumerate() {
             let encoded = message.to_bytes();
