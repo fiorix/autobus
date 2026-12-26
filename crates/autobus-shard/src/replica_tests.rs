@@ -96,7 +96,9 @@ fn ask(
 
 // Feeds completed store events back into the replica.
 fn pump(replica: &mut Replica, store: &mut ModelStore, out: &mut Vec<Output>) {
+    let mut turns = 0..10;
     loop {
+        assert!(turns.next().is_some(), "the store does not come to rest");
         store.settle();
         let mut any = false;
         while let Some(event) = store.poll() {

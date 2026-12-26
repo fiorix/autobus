@@ -781,6 +781,17 @@ impl Cluster {
         self.look_at_files();
     }
 
+    // Lets time pass, `step` ms at once, until `is_so`. If that is not
+    // within `most` ms the test ends and says that it waited for `what`.
+    #[track_caller]
+    fn pass_until(&mut self, step: u64, most: u64, what: &str, is_so: impl Fn(&Self) -> bool) {
+        let end = self.clock.0.0.get() + most;
+        while !is_so(self) {
+            assert!(self.clock.0.0.get() < end, "{most} ms without {what}");
+            self.pass(step);
+        }
+    }
+
     // Finds the files that went from the disks since the last look. No
     // record in one may be needed yet, unless the node has it in another. A
     // read does not show that: it waits, and is told of a gap once the
@@ -6130,6 +6141,7 @@ mod hosts {
         let mut queued = Vec::new();
         while let Some(outcome) = handle.enqueue(message("filler")) {
             queued.push(outcome);
+            assert!(queued.len() < 10_000, "the queue never fills");
         }
         assert!(!queued.is_empty());
         // Time is virtual here. The wait for room ends when the time a

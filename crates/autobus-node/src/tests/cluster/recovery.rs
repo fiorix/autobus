@@ -45,7 +45,12 @@ impl Cluster {
     fn say_goodbye(&mut self, node: u64) {
         let known = self.view().applied;
         self.core(node).stop();
-        while self.view().applied == known && self.round() {}
+        for _ in 0..100 {
+            if self.view().applied != known || !self.round() {
+                return;
+            }
+        }
+        panic!("node {node} goes on and on");
     }
 
     // All of `destroyed` end at once and never come back. The others are

@@ -320,6 +320,49 @@ fn retry_across_disk_and_memory_compares_before_appending() {
     assert!(!report(&mut s).clean);
 }
 
+// The tail of an epoch never falls while the process runs: a clean one stands
+// for all that was taken.
+#[test]
+fn a_retry_that_is_compared_for_long_takes_nothing_back() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    call(&mut s, append(1, 2)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    let Started::Pending(retry) = s.submit(append(2, 3), NOW).unwrap() else {
+        panic!("a cold comparison is required")
+    };
+    // The next records come before the disk has answered.
+    assert_eq!(
+        s.submit(append(3, 5), NOW),
+        Ok(Started::Ready(StoreReply::Stored { tail: off(5) }))
+    );
+    assert!(drive(&mut s).contains(&StoreEvent::Complete {
+        ticket: retry,
+        result: Err(StoreError::Busy),
+    }));
+    assert_eq!(
+        call(&mut s, append(6, 6)),
+        Ok(StoreReply::Stored { tail: off(6) })
+    );
+    let said = report(&mut s);
+    assert_eq!((said.clean, said.tail), (true, off(6)));
+}
+
+// The sync at the end of a flush speaks only of the last file.
+#[test]
+fn a_flush_into_two_files_fails_with_the_sync_of_the_first() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    call(&mut s, append(1, 3)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    call(&mut s, append(4, 18)).unwrap();
+    d.inject(Fault::DataSync);
+    assert_eq!(call(&mut s, StoreOp::Flush), Err(StoreError::Io));
+    assert!(!d.is_armed());
+    let said = report(&mut s);
+    assert_eq!((said.clean, said.tail), (false, off(3)));
+}
+
 #[test]
 fn never_open_and_verified_idle_are_clean() {
     let d = Memory::default();
