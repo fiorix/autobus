@@ -2221,6 +2221,43 @@ fn a_binary_that_is_too_old_for_the_cluster_says_so_and_ends() {
     assert!(machine.unsettled.0.is_empty());
 }
 
+// An errand is all that a node waits for while it boots, so nothing but its own
+// deadlines wakes it.
+#[test]
+fn a_node_whose_errand_never_returns_ends_after_a_minute() {
+    let is_note = |errand: &Errand| matches!(errand, Errand::Note(_));
+    let is_last = |errand: &Errand| *errand == Errand::Forget;
+    for hangs in [is_note as fn(&Errand) -> bool, is_last] {
+        let mut machine = Machine::created();
+        machine.make();
+        loop {
+            machine.core().poll();
+            if hangs(&machine.core().take_errand().expect("an errand")) {
+                break;
+            }
+            machine.core().recorded(true);
+        }
+        let began = machine.clock.0.0.get();
+        while machine.core().status() == Status::Booting {
+            // The registry's log is on the same disk and has its answers.
+            {
+                let disk = &mut machine.durable.borrow_mut().disk;
+                disk.started += 1;
+                disk.finished += 1;
+            }
+            let next = machine.core().next_deadline().expect("it looks again");
+            machine.clock.0.0.set(next.as_millis());
+            machine.core().poll();
+            assert!(machine.clock.0.0.get() < began + 100_000);
+        }
+        let disk = Disk::Registry;
+        let ended = Status::Halted(HaltReason::DiskStuck { disk });
+        assert_eq!(machine.core().status(), ended);
+        let took_ms = machine.clock.0.0.get() - began;
+        assert!((60_000..=61_000).contains(&took_ms), "after {took_ms} ms");
+    }
+}
+
 #[test]
 fn a_node_that_was_cut_off_before_its_store_knew_of_its_boot_starts_again() {
     let (mut machine, by) = left_behind();
