@@ -78,6 +78,8 @@ fn state(applied: u64, generations: Vec<GenerationId>, epochs: Vec<EpochView>) -
             cluster_version: 1,
             begins: (0..generations.len() as u64).map(Slot).collect(),
             generations,
+            destroyed: Default::default(),
+            admins_only: false,
             shard_count: SHARDS,
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,

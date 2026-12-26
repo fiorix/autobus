@@ -23,8 +23,8 @@ use autobus_core::ingress::{
 use autobus_core::queue::QueueName;
 use autobus_core::registry::{
     Applied, Bootstrap, Command, HaltReason, KeyView, MAX_TOKEN_LIFE_MS, Outcome, Phase, Proposal,
-    ProposalId, RegistryClient, RegistryEvent, RegistryView, RequestId, Settings, SettingsChange,
-    SubmitError,
+    ProposalId, Reached, RegistryClient, RegistryEvent, RegistryView, RequestId, Settings,
+    SettingsChange, SubmitError,
 };
 use autobus_core::store::{
     IdHit, LocalStore, ReadItems, ReadPage, Select, Started, Startup, StoreError, StoreEvent,
@@ -99,8 +99,8 @@ struct Durable {
     // The registry says that another node's state differs from this
     // one's, and goes on.
     differs: Option<(NodeId, Digest, Digest)>,
-    // Whether the registry is to say next that it dials nobody.
-    dials_nobody: Option<bool>,
+    // What the registry is to say next of how many nodes it reaches.
+    dials_few: Option<Option<Reached>>,
     // The same, found only while the handle is being ended.
     differs_at_close: Option<(NodeId, Digest, Digest)>,
     // Proposals of somebody else, which the handle only sees applied.
@@ -210,8 +210,8 @@ impl RegistryClient for Handle {
         if let Some((node, own, theirs)) = self.durable.borrow_mut().differs.take() {
             return Some(RegistryEvent::DigestDiffers { node, own, theirs });
         }
-        if let Some(nobody) = self.durable.borrow_mut().dials_nobody.take() {
-            return Some(RegistryEvent::DialsNobody(nobody));
+        if let Some(reached) = self.durable.borrow_mut().dials_few.take() {
+            return Some(RegistryEvent::DialsFew(reached));
         }
         loop {
             let Some(commands) = self.durable.borrow_mut().foreign.pop_front() else {
@@ -835,12 +835,12 @@ fn a_registry_state_that_differs_from_another_nodes_is_an_alert_and_no_stop() {
 }
 
 #[test]
-fn dials_that_reach_nobody_are_told_and_the_node_serves_on() {
+fn dials_that_reach_few_are_told_and_the_node_serves_on() {
     let mut machine = Machine::init();
-    for nobody in [true, false] {
-        machine.durable.borrow_mut().dials_nobody = Some(nobody);
+    for reached in [Some(Reached { nodes: 1, of: 4 }), None] {
+        machine.durable.borrow_mut().dials_few = Some(reached);
         machine.poll();
-        assert_eq!(machine.core().take_alerts(), [Alert::DialsNobody(nobody)]);
+        assert_eq!(machine.core().take_alerts(), [Alert::DialsFew(reached)]);
         assert!(machine.core().take_alerts().is_empty());
         assert_eq!(machine.core().status(), Status::Running);
     }

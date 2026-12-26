@@ -66,15 +66,18 @@ pub struct CutOff {
 impl CutOff {
     /// The end that the tails of the members that are left give it.
     ///
-    /// If all that it began with are there and clean, it ends as any other,
-    /// at the lowest of them. An end takes the word of a member, given after
-    /// the epoch was superseded. If it was still open, a member that gave
-    /// one in that generation knows of more than the next, and is kept out
-    /// of it. So none of these did, and nothing is lost. A word given in a
-    /// later generation, whose end is lost as well, is the same again: it
-    /// goes by this rule, and by the same tails. If it was superseded, an
-    /// end can have been fixed, but not below the lowest clean tail. It can
-    /// have been above, and read up to there, so what followed is lost.
+    /// If it was still open and all that it began with are there, it ends as
+    /// any other. An end takes the word of a member, given after the epoch
+    /// was superseded. A member that gave one in that generation knows of
+    /// more than the next, and is kept out of it. So none of these did, and
+    /// no end was fixed. A word given in a later generation, whose end is
+    /// lost as well, is the same again if a member is clean: it goes by this
+    /// rule, and by the same tails. If none is, a disk that reads more than
+    /// it did before can bring back what was held for lost.
+    ///
+    /// If it was superseded, an end can have been fixed. With all of them
+    /// there and clean it was not below the lowest tail. It can have been
+    /// above, and read up to there, so what followed is lost.
     ///
     /// Otherwise it ends with what is proved. What some member knew as
     /// committed was in the epoch wherever its end was, so it stays. What a
@@ -92,6 +95,9 @@ impl CutOff {
     /// The members without a report, in the order given.
     pub fn end(&self, tails: &[(NodeId, Option<&TailReport>)]) -> Result<ReviewedEnd, Vec<NodeId>> {
         let reports = || tails.iter().filter_map(|(_, tail)| *tail);
+        if self.was_open && reports().count() == self.members {
+            return end_of(self.floor, tails);
+        }
         let clean = reports().filter(|tail| tail.clean).map(|tail| tail.tail);
         if clean.clone().count() == self.members
             && let Some(end) = clean.min()
@@ -100,7 +106,7 @@ impl CutOff {
             let rest = end.next().and_then(LossRange::unknown_tail);
             return Ok(ReviewedEnd {
                 end,
-                losses: rest.filter(|_| !self.was_open).into_iter().collect(),
+                losses: rest.into_iter().collect(),
             });
         }
         let known = reports().map(|tail| tail.committed).max();
@@ -670,13 +676,23 @@ mod tests {
         // What is trimmed stays so.
         assert_eq!(end(true, 8, all), Ok(kept(8)));
         assert_eq!(end(false, 8, all), Ok(lost_after(8)));
-        // One that may have lost what it accepted, or that says nothing.
+        // One that crashed. The others settle it, if no end was fixed.
+        let dirty = knows(false, 7);
+        let crashed = [Some(&nine), Some(&dirty), Some(&eight)];
+        assert_eq!(end(true, 0, crashed), Ok(kept(8)));
+        assert_eq!(end(false, 0, crashed), Ok(lost_after(3)));
+        // All of them did, as when the power goes: what one of them holds
+        // is kept, and there can have been more.
+        let (more, less) = (knows(false, 9), knows(false, 4));
+        let crashed = [Some(&more), Some(&dirty), Some(&less)];
+        assert_eq!(end(true, 0, crashed), Ok(lost_after(9)));
+        assert_eq!(end(false, 0, crashed), Ok(lost_after(3)));
+        // One that says nothing may know better.
         for was_open in [true, false] {
-            let dirty = knows(false, 7);
-            let found = end(was_open, 0, [Some(&nine), Some(&dirty), Some(&eight)]);
-            assert_eq!(found, Ok(lost_after(3)));
-            let found = end(was_open, 0, [Some(&nine), None, Some(&eight)]);
-            assert_eq!(found, Err(vec![NodeId(2)]));
+            for other in [&eight, &dirty] {
+                let found = end(was_open, 0, [Some(&nine), None, Some(other)]);
+                assert_eq!(found, Err(vec![NodeId(2)]));
+            }
         }
     }
 

@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use autobus_core::disk::Disk;
 use autobus_core::id::{
-    ClientKey, ClusterId, GenerationId, Incarnation, JoinToken, NodeId, Permissions, ReplicaId,
-    Roles, Slot,
+    ClientKey, ClusterId, GenerationId, Incarnation, JoinToken, NodeId, Paths, Permissions,
+    ReplicaId, Roles, Slot,
 };
 use autobus_core::ingress::{
     Backend, NotReady, Publish, PublishAck, PublishError, PublishInfo, ReadBatch, ReadError,
@@ -1252,7 +1252,16 @@ pub async fn run(
         notices: link_notices,
         every_link: options.verbose,
     };
-    let (links, events) = peers::fit(peer.clone(), receivers, inbox, desk, clock, said);
+    let refused = peers::Refused::default();
+    let (links, events) = peers::fit(
+        peer.clone(),
+        receivers,
+        inbox,
+        desk,
+        clock,
+        said,
+        Arc::clone(&refused),
+    );
     let unrecorded = Arc::new(Mutex::new(None));
     let host = host.with_links(Box::new(links), events);
     let host = host.with_records({
@@ -1321,7 +1330,7 @@ pub async fn run(
             core = &mut running => break Ended::Core(core),
             edge = &mut serving => break Ended::Edge(edge),
             _ = look.tick() => {
-                told.look(&handle, &peer, node.node_id, &notify);
+                told.look(&handle, &peer, &refused, node.node_id, &notify);
             }
             () = &mut granting, if !granted => granted = true,
             Some(notice) = link_noticed.recv() => notify(notice),
@@ -1682,10 +1691,20 @@ struct Told {
     // Whether only admins were let in at the last look.
     admins_only: bool,
     links: peers::LinkLog,
+    nodes: peers::NodeLog,
+    // Whether new connections reach too few nodes to count against any.
+    few: bool,
 }
 
 impl Told {
-    fn look(&mut self, handle: &Handle, peer: &PeerHandle, me: u64, notify: &impl Fn(Notice)) {
+    fn look(
+        &mut self,
+        handle: &Handle,
+        peer: &PeerHandle,
+        refused: &peers::Refused,
+        me: u64,
+        notify: &impl Fn(Notice),
+    ) {
         self.alerts(handle, notify);
         let view = handle.view();
         let admins_only = view
@@ -1699,6 +1718,12 @@ impl Told {
             for notice in self.links.changes(&links) {
                 notify(notice);
             }
+            let refused = refused
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let changes = self.nodes.changes(&view, NodeId(me), &refused, self.few);
+            changes.into_iter().for_each(notify);
         }
     }
 
@@ -1722,6 +1747,9 @@ impl Told {
 
     fn alerts(&mut self, handle: &Handle, notify: &impl Fn(Notice)) {
         for alert in handle.take_alerts() {
+            if let Alert::DialsFew(reached) = alert {
+                self.few = reached.is_some();
+            }
             notify(Notice::Alert(alert));
         }
     }
@@ -1754,6 +1782,30 @@ pub enum Notice {
     },
     /// Every link with a node of which `LinkFailed` was said is up.
     LinkUp(NodeId),
+    /// The cluster counts a node as down from now on. It leads nothing then,
+    /// and other nodes take its place, also where its links live.
+    NodeDown {
+        /// The node.
+        node_id: NodeId,
+        /// Whether that is this node.
+        is_own: bool,
+        /// Why it does.
+        why: Downtime,
+    },
+    /// A node of which `NodeDown` was said is up again.
+    NodeUp {
+        /// The node.
+        node_id: NodeId,
+        /// Whether that is this node.
+        is_own: bool,
+    },
+    /// New connections to a node fail, although its links live.
+    Unreachable {
+        /// The node.
+        node_id: NodeId,
+        /// What the last one ran into.
+        reason: String,
+    },
     /// A link came up or went down. Said only when asked for: a
     /// cluster that forms or a node that restarts makes many of them.
     Link {
@@ -1792,6 +1844,20 @@ pub enum Notice {
     KeyIgnored(String),
     /// Whom the node lets in from now on.
     Admits(Admits),
+}
+
+/// Why a node counts as down.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Downtime {
+    /// It said goodbye.
+    Stopped,
+    /// Voters have reported it.
+    Suspected {
+        /// The voters. A majority of them takes a node down.
+        voters: Vec<NodeId>,
+        /// What does not work, by any of their reports.
+        failed: Paths,
+    },
 }
 
 /// Whom a node lets in.

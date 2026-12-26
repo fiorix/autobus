@@ -125,7 +125,18 @@ impl Cluster {
             }
             let decision = epoch.decision.as_ref();
             if decision.is_none() {
-                made.endless.insert(epoch.key, epoch.committed_prefix);
+                let proved = epoch.committed_prefix;
+                let behind = (proved.get() + 1..).map_while(|at| {
+                    let at = Offset::new(at)?;
+                    Some((at, log.oracle.record(epoch.key, at)?))
+                });
+                let is_there = |record: &&Record| {
+                    let disks = self.on_disks(record);
+                    disks.iter().any(|node| left.contains(node))
+                };
+                let behind = behind.filter(|(_, record)| is_there(record));
+                let held = behind.map(|(at, _)| at).collect();
+                made.endless.insert(epoch.key, Endless { proved, held });
             }
             let losses = decision.map_or(&[][..], |decision| &decision.losses);
             let proved = decision.map_or(epoch.committed_prefix, |decision| decision.end);
@@ -187,12 +198,20 @@ struct Aftermath {
     kept: Vec<(EpochKey, Offset)>,
     // The epochs that had yet to be recovered.
     unresolved: BTreeSet<EpochKey>,
-    // Those of them without an end, each with what was proved of it.
-    endless: BTreeMap<EpochKey, Offset>,
+    // Those of them without an end.
+    endless: BTreeMap<EpochKey, Endless>,
     // What the operator hears of it: the shards of which the only copies of
     // something were destroyed, and those that may lose more.
     losing: Vec<ShardId>,
     doubtful: Vec<ShardId>,
+}
+
+// An epoch that a disaster left without an end.
+struct Endless {
+    // How far it was committed by the latest state that was left.
+    proved: Offset,
+    // What of the rest is on a disk that is left.
+    held: BTreeSet<Offset>,
 }
 
 // The state `after` a disaster has all of the one `before` that says what was,
@@ -351,7 +370,7 @@ fn a_cluster_goes_on_after_two_of_three_voters_are_gone() {
 // Four records of an epoch whose members are all left, though two of the voters
 // are gone. If `closed`, one of the members said goodbye before that. Returns
 // what is served of them, and what follows in the new generation.
-fn served_of_the_whole(closed: bool) -> Vec<String> {
+fn served_of_the_whole(closed: bool, power: bool) -> Vec<String> {
     let mut cluster = Cluster::mortal(6, Settings::default());
     let mut seen = BTreeMap::new();
     // An epoch that at most one of the voters is a member of.
@@ -371,6 +390,8 @@ fn served_of_the_whole(closed: bool) -> Vec<String> {
         let acked = cluster.publish(left[0], &name, None);
         assert!(matches!(acked, Ok((_, _, false))), "{acked:?}");
     }
+    // Every member has them on its disk after a while.
+    cluster.pass(1_000);
     if closed {
         cluster.say_goodbye(members[0]);
         let view = cluster.view();
@@ -378,7 +399,7 @@ fn served_of_the_whole(closed: bool) -> Vec<String> {
         let ended = |epoch: &Arc<EpochView>| epoch.phase == Phase::Closing;
         assert!(epochs.any(ended));
     }
-    let told = cluster.strike(&doomed, &left[..3], &set(&[]), false, &mut seen);
+    let told = cluster.strike(&doomed, &left[..3], &set(&[]), power, &mut seen);
     assert!(!told.losing.contains(&shard));
     assert_eq!(told.doubtful.contains(&shard), closed);
     cluster.mend(&mut seen);
@@ -393,15 +414,23 @@ fn served_of_the_whole(closed: bool) -> Vec<String> {
 
 #[test]
 fn what_all_members_of_an_epoch_still_have_is_kept_after_a_disaster() {
-    let told = served_of_the_whole(false);
+    let told = served_of_the_whole(false, false);
     assert_eq!(told, ["1:1", "1:2", "1:3", "1:4", "gap>0:0", "1:1"]);
+}
+
+#[test]
+fn what_all_members_of_an_epoch_still_have_is_kept_though_their_power_went_too() {
+    // Each of them may have lost what it did not confirm, as after any crash.
+    let told = served_of_the_whole(false, true);
+    let kept = ["1:1", "1:2", "1:3", "1:4", "gap>1:end", "gap>0:0", "1:1"];
+    assert_eq!(told, kept);
 }
 
 #[test]
 fn an_epoch_that_was_closed_before_a_disaster_keeps_its_records_and_tells_a_gap() {
     // The voters that are gone may have ended it, with more than there is now,
     // and somebody may have read that.
-    let told = served_of_the_whole(true);
+    let told = served_of_the_whole(true, false);
     let kept = ["1:1", "1:2", "1:3", "1:4", "gap>1:end"];
     assert_eq!(told[..5], kept, "{told:?}");
     assert_eq!(told[told.len() - 2..], ["gap>0:0", "1:1"], "{told:?}");
@@ -591,10 +620,11 @@ struct Struck {
     again: u64,
     unmended: u64,
     // Epochs of the last generation before that had no end and lost a member,
-    // and those that lost none and were clean. And what was acknowledged in
-    // these that nothing proved.
+    // and those that keep what their members have, also where one of them had
+    // crashed. And what was acknowledged in these that nothing proved.
     bereft: u64,
     whole: u64,
+    crashed: u64,
     regained: u64,
     // Epochs with an end that lost something with the nodes that are gone.
     declared: u64,
@@ -956,23 +986,25 @@ impl Story {
     }
 }
 
-// An epoch of which nobody knew an end lost nothing if all its members were
-// left and clean, and otherwise it has no more than what was proved.
+// An epoch of which nobody knew an end keeps what its members have if all of
+// them were left, and it was still open or they were all clean. Otherwise it
+// has no more than what was proved. An acknowledged record is not on every
+// disk yet, so it can be gone if each of them crashed.
 fn check_ends(seed: u64, history: &History, left: &[u64], last: &Aftermath, total: &mut Struck) {
-    for (key, proved) in &last.endless {
+    for (key, Endless { proved, held }) in &last.endless {
         let epoch = history.view.epoch(*key).expect("nothing is trimmed here");
         let decision = epoch.decision.as_ref().expect("it is recovered");
-        let mut members = epoch.replicas.iter().map(|member| member.node);
-        let is_clean = |node| {
-            let known = epoch
-                .evidence_of(node)
-                .and_then(|known| known.tail.as_ref());
-            known.is_some_and(|tail| tail.clean)
+        let members = || epoch.replicas.iter().map(|member| member.node);
+        let is_clean = |node: &NodeId| {
+            let known = epoch.evidence_of(*node);
+            let tail = known.and_then(|known| known.tail.as_ref());
+            tail.is_some_and(|tail| tail.clean)
         };
-        if !members.clone().all(|node| left.contains(&node.0)) {
-            total.bereft += 1;
-        }
-        if !members.all(|node| left.contains(&node.0) && is_clean(node)) {
+        let clean = members().filter(is_clean).count();
+        let is_whole = members().all(|node| left.contains(&node.0));
+        total.bereft += u64::from(!is_whole);
+        let has_crashed = clean < members().count();
+        if !is_whole || (has_crashed && !epoch.was_open()) {
             assert!(
                 decision.end <= epoch.committed_prefix,
                 "seed {seed}: more of {key:?} came back than is proved: {epoch:?}"
@@ -980,23 +1012,24 @@ fn check_ends(seed: u64, history: &History, left: &[u64], last: &Aftermath, tota
             continue;
         }
         total.whole += 1;
+        total.crashed += u64::from(has_crashed);
         for outcome in history.seen.values() {
             let Seen::Acked(ack, _) = outcome else {
                 continue;
             };
             let at = ack.position.offset();
-            if ack.position.epoch_key(ack.shard) != *key {
+            if ack.position.epoch_key(ack.shard) != *key || (clean == 0 && !held.contains(&at)) {
                 continue;
             }
             let is_lost = decision.losses.iter().any(|loss| loss.contains(at));
             assert!(
                 at <= decision.end && !is_lost,
-                "seed {seed}: {at:?} of {key:?} was acknowledged and every member has it: {epoch:?}"
+                "seed {seed}: {at:?} of {key:?} was acknowledged and a member has it: {epoch:?}"
             );
             total.regained += u64::from(at > *proved && !ack.duplicate);
         }
         assert!(
-            !epoch.was_open() || decision.losses.is_empty(),
+            !epoch.was_open() || clean == 0 || decision.losses.is_empty(),
             "seed {seed}: a loss of {key:?} that nobody had: {epoch:?}"
         );
     }
@@ -1087,6 +1120,7 @@ fn random_schedules_through_a_disaster_lose_nothing_in_silence() {
     assert!(total.unmended >= runs / 100, "{total:?}");
     assert!(total.bereft >= runs / 4, "{total:?}");
     assert!(total.whole >= runs / 10, "{total:?}");
+    assert!(total.crashed >= runs / 20, "{total:?}");
     assert!(total.regained >= runs / 20, "{total:?}");
     assert!(total.declared >= runs / 100, "{total:?}");
     assert!(total.reads >= 10 * runs, "{total:?}");

@@ -985,8 +985,9 @@ fn an_epoch_of_the_generation_before_is_recovered_in_the_next_one() {
         assert_eq!(ended.key.generation, GENERATION);
         let decision = ended.decision.as_ref().expect("an end");
         // Two records were flushed, and with them that the first of the two
-        // was committed. More than that nothing proves.
-        assert_eq!(decision.end, Offset::new(1).expect("offset"));
+        // was committed. The only member is there and has both, and nobody
+        // can have ended the epoch without it.
+        assert_eq!(decision.end, Offset::new(2).expect("offset"));
         let key = shard.current.expect("an open epoch");
         assert_eq!(key.generation, NEXT);
 

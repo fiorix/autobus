@@ -6,13 +6,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use autobus_core::id::JoinToken;
+use autobus_core::id::{JoinToken, NodeId, Paths};
 use autobus_core::peer::LinkClass;
-use autobus_core::registry::Rejected;
+use autobus_core::registry::{Reached, Rejected};
 use autobus_nats::nkey::encode_user_public_key;
 use autobus_nats::parse_roles;
 use autobus_node::Alert;
-use autobus_node::daemon::{self, Admits, InitOptions, JoinOptions, Notice, RunOptions};
+use autobus_node::daemon::{self, Admits, Downtime, InitOptions, JoinOptions, Notice, RunOptions};
 use clap::Args;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::Notify;
@@ -350,6 +350,42 @@ const START_STOP_WAIT: Duration = Duration::from_secs(5);
 //
 // One signal gives the start a moment to get through. A second one does
 // not.
+// What a log says of a node that goes down.
+fn down_line(node: NodeId, is_own: bool, why: &Downtime) -> String {
+    let whom = match is_own {
+        true => "this node".to_owned(),
+        false => format!("node {node}"),
+    };
+    let (voters, failed) = match why {
+        Downtime::Stopped => return format!("{whom} has stopped"),
+        Downtime::Suspected { voters, failed } => (voters, *failed),
+    };
+    let voters: Vec<String> = voters.iter().map(|voter| voter.to_string()).collect();
+    let voters: Vec<&str> = voters.iter().map(String::as_str).collect();
+    let (nodes, voters) = (
+        if voters.len() == 1 { "node" } else { "nodes" },
+        listed(&voters),
+    );
+    if voters.is_empty() {
+        format!("{whom} counts as down")
+    } else if failed == Paths::FRESH_DIAL {
+        format!(
+            "{whom} counts as down: new connections to it fail from {nodes} {voters}. Those that \
+             are open go on. Look at its certificate, its name and its proxy"
+        )
+    } else {
+        format!("{whom} counts as down: {nodes} {voters} cannot reach it, or hear nothing of it")
+    }
+}
+
+// The words in a row, as one says them.
+fn listed(words: &[&str]) -> String {
+    match words {
+        [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
+        rest => rest.join(""),
+    }
+}
+
 async fn asked_to_stop(mut signals: StopSignals, opened: Arc<Notify>, place: String) {
     tokio::select! {
         biased;
@@ -442,16 +478,25 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
             reason,
         } => {
             let classes: Vec<&str> = classes.into_iter().map(class_of).collect();
-            let classes = match &classes[..] {
-                [first @ .., last] if !first.is_empty() => {
-                    format!("{} and {last}", first.join(", "))
-                }
-                rest => rest.join(""),
-            };
+            let classes = listed(&classes);
             let way = if dialed { "to" } else { "from" };
             eprintln!("autobus: no {classes} link {way} node {node}: {reason}");
         }
         Notice::LinkUp(node) => eprintln!("autobus: linked with node {node} again"),
+        Notice::NodeDown {
+            node_id,
+            is_own,
+            why,
+        } => {
+            eprintln!("autobus: {}", down_line(node_id, is_own, &why));
+        }
+        Notice::NodeUp { is_own: true, .. } => {
+            eprintln!("autobus: this node counts as up again");
+        }
+        Notice::NodeUp { node_id, .. } => eprintln!("autobus: node {node_id} is up again"),
+        Notice::Unreachable { node_id, reason } => {
+            eprintln!("autobus: new connections to node {node_id} fail: {reason}");
+        }
         Notice::Link {
             node,
             class,
@@ -477,14 +522,14 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
                 hex(&theirs.sha256)
             );
         }
-        Notice::Alert(Alert::DialsNobody(true)) => eprintln!(
-            "autobus: ALERT: no new connection of this node works to any other node. \
-             Links that are up go on, and as long as this lasts no further node is \
-             held for down because of it. Look at the certificates, the name server and \
-             the network of this node first"
+        Notice::Alert(Alert::DialsFew(Some(Reached { nodes, of }))) => eprintln!(
+            "autobus: ALERT: new connections of this node reach only {nodes} of {of} other \
+             nodes. Links that are up go on, and as long as fewer than half are reached \
+             this node holds nobody for down because of it. Look at the certificates of \
+             all nodes, and at the name server and the network of this one"
         ),
-        Notice::Alert(Alert::DialsNobody(false)) => {
-            eprintln!("autobus: new connections of this node work again");
+        Notice::Alert(Alert::DialsFew(None)) => {
+            eprintln!("autobus: new connections of this node reach enough other nodes again");
         }
         Notice::KeyTaken { key, error } => {
             let key = encode_user_public_key(key);
@@ -547,6 +592,29 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_node_that_goes_down_is_told_with_the_reason() {
+        let why = |voters: &[u64], failed| Downtime::Suspected {
+            voters: voters.iter().copied().map(NodeId).collect(),
+            failed,
+        };
+        let line = |own, why| down_line(NodeId(4), own, &why);
+        assert_eq!(line(false, Downtime::Stopped), "node 4 has stopped");
+        let said = line(false, why(&[1, 2, 3], Paths::FRESH_DIAL));
+        assert!(
+            said.starts_with(
+                "node 4 counts as down: new connections to it fail from nodes 1, 2 and 3."
+            ),
+            "{said}"
+        );
+        let both = Paths::PROBE.union(Paths::FRESH_DIAL);
+        assert_eq!(
+            line(true, why(&[1], both)),
+            "this node counts as down: node 1 cannot reach it, or hear nothing of it"
+        );
+        assert_eq!(line(false, why(&[], Paths::NONE)), "node 4 counts as down");
+    }
 
     #[test]
     fn a_file_of_records_is_neither_too_small_nor_closed_at_once() {

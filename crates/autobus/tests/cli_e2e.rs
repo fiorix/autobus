@@ -12677,7 +12677,9 @@ async fn cli_cluster_admit_clients_info_admins_only_and_destroyed_node_list() {
         KeyView {
             permissions: Permissions::PUBLISH.union(Permissions::READ),
             name: Some("worker".into()),
-            by: Some(admin_seed.client_key()),
+            by: Some(autobus_core::registry::KeyAuthor::Admin(
+                admin_seed.client_key(),
+            )),
             changed: Slot(2),
         },
     );

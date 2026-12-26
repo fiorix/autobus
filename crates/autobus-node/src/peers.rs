@@ -10,10 +10,10 @@
 //! the newcomer and so runs beside the loop, never in it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use autobus_core::id::{ClusterId, Incarnation, NodeId, NodeKey, Roles};
+use autobus_core::id::{ClusterId, Incarnation, NodeId, NodeKey, Paths, Roles};
 use autobus_core::ingress::Backend;
 use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::{
@@ -26,12 +26,13 @@ use autobus_core::wire::{
 };
 use autobus_nats::peer::{
     HandshakeError, HandshakeReject, PeerEvent, PeerHandle, PeerReceivers, PeerSendError,
+    ProbeError,
 };
 use autobus_registry::{Inbox, Outbox, token_hash};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::core::Probe;
-use crate::daemon::Notice;
+use crate::daemon::{Downtime, Notice};
 use crate::host::{Dial, Handle, LinkEvent, LinkEvents, Links, Reached, SystemClock};
 
 /// How long a probe of a node's address may take at most. A boot waits for
@@ -130,7 +131,12 @@ pub(crate) struct NodeLinks {
     inbox: Inbox,
     // Where the answer to a probe goes: the control queue of the loop.
     answers: mpsc::Sender<LinkEvent>,
+    refused: Refused,
 }
+
+/// What the last new connection to a node ran into, for each node to which it
+/// did not work.
+pub(crate) type Refused = Arc<Mutex<BTreeMap<NodeId, ProbeError>>>;
 
 impl Links for NodeLinks {
     fn send(
@@ -162,10 +168,17 @@ impl Links for NodeLinks {
 
     fn probe(&self, probe: Probe) -> bool {
         let peer = self.peer.clone();
-        let answers = self.answers.clone();
+        let (answers, refused) = (self.answers.clone(), Arc::clone(&self.refused));
         tokio::spawn(async move {
             let wait = probe_wait(probe.patience);
             let found = peer.probe(&probe.url, Some(probe.key), wait).await;
+            {
+                let mut refused = refused.lock().unwrap_or_else(PoisonError::into_inner);
+                match &found {
+                    Ok(_) => refused.remove(&probe.node),
+                    Err(error) => refused.insert(probe.node, error.clone()),
+                };
+            }
             // Who the answering process says it is, and nothing more. A
             // process that holds the key and names no node, as one that
             // is still joining does, is reported as nobody: it is not
@@ -600,6 +613,82 @@ impl LinkLog {
     }
 }
 
+/// What was last said of whether each node is up, and of new connections to
+/// it.
+///
+/// A node can be taken down while every link with it lives, because nobody can
+/// connect to it any more. Its links have nothing to say then, and it leads
+/// nothing from there on.
+#[derive(Default)]
+pub(crate) struct NodeLog {
+    // The nodes that were up at the last look.
+    up: BTreeSet<NodeId>,
+    // Those of which it was said that they are down.
+    down: BTreeSet<NodeId>,
+    // Those of which it was said why new connections to them fail.
+    refusing: BTreeSet<NodeId>,
+}
+
+impl NodeLog {
+    /// What there is to say of the state in `view`, at node `me`. New
+    /// connections run into `refused`, and `few` tells that they reach too few
+    /// nodes to count against any.
+    ///
+    /// A node that is down at the first look is not said to be: that is no
+    /// news, and its links tell of it.
+    pub(crate) fn changes(
+        &mut self,
+        view: &RegistryView,
+        me: NodeId,
+        refused: &BTreeMap<NodeId, ProbeError>,
+        few: bool,
+    ) -> Vec<Notice> {
+        let mut notices = Vec::new();
+        for (id, node) in view.nodes.iter() {
+            let (node_id, is_own) = (*id, *id == me);
+            if node.up {
+                self.up.insert(node_id);
+                if self.down.remove(id) {
+                    notices.push(Notice::NodeUp { node_id, is_own });
+                }
+            } else if self.up.remove(id) && !(is_own && node.stopped) {
+                self.down.insert(node_id);
+                let why = match node.stopped {
+                    true => Downtime::Stopped,
+                    false => Downtime::Suspected {
+                        voters: node.suspected_by.keys().copied().collect(),
+                        failed: (node.suspected_by.values())
+                            .fold(Paths::NONE, |all, voter| all.union(voter.failed)),
+                    },
+                };
+                notices.push(Notice::NodeDown {
+                    node_id,
+                    is_own,
+                    why,
+                });
+            }
+            // If more than new connections failed, its links tell of it.
+            let mine = node.suspected_by.get(&me);
+            let is_suspected = mine.is_some_and(|mine| mine.failed == Paths::FRESH_DIAL);
+            match refused.get(id) {
+                Some(error) if is_suspected || (few && node.up) => {
+                    if self.refusing.insert(node_id) {
+                        let reason = error.to_string();
+                        notices.push(Notice::Unreachable { node_id, reason });
+                    }
+                }
+                _ => {
+                    self.refusing.remove(id);
+                }
+            }
+        }
+        for known in [&mut self.up, &mut self.down, &mut self.refusing] {
+            known.retain(|id| view.nodes.contains_key(id));
+        }
+        notices
+    }
+}
+
 // What makes two failures the same for whoever reads the log. A dial
 // that is refused and one that is cut off are one kind: the detail
 // changes from attempt to attempt while the node is away.
@@ -677,6 +766,7 @@ pub(crate) fn fit(
     desk: Desk,
     clock: SystemClock,
     said: Said,
+    refused: Refused,
 ) -> (NodeLinks, LinkEvents) {
     let (control, control_events) = mpsc::channel(EVENTS);
     let (data, data_events) = mpsc::channel(EVENTS);
@@ -685,6 +775,7 @@ pub(crate) fn fit(
         peer,
         inbox,
         answers: control.clone(),
+        refused,
     };
     let voice = Arc::new(Voice { said });
     for (from, to) in [
@@ -785,7 +876,7 @@ mod tests {
 
     use autobus_core::id::{ClientKey, Epoch, EpochKey, GenerationId, Offset, ShardId, Slot};
     use autobus_core::range::OffsetRange;
-    use autobus_core::registry::{Bootstrap, Settings};
+    use autobus_core::registry::{Bootstrap, Settings, Suspicion};
     use autobus_core::store::{ReadItems, ReadPage};
     use autobus_core::wire::RangeCall;
     use autobus_registry::{ScriptedRegistry, TestNode};
@@ -817,6 +908,128 @@ mod tests {
         };
         let registry = ScriptedRegistry::new(bootstrap, vec![other.clone(); 2], vec![other; 2]);
         registry.expect("a cluster").view()
+    }
+
+    // `view`, in which `voters` say that `failed` of node 4.
+    fn suspected(view: &RegistryView, voters: &[u64], failed: Paths) -> RegistryView {
+        let mut view = view.clone();
+        let nodes = Arc::make_mut(&mut view.nodes);
+        let node = nodes.get_mut(&NodeId(4)).expect("node 4");
+        let reports = voters.iter().map(|voter| {
+            let reporter = Incarnation {
+                generation: GenerationId([1; 16]),
+                node: NodeId(*voter),
+                boot_slot: Slot(3),
+            };
+            let seq = 1;
+            (
+                NodeId(*voter),
+                Suspicion {
+                    reporter,
+                    seq,
+                    failed,
+                },
+            )
+        });
+        node.suspected_by = reports.collect();
+        node.up = voters.len() < 2;
+        view
+    }
+
+    #[test]
+    fn a_node_is_said_to_be_down_and_why_although_its_links_live() {
+        let up = suspected(&three_of_five(), &[], Paths::NONE);
+        let expired = ProbeError::Transport("certificate expired".to_owned());
+        let refused = BTreeMap::from([(NodeId(4), expired.clone())]);
+        let node_id = NodeId(4);
+        let unreachable = Notice::Unreachable {
+            node_id,
+            reason: expired.to_string(),
+        };
+        let down = |voters: &[u64], failed, is_own| Notice::NodeDown {
+            node_id,
+            is_own,
+            why: Downtime::Suspected {
+                voters: voters.iter().copied().map(NodeId).collect(),
+                failed,
+            },
+        };
+        let (none, dials) = (BTreeMap::new(), Paths::FRESH_DIAL);
+        let mut log = NodeLog::default();
+        assert!(log.changes(&up, NodeId(1), &none, false).is_empty());
+        // One failure says nothing yet: it dials again at once.
+        assert!(log.changes(&up, NodeId(1), &refused, false).is_empty());
+        let one = suspected(&up, &[1], dials);
+        assert_eq!(
+            log.changes(&one, NodeId(1), &refused, false),
+            std::slice::from_ref(&unreachable)
+        );
+        let two = suspected(&up, &[1, 3], dials);
+        assert_eq!(
+            log.changes(&two, NodeId(1), &refused, false),
+            [down(&[1, 3], dials, false)]
+        );
+        assert!(log.changes(&two, NodeId(1), &refused, false).is_empty());
+        let back = Notice::NodeUp {
+            node_id,
+            is_own: false,
+        };
+        assert_eq!(log.changes(&up, NodeId(1), &none, false), [back]);
+        // It says so again when it happens again.
+        assert_eq!(log.changes(&two, NodeId(1), &refused, false).len(), 2);
+
+        // The node itself has no other way to learn of it.
+        let mut log = NodeLog::default();
+        assert!(log.changes(&up, node_id, &none, false).is_empty());
+        assert_eq!(
+            log.changes(&two, node_id, &none, false),
+            [down(&[1, 3], dials, true)]
+        );
+
+        // One that is gone altogether: its links say what they ran into.
+        let gone = Paths::HEARTBEAT.union(Paths::PROBE).union(dials);
+        let gone = suspected(&up, &[1, 2], gone);
+        let mut log = NodeLog::default();
+        log.changes(&up, NodeId(1), &none, false);
+        let said = log.changes(&gone, NodeId(1), &refused, false);
+        assert!(matches!(&said[..], [Notice::NodeDown { .. }]), "{said:?}");
+        // It was down before this node looked for the first time.
+        let mut log = NodeLog::default();
+        assert!(log.changes(&gone, NodeId(1), &none, false).is_empty());
+
+        // They reach too few, and nobody is down for it.
+        let mut log = NodeLog::default();
+        assert!(log.changes(&up, NodeId(1), &refused, false).is_empty());
+        assert_eq!(
+            log.changes(&up, NodeId(1), &refused, true),
+            std::slice::from_ref(&unreachable)
+        );
+        assert!(log.changes(&up, NodeId(1), &refused, true).is_empty());
+        assert!(log.changes(&up, NodeId(1), &none, false).is_empty());
+    }
+
+    #[test]
+    fn a_node_that_stops_in_order_is_said_to_have_stopped() {
+        let up = suspected(&three_of_five(), &[], Paths::NONE);
+        let mut stopped = up.clone();
+        let nodes = Arc::make_mut(&mut stopped.nodes);
+        let node = nodes.get_mut(&NodeId(4)).expect("node 4");
+        (node.up, node.stopped) = (false, true);
+        let (mut log, none) = (NodeLog::default(), BTreeMap::new());
+        log.changes(&up, NodeId(1), &none, false);
+        let why = Downtime::Stopped;
+        assert_eq!(
+            log.changes(&stopped, NodeId(1), &none, false),
+            [Notice::NodeDown {
+                node_id: NodeId(4),
+                is_own: false,
+                why
+            }]
+        );
+        // Whoever stopped it knows.
+        let mut log = NodeLog::default();
+        log.changes(&up, NodeId(4), &none, false);
+        assert!(log.changes(&stopped, NodeId(4), &none, false).is_empty());
     }
 
     #[test]
