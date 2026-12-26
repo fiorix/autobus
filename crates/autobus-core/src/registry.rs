@@ -1590,7 +1590,8 @@ pub type Outcome = Result<Applied, Rejected>;
 /// between two slots are shared, so holding or cloning a view is cheap.
 #[derive(Clone, Debug)]
 pub struct RegistryView {
-    /// The last slot applied.
+    /// The last slot applied. A new generation of the cluster goes on with
+    /// the slots of the one before it.
     pub applied: Slot,
     /// Registry time in milliseconds.
     pub time_ms: u64,

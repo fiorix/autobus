@@ -475,6 +475,11 @@ impl fmt::Display for EpochKey {
 
 /// One run of a node process: a node within a generation at the registry
 /// slot where its boot was applied. A restart is always a new incarnation.
+///
+/// Slots go on from one generation of the cluster to the next, so of two
+/// boots of a node the one with the higher slot is the later one, whatever
+/// their generations. The order of this type starts with the ID of the
+/// generation and says nothing about time.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Incarnation {
     /// The generation the node booted into.

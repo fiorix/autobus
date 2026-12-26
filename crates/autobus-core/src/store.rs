@@ -66,6 +66,8 @@ pub trait LocalStore {
 pub enum StoreOp {
     /// Starts a journal generation for this process. It must complete
     /// before any other operation of the boot. Replies [`StoreReply::Done`].
+    /// The slot of the boot is higher than that of every boot before, also
+    /// of one in an earlier generation of the cluster.
     /// A cluster generation that the store has left is refused with
     /// [`StoreError::GenerationOver`].
     BeginBoot(Incarnation),

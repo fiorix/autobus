@@ -166,7 +166,7 @@ fn send_back(
 ) -> Option<PeerMessage> {
     let refusal = match &message {
         PeerMessage::Reply(Reply::Range(reply))
-            if matches!(reply.result, Ok(RangeDone::Page(_))) =>
+            if matches!(reply.result, Ok(RangeDone::Page(_) | RangeDone::Counted(_))) =>
         {
             let call = reply.call;
             let result = Err(RangeError::Busy);
