@@ -4295,7 +4295,7 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
                             retained_bytes: 4_096,
                             newest_ms: 0,
                         }),
-                        ..MemberEvidence::default()
+                        reported_by: Some(Slot(11)),
                     },
                     MemberEvidence {
                         fence: Some(FenceReceipt {
