@@ -48,6 +48,7 @@ use crate::identity::{
     REGISTRY_DIR, read_node_file, read_signer, seed_line,
 };
 use crate::peers::{self, Wire};
+use crate::rebind;
 
 // The node key while it is being written. The store knows this name too.
 const NODE_KEY_TMP: &str = "node.key.tmp";
@@ -85,7 +86,7 @@ const EDGE_STOP_WAIT: Duration = Duration::from_secs(5);
 const TEARDOWN_WAIT: Duration = Duration::from_secs(5);
 /// How long a joining node waits for its seed to admit it. The seed
 /// reaches the registry and dials back within this.
-const JOIN_WAIT: Duration = Duration::from_secs(30);
+pub(crate) const JOIN_WAIT: Duration = Duration::from_secs(30);
 /// How long one message of the snapshot may take either way.
 const JOIN_STEP: Duration = Duration::from_secs(10);
 /// How many connections a joining node accepts while it waits for its
@@ -224,6 +225,20 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// The bytes that [`hex`] made `text` of.
+pub(crate) fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let digits = text.as_bytes();
+    if digits.len() != 2 * N {
+        return None;
+    }
+    let mut bytes = [0; N];
+    for (byte, pair) in bytes.iter_mut().zip(digits.chunks_exact(2)) {
+        let digit = |at: usize| char::from(pair[at]).to_digit(16);
+        *byte = u8::try_from(digit(0)? << 4 | digit(1)?).ok()?;
+    }
+    Some(bytes)
+}
+
 /// Whether somebody set a node up in this directory.
 pub(crate) fn is_initialised(data: &Path) -> bool {
     data.join(STORE_ID_FILE).is_file()
@@ -341,7 +356,7 @@ fn remove_staged(staged: &Path) -> Result<(), Error> {
 // dials. A file that cannot hold one is found here, before anything is
 // opened or dialed: a node that started with it would dial for ever
 // and reach nobody.
-fn ca_bundle(path: Option<&Path>) -> Result<Option<Vec<u8>>, Error> {
+pub(crate) fn ca_bundle(path: Option<&Path>) -> Result<Option<Vec<u8>>, Error> {
     let Some(path) = path else {
         return Ok(None);
     };
@@ -942,7 +957,7 @@ async fn admission(
 
 // Reads a snapshot of the registry that covers `through`, over the
 // connection the node was admitted on.
-async fn pull(mut link: JoinLink, through: Slot) -> Result<Snapshot, String> {
+pub(crate) async fn pull(mut link: JoinLink, through: Slot) -> Result<Snapshot, String> {
     let clock = SystemClock::start();
     let mut pull = SnapshotPull::new(clock.now(), 1, through);
     loop {
@@ -1053,6 +1068,7 @@ pub async fn run(
     let node_path = meta.join(NODE_FILE);
     let node_id = lock.node_id();
     let node = read_node_file(&meta, node_id, &hex(&lock.store_id()))?;
+    rebind::settle(&meta, &node)?;
     let listen = match options.listen {
         Some(listen) => listen,
         None => node

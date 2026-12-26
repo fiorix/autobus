@@ -1,5 +1,5 @@
 //! The commands for a node that does not run: `local inspect`,
-//! `local snapshot-export` and `local add-admin-key`.
+//! `local snapshot-export`, `local add-admin-key` and `local rebind-registry`.
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -34,6 +34,10 @@ enum LocalCommand {
     /// Let in a new admin key when every one of a cluster is lost. The node
     /// has to be a voter. The key counts once it has started again.
     AddAdminKey(GrantArgs),
+    /// Go on with a node whose registry is lost or cannot be read. It keeps
+    /// its ID, its key and its records, and gets a new member ID and the
+    /// registry from another node. A voter has to be demoted first.
+    RebindRegistry(RebindArgs),
 }
 
 #[derive(Args, Debug)]
@@ -71,12 +75,23 @@ struct GrantArgs {
     pubkey: String,
 }
 
+#[derive(Args, Debug)]
+struct RebindArgs {
+    /// The data directory of the node.
+    #[arg(long, value_name = "DIR")]
+    data: PathBuf,
+    /// The URL of another node of the cluster.
+    #[arg(long, value_name = "URL")]
+    seed: String,
+}
+
 /// Runs one of the commands.
-pub fn run(global: &GlobalOpts, args: LocalArgs) -> u8 {
+pub async fn run(global: &GlobalOpts, args: LocalArgs) -> u8 {
     match args.command {
         LocalCommand::Inspect(args) => run_inspect(global, args),
         LocalCommand::SnapshotExport(args) => run_export(global, args),
         LocalCommand::AddAdminKey(args) => run_grant(global, args),
+        LocalCommand::RebindRegistry(args) => run_rebind(global, args).await,
     }
 }
 
@@ -123,6 +138,45 @@ fn run_grant(global: &GlobalOpts, args: GrantArgs) -> u8 {
         "autobus: the key is an admin once node {} has started",
         granted.node
     );
+    EXIT_OK
+}
+
+async fn run_rebind(global: &GlobalOpts, args: RebindArgs) -> u8 {
+    let rebound = local::rebind(&args.data, &args.seed, global.ca.as_deref());
+    let rebound = match rebound.await {
+        Ok(rebound) => rebound,
+        Err(error) => {
+            eprintln!("autobus: local rebind-registry: {error}");
+            return EXIT_ERR;
+        }
+    };
+    let registry = rebound.registry.display();
+    let mut out = io::stdout().lock();
+    let written = match global.json {
+        true => writeln!(
+            out,
+            "{}",
+            json!({
+                "node": rebound.node.0,
+                "previous_replica": rebound.previous,
+                "replica": rebound.replica,
+                "registry": registry.to_string(),
+                "unused": rebound.unused.iter().map(|dir| dir.display().to_string()).collect::<Vec<_>>(),
+            })
+        ),
+        false => writeln!(
+            out,
+            "node: {}\nprevious_replica: {}\nreplica: {}\nregistry: {registry}",
+            rebound.node, rebound.previous, rebound.replica,
+        ),
+    };
+    if let Err(error) = written.and_then(|()| out.flush()) {
+        eprintln!("autobus: local rebind-registry: cannot write: {error}");
+        return EXIT_ERR;
+    }
+    for dir in &rebound.unused {
+        eprintln!("autobus: nothing uses {} any more", dir.display());
+    }
     EXIT_OK
 }
 

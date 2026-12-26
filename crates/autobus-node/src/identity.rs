@@ -112,7 +112,7 @@ impl ConsensusFile {
 }
 
 // A name and not a path: what it names can be removed one day.
-fn is_registry_name(name: &str) -> bool {
+pub(crate) fn is_registry_name(name: &str) -> bool {
     let rest = name.strip_prefix(REGISTRY_DIR);
     rest.is_some_and(|rest| {
         rest.bytes()

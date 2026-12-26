@@ -40,7 +40,7 @@ use autobus_core::time::MonoTime;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinSet;
 
-use autobus_core::wire::{JoinRequest, RegistryMessage};
+use autobus_core::wire::{JoinRequest, RebindRequest, RegistryMessage};
 
 use crate::core::{Alert, Answer, Clock, Core, Outbound, Probe};
 use crate::count::{About, Counted};
@@ -254,6 +254,25 @@ impl Handle {
                 zone: request.zone,
                 roles: request.roles,
                 weight,
+            },
+        )
+    }
+
+    /// Asks the cluster for a new member ID on behalf of a node that has lost
+    /// its registry. The caller has checked that the link proved the key of
+    /// that node.
+    pub(crate) fn rebind(
+        &self,
+        request: RebindRequest,
+    ) -> impl Future<Output = Result<Outcome, AdminError>> + Send + use<> {
+        self.ask(
+            None,
+            Command::Rebind {
+                generation: request.generation,
+                node: request.node,
+                expect: request.previous,
+                operation: request.operation,
+                last_boot: request.last_boot,
             },
         )
     }

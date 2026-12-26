@@ -683,3 +683,97 @@ fn an_admin_key_left_with_a_voter_counts_from_its_next_start_and_once() {
     node.stop_gracefully();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[ignore = "needs real files under the target directory and free ports"]
+fn a_node_that_lost_its_registry_goes_on_as_the_same_node() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("node-rebind-{}", std::process::id()));
+    let (first, client) = cluster(&dir);
+    let one = Node::start(&first);
+    let before: Vec<_> = (1..=5)
+        .map(|n| (client.publish(&format!("record-{n}")), n))
+        .collect();
+    let token = client.run(&["token", "create", "--ttl", "10m", "--uses", "1"]);
+    assert!(token.status.success(), "{token:?}");
+    let token_file = dir.join("token");
+    std::fs::write(&token_file, &token.stdout).expect("written");
+    let second = dir.join("second");
+    let address = format!("127.0.0.1:{}", free_port());
+    let url = format!("ws://{address}");
+    let text = |path: &Path| path.to_str().expect("a path").to_owned();
+    let joined = Command::new(BIN)
+        .args(["join", "--seed", &client.server, "--advertise", &url])
+        .args(["--listen", &address, "--data", &text(&second)])
+        .args(["--token-file", &text(&token_file)])
+        .output()
+        .expect("join runs");
+    assert!(joined.status.success(), "{joined:?}");
+    // What the cluster says of the second node.
+    let look = |wanted: &dyn Fn(&serde_json::Value) -> bool| {
+        let started = Instant::now();
+        loop {
+            let out = client.run(&["node", "list", "--json"]);
+            let found: Option<serde_json::Value> = serde_json::from_slice(&out.stdout).ok();
+            let nodes = found.as_ref().and_then(|found| found["nodes"].as_array());
+            let node = nodes.and_then(|nodes| nodes.iter().find(|node| node["node_id"] == 2));
+            if let Some(node) = node.filter(|node| wanted(node)) {
+                return node.clone();
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "{out:?}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let two = Node::start(&second);
+    let known = look(&|node| node["up"] == true);
+    let rebind = |ends_well: bool| {
+        let out = Command::new(BIN)
+            .args(["--json", "local", "rebind-registry", "--seed"])
+            .args([&client.server, "--data", &text(&second)])
+            .output()
+            .expect("the command runs");
+        assert_eq!(out.status.success(), ends_well, "{out:?}");
+        out
+    };
+    // Not while it runs.
+    rebind(false);
+    two.stop_gracefully();
+
+    let lost = second.join("registry");
+    std::fs::remove_dir_all(&lost).expect("removed");
+    refused(&second);
+    let rebound = rebind(true);
+    let rebound: serde_json::Value = serde_json::from_slice(&rebound.stdout).expect("one object");
+    assert_eq!(rebound["node"], 2);
+    assert_eq!(rebound["previous_replica"], known["replica_id"]);
+    let two = Node::start(&second);
+    let now = look(&|node| node["up"] == true);
+    assert_eq!(now["replica_id"], rebound["replica"]);
+    assert_ne!(now["replica_id"], known["replica_id"]);
+    for same in ["key", "url", "voter", "state"] {
+        assert_eq!(now[same], known[same], "{same}");
+    }
+
+    // It serves what there was and what comes.
+    let through = Client {
+        server: url,
+        key: client.key.clone(),
+    };
+    let after = (through.publish("record-6"), 6);
+    let items: Vec<_> = before.into_iter().chain([after]).collect();
+    let items: Vec<_> = items
+        .into_iter()
+        .map(|(at, n)| Item::Record {
+            at,
+            body: format!("record-{n}"),
+        })
+        .collect();
+    assert_eq!(through.read_all(), items);
+    // From here on it starts like any other node.
+    two.stop_gracefully();
+    let two = Node::start(&second);
+    look(&|node| node["up"] == true && node["replica_id"] == now["replica_id"]);
+    two.stop_gracefully();
+    one.stop_gracefully();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -19,7 +19,7 @@ use autobus_nats::nkey::{decode_user_public_key, encode_user_public_key};
 use autobus_nats::peer::{NodeSigner, verify_node_signature};
 use serde::{Deserialize, Serialize};
 
-use crate::daemon::{Error, Notice, failed, hex, random, replace, sync_dir};
+use crate::daemon::{Error, Notice, failed, hex, random, replace, sync_dir, unhex};
 
 const GRANTS_DIR: &str = "grants";
 const SUFFIX: &str = "json";
@@ -194,19 +194,6 @@ impl Voucher<'_> {
             .map_err(|_| "this node did not sign it")?;
         Ok((id, key))
     }
-}
-
-fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
-    let digits = text.as_bytes();
-    if digits.len() != 2 * N {
-        return None;
-    }
-    let mut bytes = [0; N];
-    for (byte, pair) in bytes.iter_mut().zip(digits.chunks_exact(2)) {
-        let digit = |at: usize| char::from(pair[at]).to_digit(16);
-        *byte = u8::try_from(digit(0)? << 4 | digit(1)?).ok()?;
-    }
-    Some(bytes)
 }
 
 #[cfg(test)]
