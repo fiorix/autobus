@@ -114,6 +114,10 @@ pub enum StoreOp {
     },
     /// Reads one stretch of an epoch. Replies [`StoreReply::Page`].
     Read(ReadOp),
+    /// Counts the records of one queue, or of each, in one stretch of an
+    /// epoch. Replies [`StoreReply::Counted`]. A store runs one count at a
+    /// time and refuses a second one as [`StoreError::Busy`].
+    Count(CountOp),
     /// Writes one page of a copy of a decided epoch, reads it back, checks
     /// it and syncs a completion record bound to the decision. Replies
     /// [`StoreReply::Verified`] for exactly the page. An exact repeat
@@ -236,6 +240,8 @@ pub enum StoreReply {
     Verified(RepairReceipt),
     /// One page of a read.
     Page(ReadPage),
+    /// What a count came to.
+    Counted(CountPage),
 }
 
 /// Something the store reports on its own schedule.
@@ -433,6 +439,116 @@ codec_struct!(ReadPage {
     scanned_through
 });
 
+/// One bounded count of the records in a stretch of an epoch, by queue.
+///
+/// The caller passes the exact stretch, as for a read. The store counts all
+/// of it that it holds and names the rest, so an answer never leaves
+/// anything out without saying so.
+///
+/// Answers for stretches that have no offset in common add up, also those
+/// of different epochs and stores. Where [`CountPage::more`] is set, that
+/// holds for the names up to the last one of that answer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CountOp {
+    /// The epoch.
+    pub key: EpochKey,
+    /// Count the offsets after this one.
+    pub after: Offset,
+    /// Count no further than this offset, inclusive.
+    pub through: Offset,
+    /// Which queues to count.
+    pub of: CountOf,
+    /// Give up when the local clock passes this reading.
+    pub deadline: MonoTime,
+}
+
+/// Which queues a count is for.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CountOf {
+    /// This one.
+    Queue(QueueName),
+    /// Every queue with a record in the stretch, in the order of the names.
+    Names {
+        /// Only names behind this one. `None` begins with the first.
+        after: Option<QueueName>,
+        /// Return at most this many queues.
+        max_items: u32,
+        /// Return at most this many bytes, counting each queue by
+        /// [`QueueCount::encoded_len`], with no page framing. Less than
+        /// [`QueueCount::MAX_BYTES`] is refused as
+        /// [`StoreError::TooLarge`].
+        max_bytes: u64,
+    },
+}
+
+codec_enum!(CountOf {
+    0 => Queue(queue),
+    1 => Names { after, max_items, max_bytes },
+});
+
+/// What a stretch has of one queue.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueueCount {
+    /// The queue.
+    pub queue: QueueName,
+    /// From its first record that was counted through its last one. Most
+    /// offsets in between can belong to other queues.
+    pub span: OffsetRange,
+    /// How many records were counted.
+    pub records: u64,
+}
+
+codec_struct!(QueueCount {
+    queue,
+    span,
+    records
+});
+
+impl QueueCount {
+    /// The size of the largest canonical encoding.
+    pub const MAX_BYTES: usize = 4 + QueueName::MAX_BYTES + 16 + 8;
+
+    /// Size of the canonical encoding, the unit a count charges per queue.
+    pub fn encoded_len(&self) -> usize {
+        4 + self.queue.as_str().len() + 16 + 8
+    }
+}
+
+/// What a count came to, for the offsets after [`CountOp::after`] through
+/// `scanned_through`. A store does a bounded amount of work for one answer,
+/// so that can be less than was asked for. The caller goes on after it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CountPage {
+    /// The queues that have records there, in the order of their names. If
+    /// one queue was asked for and has none, there is no entry.
+    pub queues: Vec<QueueCount>,
+    /// Whether queues behind the last of these were left out because of a
+    /// limit.
+    pub more: bool,
+    /// What of it is trimmed. Nobody has these records any more.
+    pub trimmed: Option<OffsetRange>,
+    /// What else was not counted, because it is damaged or not held here:
+    /// at most [`CountPage::MAX_MISSING`] ranges, ascending and with
+    /// something between them. Another store may have it.
+    pub missing: Vec<OffsetRange>,
+    /// The last offset that the answer speaks of.
+    pub scanned_through: Offset,
+}
+
+codec_struct!(CountPage {
+    queues,
+    more,
+    trimmed,
+    missing,
+    scanned_through
+});
+
+impl CountPage {
+    /// The most ranges that one answer names as missing. An answer that
+    /// would need more stops in front of the next one.
+    pub const MAX_MISSING: usize = 1024;
+}
+
 /// What a store found when it was opened.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Startup {
@@ -531,5 +647,23 @@ mod tests {
         let encoded = hit.to_bytes();
         assert_eq!(encoded.len(), hit.encoded_len());
         assert_eq!(IdHit::from_slice(&encoded), Ok(hit));
+    }
+
+    #[test]
+    fn a_queue_count_is_charged_by_its_encoding() {
+        let longest = "q".repeat(QueueName::MAX_BYTES);
+        for name in ["orders", longest.as_str()] {
+            let count = QueueCount {
+                queue: QueueName::new(name).expect("valid"),
+                span: OffsetRange::new(Offset::new(1).expect("offset"), Offset::MAX)
+                    .expect("range"),
+                records: 7,
+            };
+            let encoded = count.to_bytes();
+            assert_eq!(encoded.len(), count.encoded_len());
+            assert!(encoded.len() <= QueueCount::MAX_BYTES);
+            assert_eq!(encoded.len() == QueueCount::MAX_BYTES, name != "orders");
+            assert_eq!(QueueCount::from_slice(&encoded), Ok(count));
+        }
     }
 }
