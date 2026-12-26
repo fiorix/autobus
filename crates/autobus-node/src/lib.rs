@@ -6,6 +6,7 @@
 //! registry and the store have reported since the last call.
 
 mod core;
+mod count;
 pub mod daemon;
 mod disk;
 mod grants;
