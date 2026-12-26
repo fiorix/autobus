@@ -148,6 +148,104 @@ fn whatever_changed_last_in_a_slot_that_both_have_is_the_same() {
     }
 }
 
+/// The very last slot of the older state counts as well.
+#[test]
+fn two_changes_in_the_same_slot_are_told_apart() {
+    let fork = Rig::new(3, 1, 5);
+    let (mut one, mut other) = (fork.clone(), fork.clone());
+    one.update(5, weight(7), false).expect("changed");
+    other.update(5, weight(9), false).expect("changed");
+    idle(&mut other, 5);
+    let told = departure(&one, &other);
+    assert!(matches!(told, Some(Departure::Node(NodeId(5)))), "{told:?}");
+
+    // Two nodes that came at the same time.
+    let let_in = |key| {
+        let mut rig = fork.clone();
+        let now = rig.view().time_ms;
+        for command in [
+            super::admission::token(now + 60_000, 1, Roles::ALL),
+            super::admission::admit_until(now + 60_000, key, Roles::ALL),
+        ] {
+            rig.run(command).expect("let in");
+        }
+        rig
+    };
+    let told = departure(&let_in(6), &let_in(7));
+    assert!(matches!(told, Some(Departure::Node(NodeId(6)))), "{told:?}");
+
+    // Of this no slot is on record, but both states are of the same one.
+    let (mut one, mut other) = (fork.clone(), fork);
+    one.capacity(4, true).expect("noted");
+    other.capacity(5, true).expect("noted");
+    let told = departure(&one, &other).map(|told| told.to_string());
+    let is_told = |told: &String| told.contains("the same slots");
+    assert!(told.as_ref().is_some_and(is_told), "{told:?}");
+}
+
+/// Each of these is contradicted by one thing alone.
+#[test]
+fn epochs_tell_two_branches_apart_by_themselves() {
+    let fork = Rig::new(3, 1, 3);
+    let first = fork.current();
+    let is_told = |older: &Rig, newer: &Rig, at: u32| {
+        let told = departure(older, newer);
+        let is_of = |key: &EpochKey| key.shard == S0 && key.epoch.get() == at;
+        assert!(
+            matches!(&told, Some(Departure::Epoch(key)) if is_of(key)),
+            "{at}: {told:?}"
+        );
+    };
+    let idle_since = |slots| {
+        let mut rig = fork.clone();
+        idle(&mut rig, slots);
+        rig
+    };
+    // It ended, and there is no room for the next one.
+    let mut ended = fork.clone();
+    ended.down(3).expect("stops");
+    assert_eq!(ended.shard().current, None);
+    is_told(&ended, &idle_since(5), 1);
+    idle(&mut ended, 5);
+    is_told(&idle_since(3), &ended, 1);
+
+    // It went on, in another slot on the other branch or not at all.
+    let mut older = fork.clone();
+    older.reseat(&[], 0).expect("reseat");
+    let mut moved = idle_since(5);
+    moved.reseat(&[], 0).expect("reseat");
+    is_told(&older, &moved, 2);
+    let mut stuck = idle_since(5);
+    stuck.down(3).expect("stops");
+    is_told(&older, &stuck, 2);
+
+    // What came before is trimmed by now. That alone is no contradiction.
+    let trimmed = |mut rig: Rig| {
+        rig.registry
+            .edit(|state| drop(state.shards[0].epochs.remove(0)));
+        rig
+    };
+    idle(&mut older, 5);
+    is_told(&idle_since(3), &trimmed(older.clone()), 2);
+    assert!(departure(&fork, &trimmed(older)).is_none());
+
+    // Only one has the end on record.
+    let mut fork = fork;
+    fork.reseat(&[], 0).expect("reseat");
+    let (mut with, mut without) = (fork.clone(), fork);
+    let tails = [1, 2, 3].map(|node| (node, tail(true, 4, 0)));
+    let command = with.seal_clean(first, &tails);
+    with.run(command).expect("sealed");
+    idle(&mut without, 5);
+    for (older, newer) in [(&with, &without), (&without, &with)] {
+        let mut newer = newer.clone();
+        idle(&mut newer, 10);
+        let told = departure(older, &newer).map(|told| told.to_string());
+        let is_told = |told: &String| told.contains("the end of an epoch");
+        assert!(told.as_ref().is_some_and(is_told), "{told:?}");
+    }
+}
+
 /// A destroyed node is out for good, and it has forgotten its starts.
 #[test]
 fn a_removed_node_stays_removed_and_its_starts_prove_nothing() {
