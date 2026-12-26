@@ -1,6 +1,7 @@
 //! Joins consensus, the log and the state machine, on whatever thread may
 //! block on a sync.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::sync::Arc;
@@ -739,13 +740,27 @@ impl<F: Files> Engine<F> {
         let Some(header) = quepaxa::peek_header(&frame) else {
             return;
         };
-        if !self.registry.is_shut_out(origin.peer)
-            && !origin.dialed
-            && Some(header.from) == self.replica_of(origin.peer.node)
-            && link_class(header.class()) == origin.class
+        if self.registry.is_shut_out(origin.peer)
+            || origin.dialed
+            || link_class(header.class()) != origin.class
         {
-            // A fenced replica ignores this, and `run` finds it fenced.
-            let _ = self.call(|replica, now| replica.handle(now, Input::Message(frame)));
+            return;
+        }
+        let Some(replica) = self.replica_of(origin.peer.node) else {
+            return;
+        };
+        match header.from.cmp(&member(replica)) {
+            Ordering::Equal => {
+                // A fenced replica ignores this, and `run` finds it fenced.
+                let _ = self.call(|replica, now| replica.handle(now, Input::Message(frame)));
+            }
+            // Every ID that a node gets is above those that it had before.
+            Ordering::Less => {
+                let answer = RegistryMessage::Rebound { replica };
+                self.outbox.reply(origin, answer);
+            }
+            // This registry has yet to learn of it.
+            Ordering::Greater => {}
         }
     }
 
@@ -811,6 +826,9 @@ impl<F: Files> Engine<F> {
             self.advance(events)?;
         }
         self.compare_digests(events)?;
+        if let Some(replica) = self.successor() {
+            return Err(HaltReason::Rebound { replica }.into());
+        }
         self.tell_health();
         self.observe();
         let leads = self.leads_from().is_some_and(|at| at <= self.now);
@@ -1264,9 +1282,9 @@ impl<F: Files> Engine<F> {
         }
     }
 
-    fn replica_of(&self, node: NodeId) -> Option<quepaxa::NodeId> {
+    fn replica_of(&self, node: NodeId) -> Option<ReplicaId> {
         let view = self.registry.view()?;
-        view.nodes.get(&node).map(|node| member(node.replica))
+        view.nodes.get(&node).map(|node| node.replica)
     }
 }
 
