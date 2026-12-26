@@ -2326,6 +2326,11 @@ mod tests {
         assert_eq!(ends(&all), "decided");
         all[0] = answer_since(1, true, 100);
         assert_eq!(ends(&all), "in one step");
+        // What one of them has beyond the others was never committed.
+        let mut longer = answer_since(1, true, 101);
+        longer.tail.as_mut().expect("a tail").committed = offset(100);
+        all[0] = longer;
+        assert_eq!(ends(&all), "in one step");
     }
 
     // `view` with a generation after that of all its epochs.

@@ -39,10 +39,10 @@ pub struct Word<'a> {
 /// A later process of its node says what it finds on its disk, and that can be
 /// a copy of the disk from before the last records. Such a copy is clean where
 /// the epoch had been quiet for a while, or is not known there yet. So one of
-/// these is not enough, unless the epoch had no other member. Of two only one
-/// can be a copy, and the higher of them has every record. One that ends
-/// before what its member held for certain is a copy, and says no end. It
-/// still leaves the other as the one that is none.
+/// these is not enough, unless the epoch had no other member. At most one is
+/// of a copy, so the lowest but one has every record. One that ends before
+/// what its member held for certain is a copy, and says no end. It still
+/// leaves the others as those that are none.
 ///
 /// Without either every member has to report, and what they hold is put
 /// together: all copies come from one sequencer, so they agree. The end is the
@@ -72,10 +72,12 @@ pub fn end_of(
         })
     };
     let own = clean(true).map(|(tail, _)| tail).min();
-    let is_enough = clean(false).count() >= members.min(2);
-    let whole = clean(false).filter(|(tail, proven)| is_enough && tail >= proven);
-    let later = whole.map(|(tail, _)| tail).max();
-    if let Some(end) = own.or(later) {
+    let mut later: Vec<_> = clean(false).collect();
+    later.sort_unstable();
+    let doubted = usize::from(members > 1);
+    let mut whole = later.iter().skip(doubted);
+    let later = whole.find(|(tail, proven)| tail >= proven);
+    if let Some(end) = own.or(later.map(|(tail, _)| *tail)) {
         return Ok(ReviewedEnd {
             end: end.max(floor),
             losses: Vec::new(),
@@ -766,12 +768,17 @@ mod tests {
             assert_eq!(end(3, &said), Err(vec![NodeId(2)]));
         }
         // Of two one is no copy, and that is the higher at the least.
-        let said = [
+        let mut said = [
             (later, Some(&clean5)),
             (later, None),
             (later, Some(&clean7)),
         ];
         assert_eq!(end(3, &said), Ok(kept(7)));
+        // With a third the lowest but one is enough, in whatever order.
+        said[1].1 = Some(&clean0);
+        assert_eq!(end(3, &said), Ok(kept(5)));
+        said[1].1 = Some(&clean5);
+        assert_eq!(end(3, &said), Ok(kept(5)));
         let said = [(later, Some(&clean0)), (later, Some(&clean0))];
         assert_eq!(end(2, &said), Ok(kept(0)));
         // If the others have crashed it is put together, and can lack some.
@@ -804,6 +811,9 @@ mod tests {
         let two = [Some(&clean3), Some(&clean7), None];
         assert_eq!(end(3, 3, &two), Ok(kept(7)));
         assert_eq!(end(3, 4, &two), Ok(kept(7)));
+        let three = [Some(&clean7), Some(&clean3), Some(&clean3)];
+        assert_eq!(end(3, 3, &three), Ok(kept(3)));
+        assert_eq!(end(3, 4, &three), Ok(kept(7)));
         // Neither has what there was, so somebody else has to say it.
         assert_eq!(end(3, 8, &two), Err(vec![NodeId(3)]));
         let all = [Some(&clean3), Some(&clean7), Some(&dirty4)];
