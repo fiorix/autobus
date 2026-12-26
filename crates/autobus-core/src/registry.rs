@@ -6,6 +6,7 @@
 //! state an outcome that its evidence does not support.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 
 use crate::disk::{Disk, DiskWork};
@@ -110,6 +111,137 @@ settings! {
     /// Registry time a shard may accept writes while a predecessor is
     /// unrecovered.
     unrecovered_write_cap_age_ms: u64 = 600_000,
+}
+
+/// Shortest deduplication window. Release is sampled four times per window,
+/// and one millisecond is the finest interval.
+const MIN_DEDUP_WINDOW_MS: u64 = 4;
+
+/// The longest interval or timeout, one day. A longer one is a slip that
+/// would hit all nodes at once.
+const MAX_TIMER_MS: u64 = 24 * 60 * 60 * 1_000;
+
+/// The least for what repeats all the time, and for a disk to sync a record.
+const OFTEN_MS: u64 = 100;
+
+const SECOND_MS: u64 = 1_000;
+
+/// A setting that a cluster cannot run with, and what it can be while the
+/// others are as they are.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BadSetting {
+    /// The name of the setting, as the field is called.
+    pub name: &'static str,
+    /// The least that it can be.
+    pub least: u64,
+    /// The most that it can be. If this is below `least`, one of the others
+    /// has to change first.
+    pub most: u64,
+}
+
+impl fmt::Display for BadSetting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { name, least, most } = self;
+        match *most {
+            _ if *name == "replication" => write!(f, "{name} is either {least} or {most}"),
+            u64::MAX => write!(f, "{name} is at least {least}"),
+            _ => write!(f, "{name} is from {least} to {most}"),
+        }
+    }
+}
+
+impl Settings {
+    /// Whether a cluster whose longest deduplication window is
+    /// `max_dedup_window_ms` can run with these.
+    ///
+    /// # Errors
+    ///
+    /// The first setting that is out of its range.
+    pub fn check(&self, max_dedup_window_ms: u64) -> Result<(), BadSetting> {
+        let bad = |name, least, most| BadSetting { name, least, most };
+        if !matches!(self.replication, 1 | 3) {
+            return Err(bad("replication", 1, 3));
+        }
+        // Below these a cluster can shut out whoever could set them right, or
+        // have no time for anything else. The next start reads the same ones
+        // again.
+        let day = MAX_TIMER_MS;
+        let ranges = [
+            // A proof of contact is an answer of a majority. If it takes
+            // longer than this, no node is ready and no admin can connect.
+            ("node_timeout_ms", self.node_timeout_ms, SECOND_MS, day),
+            // Each of these is a round of messages, and a tick a slot in
+            // every log as well. After a beat that is lost the next one still
+            // comes in time, with a whole interval to spare.
+            (
+                "liveness_interval_ms",
+                self.liveness_interval_ms,
+                OFTEN_MS,
+                self.node_timeout_ms / 3,
+            ),
+            ("tick_interval_ms", self.tick_interval_ms, OFTEN_MS, day),
+            ("follow_interval_ms", self.follow_interval_ms, OFTEN_MS, day),
+            // A member has to sync a record in that time, or each write costs
+            // the shard its epoch.
+            (
+                "store_timeout_ms",
+                self.store_timeout_ms,
+                OFTEN_MS,
+                self.node_timeout_ms.saturating_sub(1),
+            ),
+            // The members of a new epoch hear of it after its sequencer does,
+            // and are behind until then. They would end it at once.
+            (
+                "lag_reply_budget_ms",
+                self.lag_reply_budget_ms,
+                SECOND_MS,
+                day,
+            ),
+            // Everybody would begin the same recovery, and every node open
+            // connections to every other without a pause.
+            (
+                "recovery_takeover_timeout_ms",
+                self.recovery_takeover_timeout_ms,
+                SECOND_MS,
+                day,
+            ),
+            (
+                "fresh_dial_interval_ms",
+                self.fresh_dial_interval_ms,
+                SECOND_MS,
+                day,
+            ),
+            // Registry time would fall behind the clock with every tick, and
+            // whatever waits by it would hardly end.
+            (
+                "max_tick_delta_ms",
+                self.max_tick_delta_ms,
+                self.tick_interval_ms,
+                day,
+            ),
+            // These only put something off.
+            ("reseat_cooldown_ms", self.reseat_cooldown_ms, 0, day),
+            ("placement_holddown_ms", self.placement_holddown_ms, 0, day),
+            ("seal_clean_wait_ms", self.seal_clean_wait_ms, 0, day),
+            (
+                "dedup_window_ms",
+                self.dedup_window_ms,
+                MIN_DEDUP_WINDOW_MS,
+                max_dedup_window_ms,
+            ),
+            (
+                "retention_ms",
+                self.retention_ms,
+                max_dedup_window_ms.saturating_add(1),
+                u64::MAX,
+            ),
+        ];
+        let is_out = |&&(_, value, least, most): &&(_, u64, _, _)| !(least..=most).contains(&value);
+        match ranges.iter().find(is_out) {
+            Some(&(name, _, least, most)) => Err(bad(name, least, most)),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Settings {
@@ -2646,6 +2778,81 @@ pub trait RegistryClient {
 mod tests {
     use super::*;
     use crate::codec::{Decode, DecodeError, Encode};
+
+    #[test]
+    fn a_setting_that_no_cluster_can_run_with_is_named_with_its_range() {
+        const WINDOW: u64 = 120_000;
+        const DAY: u64 = 86_400_000;
+        let checked = |change: &SettingsChange| Settings::default().with(change).check(WINDOW);
+        assert_eq!(checked(&SettingsChange::default()), Ok(()));
+        macro_rules! ranges {
+            ($($name:ident: $least:expr, $most:expr;)+) => {$(
+                let at = |value: u64| checked(&SettingsChange {
+                    $name: Some(value),
+                    ..SettingsChange::default()
+                });
+                let bad = BadSetting {
+                    name: stringify!($name),
+                    least: $least,
+                    most: $most,
+                };
+                assert_eq!(at($least), Ok(()));
+                assert_eq!(at($most), Ok(()));
+                if let Some(less) = u64::checked_sub($least, 1) {
+                    assert_eq!(at(less), Err(bad));
+                }
+                if let Some(more) = u64::checked_add($most, 1) {
+                    assert_eq!(at(more), Err(bad));
+                }
+            )+};
+        }
+        // With all others as they are by default.
+        ranges! {
+            follow_interval_ms: 100, DAY;
+            store_timeout_ms: 100, 4_999;
+            liveness_interval_ms: 100, 1_666;
+            lag_reply_budget_ms: 1_000, DAY;
+            recovery_takeover_timeout_ms: 1_000, DAY;
+            fresh_dial_interval_ms: 1_000, DAY;
+            max_tick_delta_ms: 1_000, DAY;
+            reseat_cooldown_ms: 0, DAY;
+            placement_holddown_ms: 0, DAY;
+            seal_clean_wait_ms: 0, DAY;
+            dedup_window_ms: 4, WINDOW;
+            retention_ms: WINDOW + 1, u64::MAX;
+        }
+        for replication in [0, 2, 4] {
+            let change = SettingsChange {
+                replication: Some(replication),
+                ..SettingsChange::default()
+            };
+            let bad = checked(&change).expect_err("neither one nor three");
+            assert_eq!(bad.to_string(), "replication is either 1 or 3");
+        }
+        // One that others go by can be right and leave them out of range.
+        let tick = |ms| SettingsChange {
+            tick_interval_ms: Some(ms),
+            ..SettingsChange::default()
+        };
+        assert_eq!(checked(&tick(100)), Ok(()));
+        assert_eq!(checked(&tick(60_000)), Ok(()));
+        let bad = checked(&tick(99)).expect_err("too often");
+        let range = "tick_interval_ms is from 100 to 86400000";
+        assert_eq!(bad.to_string(), range);
+        let bad = checked(&tick(60_001)).expect_err("longer than a step of the clock");
+        let range = "max_tick_delta_ms is from 60001 to 86400000";
+        assert_eq!(bad.to_string(), range);
+        let timeout = |ms| SettingsChange {
+            node_timeout_ms: Some(ms),
+            ..SettingsChange::default()
+        };
+        let bad = checked(&timeout(999)).expect_err("too short");
+        let range = "node_timeout_ms is from 1000 to 86400000";
+        assert_eq!(bad.to_string(), range);
+        let bad = checked(&timeout(2_000)).expect_err("too short for the others");
+        let range = "liveness_interval_ms is from 100 to 666";
+        assert_eq!(bad.to_string(), range);
+    }
 
     fn generation() -> GenerationId {
         GenerationId([0x11; 16])
