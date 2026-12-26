@@ -343,13 +343,6 @@ const START_NOTICE: Duration = Duration::from_secs(10);
 /// be stopped cleanly.
 const START_STOP_WAIT: Duration = Duration::from_secs(5);
 
-// Ends when the node is to stop. Until the node has `opened` its store
-// nobody listens to that: opening waits for the disk, and a disk that
-// hangs would keep a process that says nothing and cannot be stopped.
-// Nothing was admitted by then, so the process may end as it stands.
-//
-// One signal gives the start a moment to get through. A second one does
-// not.
 // What a log says of a node that goes down.
 fn down_line(node: NodeId, is_own: bool, why: &Downtime) -> String {
     let whom = match is_own {
@@ -378,6 +371,25 @@ fn down_line(node: NodeId, is_own: bool, why: &Downtime) -> String {
     }
 }
 
+// What a log says of a voter whose new connections reach so few nodes that
+// it holds nobody for down because of them. It goes on for a while after
+// they reach enough, and that is no reason for an alert any more.
+fn reached_line(reached: Reached) -> String {
+    let Reached { nodes, of } = reached;
+    if 2 * nodes >= of {
+        return format!(
+            "new connections of this node reach {nodes} of {of} other nodes. Once that has lasted \
+             for a while, a node that they do not reach can count as down again"
+        );
+    }
+    format!(
+        "ALERT: new connections of this node reach only {nodes} of {of} other nodes. Links that \
+         are up go on, and until half are reached again for a while this node holds nobody for \
+         down because of it. Look at the certificates of all nodes, and at the name server and \
+         the network of this one"
+    )
+}
+
 // The words in a row, as one says them.
 fn listed(words: &[&str]) -> String {
     match words {
@@ -386,6 +398,13 @@ fn listed(words: &[&str]) -> String {
     }
 }
 
+// Ends when the node is to stop. Until the node has `opened` its store
+// nobody listens to that: opening waits for the disk, and a disk that
+// hangs would keep a process that says nothing and cannot be stopped.
+// Nothing was admitted by then, so the process may end as it stands.
+//
+// One signal gives the start a moment to get through. A second one does
+// not.
 async fn asked_to_stop(mut signals: StopSignals, opened: Arc<Notify>, place: String) {
     tokio::select! {
         biased;
@@ -522,12 +541,9 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
                 hex(&theirs.sha256)
             );
         }
-        Notice::Alert(Alert::DialsFew(Some(Reached { nodes, of }))) => eprintln!(
-            "autobus: ALERT: new connections of this node reach only {nodes} of {of} other \
-             nodes. Links that are up go on, and until half are reached again for a while \
-             this node holds nobody for down because of it. Look at the certificates of \
-             all nodes, and at the name server and the network of this one"
-        ),
+        Notice::Alert(Alert::DialsFew(Some(reached))) => {
+            eprintln!("autobus: {}", reached_line(reached));
+        }
         Notice::Alert(Alert::DialsFew(None)) => {
             eprintln!("autobus: new connections of this node reach enough other nodes again");
         }
@@ -614,6 +630,23 @@ mod tests {
             "this node counts as down: node 1 cannot reach it, or hear nothing of it"
         );
         assert_eq!(line(false, why(&[], Paths::NONE)), "node 4 counts as down");
+    }
+
+    #[test]
+    fn a_voter_that_reaches_half_of_the_nodes_again_is_no_alert() {
+        let line = |nodes, of| reached_line(Reached { nodes, of });
+        for (nodes, of) in [(0, 1), (0, 3), (1, 3), (1, 4)] {
+            let said = line(nodes, of);
+            let start = format!(
+                "ALERT: new connections of this node reach only {nodes} of {of} other nodes."
+            );
+            assert!(said.starts_with(&start), "{said}");
+        }
+        for (nodes, of) in [(2, 3), (3, 3), (2, 4), (0, 0)] {
+            let said = line(nodes, of);
+            let start = format!("new connections of this node reach {nodes} of {of} other nodes.");
+            assert!(said.starts_with(&start), "{said}");
+        }
     }
 
     #[test]
