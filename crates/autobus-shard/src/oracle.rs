@@ -986,6 +986,26 @@ impl Oracle {
         Ok(())
     }
 
+    // Whether some read could stand at `cursor` once: all through there was
+    // committed, whatever became of it.
+    fn was_released(&self, shard: ShardId, cursor: &Cursor) -> bool {
+        let &Cursor::At {
+            generation,
+            epoch,
+            offset,
+        } = cursor
+        else {
+            return false;
+        };
+        let key = EpochKey {
+            generation,
+            shard,
+            epoch,
+        };
+        let commit = self.commits.get(&key);
+        commit.is_some_and(|commit| offset <= *commit)
+    }
+
     // Whether the end of `key` is one of which nobody knows how much was
     // behind it.
     fn lost_tail(&self, key: &EpochKey) -> bool {
@@ -1321,8 +1341,13 @@ impl Oracle {
         // The watermark is where the next read starts. It is a cursor a
         // read can resume from, it covers what was delivered, passes
         // nothing that was owed and stays within what is released. One that
-        // did not move can name a record that was lost since.
-        if from != Some(batch.next_after) {
+        // did not move can name a record that was lost since. For a read of
+        // the tail that is where the tail was when it began, which only its
+        // node knows.
+        let waited = batch.items.is_empty()
+            && matches!(began.start, ReadStart::Tail)
+            && self.was_released(shard.shard, &batch.next_after);
+        if from != Some(batch.next_after) && !waited {
             self.resumes(shard, open_committed, &batch.next_after)?;
         }
         ensure!(
@@ -2402,6 +2427,43 @@ mod tests {
             error.contains("not a position of the released log"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_read_of_the_tail_that_waited_can_name_where_the_tail_was() {
+        // All that was left of three records is the first.
+        let mut oracle = filled(3, 0);
+        oracle
+            .committed(key(0, 1), offset(3), 0)
+            .expect("all three");
+        let orders = queue("orders");
+        let state = ended(
+            Phase::Recovered,
+            1,
+            vec![LossRange::unknown_tail(offset(2)).expect("a tail")],
+            true,
+        );
+        let shard = &state.shards[0];
+        let read = |start, items, through| {
+            let batch = marked(items, at(1, through).cursor());
+            let began = Began::under(shard, start);
+            oracle.read(shard, &orders, began, Offset::ZERO, &batch, false)
+        };
+        read(ReadStart::Tail, Vec::new(), 3).expect("the tail when it began");
+        for (start, items, through) in [
+            // Nobody ever came so far.
+            (ReadStart::Tail, Vec::new(), 4),
+            // One that began at the front knows where that was.
+            (ReadStart::Oldest, vec![data(1, 1)], 3),
+            // One that got something has gone on from there.
+            (ReadStart::Tail, vec![data(1, 1)], 3),
+        ] {
+            let error = failure(read(start, items, through));
+            assert!(
+                error.contains("not a position of the released log"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

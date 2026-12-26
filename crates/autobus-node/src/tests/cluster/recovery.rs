@@ -824,11 +824,43 @@ impl Story {
                 cluster.start(*node);
             }
         }
+        let current = |cluster: &Cluster| {
+            let view = cluster.view();
+            let shard = shard_of(&queue("orders"), view.cluster.shard_count);
+            let current = view.shard(shard).and_then(|shard| shard.current);
+            (current, cluster.clock.0.0.get())
+        };
+        let mut newest = current(cluster);
         for _ in 0..60 {
             cluster.pass(1_000);
             cluster.collect(&mut self.seen);
+            let found = current(cluster);
+            if found.0 != newest.0 {
+                newest = found;
+            }
         }
-        // By now the hold on message IDs is over.
+        // By now the hold on message IDs is over. Only where the shard was
+        // moved since does the next sequencer wait for the same time again.
+        let window_ms = cluster.view().cluster.max_dedup_window_ms;
+        for attempt in 0.. {
+            let token = self.publish(cluster, left[0], Some(format!("rest-{attempt}")));
+            cluster.pass(100);
+            cluster.collect(&mut self.seen);
+            let is_early = Seen::Refused(PublishError::IdNotReady);
+            if self.seen.get(&token) != Some(&is_early) {
+                break;
+            }
+            let found = current(cluster);
+            if found.0 != newest.0 {
+                newest = found;
+            }
+            let waited = found.1 - newest.1;
+            assert!(
+                waited < window_ms + 2_000,
+                "seed {seed}: no message ID is taken {waited} ms after the last move"
+            );
+            cluster.pass(1_000);
+        }
         for expected in [false, true] {
             let token = self.publish(cluster, left[0], Some("at-rest".to_owned()));
             cluster.pass(100);
