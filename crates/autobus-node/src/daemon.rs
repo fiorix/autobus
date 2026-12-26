@@ -1093,7 +1093,20 @@ pub async fn run(
         Box::new(wire.clone()),
         wakeup.waker(),
     )
-    .map_err(|error| failed("open the registry in", &registry_dir, format!("{error:?}")))?;
+    .map_err(|error| {
+        let help = match error {
+            OpenError::Missing | OpenError::Corrupt(_) => {
+                ". autobus local rebind-registry has the node go on with another one, if it \
+                 does not vote"
+            }
+            _ => "",
+        };
+        failed(
+            "open the registry in",
+            &registry_dir,
+            format!("{error}{help}"),
+        )
+    })?;
     let inbox = registry.inbox();
     let view = registry.view();
     // Before the store is started or anything is proposed, the registry must

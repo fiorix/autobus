@@ -741,7 +741,8 @@ fn a_node_that_lost_its_registry_goes_on_as_the_same_node() {
 
     let lost = second.join("registry");
     std::fs::remove_dir_all(&lost).expect("removed");
-    refused(&second);
+    let why = refused(&second);
+    assert!(why.contains("rebind-registry"), "{why}");
     let rebound = rebind(true);
     let rebound: serde_json::Value = serde_json::from_slice(&rebound.stdout).expect("one object");
     assert_eq!(rebound["node"], 2);
