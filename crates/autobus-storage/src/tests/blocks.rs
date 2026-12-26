@@ -127,6 +127,18 @@ fn look(plain: &Plain, blocks: &Blocks, dice: &mut Dice) {
         kept.extend(parts.map(|(block, _)| of(&block)));
     }
     assert_eq!(blocks.room().0, kept.len());
+    // Whoever goes through the files one after the other gets each of them.
+    let mut walked = Vec::new();
+    for part in 1..=6 {
+        let mut from = 0;
+        while let Some((number, block)) = blocks.next_in(part, from) {
+            assert!(blocks.counts(number) && block.addr.part == part);
+            walked.push(of(block));
+            from = number + 1;
+        }
+        assert!(!blocks.counts(from + 60));
+    }
+    assert_eq!(walked, kept.into_iter().collect::<Vec<_>>());
     let n = dice.roll(plain.blocks.len() as u64) as usize;
     let mut found = Vec::new();
     for (key, parts) in blocks.held_by(&plain.blocks[n]) {
@@ -220,8 +232,11 @@ fn room_is_given_back() {
     blocks.trim(stuck, off(1));
     let (there, list, _) = blocks.room();
     assert!(there == 10 && list <= 12, "{there} {list}");
+    // Ten blocks are in at most two files.
+    assert!(blocks.files() <= 2);
     blocks.trim(busy, Offset::MAX);
     assert_eq!((blocks.size(), blocks.room()), ((0, 0), (0, 0, 0)));
+    assert_eq!(blocks.files(), 0);
 }
 
 #[test]

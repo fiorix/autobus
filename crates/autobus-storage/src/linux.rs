@@ -641,11 +641,13 @@ impl Place<'_> {
 impl Linux {
     fn data(&self, path: PathBuf) -> Place<'_> {
         let calls = match self.role {
-            None => &self.files.writes,
-            Some(Role::Read) => &self.files.reads,
-            Some(Role::Remove) => &self.files.removals,
+            None => Some(&self.files.writes),
+            Some(Role::Read) => Some(&self.files.reads),
+            Some(Role::Remove) => Some(&self.files.removals),
+            // A bad spot that nobody has asked for is no reason to give the
+            // disk up, and what goes on here must not hide a read that hangs.
+            Some(Role::Check) => None,
         };
-        let calls = Some(calls);
         Place { path, calls }
     }
     fn meta(&self, path: PathBuf) -> Place<'_> {
@@ -1023,6 +1025,7 @@ mod tests {
         let d = Linux { files, role: None };
         let reader = d.only(Role::Read).unwrap();
         let remover = d.only(Role::Remove).unwrap();
+        let checker = d.only(Role::Check).unwrap();
         let page = || AlignedBuf::new(PAGE, PAGE).unwrap();
         let (one, two) = ("log/p-00000001.data", "log/p-00000002.data");
         let mut last = [0; 4];
@@ -1054,6 +1057,9 @@ mod tests {
         });
         counts("read for a reader", [0, 1, 0, 0], &|| {
             reader.read_at(one, 0, page()).1.map(drop)
+        });
+        counts("read to look for damage", [0; 4], &|| {
+            checker.read_at(one, 0, page()).1.map(drop)
         });
         counts("fail to read for a reader", [0, 1, 0, 0], &|| {
             let read = reader.read_at("log/none", 0, page()).1;

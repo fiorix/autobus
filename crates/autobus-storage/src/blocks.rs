@@ -37,6 +37,8 @@ struct List {
     first: u64,
     // Each with the number of parts it counts for. Without any it is gone.
     blocks: VecDeque<(Option<Arc<Block>>, u32)>,
+    // The numbers of the first and the last one of each file.
+    files: BTreeMap<u64, (u64, u64)>,
 }
 
 impl List {
@@ -44,6 +46,9 @@ impl List {
         let last = self.blocks.back().and_then(|(last, _)| last.as_ref());
         if last.is_none_or(|last| !Arc::ptr_eq(last, block)) {
             push(&mut self.blocks, (Some(block.clone()), 0));
+            let number = self.first + self.blocks.len() as u64 - 1;
+            let of = self.files.entry(block.addr.part);
+            of.or_insert((number, number)).1 = number;
         }
         self.first + self.blocks.len() as u64 - 1
     }
@@ -72,6 +77,11 @@ impl List {
         while let Some((None, _)) = self.blocks.front() {
             self.blocks.pop_front();
             self.first += 1;
+        }
+        while let Some(of) = self.files.first_entry()
+            && of.get().1 < self.first
+        {
+            of.remove();
         }
     }
 }
@@ -351,6 +361,25 @@ impl Blocks {
         })
     }
 
+    /// The first block of a file from the one with the number `from` on, with
+    /// its own number.
+    pub fn next_in(&self, part: u64, from: u64) -> Option<(u64, &Arc<Block>)> {
+        let first = self.list.first;
+        let (one, last) = *self.list.files.get(&part)?;
+        let mut rest = (from.max(one).max(first)..=last).filter_map(|number| {
+            let (of, _) = &self.list.blocks[(number - first) as usize];
+            Some((number, of.as_ref()?))
+        });
+        rest.find(|(_, of)| of.addr.part == part)
+    }
+
+    /// Whether the block with that number still counts for anything.
+    pub fn counts(&self, number: u64) -> bool {
+        let at = number.checked_sub(self.list.first);
+        let of = at.and_then(|at| self.list.blocks.get(at as usize));
+        of.is_some_and(|(of, _)| of.is_some())
+    }
+
     /// The number of epochs, and of parts in all of them.
     #[cfg(test)]
     pub fn size(&self) -> (usize, usize) {
@@ -365,6 +394,12 @@ impl Blocks {
         let there = self.list.blocks.iter().filter(|(of, _)| of.is_some());
         let packs = self.epochs.values().map(|of| of.packs.capacity());
         (there.count(), self.list.blocks.capacity(), packs.sum())
+    }
+
+    /// The files of which it knows where their blocks are.
+    #[cfg(test)]
+    pub fn files(&self) -> usize {
+        self.list.files.len()
     }
 
     /// What `block` counts for. Only one that turns out to be broken is

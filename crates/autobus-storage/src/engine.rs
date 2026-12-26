@@ -16,6 +16,7 @@ use autobus_core::store::*;
 use autobus_core::time::MonoTime;
 
 use crate::blocks::{Blocks, Part, Placed};
+use crate::check::{self, Checked, Checks};
 use crate::count::{self, Count};
 use crate::inspect::check_node;
 use crate::io::{AlignedBuf, Device, finish, invalid};
@@ -260,6 +261,7 @@ pub struct Store {
     // Checks whose stretch was found damaged after they had read it. They
     // read on elsewhere, or their receipt waits for its sync.
     refuted: BTreeMap<Ticket, OffsetRange>,
+    checks: Checks,
     installing: Option<(Ticket, Box<Installation>)>,
     copies: BTreeMap<EpochKey, Slot>,
     // What is on record of them and was not found, or went bad since.
@@ -350,6 +352,10 @@ impl Store {
         let full = recovery.startup.full;
         let buffer = Batch::new(cfg.buffer_bytes)?;
         let spare = Some(Batch::new(cfg.buffer_bytes)?);
+        // Nobody needs those that could not be removed.
+        let mut found: Vec<_> = recovery.allocations.keys().copied().collect();
+        found.retain(|part| !recovery.left.contains(part));
+        let checks = Checks::new(found);
         let driver = start(Writer {
             device: d.clone(),
             journal,
@@ -386,6 +392,7 @@ impl Store {
             stuck: Vec::new(),
             gone: Vec::new(),
             refuted: BTreeMap::new(),
+            checks,
             changes: Vec::new(),
             active: None,
             barriers: Vec::new(),
@@ -541,7 +548,12 @@ impl Store {
         let is_due = self.is_due() && !self.buffer.records.is_empty();
         let writing = self.writing().map_or(0, |batch| batch.bytes);
         // Blocks can be larger than those that are written now.
-        let slot = AlignedBuf::allocated(crate::MAX_BLOCK, self.d.alignment());
+        let allocated = |len| AlignedBuf::allocated(len, self.d.alignment());
+        let slots = self.cfg.cold_slots * allocated(crate::MAX_BLOCK);
+        let piece = match self.cfg.check_pct {
+            0 => 0,
+            _ => allocated(check::PIECE),
+        };
         let waiting = [
             ("journal", self.changes.len() + journal),
             ("flush", self.barriers.len() + usize::from(is_due) + flush),
@@ -557,11 +569,7 @@ impl Store {
                 2 * self.cfg.buffer_bytes,
             ),
             ("recent", self.recent.bytes(), self.cfg.tail_bytes),
-            (
-                "read",
-                self.driver.read_memory(),
-                self.cfg.cold_slots * slot,
-            ),
+            ("read", self.driver.read_memory(), slots + piece),
         ];
         Moment {
             syncs: self.d.syncs(),
@@ -1250,6 +1258,7 @@ impl Store {
         retired: Vec<EpochKey>,
     ) {
         self.pins.drop_files(&parts);
+        self.checks.forget(&parts);
         for key in retired {
             self.epochs.remove(&key);
         }
@@ -1293,6 +1302,63 @@ impl Store {
     // far it is durable does not tell, since a floor raises that as well.
     fn owes(&self, key: EpochKey) -> bool {
         self.buffer.has(key) || self.writing().is_some_and(|batch| batch.has(key))
+    }
+
+    fn look_through(&mut self) {
+        self.checks.date(self.now);
+        self.numbers.unchecked = self.checks.waits(self.now);
+        self.check_next();
+    }
+
+    fn may_check(&self) -> bool {
+        let is_over = self.halted || self.draining || self.shutdown;
+        self.cfg.check_pct > 0 && self.boot.is_some() && !is_over
+    }
+
+    // Goes on reading a file through, or begins with the next one if it is
+    // time for that.
+    fn check_next(&mut self) {
+        if self.checks.busy || !self.may_check() {
+            return;
+        }
+        while let Some((part, from)) = self.checks.next(self.now) {
+            let Some((number, block)) = self.blocks.next_in(part, from) else {
+                self.checks.is_whole();
+                continue;
+            };
+            self.checks.go_to(number);
+            self.driver.check(self.checks.check(block, check::PIECE));
+            return;
+        }
+    }
+
+    fn checked(&mut self, result: Checked) {
+        self.checks.busy = false;
+        let Some((_, number)) = self.checks.at().filter(|_| self.may_check()) else {
+            return;
+        };
+        // What is trimmed by now, or has a copy in its place, is not missed.
+        let counts = self.blocks.counts(number);
+        match result {
+            Checked::More(check) if counts => {
+                self.checks.busy = true;
+                self.driver.check(check);
+                return;
+            }
+            Checked::Over(Some(broken)) if counts => {
+                let before = self.numbers.damaged_blocks;
+                self.withdraw(&[broken]);
+                self.numbers.found += self.numbers.damaged_blocks - before;
+            }
+            Checked::Failed(e) if counts => {
+                eprintln!("look for damage: {e}");
+                self.checks.fail(self.now);
+                return;
+            }
+            _ => {}
+        }
+        self.checks.go_to(number + 1);
+        self.check_next();
     }
 
     fn removed(&mut self, part: u64, result: io::Result<()>) {
@@ -1533,6 +1599,7 @@ impl Store {
                 // The floor can have risen since they were on their way.
                 if self.floor(key) < range.last() {
                     self.blocks.add(key, range, &block);
+                    self.checks.grow(block.addr.part, self.now);
                 }
             }
         }
@@ -1946,6 +2013,10 @@ impl LocalStore for Store {
                 Output::Read(t, result) => self.after_read(t, result),
                 Output::Counted(t, result) => self.after_count(t, result),
                 Output::Removed(part, result) => self.removed(part, result),
+                Output::Checked(result, bytes) => {
+                    self.numbers.check(bytes);
+                    self.checked(result);
+                }
                 Output::Capacity(full, delta) => {
                     self.pins.update(delta);
                     self.active = None;
@@ -1970,6 +2041,7 @@ impl LocalStore for Store {
         if self.now.saturating_since(self.look_at) >= Duration::from_secs(1) {
             self.look_at = self.now;
             self.pins.look(&self.cfg);
+            self.look_through();
         }
         if self.shutdown || self.halted || self.boot.is_none() {
             return;

@@ -88,8 +88,13 @@ pub(crate) struct Numbers {
     // The damaged blocks by file and place, as they are found again and
     // again. Those of files that are gone are left out.
     damaged: BTreeSet<(u64, u64)>,
-    damaged_blocks: u64,
+    pub damaged_blocks: u64,
     damaged_files: u64,
+    checked: u64,
+    /// Those of them that nobody had asked for.
+    pub found: u64,
+    /// How long no one has read the file that waits longest.
+    pub unchecked: Duration,
 }
 
 impl Numbers {
@@ -169,6 +174,10 @@ impl Numbers {
             self.damaged_blocks += 1;
             self.damaged_files += u64::from(is_first);
         }
+    }
+
+    pub fn check(&mut self, bytes: u64) {
+        self.checked += bytes;
     }
 
     pub fn remove(&mut self, part: u64) {
@@ -320,6 +329,21 @@ impl Numbers {
             "autobus_store_damaged_files_total",
             "Files in which these are.",
             self.damaged_files,
+        );
+        page.counter(
+            "autobus_store_checked_bytes_total",
+            "Bytes that were read to look for damage, and for nobody who asked.",
+            self.checked,
+        );
+        page.counter(
+            "autobus_store_check_damaged_blocks_total",
+            "Those of the damaged blocks that were found in this way first.",
+            self.found,
+        );
+        page.age(
+            "autobus_store_unchecked_seconds",
+            "How long ago the file was read through that waits longest. A start reads all of them, and what is new waits a day.",
+            self.unchecked,
         );
     }
 }
