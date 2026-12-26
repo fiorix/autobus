@@ -12,6 +12,8 @@ use crate::dials::Dials;
 const MINUTE: Duration = Duration::from_secs(60);
 const TIMEOUT: Duration = Duration::from_secs(5);
 const SECOND: Duration = Duration::from_secs(1);
+/// How long it takes until a dial that failed is made again.
+const PAUSE: Duration = Duration::from_secs(3);
 
 /// What is at the other end of a new connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -123,6 +125,16 @@ impl Caller {
         self.now = end;
         self.weigh();
         self.calls[before..].to_vec()
+    }
+
+    /// Waits for the next dial to `node`, which fails for half a second. Then
+    /// the node is as it was, and is dialed again.
+    fn disturb(&mut self, node: u64) {
+        let end = self.ends.insert(node, End::Nobody);
+        while times_of(&self.pass(SECOND / 10), node).is_empty() {}
+        self.pass(SECOND / 2);
+        self.ends(&[node], end.unwrap_or(End::Boot(1)));
+        assert!(times_of(&self.pass(PAUSE), node).len() == 1, "it is tried");
     }
 
     fn weigh(&mut self) {
@@ -254,11 +266,13 @@ fn a_path_has_failed_if_somebody_else_is_reached_between_two_that_fail() {
     let mut caller = Caller::new(1, &[2, 3]);
     caller.pass(MINUTE);
     let question = next_question(&mut caller);
+    let began = caller.now;
     caller.now = caller.now + SECOND;
     caller.dials.answered(question, None);
     assert_eq!(caller.works(2), None, "one is not enough");
-    // The next one follows at once.
-    assert!(caller.dials.deadline() <= Some(caller.now));
+    // The next one is about another moment, but does not wait for its place.
+    assert_eq!(caller.dials.deadline(), Some(began + PAUSE));
+    caller.now = began + PAUSE;
     let [(2, question)] = caller.dial()[..] else {
         panic!("it is dialed again");
     };
@@ -328,7 +342,7 @@ fn an_older_answer_does_not_hide_that_somebody_was_reached_since() {
 fn a_voter_waits_for_an_answer_that_can_be_the_proof() {
     let mut caller = Caller::new(1, &[2, 3]);
     fail(&mut caller, 1);
-    caller.now = caller.now + SECOND / 10;
+    caller.now = caller.now + PAUSE;
     caller.suspect(3, true);
     let asked: BTreeMap<_, _> = caller.dial().into_iter().collect();
     caller.dials.answered(asked[&2], None);
@@ -404,7 +418,7 @@ fn whom_a_voter_tries_to_see_whether_it_reaches_anybody() {
     caller.pass(MINUTE * 2);
     // All but one fail together.
     caller.ends(&[2, 3, 4, 5], End::Nobody);
-    let calls = caller.pass(MINUTE);
+    let calls = caller.pass(MINUTE + SECOND * 5);
     let failed = calls.iter().position(|(_, node)| *node != 6);
     let failed = calls[failed.expect("one fails first")].0;
     let reached = calls.iter().find(|(at, node)| *at > failed && *node == 6);
@@ -423,7 +437,7 @@ fn with_one_other_node_a_dial_that_fails_shows_nothing() {
     caller.ends(&[2], End::Nobody);
     let calls = caller.pass(MINUTE * 10);
     assert_eq!(caller.works(2), None);
-    assert_eq!(calls.len(), 11, "ten places, and one again at once");
+    assert_eq!(calls.len(), 11, "ten places, and one again soon");
 }
 
 /// The voter could have been cut off when the last one failed. The next round
@@ -516,7 +530,7 @@ fn a_cut_between_those_that_fail_counts_against_nobody() {
     let mut caller = Caller::new(1, &[2]);
     let question = next_question(&mut caller);
     caller.dials.answered(question, None);
-    assert_eq!(caller.dials.deadline(), Some(caller.now));
+    assert_eq!(caller.dials.deadline(), Some(caller.now + PAUSE));
     caller.now = caller.now + SECOND;
     caller.dials.forget(node, caller.now);
     assert!(caller.dials.deadline() > Some(caller.now + SECOND * 10));
@@ -572,10 +586,10 @@ fn failures_count_again_once_half_of_the_nodes_were_reached_for_an_interval() {
         let mut since = half(&mut caller);
         if is_interrupted {
             caller.pass(SECOND * 50);
-            // One that fails once is reached no more.
+            // One that fails twice in a row is reached no more.
             caller.ends(&[2], End::Nobody);
             caller.suspect(2, true);
-            caller.pass(SECOND / 10);
+            caller.pass(SECOND * 2);
             assert_eq!(caller.reached(), 1);
             caller.ends(&[2], End::Boot(1));
             since = half(&mut caller);
@@ -589,6 +603,65 @@ fn failures_count_again_once_half_of_the_nodes_were_reached_for_an_interval() {
         // tried again at once, and that counts.
         assert_eq!([4, 5].map(|node| caller.works(node)), [None; 2]);
         caller.pass(SECOND * 5);
+        assert_eq!([4, 5].map(|node| caller.works(node)), [Some(false); 2]);
+    }
+}
+
+/// A proxy that restarts is no reason to take back what was said of others.
+#[test]
+fn a_node_that_fails_for_a_moment_is_not_one_too_many() {
+    let mut caller = Caller::new(1, &[2, 3, 4]);
+    caller.ends(&[4], End::Nobody);
+    caller.pass(MINUTE * 3);
+    assert_eq!(caller.works(4), Some(false));
+    for _ in 0..10 {
+        caller.disturb(3);
+        for _ in 0..100 {
+            assert_eq!(caller.are_too_few(), Some(false));
+            assert_eq!(caller.works(4), Some(false));
+            caller.pass(SECOND / 10);
+        }
+        assert_eq!(caller.works(3), Some(true));
+    }
+
+    // What failed before another boot answered is no first time.
+    let mut caller = Caller::new(1, &[2, 3, 4]);
+    caller.ends(&[3], End::Nobody);
+    caller.pass(MINUTE * 3);
+    caller.ends(&[3], End::Boot(9));
+    caller.pass(MINUTE * 2);
+    caller.ends(&[4], End::Nobody);
+    caller.pass(MINUTE * 3);
+    for _ in 0..10 {
+        caller.disturb(3);
+        for _ in 0..100 {
+            assert_eq!(caller.are_too_few(), Some(false));
+            caller.pass(SECOND / 10);
+        }
+    }
+}
+
+/// Otherwise one dial per interval that fails were enough for the others to
+/// stay up for good.
+#[test]
+fn a_node_that_fails_for_a_moment_does_not_begin_the_interval_anew() {
+    let mut caller = Caller::new(1, &[2, 3, 4, 5]);
+    caller.pass(MINUTE * 3);
+    caller.ends(&[2, 3, 4, 5], End::Nobody);
+    caller.pass(MINUTE * 3);
+    assert_eq!(caller.are_too_few(), Some(true));
+    caller.ends(&[2, 3], End::Boot(1));
+    while caller.reached() < 2 {
+        caller.pass(SECOND / 10);
+    }
+    let since = caller.now;
+    while caller.are_too_few() == Some(true) {
+        caller.disturb(2);
+        assert!(caller.now <= since + MINUTE * 2, "it is never over");
+    }
+    for _ in 0..10 {
+        caller.disturb(2);
+        assert_eq!(caller.are_too_few(), Some(false));
         assert_eq!([4, 5].map(|node| caller.works(node)), [Some(false); 2]);
     }
 }

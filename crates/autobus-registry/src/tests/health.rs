@@ -1449,6 +1449,33 @@ fn nodes_at_the_limit_go_down_no_more_than_once_per_interval() {
     assert!(all_falls > 5, "{all_falls}");
 }
 
+/// Two of three would be too many to hold a failure against any of them.
+#[test]
+fn a_node_that_is_down_does_not_come_back_when_another_one_fails_for_a_moment() {
+    let mut network = cluster(1, 3, 4, 5);
+    network.boot_all();
+    network.pass(2 * INTERVAL);
+    refuse(&mut network, &[1], &[NodeId(4)]);
+    network.pass(2 * INTERVAL);
+    assert_eq!(down(&mut network), [4]);
+    let (mut changes, mut was_down) = (Vec::new(), true);
+    for second in 0..60 * INTERVAL.as_secs() {
+        // This moves through the whole interval.
+        match second % 7 {
+            0 => refuse(&mut network, &[1], &[NodeId(3)]),
+            1 => network.refused.retain(|(_, to)| to.0 != 3),
+            _ => {}
+        }
+        network.pass(SECOND);
+        let is_down = down(&mut network) == [4];
+        if is_down != was_down {
+            changes.push(second);
+        }
+        was_down = is_down;
+    }
+    assert_eq!(changes, [], "{} changes", changes.len());
+}
+
 #[test]
 fn a_node_that_dies_is_found_by_its_links_if_nobody_can_dial() {
     for (voters, others) in [(3, 2), (1, 3)] {

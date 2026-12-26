@@ -36,8 +36,9 @@
 //!
 //! Every node has its place in the interval, which follows from its number
 //! and that of the voter. The first dial comes at the first such place. One
-//! that failed is repeated at once, and a node that this voter suspects by
-//! whatever path is tried every second until it is reached.
+//! that failed is repeated after a few seconds. What restarts can fail for a
+//! moment, and the two should not both fall into it. A node that this voter
+//! suspects by whatever path is tried every second until it is reached.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -49,6 +50,8 @@ use autobus_core::time::MonoTime;
 
 /// How often a node is tried that is suspected and was not reached since.
 const RETRY: Duration = Duration::from_secs(1);
+/// The longest wait before a dial that failed is made again.
+const LONGEST_PAUSE: Duration = Duration::from_secs(3);
 
 /// The other nodes, by when they were dialed and what came of it. It does no
 /// IO: [`dial`](Self::dial) says whom to dial, and the answer comes back
@@ -75,7 +78,7 @@ pub(crate) struct Dials {
 /// How many nodes new connections reach, of those whose links live.
 #[derive(Debug, Default)]
 struct Reach {
-    /// The last dial to these was answered.
+    /// The last dial to these was answered, or the one before it.
     reached: u32,
     /// The last two to these were not.
     missed: u32,
@@ -103,16 +106,28 @@ struct Dialed {
     last: Option<MonoTime>,
     /// The dials that failed in a row.
     failed: Option<Failed>,
-    /// Whether the last one failed after one that did not.
-    again: bool,
+    /// How the last ones ended, whatever boot answered.
+    ended: Ended,
     /// When the last dial began that this boot answered.
     worked: Option<MonoTime>,
-    /// Whether another boot than this one answered the last dial.
-    is_other: bool,
     /// Since when this voter suspects the node.
     suspected: Option<MonoTime>,
     /// Whether a link to it is silent.
     is_silent: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Ended {
+    /// None has ended yet, or it says nothing any more.
+    Unknown,
+    Answered,
+    /// One has failed. That can have been a short moment, so it shows nothing
+    /// new of a node that was reached before it.
+    FailedOnce {
+        was_reached: bool,
+    },
+    /// Two or more have failed in a row. The second one began then.
+    FailedTwice(MonoTime),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -136,9 +151,8 @@ impl Dialed {
             open: None,
             last: None,
             failed: None,
-            again: false,
+            ended: Ended::Unknown,
             worked: None,
-            is_other: false,
             suspected: None,
             is_silent: false,
         }
@@ -154,7 +168,6 @@ impl Dialed {
     fn begin(&mut self, now: MonoTime, question: u64, reached: Option<MonoTime>) {
         self.open = Some(question);
         self.last = Some(now);
-        self.again = false;
         if let Some(failed) = &mut self.failed {
             failed.is_vouched = reached >= Some(failed.first);
         }
@@ -163,8 +176,12 @@ impl Dialed {
     fn fail(&mut self) {
         let began = self.last.unwrap_or(self.since);
         self.open = None;
-        self.is_other = false;
-        self.again = self.failed.is_none();
+        self.ended = match self.ended {
+            Ended::Unknown => Ended::FailedOnce { was_reached: false },
+            Ended::Answered => Ended::FailedOnce { was_reached: true },
+            Ended::FailedOnce { .. } => Ended::FailedTwice(began),
+            Ended::FailedTwice(second) => Ended::FailedTwice(second),
+        };
         self.failed = Some(match self.failed {
             None => Failed {
                 first: began,
@@ -192,7 +209,7 @@ impl Dialed {
     fn unproven(&self) -> Option<MonoTime> {
         let failed = self
             .failed
-            .filter(|_| self.open.is_none() && !self.is_other)?;
+            .filter(|_| self.open.is_none() && !matches!(self.ended, Ended::Answered))?;
         let is_open = failed.second.is_some() && failed.proven.is_none();
         is_open.then_some(failed.first)
     }
@@ -236,7 +253,10 @@ impl Dials {
         if let Some(node) = self.nodes.get_mut(&id)
             && node.failed.is_some_and(|failed| failed.first < start)
         {
-            (node.failed, node.worked, node.again) = (None, None, false);
+            (node.failed, node.worked) = (None, None);
+            if !matches!(node.ended, Ended::Answered) {
+                node.ended = Ended::Unknown;
+            }
         }
     }
 
@@ -291,11 +311,10 @@ impl Dials {
         let mut reach = Reach::default();
         for node in self.nodes.values().filter(|node| !node.is_silent) {
             reach.of += 1;
-            let second = node.failed.and_then(|failed| failed.second);
-            if node.is_other || node.failed.is_none() && node.worked.is_some() {
-                reach.reached += 1;
-            } else if second.is_some_and(|second| second <= end) {
-                reach.missed += 1;
+            match node.ended {
+                Ended::Answered | Ended::FailedOnce { was_reached: true } => reach.reached += 1,
+                Ended::FailedTwice(second) if second <= end => reach.missed += 1,
+                _ => {}
             }
         }
         reach
@@ -345,8 +364,8 @@ impl Dials {
         };
         node.open = None;
         self.reached = self.reached.max(node.last);
-        node.is_other = peer.node != *id || peer.boot != Some(node.boot);
-        if !node.is_other {
+        node.ended = Ended::Answered;
+        if peer.node == *id && peer.boot == Some(node.boot) {
             node.failed = None;
             node.worked = node.last;
         }
@@ -363,15 +382,17 @@ impl Dials {
         if node.open.is_some() {
             return last + self.timeout;
         }
-        if node.again {
-            return last;
-        }
         if let Some(since) = node.suspected.filter(|_| !node.is_reached()) {
             return if node.last < Some(since) {
                 since
             } else {
                 last + spread(last, id)
             };
+        }
+        if matches!(node.ended, Ended::FailedOnce { .. }) {
+            // Something that restarts can fail for a moment. A second dial in
+            // that same moment would tell nothing new.
+            return last + LONGEST_PAUSE.min(self.interval / 20);
         }
         // Of another interval none has missed its place.
         self.place_after(last.max(self.since), id)
