@@ -3333,6 +3333,7 @@ mod tests {
     fn node_view(node: u8, state: NodeState) -> NodeView {
         NodeView {
             replica: ReplicaId(node.into()),
+            rebind: None,
             key: NodeKey([node; 32]),
             url: format!("ws://10.0.0.{node}:7001"),
             zone: None,
