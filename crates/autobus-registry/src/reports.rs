@@ -118,12 +118,13 @@ impl State {
     /// Decides again which of `ids` are up and moves assignments to match.
     pub(crate) fn count_reports(&mut self, slot: Slot, ids: &[NodeId], changes: &mut Changes) {
         let (mut fell, mut rose) = (Vec::new(), false);
+        let (now, ending_ms) = (self.clock.time_ms, self.ending_ms());
         for id in ids {
             let up = self.nodes.get(id).is_some_and(|node| self.is_up(node));
             let Some(node) = self.nodes.get_mut(id).filter(|node| node.up != up) else {
                 continue;
             };
-            node.up = up;
+            node.set_up(up, now, ending_ms);
             changes.nodes.insert(*id);
             if up {
                 rose = true;

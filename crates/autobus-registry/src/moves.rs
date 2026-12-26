@@ -17,7 +17,7 @@ use autobus_core::registry::{Moves, STALLED_AFTER_MS};
 
 use crate::apply::Changes;
 use crate::placement::{Cause, Seats, can_place};
-use crate::state::{Left, Node, Shard, State};
+use crate::state::{GivenUp, Left, Node, Shard, State};
 
 /// How many shards a tick compares with a placement from nothing. That is
 /// the costly part, one score for each node and unit of its weight.
@@ -189,17 +189,31 @@ impl State {
     /// not of the shard: with many shards there would always be one more that
     /// has yet to fail there.
     pub(crate) fn give_up(&mut self, id: NodeId) {
+        let now = self.clock.time_ms;
         if let Some(node) = self.nodes.get_mut(&id) {
-            node.given_up_ms = Some(self.clock.time_ms);
+            let given_up = node.given_up.get_or_insert(GivenUp {
+                first_ms: now,
+                last_ms: now,
+                was_ending: false,
+            });
+            given_up.last_ms = now;
         }
+    }
+
+    /// For how long after a reseat it can turn out that a node that it gave up
+    /// on was ending. A write times out before the voters miss the node, and
+    /// they take `node_timeout_ms` for that and a little more to agree.
+    pub(crate) fn ending_ms(&self) -> u64 {
+        self.cluster.settings.node_timeout_ms.saturating_mul(2)
     }
 
     /// Forgets that a node was given up on, once that is long enough ago.
     pub(crate) fn forgive(&mut self) {
         let now = self.clock.time_ms;
         for node in self.nodes.values_mut() {
-            if node.given_up_ms.is_some_and(|at| !counts_still(at, now)) {
-                node.given_up_ms = None;
+            let last_ms = node.given_up.map(|given_up| given_up.last_ms);
+            if last_ms.is_some_and(|at| !counts_still(at, now)) {
+                node.given_up = None;
                 // Any shard can have its place there.
                 self.in_place = 0;
             }
@@ -239,6 +253,24 @@ impl State {
                 || !keeps(epoch.sequencer.node, Roles::SEQUENCER)
                 || !members.all(|member| keeps(member.replica.node, Roles::STORAGE))
         })
+    }
+}
+
+impl Node {
+    /// Notes at `now` whether it is up. `ending_ms` is that of
+    /// [`State::ending_ms`].
+    ///
+    /// One that is up again with the same boot was not ending: its link can
+    /// come and go. And the first reseat counts, not the last. The others go on
+    /// while a disk hangs, until the process gives up on that itself.
+    pub(crate) fn set_up(&mut self, up: bool, now: u64, ending_ms: u64) {
+        if self.up != up
+            && let Some(given_up) = &mut self.given_up
+        {
+            let ago = now.saturating_sub(given_up.first_ms);
+            given_up.was_ending = !up && ago <= ending_ms;
+        }
+        self.up = up;
     }
 }
 

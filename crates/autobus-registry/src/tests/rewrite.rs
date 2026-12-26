@@ -230,7 +230,7 @@ fn whatever_was_under_way_is_over() {
         let state = rig.registry.state().expect("a cluster");
         let shard = &state.shards[reseated.0 as usize];
         let nodes = state.nodes.values();
-        let nodes = nodes.filter(|node| node.given_up_ms.is_some()).count();
+        let nodes = nodes.filter(|node| node.given_up.is_some()).count();
         (shard.exclusions.len(), shard.reseats.len(), nodes)
     };
     assert_eq!(given_up(&rig), (1, 1, 1));

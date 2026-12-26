@@ -560,6 +560,7 @@ impl State {
         let active = self.cluster.active();
         let (generation, begins) = (active.id, active.begins);
         let need = self.cluster.version;
+        let (now, ending_ms) = (self.clock.time_ms, self.ending_ms());
         let node = self.nodes.get_mut(&id).ok_or(Rejected::UnknownNode)?;
         if !node.is_member() {
             return Err(Rejected::NotPermitted);
@@ -609,7 +610,11 @@ impl State {
         node.stopped = false;
         node.full = false;
         node.reports.clear();
-        node.up = true;
+        // The boot before ends here, if it had not ended yet. A later end tells
+        // nothing: this one comes with the same disk.
+        node.set_up(false, now, ending_ms);
+        node.given_up = node.given_up.filter(|given_up| !given_up.was_ending);
+        node.set_up(true, now, ending_ms);
         changes.nodes.insert(id);
         self.start_cold();
         self.supersede_node(slot, id, changes);
@@ -628,13 +633,14 @@ impl State {
         if from != incarnation {
             return Err(Rejected::NotPermitted);
         }
+        let (now, ending_ms) = (self.clock.time_ms, self.ending_ms());
         let node = self
             .nodes
             .get_mut(&incarnation.node)
             .ok_or(Rejected::UnknownNode)?;
         if !node.stopped {
             node.stopped = true;
-            node.up = false;
+            node.set_up(false, now, ending_ms);
             changes.nodes.insert(incarnation.node);
         }
         let superseded = self.supersede_node(slot, incarnation.node, changes);

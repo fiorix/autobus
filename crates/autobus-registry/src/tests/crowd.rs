@@ -42,6 +42,14 @@ fn seats(epoch: &EpochView) -> Seats {
 
 /// Many shards on a few nodes that come and go, drain and fill up, vote or
 /// not, change, are blocked, let in again and removed.
+/// The reseats that gave up on a node.
+struct GivenUp {
+    first_ms: u64,
+    last_ms: u64,
+    /// Since when the node is down, if it is.
+    down_ms: Option<u64>,
+}
+
 struct Crowd {
     rig: Rig,
     random: Random,
@@ -55,8 +63,7 @@ struct Crowd {
     rebinds: BTreeMap<u64, u8>,
     /// When a shard was moved without anybody asking for it.
     trickled_ms: u64,
-    /// When a reseat last gave up on a node.
-    given_up: BTreeMap<NodeId, u64>,
+    given_up: BTreeMap<NodeId, GivenUp>,
     /// What the schedule got to.
     seen: BTreeSet<&'static str>,
 }
@@ -165,6 +172,7 @@ impl Crowd {
     fn step(&mut self) {
         let (before, was_left) = (self.rig.view(), self.left());
         let one_by_one = self.act();
+        self.note_ends(&before);
         // An operator who asks for a rebalance gets one to every node.
         if one_by_one && was_left.is_none() {
             self.check_new_seats(&before);
@@ -250,8 +258,35 @@ impl Crowd {
     /// Whether a reseat gave up on `node` in the last hour.
     fn is_given_up(&self, node: NodeId) -> bool {
         let now = self.rig.view().time_ms;
-        let at = self.given_up.get(&node);
-        at.is_some_and(|at| now - at < 60 * MINUTE_MS)
+        let given_up = self.given_up.get(&node);
+        given_up.is_some_and(|given_up| now - given_up.last_ms < 60 * MINUTE_MS)
+    }
+
+    /// Notes who went down or came back since `before`. If the last boot of a
+    /// node was over within ten seconds of the first reseat that gave up on it,
+    /// the next one is not held to that.
+    fn note_ends(&mut self, before: &RegistryView) {
+        let view = self.rig.view();
+        let now = view.time_ms;
+        let seen = &mut self.seen;
+        self.given_up.retain(|id, given_up| {
+            let (was, is) = (&before.nodes[id], &view.nodes[id]);
+            if was.boot != is.boot {
+                let ended_ms = given_up.down_ms.take().unwrap_or(now);
+                let is_kept = ended_ms - given_up.first_ms > 10 * SECOND_MS;
+                seen.insert(match is_kept {
+                    true => "back after it was given up on",
+                    false => "back after it was ending",
+                });
+                return is_kept;
+            }
+            if is.up {
+                given_up.down_ms = None;
+            } else if was.up {
+                given_up.down_ms = Some(now);
+            }
+            true
+        });
     }
 
     /// Holds every epoch that began since `before` to who gets a seat there:
@@ -795,8 +830,17 @@ impl Crowd {
         let outcome = self.rig.reseat_shard(shard, timed_out.as_slice(), 0);
         if outcome.is_ok() {
             let leaves = is_second.then_some(epoch.sequencer.node);
+            let now = view.time_ms;
             for node in timed_out.map(NodeId).into_iter().chain(leaves) {
-                self.given_up.insert(node, view.time_ms);
+                if !self.is_given_up(node) {
+                    self.given_up.remove(&node);
+                }
+                let given_up = self.given_up.entry(node).or_insert(GivenUp {
+                    first_ms: now,
+                    last_ms: now,
+                    down_ms: None,
+                });
+                given_up.last_ms = now;
             }
         }
         let is_answer = matches!(
@@ -1118,13 +1162,17 @@ impl Crowd {
             rig.apply(from, signed(by, command)).expect("may change")
         };
         for id in 1..=NODES {
-            let node = self.node(id);
+            let (node, before) = (self.node(id), self.rig.view());
             if node.state.is_member() {
                 self.rig.boot(id);
+                self.note_ends(&before);
                 self.rig.capacity(id, false).expect("noted");
             } else if node.state == NodeState::Blocked && self.random.below(2) == 0 {
                 run(&mut self.rig, unblock(id, node.changed));
+                self.note_ends(&before);
+                let before = self.rig.view();
                 self.rig.boot(id);
+                self.note_ends(&before);
             }
         }
         let is_asked = self.random.below(2) == 0;
@@ -1270,6 +1318,8 @@ fn every_schedule_of_operators_and_failures_ends_in_place() {
         "all in place as asked",
         "all in place by themselves",
         "another member ID",
+        "back after it was ending",
+        "back after it was given up on",
         "blocked",
         "drained",
         "let in",

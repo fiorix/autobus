@@ -2,6 +2,9 @@
 //! a rebalance that an operator asks for, or one by one when nothing else is
 //! going on.
 
+use std::collections::BTreeSet;
+
+use autobus_core::id::Paths;
 use autobus_core::registry::{Phase, Rebalance, STALLED_AFTER_MS};
 
 use super::moves::{drain, replicas, set_config};
@@ -680,7 +683,7 @@ fn no_shard_goes_back_by_itself_to_a_node_that_was_given_up_on() {
     assert!(elsewhere(&rig, &target).contains(&other));
     let leaves = |state: &mut crate::state::State| {
         let others = state.nodes.iter_mut().filter(|(id, _)| id.0 != 4);
-        others.for_each(|(_, node)| node.given_up_ms = None);
+        others.for_each(|(_, node)| node.given_up = None);
     };
     rig.edit(leaves);
     rig.elapse(2 * MINUTE_MS);
@@ -737,7 +740,7 @@ fn a_node_that_was_given_up_on_is_the_last_choice_for_every_shard() {
     assert!(held > 0 && !rig.held_by(4).contains(&first));
 
     let mut trusted = rig.clone();
-    trusted.edit_node(4, |node| node.given_up_ms = None);
+    trusted.edit_node(4, |node| node.given_up = None);
     let mut counts = Vec::new();
     for rig in [&mut rig, &mut trusted] {
         let mut count = 0;
@@ -822,7 +825,7 @@ fn everybody_whom_a_reseat_names_or_moves_is_given_up_on() {
     let given_up = |rig: &Rig| -> Vec<(u64, u64)> {
         let nodes = &rig.registry.state().expect("a cluster").nodes;
         let nodes = nodes.iter();
-        let nodes = nodes.filter_map(|(id, node)| Some((id.0, node.given_up_ms?)));
+        let nodes = nodes.filter_map(|(id, node)| Some((id.0, node.given_up?.last_ms)));
         nodes.collect()
     };
     let mut rig = Rig::new(3, 1, 6);
@@ -865,6 +868,151 @@ fn everybody_whom_a_reseat_names_or_moves_is_given_up_on() {
     assert_eq!(given_up(&one), [(member.0, now + MINUTE_MS)]);
     one.elapse(MINUTE_MS);
     assert_eq!(given_up(&one), []);
+}
+
+/// Four nodes in three zones, of which the third is alone in its own.
+fn three_zones() -> Rig {
+    let named = |zone: &str| TestNode {
+        zone: Some(zone.to_owned()),
+        ..plain_node()
+    };
+    let mut first = bootstrap(3, 24);
+    first.zone = Some("a".to_owned());
+    let mut rig = Rig::cold(first, vec![named("a"), named("b"), named("c")]);
+    for node in 1..=4 {
+        rig.boot(node);
+    }
+    rig.hand_votes(&[1]);
+    rig.trickle(60);
+    rig.finish_all();
+    rig
+}
+
+/// How many shards have a copy in each of the three zones.
+fn in_all_zones(rig: &Rig) -> usize {
+    let view = rig.view();
+    let zones = |members: &[NodeId]| {
+        let zones = members.iter().map(|node| view.nodes[node].zone.clone());
+        zones.collect::<BTreeSet<_>>().len()
+    };
+    let seats = rig.all_seats();
+    let members = seats.iter().flatten().map(|(_, members)| zones(members));
+    members.filter(|zones| *zones == 3).count()
+}
+
+/// What the voters say of the third node.
+fn say(rig: &mut Rig, seq: u64, is_missed: bool) {
+    let target = rig.incarnation(3);
+    let command = match is_missed {
+        true => Command::Suspect {
+            target,
+            seq,
+            failed: Paths::HEARTBEAT,
+        },
+        false => Command::Unsuspect { target, seq },
+    };
+    rig.run(command).expect("noted");
+    assert_eq!(rig.view().nodes[&NodeId(3)].up, !is_missed);
+}
+
+/// What happens to the third node, and a name for that.
+type Ending = (&'static str, fn(&mut Rig));
+
+fn times_out(rig: &mut Rig) {
+    let shard = rig.held_by(3)[0];
+    rig.reseat_shard(shard, &[3], 0).expect("reseated");
+}
+
+/// A write times out before anybody misses the node. That is no word against
+/// its disk, and the only node of a zone would be missing there for an hour.
+#[test]
+fn a_node_that_was_ending_when_a_reseat_named_it_is_like_the_others_once_it_is_back() {
+    let ends: [Ending; 5] = [
+        ("before any reseat", |rig| say(rig, 1, true)),
+        ("the voters miss it", |rig| {
+            times_out(rig);
+            rig.tick(3 * SECOND_MS).expect("tick");
+            say(rig, 1, true);
+        }),
+        ("as late as they can", |rig| {
+            times_out(rig);
+            rig.elapse(5 * SECOND_MS);
+            times_out(rig);
+            rig.elapse(5 * SECOND_MS);
+            say(rig, 1, true);
+        }),
+        ("it says so", |rig| {
+            times_out(rig);
+            rig.down(3).expect("down");
+        }),
+        ("the next one is there first", times_out),
+    ];
+    for (how, end) in ends {
+        for away_ms in [0, 20 * MINUTE_MS] {
+            let mut rig = three_zones();
+            assert_eq!(in_all_zones(&rig), 24, "{how}");
+            end(&mut rig);
+            let is_up = rig.view().nodes[&NodeId(3)].up;
+            rig.finish_all();
+            if is_up && away_ms > 0 {
+                continue;
+            }
+            rig.elapse(away_ms);
+            assert!(is_up || in_all_zones(&rig) == 0, "{how}");
+            rig.boot(3);
+            rig.finish_all();
+            trickled(&mut rig, 1, SECOND_MS);
+            assert_eq!(in_all_zones(&rig), 24, "{how}, {away_ms} ms");
+        }
+    }
+}
+
+/// A link can come and go, and the process gives up on a disk that hangs.
+/// Both come back as they were.
+#[test]
+fn a_node_that_a_reseat_named_long_before_it_ended_stays_the_last_choice() {
+    let ends: [Ending; 4] = [
+        ("it is heard again", |rig| {
+            times_out(rig);
+            say(rig, 1, true);
+            say(rig, 2, false);
+        }),
+        ("and ends later", |rig| {
+            times_out(rig);
+            say(rig, 1, true);
+            say(rig, 2, false);
+            rig.elapse(MINUTE_MS);
+            say(rig, 3, true);
+            rig.boot(3);
+        }),
+        ("a moment too late", |rig| {
+            times_out(rig);
+            rig.elapse(10 * SECOND_MS + 1);
+            say(rig, 1, true);
+            rig.boot(3);
+        }),
+        ("another reseat right before", |rig| {
+            times_out(rig);
+            rig.elapse(MINUTE_MS);
+            times_out(rig);
+            say(rig, 1, true);
+            rig.boot(3);
+        }),
+    ];
+    for (how, end) in ends {
+        let mut rig = three_zones();
+        end(&mut rig);
+        let named_ms = rig.registry.state().expect("a cluster").nodes[&NodeId(3)]
+            .given_up
+            .expect(how)
+            .last_ms;
+        rig.finish_all();
+        rig.elapse(named_ms + HOUR_MS - 1 - rig.view().time_ms);
+        rig.finish_all();
+        assert!(in_all_zones(&rig) < 24, "{how}");
+        trickled(&mut rig, 1, SECOND_MS);
+        assert_eq!(in_all_zones(&rig), 24, "{how}, an hour later");
+    }
 }
 
 #[test]
