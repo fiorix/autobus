@@ -616,6 +616,8 @@ pub(crate) struct Recovery {
     pub estimate: u64,
     /// Files that are given up and could not be removed.
     pub left: Vec<u64>,
+    /// The damaged blocks, by file and place.
+    pub damaged: Vec<(u64, u64)>,
 }
 
 /// What the data files have, as a start finds it, and what is not on record.
@@ -633,6 +635,9 @@ pub(crate) struct Scan {
     pub tails: Vec<(Member, Offset, Offset)>,
     /// Those that are trimmed whole.
     pub retired: Vec<EpochKey>,
+    /// The damaged blocks, by file and place. One that nobody was told of can
+    /// be half written, and is not among them.
+    pub damaged: Vec<(u64, u64)>,
     // Through where files are in use that the journal does not know of.
     ends: Vec<(u64, u64)>,
     estimate: u64,
@@ -820,6 +825,7 @@ pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::
     let alignment = d.alignment();
     let mut allocations = Files::new();
     let mut files = Vec::new();
+    let mut damaged = Vec::new();
     for part in d.partitions()? {
         last = last.max(part);
         if state.dropped.contains(&part) {
@@ -897,14 +903,17 @@ pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::
             resync = false;
             let Some(data) = data else {
                 unreadable = true;
+                damaged.push((part, addr.offset));
                 continue;
             };
-            let Ok(decoded) = block::decode(&data, addr) else {
-                continue;
-            };
-            if offset > confirmed && !decoded.bad.is_empty() {
-                continue;
+            let decoded = block::decode(&data, addr);
+            let is_whole = decoded.as_ref().is_ok_and(|of| of.bad.is_empty());
+            if !is_whole && offset <= confirmed {
+                damaged.push((part, addr.offset));
             }
+            let Some(decoded) = decoded.ok().filter(|_| is_whole || offset <= confirmed) else {
+                continue;
+            };
             if decoded.rebuilt {
                 eprintln!("reconstructed message IDs in {path} at {}", addr.offset);
             }
@@ -978,7 +987,10 @@ pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::
             ends.push((part, valid_end));
         }
         // What is cut off was nothing that anybody was told of.
-        file.unknown = unknown.is_some_and(|at| at < end);
+        let unknown = unknown.filter(|at| *at < end);
+        file.unknown = unknown.is_some();
+        // How many blocks there were from there on, nobody knows.
+        damaged.extend(unknown.map(|at| (part, at)));
         finish(file.measure(d, part));
     }
     let copies = merge_copies(copies);
@@ -1043,6 +1055,7 @@ pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::
         news,
         tails,
         retired,
+        damaged,
         ends,
         estimate,
         last,
@@ -1134,5 +1147,6 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
         lost: found.lost,
         estimate: found.estimate,
         left,
+        damaged: found.damaged,
     })
 }

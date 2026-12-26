@@ -13,12 +13,20 @@ use crate::io::{ReadSlot, Role, finish};
 use crate::partition;
 use crate::worker::{Driver, Job, Look, Output, Worker, Writer};
 
+// A read slot that is free again, with the memory that it keeps.
+struct Slot {
+    number: usize,
+    bytes: usize,
+}
+
 pub(crate) struct Threaded {
     writer: Option<Sender<Job>>,
     readers: Vec<Sender<(Ticket, Look)>>,
     available: Vec<usize>,
     remover: Option<Sender<u64>>,
-    results: Receiver<(Option<usize>, Output)>,
+    results: Receiver<(Option<Slot>, Output)>,
+    // What each read slot kept when it was last done.
+    memory: Vec<usize>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -71,6 +79,7 @@ impl Threaded {
             readers: vec![],
             available: (0..slots).rev().collect(),
             results,
+            memory: vec![0; slots],
             threads: vec![flusher, removing],
         };
         for slot in 0..slots {
@@ -94,7 +103,12 @@ impl Threaded {
                                 false => Output::Read(ticket, StoreError::Io.into()),
                             }
                         });
-                        if send.send((Some(slot), output)).is_err() {
+                        let bytes = slot_buf.bytes();
+                        let free = Slot {
+                            number: slot,
+                            bytes,
+                        };
+                        if send.send((Some(free), output)).is_err() {
                             break;
                         }
                         wake.wake_by_ref();
@@ -127,8 +141,14 @@ impl Driver for Threaded {
     }
     fn next(&mut self) -> Option<Output> {
         let (slot, out) = self.results.try_recv().ok()?;
-        self.available.extend(slot);
+        if let Some(Slot { number, bytes }) = slot {
+            self.available.push(number);
+            self.memory[number] = bytes;
+        }
         Some(out)
+    }
+    fn read_memory(&self) -> usize {
+        self.memory.iter().sum()
     }
     fn step(&mut self, _: Worker) -> bool {
         false

@@ -8,6 +8,7 @@ use autobus_core::disk::StoreWork;
 use autobus_core::hash::shard_of;
 use autobus_core::id::{EpochKey, GenerationId, Incarnation, Member, NodeId, Offset, Slot};
 use autobus_core::ingress::MAX_MSG_ID_BYTES;
+use autobus_core::metrics::Page;
 use autobus_core::queue::QueueName;
 use autobus_core::range::{OffsetRange, intersect, union, without};
 use autobus_core::registry::{FenceReceipt, RepairReceipt, TailReport, Trimmed};
@@ -19,6 +20,7 @@ use crate::count::{self, Count};
 use crate::inspect::check_node;
 use crate::io::{Device, finish, invalid};
 use crate::journal::{Entry, Journal, Status};
+use crate::numbers::{Failed, Moment, Numbers, Shed, Timed};
 use crate::partition::{self, Batch, Flush};
 use crate::pins::{PinUsage, Pins};
 use crate::read::{self, Broken, Collector, Purpose, Scan};
@@ -163,10 +165,18 @@ type Change = (Entry, Option<Ticket>);
 
 enum Active {
     Journal(Vec<Change>),
-    Flush(Arc<Batch>, Vec<Barrier>),
+    Flush(Writing, Vec<Barrier>),
     // With what was found damaged of the epoch since it began.
     Install(Ticket, RepairReceipt, Vec<OffsetRange>),
     Capacity,
+}
+
+// The records that are on their way to the disk.
+struct Writing {
+    batch: Arc<Batch>,
+    // When the first of them came, and when they were sent.
+    buffered_at: MonoTime,
+    since: MonoTime,
 }
 
 /// Single-owner local store. Poll after submitting operations and after
@@ -221,6 +231,8 @@ pub struct Store {
     estimate_at: MonoTime,
     buffered_at: MonoTime,
     probe_at: MonoTime,
+    look_at: MonoTime,
+    numbers: Numbers,
 }
 
 impl Memory {
@@ -335,7 +347,13 @@ impl Store {
             estimate_at: MonoTime::ZERO,
             buffered_at: MonoTime::ZERO,
             probe_at: MonoTime::ZERO,
+            look_at: MonoTime::ZERO,
+            numbers: Numbers::default(),
         };
+        store.pins.look(&store.cfg);
+        for (part, offset) in recovery.damaged {
+            store.numbers.damage(part, offset);
+        }
         store.leave(recovery.left);
         Ok(store)
     }
@@ -373,7 +391,7 @@ impl Store {
         }
         self.pins.replace(applied, unresolved, capped)?;
         let writing = match &self.active {
-            Some(Active::Flush(batch, _)) => batch.records.as_slice(),
+            Some(Active::Flush(writing, _)) => writing.batch.records.as_slice(),
             _ => &[],
         };
         self.pins.rebuild(&self.buffer.records, writing, &self.cfg);
@@ -448,11 +466,59 @@ impl Store {
         self.driver.step(worker)
     }
 
+    fn tell(&mut self, now: MonoTime) {
+        self.now = self.now.max(now);
+        self.numbers.date(self.now);
+    }
+
+    fn moment(&self) -> Moment {
+        // Those that are on their way came before all that are still here.
+        let oldest = match &self.active {
+            Some(Active::Flush(writing, _)) => Some(writing.buffered_at),
+            _ => (!self.buffer.records.is_empty()).then_some(self.buffered_at),
+        };
+        let (journal, flush, copy) = match &self.active {
+            Some(Active::Journal(changes)) => (changes.len(), 0, false),
+            Some(Active::Flush(_, waiters)) => (0, waiters.len(), false),
+            Some(Active::Install(..)) => (0, 0, true),
+            Some(Active::Capacity) | None => (0, 0, false),
+        };
+        let writing = self.writing().map_or(0, |batch| batch.bytes);
+        let slots = self.cfg.cold_slots * self.cfg.segment_bytes;
+        let waiting = [
+            ("journal", self.changes.len() + journal),
+            ("flush", self.barriers.len() + flush),
+            ("read", self.reads.len()),
+            ("count", usize::from(self.counting.is_some())),
+            ("copy", usize::from(copy || self.installing.is_some())),
+            ("removal", self.leaving.len()),
+        ];
+        let memory = [
+            (
+                "append",
+                self.buffer.bytes + writing,
+                2 * self.cfg.buffer_bytes,
+            ),
+            ("recent", self.recent.bytes(), self.cfg.tail_bytes),
+            ("read", self.driver.read_memory(), slots),
+        ];
+        Moment {
+            syncs: self.d.syncs(),
+            unsynced: oldest.map_or(Duration::ZERO, |at| self.now.saturating_since(at)),
+            waiting: waiting.map(|(kind, count)| (kind, count as u64)),
+            memory: memory.map(|(pool, used, limit)| (pool, used as u64, limit as u64)),
+            disk: self.pins.space(),
+            is_full: self.full,
+            stuck: self.stuck.len() as u64,
+        }
+    }
+
     fn ticket(&mut self) -> Ticket {
         self.ticket = self.ticket.wrapping_add(1);
         Ticket(self.ticket)
     }
     fn complete(&mut self, ticket: Ticket, result: Result<StoreReply>) {
+        self.numbers.answered(ticket, result.as_ref().err());
         self.events
             .push_back(StoreEvent::Complete { ticket, result });
     }
@@ -606,6 +672,8 @@ impl Store {
         let last = a.records.last().expect("there are some");
         e.timestamp = last.timestamp_ms();
         e.tail = last.position().offset();
+        let bytes = a.records.iter().map(|r| r.encoded_len() as u64).sum();
+        self.numbers.store(a.records.len() as u64, bytes);
         self.buffer.extend(m.key, a.records);
         self.swap |= self.buffer.bytes == self.cfg.buffer_bytes || self.pins.shared_at().is_some();
         if !e.open {
@@ -626,7 +694,7 @@ impl Store {
     fn look(&mut self, ticket: Ticket, look: Look) -> Result<Started> {
         let taken = self.reads.len() + usize::from(self.counting.is_some());
         if taken >= self.cfg.cold_slots {
-            return Err(StoreError::Busy);
+            return Err(self.shed(Shed::Room));
         }
         let parts = look.blocks().iter().map(|(b, _)| b.addr.part);
         self.pins.hold(ticket, look.key(), parts);
@@ -635,6 +703,11 @@ impl Store {
             return Err(error);
         }
         Ok(Started::Pending(ticket))
+    }
+
+    fn shed(&mut self, why: Shed) -> StoreError {
+        self.numbers.shed(why);
+        StoreError::Busy
     }
 
     // With `begun`, it goes on with a page where the last scan stopped.
@@ -697,7 +770,7 @@ impl Store {
             return Err(StoreError::Invalid);
         }
         if op.deadline < self.now {
-            return Err(StoreError::Busy);
+            return Err(self.shed(Shed::Late));
         }
         let Some(range) = OffsetRange::after(op.after, op.through) else {
             return Ok(Started::Ready(StoreReply::Page(read::empty(&op))));
@@ -737,7 +810,7 @@ impl Store {
         if let (Some(rest), AfterRead::Page(_, range, deadline)) = (rest, &after) {
             let (op, begun) = *rest;
             let started = if self.now > *deadline {
-                Err(StoreError::Busy)
+                Err(self.shed(Shed::Late))
             } else {
                 let scan = self.scan(key, *range, Purpose::Page(op), Some(begun));
                 self.cold(ticket, scan, after)
@@ -781,7 +854,7 @@ impl Store {
             (Err(error), _) => Err(error),
             (Ok(Some(page)), AfterRead::Page(_, _, deadline)) => {
                 if self.now > deadline {
-                    Err(StoreError::Busy)
+                    Err(self.shed(Shed::Late))
                 } else {
                     Ok(StoreReply::Page(page))
                 }
@@ -832,8 +905,11 @@ impl Store {
             }
         }
         // A long list must not take all the slots from those who read.
-        if op.deadline < self.now || self.counting.is_some() {
-            return Err(StoreError::Busy);
+        if op.deadline < self.now {
+            return Err(self.shed(Shed::Late));
+        }
+        if self.counting.is_some() {
+            return Err(self.shed(Shed::Room));
         }
         let key = op.key;
         let floor = self.floor(key);
@@ -913,7 +989,7 @@ impl Store {
         let (_, deadline) = self.counting.take().expect("one completion per count");
         self.withdraw(&outcome.broken);
         let result = match self.now > deadline {
-            true => Err(StoreError::Busy),
+            true => Err(self.shed(Shed::Late)),
             false => outcome.result.map(StoreReply::Counted),
         };
         self.complete(ticket, result);
@@ -950,6 +1026,10 @@ impl Store {
     // Takes back what was said on the strength of blocks that turn out to be
     // broken. Returns what is gone.
     fn withdraw(&mut self, broken: &[Broken]) -> Vec<(EpochKey, OffsetRange)> {
+        for of in broken {
+            let addr = of.block.addr;
+            self.numbers.damage(addr.part, addr.offset);
+        }
         let lost = self.gone_of(broken);
         self.unseal(&lost);
         for &(key, bad) in &lost {
@@ -1151,10 +1231,9 @@ impl Store {
         self.blocks.size()
     }
 
-    // The records that are on their way to the disk.
     fn writing(&self) -> Option<&Batch> {
         match &self.active {
-            Some(Active::Flush(batch, _)) => Some(batch),
+            Some(Active::Flush(writing, _)) => Some(&writing.batch),
             _ => None,
         }
     }
@@ -1170,6 +1249,7 @@ impl Store {
         match result {
             Ok(()) => {
                 self.pins.removed(part);
+                self.numbers.remove(part);
                 self.gone.push(part);
             }
             Err(e) => {
@@ -1223,7 +1303,13 @@ impl Store {
                 now,
                 estimate: self.estimate,
             }));
-            self.active = Some(Active::Flush(batch, std::mem::take(&mut self.barriers)));
+            let writing = Writing {
+                batch,
+                buffered_at: self.buffered_at,
+                since: self.now,
+            };
+            let barriers = std::mem::take(&mut self.barriers);
+            self.active = Some(Active::Flush(writing, barriers));
         } else if !self.shutdown
             && self.boot.is_some()
             && self.now.saturating_since(self.probe_at) >= Duration::from_secs(1)
@@ -1344,9 +1430,18 @@ impl Store {
         let owed = owed.filter(|key| !self.epochs[key].dirty);
         let mut affected: BTreeSet<_> = owed.collect();
         match self.active.take() {
-            Some(Active::Journal(changes)) => self.changes.extend(changes),
-            Some(Active::Flush(_, waiters)) => self.barriers.extend(waiters),
-            Some(Active::Install(ticket, ..)) => self.complete(ticket, Err(error)),
+            Some(Active::Journal(changes)) => {
+                self.numbers.fail(Failed::Journal);
+                self.changes.extend(changes);
+            }
+            Some(Active::Flush(_, waiters)) => {
+                self.numbers.fail(Failed::Records);
+                self.barriers.extend(waiters);
+            }
+            Some(Active::Install(ticket, ..)) => {
+                self.numbers.fail(Failed::Copies);
+                self.complete(ticket, Err(error));
+            }
             Some(Active::Capacity) | None => {}
         }
         if let Some((ticket, _)) = self.installing.take() {
@@ -1400,13 +1495,18 @@ impl Store {
         match op {
             Active::Journal(changes) => {
                 if let Some(error) = err {
-                    self.changes.extend(changes);
+                    self.active = Some(Active::Journal(changes));
                     self.halt(error);
                 } else {
                     self.journal_done(changes);
                 }
             }
-            Active::Flush(batch, waiters) => {
+            Active::Flush(writing, waiters) => {
+                let Writing { batch, since, .. } = writing;
+                self.numbers.flushed(since);
+                if err.is_some() {
+                    self.numbers.fail(Failed::Records);
+                }
                 self.pins.end_flush();
                 let mut changed = BTreeMap::new();
                 for (key, r) in &batch.records {
@@ -1459,6 +1559,7 @@ impl Store {
             Active::Install(ticket, receipt, found) => {
                 self.pins.release(ticket);
                 if let Some(error) = err {
+                    self.numbers.fail(Failed::Copies);
                     self.complete(ticket, Err(error));
                 } else {
                     let blocks = result.expect("successful install");
@@ -1730,10 +1831,25 @@ impl LocalStore for Store {
     fn disks(&self) -> StoreWork {
         self.d.disks()
     }
+    fn metrics(&self, page: &mut Page) {
+        self.numbers.show(&self.moment(), page);
+    }
     fn submit(&mut self, op: StoreOp, now: MonoTime) -> Result<Started> {
-        self.now = self.now.max(now);
+        self.tell(now);
         let t = self.ticket();
-        let started = self.start(op, t)?;
+        let timed = match &op {
+            StoreOp::Append(_) => Some(Timed::Append),
+            StoreOp::Read(_) => Some(Timed::Read),
+            _ => None,
+        };
+        let started = self.start(op, t);
+        match (timed, &started) {
+            (Some(what), Ok(Started::Ready(_))) => self.numbers.at_once(what),
+            (Some(what), Ok(Started::Pending(_))) => self.numbers.waits(t, what, self.now),
+            (Some(Timed::Append), Err(error)) => self.numbers.refuse(error),
+            _ => {}
+        }
+        let started = started?;
         self.dispatch();
         Ok(started)
     }
@@ -1790,10 +1906,14 @@ impl LocalStore for Store {
         self.events.pop_front()
     }
     fn advance(&mut self, now: MonoTime, registry_ms: u64) {
-        self.now = self.now.max(now);
+        self.tell(now);
         let elapsed = self.now.saturating_since(self.estimate_at).as_millis() as u64;
         self.estimate = self.estimate.saturating_add(elapsed).max(registry_ms);
         self.estimate_at = self.estimate_at + Duration::from_millis(elapsed);
+        if self.now.saturating_since(self.look_at) >= Duration::from_secs(1) {
+            self.look_at = self.now;
+            self.pins.look(&self.cfg);
+        }
         if self.shutdown || self.halted || self.boot.is_none() {
             return;
         }

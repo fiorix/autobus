@@ -56,6 +56,7 @@ pub mod inspect;
 mod io;
 mod journal;
 mod memory;
+mod numbers;
 mod partition;
 mod pins;
 mod read;

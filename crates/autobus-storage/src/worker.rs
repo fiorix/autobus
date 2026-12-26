@@ -239,6 +239,8 @@ pub(crate) trait Driver: Send {
     /// Removes a file, once the last removal has come back.
     fn remove(&mut self, part: u64);
     fn next(&mut self) -> Option<Output>;
+    /// The memory that the read slots keep.
+    fn read_memory(&self) -> usize;
     fn step(&mut self, worker: Worker) -> bool;
 }
 
@@ -302,6 +304,9 @@ impl Driver for Manual {
     }
     fn next(&mut self) -> Option<Output> {
         self.results.pop_front()
+    }
+    fn read_memory(&self) -> usize {
+        self.slots.iter().map(ReadSlot::bytes).sum()
     }
     fn step(&mut self, worker: Worker) -> bool {
         match worker {

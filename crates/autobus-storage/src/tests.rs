@@ -1031,6 +1031,38 @@ mod ext4 {
     }
 
     #[test]
+    fn each_sync_is_timed_for_the_disk_that_it_is_of() {
+        let dir = Scratch::new();
+        let lock = StoreLock::create(&dir.0, None, NodeId(1), false).unwrap();
+        let mut s = lock
+            .start(NodeId(1), lock.store_id(), config(), waker())
+            .unwrap();
+        let syncs = |s: &Store| {
+            let page = numbers::page(s);
+            let of = |disk| {
+                let name = format!("autobus_store_{disk}_sync_seconds");
+                (page[&format!("{name}_count")], page[&format!("{name}_sum")])
+            };
+            [of("data"), of("journal")]
+        };
+        let [data, journal] = syncs(&s);
+        wait(&mut s, StoreOp::BeginBoot(boot(1)));
+        let [data_1, journal_1] = syncs(&s);
+        assert_eq!(data_1, data);
+        assert!(journal_1.0 > journal.0 && journal_1.1 > journal.1);
+        wait(&mut s, append(1, 1));
+        wait(&mut s, StoreOp::Flush);
+        let [data_2, journal_2] = syncs(&s);
+        assert!(data_2.0 > data.0 && data_2.1 > data.1);
+        assert!(journal_2.0 > journal_1.0);
+        // The thread that read it tells how much it keeps.
+        let kept = |s: &Store| numbers::page(s)["autobus_store_memory_bytes{pool=\"read\"}"];
+        assert_eq!(kept(&s), 0.0);
+        wait(&mut s, StoreOp::Read(read(1)));
+        assert!(kept(&s) >= 4096.0);
+    }
+
+    #[test]
     fn a_partition_can_have_a_size_that_is_no_multiple_of_a_block() {
         let dir = Scratch::new();
         let lock = StoreLock::create(&dir.0, None, NodeId(1), false).unwrap();
@@ -2900,6 +2932,7 @@ mod format;
 mod generations;
 mod inspect;
 mod install;
+mod numbers;
 mod pages;
 mod pins;
 mod removal;
