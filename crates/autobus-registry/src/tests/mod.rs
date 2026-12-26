@@ -29,6 +29,7 @@ mod rebind;
 mod recovery;
 mod reports;
 mod retention;
+mod rewrite;
 mod scripted;
 mod shut_out;
 mod tick;
@@ -479,7 +480,9 @@ impl Rig {
         }
         let view = registry.view().expect("bootstrapped");
         let gone = gone.iter().map(|boot| boot.node).collect();
-        let found = view.epoch(*key).and_then(|epoch| epoch.review(&gone).ok());
+        let active = view.active_generation();
+        let review = |epoch: &EpochView| epoch.review(&gone, active).ok();
+        let found = view.epoch(*key).and_then(review);
         *reviewed = Some(found.unwrap_or(ReviewedEnd {
             end: Offset::MAX,
             losses: Vec::new(),

@@ -56,7 +56,7 @@ pub(super) fn signed(author: ClientKey, mut command: Command) -> Command {
     command
 }
 
-fn token(by: ClientKey, token: TokenId, expires_ms: u64) -> Command {
+pub(super) fn token(by: ClientKey, token: TokenId, expires_ms: u64) -> Command {
     Command::TokenCreate {
         by,
         token,
@@ -67,7 +67,7 @@ fn token(by: ClientKey, token: TokenId, expires_ms: u64) -> Command {
     }
 }
 
-fn admit(token: TokenId, expires_ms: u64, key: u8) -> Command {
+pub(super) fn admit(token: TokenId, expires_ms: u64, key: u8) -> Command {
     Command::Admit {
         token,
         secret_sha256: [8; 32],

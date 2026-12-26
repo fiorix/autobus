@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use autobus_core::codec::{Decode, Encode};
-use autobus_core::id::{Incarnation, NodeId, ReplicaId, Slot};
+use autobus_core::id::{NodeId, ReplicaId, Slot};
 use autobus_core::peer::Origin;
 use autobus_core::registry::{
     Bootstrap, Changed, Command, Genesis, HaltReason, NodeState, Proposal, ProposalId,
@@ -437,13 +437,8 @@ impl<F: Files> Engine<F> {
         )?;
         // What another boot promised to others or was granted by them would
         // be forgotten here.
-        let last_boot = node.boot.map(|boot_slot| Incarnation {
-            generation: admitted.genesis.generation,
-            node: admitted.node,
-            boot_slot,
-        });
         ensure(
-            last_boot == admitted.last_boot,
+            view.incarnation(admitted.node) == admitted.last_boot,
             "the node has run as another boot",
         )?;
         // It was not up when it got its member ID. Whoever asks for the answer
@@ -1311,7 +1306,7 @@ fn check_limits(genesis: &Genesis) -> Result<(), OpenError> {
     }
 }
 
-fn follow_interval(registry: &Registry) -> u64 {
+pub(crate) fn follow_interval(registry: &Registry) -> u64 {
     let view = registry.view();
     // Without a cluster there is nobody to follow.
     view.map_or(u64::from(u32::MAX), |view| {

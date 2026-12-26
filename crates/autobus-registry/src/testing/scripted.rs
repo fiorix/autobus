@@ -9,18 +9,24 @@ use std::task::Waker;
 use autobus_core::id::{Incarnation, NodeId, Paths, ReplicaId, Slot};
 use autobus_core::peer::PeerId;
 use autobus_core::registry::{
-    Bootstrap, Changed, Command, HaltReason, Proposal, ProposalId, RegistryClient, RegistryEvent,
-    RegistryView, Rejected, RequestId, Settings, SubmitError,
+    Bootstrap, Changed, Command, Genesis, HaltReason, Proposal, ProposalId, RegistryClient,
+    RegistryEvent, RegistryView, Rejected, RequestId, Settings, SubmitError,
 };
 use autobus_core::time::MonoTime;
+use autobus_core::wire::Digest;
+use bytes::Bytes;
 
 use super::TestNode;
+use super::network::decided_through;
+use crate::Rewritten;
 use crate::apply::settings_are_valid;
 use crate::client::{Handle, Input, Shared};
 use crate::consensus::{genesis, max_payload};
 use crate::engine::Request;
 use crate::machine::{Registry, SlotEntries, decode_proposal};
 use crate::record::Settled;
+use crate::rewrite::digest_of;
+use crate::transfer::Snapshot;
 
 /// A registry log whose test decides what consensus, the network and the
 /// voters otherwise decide: which proposal lands when, which node knows of
@@ -38,14 +44,23 @@ use crate::record::Settled;
 /// is in flight until the test lands it. It can land after others that were
 /// submitted later, and more than once.
 ///
+/// The cluster can also lose its voters for good:
+/// [`begin`](Self::begin) goes on in a new generation, from what a
+/// [`snapshot`](Self::snapshot) still has of the log.
+///
 /// Left out is how a registry gets there: voters that agree, proposals that
 /// are handed from node to node, snapshots, digests and files. A
 /// [`Network`](super::Network) has all of that.
 pub struct ScriptedRegistry {
     registry: Registry,
+    genesis: Genesis,
     max_payload: u32,
     /// By slot.
     steps: Vec<Step>,
+    /// The state behind every slot from the one on that the generation began
+    /// with. That is where a node starts to read.
+    states: Vec<Registry>,
+    base: Slot,
     seats: BTreeMap<NodeId, Seat>,
     /// Everything that can land, or land again.
     proposals: BTreeMap<ProposalId, Submitted>,
@@ -73,11 +88,12 @@ struct Seat {
     process: Option<Process>,
 }
 
-/// A node that has not run starts at slot 0 and does not lead.
-impl Default for Seat {
-    fn default() -> Self {
+impl Seat {
+    /// The seat of a node that has not run since the state behind `base`. It
+    /// does not lead.
+    fn at(base: Slot) -> Self {
         Self {
-            position: Slot(0),
+            position: base,
             leads: false,
             holds_all: false,
             process: None,
@@ -176,9 +192,11 @@ impl ScriptedRegistry {
         voters: Vec<TestNode>,
         others: Vec<TestNode>,
     ) -> Result<Self, Rejected> {
-        let limit = max_payload(&genesis(bootstrap.generation, ReplicaId(1)));
+        let mut genesis = genesis(bootstrap.generation, ReplicaId(1));
         let registry = Registry::with_voters_and_others(bootstrap, voters, others)?;
         let view = registry.view().ok_or(Rejected::Invalid)?;
+        genesis.voters.clone_from(&view.cluster.voters);
+        genesis.leader_order.clone_from(&view.cluster.voters);
         let first = Step {
             slot: view.applied,
             view,
@@ -189,8 +207,11 @@ impl ScriptedRegistry {
             landed: Vec::new(),
         };
         Ok(Self {
+            states: vec![registry.clone()],
+            base: first.slot,
             registry,
-            max_payload: limit,
+            max_payload: max_payload(&genesis),
+            genesis,
             steps: vec![first],
             seats: BTreeMap::new(),
             proposals: BTreeMap::new(),
@@ -219,7 +240,8 @@ impl ScriptedRegistry {
     pub fn start(&mut self, node: NodeId, waker: Waker) -> ScriptedClient {
         self.take_in();
         assert!(self.view().nodes.contains_key(&node), "no node {node}");
-        let seat = self.seats.entry(node).or_default();
+        let base = self.base;
+        let seat = self.seats.entry(node).or_insert_with(|| Seat::at(base));
         let view = self.steps[seat.position.0 as usize].view.clone();
         let next_proposal = Arc::new(AtomicU64::new(0));
         let (handle, inputs) =
@@ -265,7 +287,8 @@ impl ScriptedRegistry {
 
     /// The last slot that `node` was shown.
     pub fn position(&self, node: NodeId) -> Slot {
-        self.seats.get(&node).map_or(Slot(0), |seat| seat.position)
+        let seat = self.seats.get(&node);
+        seat.map_or(self.base, |seat| seat.position)
     }
 
     /// Shows `node` the next `slots` slots, or as many as there are, and
@@ -447,7 +470,8 @@ impl ScriptedRegistry {
         self.take_in();
         let votes = self.registry.state().is_some_and(|s| s.is_voter(node));
         assert!(votes || !leads, "{node} does not vote");
-        let seat = self.seats.entry(node).or_default();
+        let base = self.base;
+        let seat = self.seats.entry(node).or_insert_with(|| Seat::at(base));
         if seat.leads != leads {
             seat.leads = leads;
             if let Some(process) = &seat.process {
@@ -463,7 +487,8 @@ impl ScriptedRegistry {
     /// has other voters begin takes it back itself.
     pub fn set_voters_hold_all(&mut self, node: NodeId, holds_all: bool) {
         self.take_in();
-        let seat = self.seats.entry(node).or_default();
+        let base = self.base;
+        let seat = self.seats.entry(node).or_insert_with(|| Seat::at(base));
         if seat.holds_all != holds_all {
             seat.holds_all = holds_all;
             if let Some(process) = &seat.process {
@@ -612,6 +637,7 @@ impl ScriptedRegistry {
             state.cluster.configured = slot;
         });
         self.steps.pop();
+        self.states.pop();
         let changed = Changed {
             cluster: true,
             ..Changed::default()
@@ -670,6 +696,74 @@ impl ScriptedRegistry {
             busy |= self.pass_barrier(barrier);
         }
         busy
+    }
+
+    /// What an export of a node has that was shown the state behind `through`
+    /// and nothing later, with the genesis and the digest that go with it.
+    ///
+    /// Nobody decided what is in the log by consensus. So the part that is
+    /// about that says that all of these slots are decided, and nothing of
+    /// who did it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is no such slot, or if it is before the last
+    /// [`begin`](Self::begin).
+    pub fn snapshot(&self, through: Slot) -> (Bytes, Genesis, Digest) {
+        let place = through.0.checked_sub(self.base.0);
+        let found = place.and_then(|place| self.states.get(place as usize));
+        let found = found.unwrap_or_else(|| panic!("no state of this generation at {through}"));
+        let core = decided_through(&self.genesis, through).expect("a group that can decide");
+        let snapshot = Snapshot {
+            through,
+            state: found.snapshot().into(),
+            core,
+        };
+        let digest = digest_of(found).expect("a cluster");
+        (snapshot.to_bytes(), self.genesis.clone(), digest)
+    }
+
+    /// Goes on with the registry that a recovery `made` of a
+    /// [`snapshot`](Self::snapshot), as if every node had installed it. The
+    /// slots behind that are gone, and so is everything in flight. The last
+    /// step that is left shows the new state, where every node starts to
+    /// read. None of them leads.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a process still runs, or if `made` comes from another
+    /// cluster.
+    pub fn begin(&mut self, made: &Rewritten) {
+        self.take_in();
+        let running = self.seats.iter().find(|(_, seat)| seat.process.is_some());
+        assert!(
+            running.is_none(),
+            "node {:?} still runs",
+            running.map(|(node, _)| node)
+        );
+        let base = made.view.applied;
+        let kept = base.0.checked_sub(self.base.0).expect("a later state");
+        assert!(
+            (kept as usize) < self.states.len(),
+            "there is no slot {base}"
+        );
+        let ours = self.view().cluster.cluster_id;
+        assert_eq!(made.view.cluster.cluster_id, ours, "another cluster");
+        let read = Snapshot::from_bytes(base, &made.snapshot).expect("it was made as one");
+        self.registry = Registry::from_snapshot(&read.state).expect("it was checked");
+        self.genesis.clone_from(&made.genesis);
+        self.max_payload = max_payload(&self.genesis);
+        self.base = base;
+        self.seats.clear();
+        self.proposals.clear();
+        self.flying.clear();
+        self.states.clear();
+        self.steps.truncate(base.0 as usize);
+        let changed = Changed {
+            all: true,
+            ..Changed::default()
+        };
+        self.record(base, changed, Vec::new());
     }
 
     /// Takes what the clients asked for since the last call. Every call that
@@ -770,6 +864,7 @@ impl ScriptedRegistry {
 
     fn record(&mut self, slot: Slot, changed: Changed, landed: Vec<Landed>) {
         let view = self.registry.view().expect("the cluster exists");
+        self.states.push(self.registry.clone());
         self.steps.push(Step {
             slot,
             view,

@@ -13,7 +13,7 @@ use crate::machine::ApplyError;
 use crate::state::{Cluster, State};
 
 /// How many voters consensus can count.
-const MAX_VOTERS: usize = 1_024;
+pub(crate) const MAX_VOTERS: usize = 1_024;
 
 /// How many slots after the one that decides a change the new voters begin.
 pub(crate) const LEAD_TIME: u64 = 64;

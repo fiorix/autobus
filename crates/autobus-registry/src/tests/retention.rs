@@ -915,7 +915,11 @@ fn what_is_trimmed_is_of_a_generation_that_came_before() {
     let begins = Slot(0);
     let restore = |generations: &[GenerationId]| {
         restore_with(&rig, |state| {
-            let all = generations.iter().map(|id| Generation { id: *id, begins });
+            let all = generations.iter().map(|id| Generation {
+                id: *id,
+                begins,
+                destroyed: BTreeSet::new(),
+            });
             state.cluster.generations = all.collect();
             state.shards[0].trim = Some(end);
         })

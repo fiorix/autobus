@@ -6,12 +6,15 @@
 //! it is merged into a copy of the epoch, which replaces the original only
 //! once the whole command is valid.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use autobus_core::codec::Encode;
-use autobus_core::evidence::end_of;
-use autobus_core::id::{ClientKey, EpochKey, Incarnation, Member, NodeId, Offset, Slot};
+use autobus_core::evidence::{end_of, proved_end_of};
+use autobus_core::id::{
+    ClientKey, EpochKey, GenerationId, Incarnation, Member, NodeId, Offset, Slot,
+};
 use autobus_core::range::{LossRange, OffsetRange, intersect, retained, union};
 use autobus_core::registry::{
     Applied, Command, CommitReport, DurableReport, FenceReceipt, MemberEvidence, Outcome, Phase,
@@ -187,6 +190,11 @@ impl State {
         changes: &mut Changes,
     ) -> Outcome {
         let (at, mut epoch) = self.draft(key, &[Phase::Closing, Phase::Fenced])?;
+        // The voters that were lost can have ended it elsewhere. So it never
+        // ends without a loss, whatever its members say.
+        if key.generation != self.generation() {
+            return Err(Rejected::Invalid);
+        }
         self.merge_answers(&mut epoch, slot, answers)?;
         self.merge_progress(&mut epoch, commits, &[])?;
         // Recovery in one step skips the repair that would verify the
@@ -216,7 +224,7 @@ impl State {
         if !missing.is_empty() {
             return Err(Rejected::IncompleteEvidence { missing });
         }
-        let found = epoch.end_without(&BTreeSet::new())?;
+        let found = epoch.end_without(&BTreeSet::new(), self.generation())?;
         let end = found.end;
         epoch.decide(slot, found, &BTreeSet::new());
         epoch.locations = epoch.history_copies(end);
@@ -239,7 +247,7 @@ impl State {
         let (at, mut epoch) = self.draft(key, &[Phase::Closing, Phase::Fenced])?;
         self.merge_answers(&mut epoch, slot, answers)?;
         self.merge_progress(&mut epoch, commits, durable)?;
-        let found = epoch.end_without(&BTreeSet::new())?;
+        let found = epoch.end_without(&BTreeSet::new(), self.generation())?;
         let applied = Applied::Decided {
             decided_at: slot,
             version: 0,
@@ -291,6 +299,8 @@ impl State {
             }
             StopEvidence::ProcessExited { attested_by } => self.require_heard(*attested_by)?,
             StopEvidence::Stopped { .. } => {}
+            // Whoever carries out a recovery puts that on record there.
+            StopEvidence::Recovery { .. } => return Err(Rejected::Invalid),
         }
         let phases = [
             Phase::Closing,
@@ -337,7 +347,7 @@ impl State {
                     });
                 }
             }
-            StopEvidence::Operator { .. } => {}
+            StopEvidence::Operator { .. } | StopEvidence::Recovery { .. } => {}
         }
         epoch.stop.get_or_insert_with(|| evidence.clone());
         self.commit(at, epoch, changes);
@@ -513,7 +523,7 @@ impl State {
                 // An admin who names the lost members vouches for the rest,
                 // so even a clean tail does not excuse a silent one.
                 epoch.require_tails(&gone)?;
-                let found = epoch.end_without(&gone)?;
+                let found = epoch.end_without(&gone, self.generation())?;
                 if found != *reviewed {
                     return Err(Rejected::ReviewChanged { now: found });
                 }
@@ -583,7 +593,7 @@ impl State {
         let banned: BTreeSet<Incarnation> = epoch.incarnations().collect();
         let banned: Vec<Incarnation> = banned.into_iter().collect();
         let all: BTreeSet<NodeId> = epoch.nodes().collect();
-        epoch.decide(slot, epoch.end_without(&all)?, &all);
+        epoch.decide(slot, epoch.end_without(&all, self.generation())?, &all);
         epoch.stop.get_or_insert_with(|| StopEvidence::Operator {
             key: *by,
             reason: reason.clone(),
@@ -684,7 +694,7 @@ impl EpochState {
     /// needs a stop like any loss.
     pub(crate) fn is_abandoned_as(&self, abandonment: &Abandonment) -> bool {
         let owners: BTreeSet<Incarnation> = self.incarnations().collect();
-        let nothing_left = self.end_without(&self.nodes().collect());
+        let nothing_left = self.end_without(&self.nodes().collect(), self.key.generation);
         let decision = nothing_left.map(|found| DecisionState {
             decided_at: abandonment.slot,
             version: 0,
@@ -844,14 +854,26 @@ impl EpochState {
         }
     }
 
-    /// The end that the tail reports of the members not in `gone` give.
-    fn end_without(&self, gone: &BTreeSet<NodeId>) -> Result<ReviewedEnd, Rejected> {
+    /// The end that the tail reports of the members not in `gone` give in the
+    /// generation `active`. The same as [`EpochView::review`] says of it.
+    ///
+    /// [`EpochView::review`]: autobus_core::registry::EpochView::review
+    fn end_without(
+        &self,
+        gone: &BTreeSet<NodeId>,
+        active: GenerationId,
+    ) -> Result<ReviewedEnd, Rejected> {
         let counted = self
             .members
             .iter()
             .filter(|m| !gone.contains(&m.replica.node));
         let tails: Vec<_> = counted.map(|m| (m.replica.node, m.tail.as_ref())).collect();
-        end_of(self.floor, &tails).map_err(|missing| Rejected::IncompleteEvidence { missing })
+        let end = if self.decision.is_none() && self.key.generation != active {
+            proved_end_of(self.floor, self.committed, &tails)
+        } else {
+            end_of(self.floor, &tails)
+        };
+        end.map_err(|missing| Rejected::IncompleteEvidence { missing })
     }
 
     /// Fixes the end. Returns the stretches that need verified copies.
@@ -862,8 +884,9 @@ impl EpochState {
         gone: &BTreeSet<NodeId>,
     ) -> Vec<OffsetRange> {
         let mut sources = Vec::new();
-        let mut retained_bytes = (found.end == self.floor).then_some(0);
         let mut newest_ms = 0;
+        // The tail that goes on least behind the end, or ends there.
+        let mut nearest = None;
         for member in &self.members {
             let node = member.replica.node;
             let Some(tail) = member.tail.as_ref().filter(|_| !gone.contains(&node)) else {
@@ -872,10 +895,17 @@ impl EpochState {
             let held = tail.held().into_iter();
             sources.extend(held.map(|range| Copies { node, range }));
             newest_ms = tail.newest_ms.max(newest_ms);
-            if tail.tail == found.end && found.end > self.floor {
-                retained_bytes = retained_bytes.max(Some(tail.retained_bytes));
+            if tail.tail >= found.end {
+                let size = (tail.tail, Reverse(tail.retained_bytes));
+                nearest = Some(nearest.map_or(size, |other| size.min(other)));
             }
         }
+        let size = nearest.map(|(_, Reverse(bytes))| bytes);
+        let retained_bytes = if found.end == self.floor {
+            Some(0)
+        } else {
+            size
+        };
         let stretches = retained(self.floor, found.end, &found.losses);
         self.decision = Some(DecisionState {
             decided_at: slot,

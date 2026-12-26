@@ -411,12 +411,21 @@ pub enum StopEvidence {
         /// The operator's stated reason.
         reason: String,
     },
+    /// The generation of the epoch is over. Whoever recovers a cluster sees
+    /// to it before that no process of the old generation runs any more.
+    /// Only the recovery itself puts this on record: no command may carry
+    /// it.
+    Recovery {
+        /// The generation that the cluster went on in.
+        generation: GenerationId,
+    },
 }
 
 codec_enum!(StopEvidence {
     0 => Stopped { key, sequencer, committed },
     1 => ProcessExited { attested_by },
     2 => Operator { key, reason },
+    3 => Recovery { generation },
 });
 
 /// The state an admin expects an epoch to be in. A conditional command is
@@ -2383,7 +2392,8 @@ pub struct Decision {
     pub sources: Vec<Location>,
     /// Encoded size of the retained records through the end, or `None`
     /// where nobody knows it. A member's report gives the size up to its
-    /// first hole, and there may be no member that has none.
+    /// first hole, and there may be no member that has none. It is more than
+    /// that if every member has records behind the end.
     pub retained_bytes: Option<u64>,
 }
 
@@ -3018,6 +3028,10 @@ mod tests {
         };
         assert_ne!(stopped.to_bytes(), other.to_bytes());
         assert_eq!(StopEvidence::from_slice(&stopped.to_bytes()), Ok(stopped));
+        let recovery = StopEvidence::Recovery {
+            generation: key().generation,
+        };
+        assert_eq!(StopEvidence::from_slice(&recovery.to_bytes()), Ok(recovery));
 
         let commit = CommitReport {
             key: key(),

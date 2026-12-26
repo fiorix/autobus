@@ -8,7 +8,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
-use crate::id::{NodeId, Offset};
+use crate::id::{GenerationId, NodeId, Offset};
 use crate::range::{LossRange, OffsetRange, intersect, union, without};
 use crate::registry::{
     EpochView, Location, MemberEvidence, Phase, Rejected, ReviewedEnd, SealAnswer, TailReport,
@@ -211,10 +211,18 @@ impl EpochView {
         Ok(merged != known || raised)
     }
 
-    /// The end that a forced end would fix from the evidence on record,
-    /// with the members in `gone` given up. No losses means that a member
-    /// that is left holds everything. This is for an epoch of the generation
-    /// that runs; one of an earlier generation ends by [`proved_end_of`].
+    /// Whether the generation of this epoch was over before an end of it was
+    /// on record, where `active` is the present one. The next generation goes
+    /// on from a snapshot, and what the old voters decided after that is
+    /// lost. An end of this epoch can be among it.
+    pub fn is_cut_off(&self, active: Option<GenerationId>) -> bool {
+        self.decision.is_none() && active.is_some_and(|active| active != self.key.generation)
+    }
+
+    /// The end that a forced end would fix from the evidence on record in the
+    /// generation `active`, with the members in `gone` given up. No losses
+    /// means that a member that is left holds everything. An epoch that is
+    /// [cut off](Self::is_cut_off) ends by [`proved_end_of`].
     ///
     /// An operator who names the lost members vouches for the rest, so
     /// even beside a clean tail each of those has to have reported.
@@ -224,7 +232,11 @@ impl EpochView {
     /// [`Rejected::WrongState`] unless the epoch is fenced and has no end
     /// yet. [`Rejected::IncompleteEvidence`] with the members that are
     /// neither in `gone` nor have reported their tail.
-    pub fn review(&self, gone: &BTreeSet<NodeId>) -> Result<ReviewedEnd, Rejected> {
+    pub fn review(
+        &self,
+        gone: &BTreeSet<NodeId>,
+        active: Option<GenerationId>,
+    ) -> Result<ReviewedEnd, Rejected> {
         if self.phase != Phase::Fenced {
             return Err(Rejected::WrongState {
                 phase: self.phase,
@@ -248,7 +260,12 @@ impl EpochView {
         if !missing.is_empty() {
             return Err(Rejected::IncompleteEvidence { missing });
         }
-        end_of(self.floor, &tails).map_err(|missing| Rejected::IncompleteEvidence { missing })
+        let end = if self.is_cut_off(active) {
+            proved_end_of(self.floor, self.committed_prefix, &tails)
+        } else {
+            end_of(self.floor, &tails)
+        };
+        end.map_err(|missing| Rejected::IncompleteEvidence { missing })
     }
 
     /// The copies that are on record of an epoch whose end is fixed. Any
@@ -346,7 +363,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::id::{Epoch, EpochKey, GenerationId, Incarnation, ShardId, Slot};
+    use crate::id::{Epoch, EpochKey, Incarnation, ShardId, Slot};
     use crate::registry::{Decision, EpochEvidence, FenceReceipt};
 
     fn offset(value: u64) -> Offset {
@@ -865,20 +882,52 @@ mod tests {
                 missing: nodes.iter().copied().map(NodeId).collect(),
             })
         };
+        let active = Some(key().generation);
         let epoch = fenced(&[answer(1, Some(report(false, 4))), answer(2, None)]);
-        assert_eq!(epoch.review(&gone(&[])), missing(&[2, 3]));
-        assert_eq!(epoch.review(&gone(&[3])), missing(&[2]));
-        assert_eq!(epoch.review(&gone(&[2, 3])), Ok(lost_after(4)));
-        assert_eq!(epoch.review(&gone(&[1, 2, 3])), Ok(lost_after(0)));
+        assert_eq!(epoch.review(&gone(&[]), active), missing(&[2, 3]));
+        assert_eq!(epoch.review(&gone(&[3]), active), missing(&[2]));
+        assert_eq!(epoch.review(&gone(&[2, 3]), active), Ok(lost_after(4)));
+        assert_eq!(epoch.review(&gone(&[1, 2, 3]), active), Ok(lost_after(0)));
         // A clean tail does not excuse a member that says nothing.
         let mut epoch = fenced(&[answer(1, Some(report(true, 4)))]);
-        assert_eq!(epoch.review(&gone(&[3])), missing(&[2]));
+        assert_eq!(epoch.review(&gone(&[3]), active), missing(&[2]));
         epoch.phase = Phase::Closing;
         let refused = Err(Rejected::WrongState {
             phase: Phase::Closing,
             version: None,
         });
-        assert_eq!(epoch.review(&gone(&[2, 3])), refused);
+        assert_eq!(epoch.review(&gone(&[2, 3]), active), refused);
+    }
+
+    #[test]
+    fn a_review_knows_whether_the_generation_is_over() {
+        let next = Some(GenerationId([2; 16]));
+        let tails = [9, 7, 8].map(|tail| report(true, tail));
+        let answers: Vec<_> = (1..)
+            .zip(tails)
+            .map(|(node, tail)| answer(node, Some(tail)))
+            .collect();
+        let mut epoch = fenced(&answers);
+        epoch.committed_prefix = offset(6);
+        let kept = ReviewedEnd {
+            end: offset(7),
+            losses: Vec::new(),
+        };
+        let nobody = BTreeSet::new();
+        assert_eq!(epoch.review(&nobody, Some(key().generation)), Ok(kept));
+        assert_eq!(epoch.review(&nobody, next), Ok(lost_after(6)));
+        assert!(epoch.is_cut_off(next));
+        assert!(!epoch.is_cut_off(Some(key().generation)) && !epoch.is_cut_off(None));
+        // An end that is on record stands.
+        epoch.decision = Some(Decision {
+            decided_at: Slot(30),
+            version: 0,
+            end: offset(7),
+            losses: Vec::new(),
+            sources: Vec::new(),
+            retained_bytes: None,
+        });
+        assert!(!epoch.is_cut_off(next));
     }
 
     #[test]

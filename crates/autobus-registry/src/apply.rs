@@ -473,6 +473,7 @@ fn bootstrap(slot: Slot, version: u32, request: &Bootstrap) -> Result<State, Rej
             generations: vec![Generation {
                 id: request.generation,
                 begins: slot,
+                destroyed: BTreeSet::new(),
             }],
             shard_count: request.shard_count,
             max_payload: request.max_payload,
@@ -610,10 +611,8 @@ impl State {
     }
 
     fn boot(&mut self, slot: Slot, id: NodeId, boot: Boot, changes: &mut Changes) -> Outcome {
-        let Generation {
-            id: generation,
-            begins,
-        } = *self.cluster.active();
+        let active = self.cluster.active();
+        let (generation, begins) = (active.id, active.begins);
         let need = self.cluster.version;
         let node = self.nodes.get_mut(&id).ok_or(Rejected::UnknownNode)?;
         if !node.is_member() {

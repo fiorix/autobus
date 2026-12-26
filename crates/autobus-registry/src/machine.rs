@@ -365,6 +365,16 @@ impl Registry {
         })
     }
 
+    /// One that holds `state`, which is that after `applied`.
+    pub(crate) fn at(applied: Slot, state: State) -> Self {
+        Self {
+            applied: Some(applied),
+            view: Some(ViewCache::build(applied, &state)),
+            state: Some(state),
+            digests: VecDeque::new(),
+        }
+    }
+
     /// The version of the schema that `snapshot` is written in, and its slot
     /// if this binary knows that schema.
     pub(crate) fn heading(snapshot: &[u8]) -> (Option<u32>, Option<Slot>) {
@@ -405,7 +415,6 @@ impl Registry {
         state.incarnation(node).filter(|_| boot.nonce == process)
     }
 
-    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn state(&self) -> Option<&State> {
         self.state.as_ref()
     }
