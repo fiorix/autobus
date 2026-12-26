@@ -42,25 +42,26 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use crate::admin::{
     AdminBuildError, ClusterAdmitClientsRequest, ClusterAdmitClientsResponse,
-    ClusterCancelVotersRequest, ClusterCancelVotersResponse, ConfigSetRequest, ConfigSetResponse,
-    ForceEndPlanError, ForceEndReviewError, KeyAddRequest, KeyAddResponse, KeyListRequest,
-    KeyRevokeRequest, KeyRevokeResponse, LossRangeInfo, NodeBlockRequest, NodeBlockResponse,
-    NodeDemoteRequest, NodeDemoteResponse, NodeDrainRequest, NodeDrainResponse, NodeListRequest,
-    NodePromoteRequest, NodePromoteResponse, NodeRemoveRequest, NodeRemoveResponse,
-    NodeRolesRequest, NodeRolesResponse, NodeUnblockRequest, NodeUnblockResponse,
-    NodeUndrainRequest, NodeUndrainResponse, NodeUpdateRequest, NodeUpdateResponse,
-    OffsetRangeInfo, ParsedClusterAdmitClients, ParsedKeyAdd, ParsedKeyRevoke, ParsedNodePromote,
-    ParsedNodeRoles, ParsedShardConfirmStop, ParsedTokenCreate, ParsedTokenRevoke,
-    QueueInfoRequest, QueueInfoResponse, QueueListRequest, ShardAbandonEpochRequest,
-    ShardAbandonEpochResponse, ShardConfirmStopRequest, ShardConfirmStopResponse,
-    ShardForceEndPlanRequest, ShardForceEndRequest, ShardForceEndResponse, ShardInfoRequest,
-    ShardListRequest, ShardRebalanceRequest, ShardRebalanceResponse, TokenCreateRequest,
-    TokenCreateResponse, TokenListRequest, TokenRevokeRequest, TokenRevokeResponse,
-    build_cluster_info, build_force_end_plan, build_force_end_review, build_key_list,
-    build_node_list, build_shard_info, build_shard_list, build_token_list, describe_missing_gone,
+    ClusterCancelVotersRequest, ClusterCancelVotersResponse, ClusterUpgradeFinalizeRequest,
+    ClusterUpgradeFinalizeResponse, ConfigSetRequest, ConfigSetResponse, ForceEndPlanError,
+    ForceEndReviewError, KeyAddRequest, KeyAddResponse, KeyListRequest, KeyRevokeRequest,
+    KeyRevokeResponse, LossRangeInfo, NodeBlockRequest, NodeBlockResponse, NodeDemoteRequest,
+    NodeDemoteResponse, NodeDrainRequest, NodeDrainResponse, NodeListRequest, NodePromoteRequest,
+    NodePromoteResponse, NodeRemoveRequest, NodeRemoveResponse, NodeRolesRequest,
+    NodeRolesResponse, NodeUnblockRequest, NodeUnblockResponse, NodeUndrainRequest,
+    NodeUndrainResponse, NodeUpdateRequest, NodeUpdateResponse, OffsetRangeInfo,
+    ParsedClusterAdmitClients, ParsedKeyAdd, ParsedKeyRevoke, ParsedNodePromote, ParsedNodeRoles,
+    ParsedShardConfirmStop, ParsedTokenCreate, ParsedTokenRevoke, QueueInfoRequest,
+    QueueInfoResponse, QueueListRequest, ShardAbandonEpochRequest, ShardAbandonEpochResponse,
+    ShardConfirmStopRequest, ShardConfirmStopResponse, ShardForceEndPlanRequest,
+    ShardForceEndRequest, ShardForceEndResponse, ShardInfoRequest, ShardListRequest,
+    ShardRebalanceRequest, ShardRebalanceResponse, TokenCreateRequest, TokenCreateResponse,
+    TokenListRequest, TokenRevokeRequest, TokenRevokeResponse, build_cluster_info,
+    build_force_end_plan, build_force_end_review, build_key_list, build_node_list,
+    build_shard_info, build_shard_list, build_token_list, describe_missing_gone,
     encode_queue_list_page, explain_invalid_settings, format_missing_gone_description,
     parse_canonical_u32, parse_empty_json_request, parse_optional_json_request,
-    permissions_to_strings, phase_str, roles_to_strings,
+    permissions_to_strings, phase_str, plan_upgrade_finalize, roles_to_strings,
 };
 use crate::envelope::{
     ERR_CODE_CONFLICT, ErrorBody, ErrorEnvelope, PublishInfoResponse, PublishReply,
@@ -101,6 +102,7 @@ const API_NODE_PROMOTE: &str = "$AB.API.NODE.PROMOTE";
 const API_NODE_DEMOTE: &str = "$AB.API.NODE.DEMOTE";
 const API_CLUSTER_CANCEL_VOTERS: &str = "$AB.API.CLUSTER.CANCEL_VOTERS";
 const API_CLUSTER_ADMIT_CLIENTS: &str = "$AB.API.CLUSTER.ADMIT_CLIENTS";
+const API_CLUSTER_UPGRADE_FINALIZE: &str = "$AB.API.CLUSTER.UPGRADE_FINALIZE";
 const API_SHARD_LIST: &str = "$AB.API.SHARD.LIST";
 const API_SHARD_INFO: &str = "$AB.API.SHARD.INFO";
 const API_SHARD_INFO_PREFIX: &str = "$AB.API.SHARD.INFO.";
@@ -2356,6 +2358,15 @@ fn handle_publish_op<B: Backend>(
                 handle_api_cluster_admit_clients,
             );
         }
+        API_CLUSTER_UPGRADE_FINALIZE => {
+            return dispatch_api(
+                rt,
+                frame,
+                Permissions::ADMIN,
+                parse_optional_json_request,
+                handle_api_cluster_upgrade_finalize,
+            );
+        }
         API_TOKEN_CREATE => {
             return dispatch_api(
                 rt,
@@ -4090,6 +4101,63 @@ async fn handle_api_cluster_admit_clients<B: Backend>(
         .to_json_bytes(),
         Ok(Err(Rejected::Invalid)) => ErrorEnvelope::invalid_request(format!(
             "generation {generation} is not the active recovery generation (cluster may have recovered again)"
+        ))
+        .to_json_bytes(),
+        Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
+        Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
+    }
+}
+
+async fn handle_api_cluster_upgrade_finalize<B: Backend>(
+    caller: ClientKey,
+    backend: Arc<B>,
+    req: ClusterUpgradeFinalizeRequest,
+) -> Vec<u8> {
+    let view = match fresh_authorized_view(
+        &*backend,
+        caller,
+        API_CLUSTER_UPGRADE_FINALIZE,
+        Permissions::ADMIN,
+    )
+    .await
+    {
+        Ok(view) => view,
+        Err(body) => return body,
+    };
+    let plan = plan_upgrade_finalize(&view);
+    let dry_run = req.dry_run;
+    if plan.target_version <= plan.current_version {
+        return serde_json::to_vec(&ClusterUpgradeFinalizeResponse {
+            dry_run,
+            current_version: plan.current_version,
+            target_version: plan.target_version,
+            changed: false,
+            nodes: plan.nodes,
+        })
+        .expect("ClusterUpgradeFinalizeResponse serialization cannot fail");
+    }
+    let cmd = Command::UpgradeFinalize {
+        by: caller,
+        target: plan.target_version,
+    };
+    match run_admin_command(&*backend, caller, cmd, dry_run).await {
+        Ok(Ok(Applied::UpgradeFinalize { is_new })) => {
+            let current_version = if is_new {
+                plan.current_version
+            } else {
+                plan.target_version
+            };
+            serde_json::to_vec(&ClusterUpgradeFinalizeResponse {
+                dry_run,
+                current_version,
+                target_version: plan.target_version,
+                changed: !dry_run && is_new,
+                nodes: plan.nodes,
+            })
+            .expect("ClusterUpgradeFinalizeResponse serialization cannot fail")
+        }
+        Ok(Ok(other)) => ErrorEnvelope::internal(format!(
+            "unexpected registry outcome for UpgradeFinalize: {other:?}"
         ))
         .to_json_bytes(),
         Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),

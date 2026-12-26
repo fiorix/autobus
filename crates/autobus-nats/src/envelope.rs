@@ -72,6 +72,17 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+/// One node named by a `nodes_too_old` error envelope.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OldNodeInfo {
+    /// Permanent node ID.
+    pub node_id: u64,
+    /// Latest cluster version the node's current boot can follow, or `None` if
+    /// the node has not booted yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cluster_version: Option<u32>,
+}
+
 /// Inner error object inside a JetStream-shaped error envelope.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ErrorBody {
@@ -114,6 +125,14 @@ pub struct ErrorBody {
     /// answer (either where known while counted as up, or at a new URL).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<u64>,
+    /// Present on `nodes_too_old` errors to name each node blocking an upgrade
+    /// and the latest cluster version it can follow (or `None` if unbooted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_nodes: Option<Vec<OldNodeInfo>>,
+    /// Present on `version_over` errors to report the cluster version now in
+    /// effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_version: Option<u32>,
 }
 
 impl ErrorBody {
@@ -139,6 +158,8 @@ impl ErrorBody {
             node_state: None,
             shards: None,
             node: None,
+            old_nodes: None,
+            cluster_version: None,
         }
     }
 }
@@ -576,6 +597,53 @@ impl ErrorEnvelope {
                 "last_admin",
                 "cannot revoke or remove admin permission from the last active admin key; add another admin key first (cannot be overridden with force)".to_owned(),
             ),
+            Rejected::NodesTooOld { nodes } => {
+                let parts: Vec<String> = nodes
+                    .iter()
+                    .map(|(id, max)| match max {
+                        Some(v) => format!("node {} (max cluster version {v})", id.0),
+                        None => format!("node {} (not booted)", id.0),
+                    })
+                    .collect();
+                let description = if parts.is_empty() {
+                    "some nodes cannot follow the target cluster version".to_owned()
+                } else {
+                    format!(
+                        "nodes cannot follow the target cluster version: {}",
+                        parts.join(", ")
+                    )
+                };
+                let mut error = ErrorBody::new(
+                    409,
+                    ERR_CODE_CONFLICT,
+                    description,
+                    false,
+                    "nodes_too_old",
+                );
+                error.old_nodes = Some(
+                    nodes
+                        .into_iter()
+                        .map(|(id, max_cluster_version)| OldNodeInfo {
+                            node_id: id.0,
+                            max_cluster_version,
+                        })
+                        .collect(),
+                );
+                return Self::from_body(error);
+            }
+            Rejected::VersionOver { now } => {
+                let mut error = ErrorBody::new(
+                    409,
+                    ERR_CODE_CONFLICT,
+                    format!(
+                        "cluster is already at version {now}, past the requested target version"
+                    ),
+                    false,
+                    "version_over",
+                );
+                error.cluster_version = Some(now);
+                return Self::from_body(error);
+            }
         };
         Self::from_body(ErrorBody::new(
             code,
@@ -1286,5 +1354,50 @@ mod tests {
                 .description
                 .contains("cannot be overridden with force")
         );
+
+        let too_old = ErrorEnvelope::from_rejected(Rejected::NodesTooOld {
+            nodes: vec![
+                (autobus_core::id::NodeId(2), Some(1)),
+                (autobus_core::id::NodeId(4), None),
+            ],
+        });
+        assert_eq!(too_old.error.code, 409);
+        assert_eq!(too_old.error.err_code, ERR_CODE_CONFLICT);
+        assert!(!too_old.error.retryable);
+        assert_eq!(too_old.error.reason, "nodes_too_old");
+        assert!(
+            too_old
+                .error
+                .description
+                .contains("node 2 (max cluster version 1)")
+        );
+        assert!(too_old.error.description.contains("node 4 (not booted)"));
+        assert_eq!(
+            too_old.error.old_nodes,
+            Some(vec![
+                OldNodeInfo {
+                    node_id: 2,
+                    max_cluster_version: Some(1),
+                },
+                OldNodeInfo {
+                    node_id: 4,
+                    max_cluster_version: None,
+                },
+            ])
+        );
+        let too_old_json = serde_json::to_string(&too_old).expect("nodes_too_old json");
+        let too_old_rt: ErrorEnvelope = serde_json::from_str(&too_old_json).expect("round-trip");
+        assert_eq!(too_old_rt, too_old);
+
+        let version_over = ErrorEnvelope::from_rejected(Rejected::VersionOver { now: 3 });
+        assert_eq!(version_over.error.code, 409);
+        assert_eq!(version_over.error.err_code, ERR_CODE_CONFLICT);
+        assert!(!version_over.error.retryable);
+        assert_eq!(version_over.error.reason, "version_over");
+        assert_eq!(version_over.error.cluster_version, Some(3));
+        assert!(version_over.error.description.contains("version 3"));
+        let vo_json = serde_json::to_string(&version_over).expect("version_over json");
+        let vo_rt: ErrorEnvelope = serde_json::from_str(&vo_json).expect("round-trip");
+        assert_eq!(vo_rt, version_over);
     }
 }

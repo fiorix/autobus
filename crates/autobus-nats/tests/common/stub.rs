@@ -1818,6 +1818,7 @@ impl StubBackend {
             | Command::Demote { .. }
             | Command::CancelVoters { .. }
             | Command::AdmitClients { .. }
+            | Command::UpgradeFinalize { .. }
             | Command::Drain { .. }
             | Command::Undrain { .. }
             | Command::Block { .. }
@@ -2049,6 +2050,34 @@ fn eval_ops_command(view_opt: &mut Option<Arc<RegistryView>>, command: Command) 
                 Arc::make_mut(&mut view.cluster).admins_only = false;
             }
             Ok(Applied::AdmitClients)
+        }
+        Command::UpgradeFinalize { target, .. } => {
+            if let Some(view_arc) = view_opt {
+                let current = view_arc.cluster.cluster_version;
+                if target < current {
+                    return Err(Rejected::VersionOver { now: current });
+                }
+                if target == current {
+                    return Ok(Applied::UpgradeFinalize { is_new: false });
+                }
+                let too_old: Vec<(NodeId, Option<u32>)> = view_arc
+                    .nodes
+                    .iter()
+                    .filter(|(_, nv)| nv.state.is_member())
+                    .filter_map(|(id, nv)| match &nv.binary {
+                        Some(b) if b.max_cluster >= target => None,
+                        Some(b) => Some((*id, Some(b.max_cluster))),
+                        None => Some((*id, None)),
+                    })
+                    .collect();
+                if !too_old.is_empty() {
+                    return Err(Rejected::NodesTooOld { nodes: too_old });
+                }
+                let view = Arc::make_mut(view_arc);
+                view.applied = Slot(view.applied.0 + 1);
+                Arc::make_mut(&mut view.cluster).cluster_version = target;
+            }
+            Ok(Applied::UpgradeFinalize { is_new: true })
         }
         Command::Drain {
             node,

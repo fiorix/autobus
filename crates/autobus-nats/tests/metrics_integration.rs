@@ -905,6 +905,7 @@ fn peer_test_view(
                 full: false,
                 up: true,
                 boot: Some(Slot(5)),
+                binary: None,
                 stopped: false,
                 suspected_by: BTreeMap::new(),
                 banned: Vec::new(),
