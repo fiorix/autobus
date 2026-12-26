@@ -375,10 +375,10 @@ impl Replica {
             if earlier.phase != Phase::Recovered {
                 return Err(unavailable);
             }
-            if earlier.key.generation == call.key.generation
-                && earlier
-                    .recovered
-                    .is_some_and(|slot| slot > call.required_slot)
+            // One of an earlier generation can have recovered in this one.
+            if earlier
+                .recovered
+                .is_some_and(|slot| slot > call.required_slot)
             {
                 return Err(RangeError::Stale);
             }

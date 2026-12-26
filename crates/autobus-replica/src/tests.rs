@@ -98,6 +98,7 @@ fn view(epoch: EpochView, applied: u64) -> Arc<RegistryView> {
             voters: vec![ReplicaId(1)],
             elected: Slot(1),
             change: None,
+            rebalance: None,
         }),
         nodes: Arc::new(
             (1..=4)

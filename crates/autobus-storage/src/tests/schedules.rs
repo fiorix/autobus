@@ -102,6 +102,19 @@ enum Asked {
     Shutdown,
 }
 
+// The registry has nothing left of this generation in the shard.
+fn through(generation: GenerationId, shard: ShardId) -> Floor {
+    let key = EpochKey {
+        generation,
+        shard,
+        epoch: Epoch::MAX,
+    };
+    Floor {
+        key,
+        trimmed: Trimmed::Whole,
+    }
+}
+
 struct Rig {
     d: Memory,
     s: Store,
@@ -109,7 +122,11 @@ struct Rig {
     boot: Incarnation,
     now: MonoTime,
     slot: u64,
+    // The last boot on record of each generation that the store was in.
+    boots: BTreeMap<GenerationId, Incarnation>,
     kept: BTreeMap<EpochKey, Kept>,
+    // Where nothing is left of a generation.
+    over: BTreeSet<(GenerationId, ShardId)>,
     asked: BTreeMap<Ticket, Asked>,
     // The failure that is still to come, and whether one was set up since
     // the start.
@@ -146,11 +163,18 @@ fn any_of(mut blocks: Vec<Written>, dice: &mut Dice) -> Option<Written> {
     (at < blocks.len()).then(|| blocks.swap_remove(at))
 }
 
-fn in_files(d: &Memory) -> BTreeSet<(EpochKey, u64)> {
-    let mut left = BTreeSet::new();
+fn part_of(block: &Written) -> u64 {
+    block.path["log/p-".len()..][..8].parse().unwrap()
+}
+
+// Which files have each record that can be read.
+fn in_files(d: &Memory) -> BTreeMap<(EpochKey, u64), BTreeSet<u64>> {
+    let mut left: BTreeMap<_, BTreeSet<u64>> = BTreeMap::new();
     for block in damage::written(d) {
         for (key, (_, offsets)) in block.keys.iter().zip(&block.chunks) {
-            left.extend(offsets.iter().map(|n| (*key, *n)));
+            for n in offsets {
+                left.entry((*key, *n)).or_default().insert(part_of(&block));
+            }
         }
     }
     left
@@ -170,14 +194,16 @@ fn read_first(d: &Memory, at: usize) -> Option<(String, usize)> {
     files.find(|(_, len)| *len >= at + 4096)
 }
 
-// Where another file has a record of one that is gone, that is the one to ask
-// for it from now on, also if it is damaged later.
+// Where only another file has a record any more, that is the one to ask for it
+// from now on, also if it is damaged later. The first one is gone, or a start
+// cut it off there.
 fn hand_over(d: &Memory, contents: &mut BTreeMap<u64, BTreeMap<EpochKey, u64>>) {
     let left = in_files(d);
-    let parts = parts(d);
-    let gone = contents.iter_mut();
-    for (_, of) in gone.filter(|(part, _)| !parts.contains(part)) {
-        of.retain(|key, last| !left.contains(&(*key, *last)));
+    for (part, of) in contents {
+        of.retain(|key, last| {
+            let others = left.get(&(*key, *last));
+            others.is_none_or(|others| others.contains(part))
+        });
     }
 }
 
@@ -255,7 +281,9 @@ impl Rig {
             boot: boot(1),
             now: NOW,
             slot: 100,
+            boots: BTreeMap::new(),
             kept: BTreeMap::new(),
+            over: BTreeSet::new(),
             asked: BTreeMap::new(),
             armed: None,
             trouble: false,
@@ -274,14 +302,54 @@ impl Rig {
 
     fn begin(&mut self) {
         self.refuses = self.s.startup().full;
-        self.slot = self.slot.max(self.boot.boot_slot.0);
+        self.boots.insert(self.boot.generation, self.boot);
         let begun = self.s.submit(StoreOp::BeginBoot(self.boot), self.now);
         assert!(matches!(begun, Ok(Started::Pending(_))), "{begun:?}");
         self.settle();
     }
 
+    fn next_boot(&mut self) {
+        self.slot += 1;
+        self.boot.boot_slot = Slot(self.slot);
+    }
+
+    // What the store has on record of its boots, and that it goes back to
+    // none of the generations before.
+    fn look_at_boots(&mut self) {
+        let found = self.s.startup().last_boot.unwrap();
+        let known = self.boots.values().map(|boot| boot.boot_slot).max();
+        assert!(known.is_none_or(|known| known <= found.boot_slot));
+        self.boots.insert(found.generation, found);
+        for generation in self.boots.keys().filter(|of| **of != found.generation) {
+            let back = Incarnation {
+                generation: *generation,
+                ..self.boot
+            };
+            let refused = self.s.submit(StoreOp::BeginBoot(back), self.now);
+            assert_eq!(refused, Err(StoreError::GenerationOver));
+        }
+    }
+
+    // The cluster was recovered. Whatever this store has seen came before.
+    fn recover(&mut self) {
+        let startup = self.s.startup();
+        let seen = startup.last_boot.unwrap().boot_slot;
+        let seen = seen.max(startup.highest_slot);
+        self.boot.generation = self.dice.generation();
+        self.boot.boot_slot = seen;
+        let refused = self.s.submit(StoreOp::BeginBoot(self.boot), self.now);
+        assert_eq!(refused, Err(StoreError::Stale));
+        self.next_boot();
+        self.note("in another generation");
+    }
+
     fn note(&mut self, what: &'static str) {
         *self.seen.entry(what).or_default() += 1;
+    }
+
+    fn note_of(&mut self, key: EpochKey, now: &'static str, before: &'static str) {
+        let is_now = key.generation == self.boot.generation;
+        self.note(if is_now { now } else { before });
     }
 
     fn pick(&mut self, fits: impl Fn(&Kept) -> bool) -> Option<EpochKey> {
@@ -318,6 +386,24 @@ impl Rig {
             shard,
             epoch,
         }
+    }
+
+    // One of a generation before that this node has not heard of so far.
+    fn earlier(&mut self) -> Option<EpochKey> {
+        let shard = ShardId(self.dice.roll(SHARDS.into()) as u32);
+        let mut of = self.boots.keys().map(|generation| (*generation, shard));
+        let at = self.dice.roll(self.boots.len() as u64) as usize;
+        let (generation, shard) = of.nth(at)?;
+        if generation == self.boot.generation || self.over.contains(&(generation, shard)) {
+            return None;
+        }
+        let of_shard = |key: &&EpochKey| (key.generation, key.shard) == (generation, shard);
+        let last = self.kept.keys().rfind(of_shard);
+        Some(EpochKey {
+            generation,
+            shard,
+            epoch: last.map_or(Epoch::FIRST, |key| key.epoch.next().unwrap()),
+        })
     }
 
     // Records that it has already, and sometimes others behind them. One of
@@ -439,7 +525,11 @@ impl Rig {
             0 => self.pick(|of| of.fenced && of.floor != WHOLE),
             _ => None,
         };
-        let new = self.current();
+        let new = match self.dice.roll(4) {
+            0 => self.earlier(),
+            _ => None,
+        };
+        let new = new.unwrap_or_else(|| self.current());
         let mut known = self.kept.iter().filter(|(_, of)| of.member.is_none());
         let known = known.next_back().filter(|(_, of)| of.floor != WHOLE);
         let (key, first, last) = match (again, known) {
@@ -491,9 +581,18 @@ impl Rig {
             let Some(key) = self.pick(|_| true) else {
                 return;
             };
-            let of = &self.kept[&key];
             let shard =
                 |other: &EpochKey| (other.generation, other.shard) == (key.generation, key.shard);
+            if key.generation != self.boot.generation && self.dice.roll(4) == 0 {
+                for (_, of) in self.kept.iter_mut().filter(|(other, _)| shard(other)) {
+                    of.floor = WHOLE;
+                }
+                self.over.insert((key.generation, key.shard));
+                floors.push(through(key.generation, key.shard));
+                self.note("told that a generation is through");
+                continue;
+            }
+            let of = &self.kept[&key];
             let newest = *self.kept.keys().rfind(|key| shard(key)).unwrap() == key;
             let held = of.held.last().copied().unwrap_or(0);
             let given = of.given.max(held);
@@ -527,8 +626,7 @@ impl Rig {
     // Before any of the files goes.
     fn look_into_files(&mut self) {
         for block in damage::written(&self.d) {
-            let part = block.path["log/p-".len()..][..8].parse().unwrap();
-            let of = self.contents.entry(part).or_default();
+            let of = self.contents.entry(part_of(&block)).or_default();
             for (key, (_, offsets)) in block.keys.iter().zip(&block.chunks) {
                 let of_it = self.kept.get(key);
                 let there =
@@ -550,7 +648,7 @@ impl Rig {
             for (key, last) in of.iter().filter(|_| self.removed.contains(part)) {
                 let known = *last <= state.floors.of(*key).get();
                 assert!(
-                    known || left.contains(&(*key, *last)),
+                    known || left.contains_key(&(*key, *last)),
                     "{key} {last} {part}"
                 );
             }
@@ -567,7 +665,11 @@ impl Rig {
     }
 
     fn tell_all(&mut self) {
+        let over = self.over.iter().map(|(of, shard)| through(*of, *shard));
+        let over: Vec<_> = over.collect();
+        let is_left = |key: &EpochKey| !self.over.contains(&(key.generation, key.shard));
         let floors = self.kept.iter().filter(|(_, of)| of.floor > 0);
+        let floors = floors.filter(|(key, _)| is_left(key));
         let floors = floors.map(|(&key, of)| Floor {
             key,
             trimmed: match of.floor {
@@ -575,7 +677,7 @@ impl Rig {
                 through => Trimmed::Through(off(through)),
             },
         });
-        let floors = floors.collect();
+        let floors = floors.chain(over).collect();
         self.tell(floors);
     }
 
@@ -617,7 +719,22 @@ impl Rig {
     }
 
     fn fence(&mut self) {
-        let Some(key) = self.pick(|of| of.member.is_some()) else {
+        // Nobody sent it anything of some epochs that it was a member of.
+        let earlier = match self.dice.roll(6) {
+            0 => self.earlier(),
+            _ => None,
+        };
+        if let Some(key) = earlier {
+            let boot = self.boots[&key.generation];
+            let of = self.kept.entry(key).or_default();
+            of.member = Some(Member {
+                key,
+                replica: boot,
+                sequencer: boot,
+            });
+        }
+        let known = |of: &Kept| of.member.is_some();
+        let Some(key) = earlier.or_else(|| self.pick(known)) else {
             return;
         };
         let of = self.kept.get_mut(&key).unwrap();
@@ -630,7 +747,11 @@ impl Rig {
                 of.closed = true;
                 self.asked.insert(ticket, Asked::Fence(key));
             }
-            Ok(Started::Ready(StoreReply::Fenced(_))) => assert!(of.fenced),
+            Ok(Started::Ready(StoreReply::Fenced(receipt))) => {
+                assert!(of.fenced);
+                assert_eq!(receipt.answered_by, self.boot);
+                assert_eq!(receipt.member, of.member.unwrap().replica);
+            }
             Err(StoreError::Trimmed { floor }) => {
                 assert_eq!((floor.get(), of.floor), (WHOLE, WHOLE));
             }
@@ -669,7 +790,7 @@ impl Rig {
         } else {
             assert!(of.failed || of.doubted, "{key} {report:?}");
         }
-        self.note("sealed");
+        self.note_of(key, "sealed", "sealed in a generation before");
     }
 
     fn verify(&mut self) {
@@ -808,12 +929,17 @@ impl Rig {
                 }
                 let own = of.member.is_some();
                 self.note(if own { "copied for a member" } else { "copied" });
+                self.note_of(key, "copied now", "copied of a generation before");
             }
             Asked::Fence(key) => {
                 let of = self.kept.get_mut(&key).unwrap();
-                assert!(matches!(result, Ok(StoreReply::Fenced(_))), "{result:?}");
+                let Ok(StoreReply::Fenced(receipt)) = result else {
+                    panic!("{result:?}");
+                };
+                assert_eq!(receipt.answered_by, self.boot);
+                assert_eq!(receipt.member, of.member.unwrap().replica);
                 of.fenced = true;
-                self.note("fenced");
+                self.note_of(key, "fenced", "fenced in a generation before");
             }
             Asked::Seal(key) => match result {
                 Ok(StoreReply::Sealed(report)) => self.sealed(key, &report),
@@ -984,9 +1110,22 @@ impl Rig {
         assert_eq!(back.count(), 0, "{:?}", self.parts);
         self.look_at_floors();
         self.look();
-        self.boot.boot_slot.0 += 20;
+        self.look_at_boots();
         if self.dice.roll(6) == 0 {
-            self.boot.generation.0[0] += 1;
+            self.recover();
+            // Not even its first boot there need get through, and the next
+            // generation can come before it does.
+            if self.dice.roll(3) == 0 {
+                let begun = self.s.submit(StoreOp::BeginBoot(self.boot), self.now);
+                assert!(matches!(begun, Ok(Started::Pending(_))), "{begun:?}");
+                for _ in 0..self.dice.roll(4) {
+                    self.s.step(Worker::Flusher);
+                }
+                self.note("stopped in its first boot of a generation");
+                return self.stop(power);
+            }
+        } else {
+            self.next_boot();
         }
         self.begin();
         self.tell_all();
@@ -997,7 +1136,7 @@ impl Rig {
     // Nothing may go now that is needed once the block reads again.
     fn run_without_it(&mut self) {
         self.parts = parts(&self.d).into_iter().collect();
-        self.boot.boot_slot.0 += 20;
+        self.next_boot();
         self.begin();
         self.tell_all();
         for _ in 0..self.dice.roll(20) {
@@ -1138,6 +1277,11 @@ impl Rig {
         }
         let mut floors = Vec::new();
         for (key, of) in &mut self.kept {
+            if key.generation != self.boot.generation {
+                of.floor = WHOLE;
+                floors.push(through(key.generation, key.shard));
+                continue;
+            }
             let last = newest[&(key.generation, key.shard)] == *key;
             let sound = of.member.is_some_and(|m| m.replica == self.boot)
                 && !(of.closed || of.failed || of.is_behind() || of.floor == WHOLE);
@@ -1168,7 +1312,7 @@ impl Rig {
         assert!(found.iter().all(|found| found.floor == found.durable));
         // From which state the floors were is on record with the last file.
         assert!(!left || self.s.startup().highest_slot == Slot(self.slot));
-        self.boot.boot_slot.0 += 20;
+        self.next_boot();
         self.begin();
         self.append();
         call(&mut self.s, StoreOp::Flush).unwrap();
@@ -1240,7 +1384,7 @@ fn nothing_goes_that_is_still_needed_and_all_that_is_not_goes() {
     });
     println!("{seen:?}");
     // A run in which hardly anything went proves nothing.
-    assert_eq!(seen.len(), 32, "{seen:?}");
+    assert_eq!(seen.len(), 39, "{seen:?}");
     let least = |what: &str| match what {
         "a start met a header that ends in a torn page" => 5,
         _ if what.starts_with("a start ") => 10,

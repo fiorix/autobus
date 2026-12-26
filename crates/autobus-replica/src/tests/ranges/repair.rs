@@ -38,7 +38,7 @@ fn start(target: &mut Host, repair: Repair) {
     target.drive();
 }
 
-fn take_fetch(target: &mut Host) -> Fetch {
+pub(super) fn take_fetch(target: &mut Host) -> Fetch {
     take_from(target, NodeId(2))
 }
 
@@ -91,7 +91,7 @@ fn answer(target: &mut Host, caller: Origin, repair: Repair) -> Result<RangeDone
     reply.result
 }
 
-fn link(boot: Incarnation, dialed: bool) -> Origin {
+pub(super) fn link(boot: Incarnation, dialed: bool) -> Origin {
     Origin {
         peer: PeerId {
             node: boot.node,
@@ -103,7 +103,7 @@ fn link(boot: Incarnation, dialed: bool) -> Origin {
     }
 }
 
-fn serve(source: &mut Host, target: &Host, mut fetch: Fetch) -> Reply {
+pub(super) fn serve(source: &mut Host, target: &Host, mut fetch: Fetch) -> Reply {
     let from = link(target.replica.boot, false);
     // Exercise a source that returns a shorter page than requested.
     fetch.max_items = fetch.max_items.min(2);
@@ -124,7 +124,7 @@ fn serve(source: &mut Host, target: &Host, mut fetch: Fetch) -> Reply {
     Reply::Range(reply.clone())
 }
 
-fn deliver(target: &mut Host, origin: Origin, reply: Reply) {
+pub(super) fn deliver(target: &mut Host, origin: Origin, reply: Reply) {
     target.replica.on_reply(
         &mut target.store,
         target.now,

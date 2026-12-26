@@ -346,8 +346,9 @@ impl Replica {
         }
         // Only a superseded epoch is sealed, and only by the node the
         // assignment names: this boot or an earlier one of the same node.
+        // That can be one of an earlier generation. The slots go on from
+        // one to the next.
         let ours = member.replica.node == self.boot.node
-            && member.replica.generation == self.boot.generation
             && member.replica.boot_slot <= self.boot.boot_slot;
         let sealable = self.view.epoch(member.key).is_some_and(|epoch| {
             epoch.superseded.is_some()
