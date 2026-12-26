@@ -3095,6 +3095,23 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     for node in 1..=nodes {
         assert_eq!(cluster.core(node).status(), Status::Running, "seed {seed}");
     }
+    // Only the registry can have begun to move the shard at this very moment.
+    // That is over in less than a second.
+    let id = shard_of(&queue("orders"), SHARDS);
+    for _ in 0..10 {
+        let view = cluster.view();
+        if view
+            .shard(id)
+            .expect("the shard")
+            .unresolved()
+            .next()
+            .is_none()
+        {
+            break;
+        }
+        cluster.pass(100);
+        cluster.collect(&mut seen);
+    }
     let last = cluster.submit(1, "orders", None);
     let at = cluster.clock.0.0.get();
     sent.insert(last, Sent { id: None, at });
