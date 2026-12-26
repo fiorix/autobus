@@ -505,8 +505,11 @@ impl Rig {
         let (floor, proven) = (off(known.floor), off(known.durable));
         let merged = known.evidence.merged(floor, proven, &answer);
         known.evidence = merged.unwrap_or_else(|e| panic!("{e:?} for {key}: {said:?}"));
+        // A later word of a boot never has more than an earlier one.
         let on_record = known.evidence.tail.as_ref().unwrap();
-        assert_eq!(on_record.clean, said.clean, "{key}: {said:?}");
+        let above = |of: &TailReport| crate::trim::above(floor, &of.held());
+        let words = [on_record, said].map(|of| (of.clean, above(of)));
+        assert_eq!(words[0], words[1], "{key}: {said:?}");
         known.lacks.extend(&lost);
         known.unclean |= !said.clean;
         let is_new = !lost.is_empty() && known.member.replica == boot(self.boot);
