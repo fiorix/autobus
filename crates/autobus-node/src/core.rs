@@ -3148,7 +3148,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         else {
             return;
         };
-        self.heard(&from, matches!(result, Ok(StoreReply::Page(_))));
+        self.heard(&from);
         match result {
             Ok(StoreReply::Page(page)) => {
                 if self.take_ids(key, self.config.node, &op, window_ms, page) {
@@ -3185,7 +3185,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         else {
             return;
         };
-        self.heard(&from, matches!(result, Ok(RangeDone::Page(_))));
+        self.heard(&from);
         let goes_on = match result {
             Ok(RangeDone::Page(page)) => self.take_ids(key, holder, &op, window_ms, page),
             Err(RangeError::Trimmed { floor }) => self.skip_trimmed(key, &op, window_ms, floor),
@@ -3530,7 +3530,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             .filter_map(|(key, scan)| Some((*key, scan.reading.take()?)))
             .collect();
         for (key, (from, op, window_ms)) in late {
-            self.heard(&from, false);
+            self.heard(&from);
             self.scan_elsewhere(key, self.config.node, &op, window_ms, false);
             self.scan_on(key);
         }
@@ -3741,7 +3741,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let view = Arc::clone(&self.view);
         let waiting = self.reads.get_mut(&id).and_then(|read| read.waiting.take());
         if let Some((from, op)) = waiting {
-            self.heard(&from, matches!(result, Ok(StoreReply::Page(_))));
+            self.heard(&from);
             let Some(read) = self.reads.get_mut(&id) else {
                 return;
             };
@@ -3782,7 +3782,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let view = Arc::clone(&self.view);
         let waiting = self.reads.get_mut(&id).and_then(|read| read.waiting.take());
         if let Some((from @ Fetching::Peer { holder, .. }, op)) = waiting {
-            self.heard(&from, matches!(result, Ok(RangeDone::Page(_))));
+            self.heard(&from);
             let Some(read) = self.reads.get_mut(&id) else {
                 return;
             };
@@ -3801,15 +3801,14 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         self.step_read(id);
     }
 
-    // Whom a page was asked of has answered, or will not in time. `served`
-    // is whether a page came of it.
-    fn heard(&mut self, from: &Fetching, served: bool) {
+    // Whom a page was asked of has answered, or did not in time.
+    fn heard(&mut self, from: &Fetching) {
         let (node, asked) = match from {
             Fetching::Store { asked, .. } => (self.config.node, *asked),
             Fetching::Peer { holder, asked, .. } => (*holder, *asked),
         };
         self.slow
-            .note(node, self.now.saturating_since(asked), served, self.now);
+            .note(node, self.now.saturating_since(asked), self.now);
     }
 
     // The epoch of `shard` that is open and that this node neither
@@ -4052,11 +4051,9 @@ struct Slow(BTreeMap<NodeId, MonoTime>);
 
 impl Slow {
     // `node` took `took` for an answer, or did not give one in that time.
-    fn note(&mut self, node: NodeId, took: Duration, served: bool, now: MonoTime) {
+    fn note(&mut self, node: NodeId, took: Duration, now: MonoTime) {
         if took >= FETCH_TIMEOUT {
             self.0.insert(node, now + SLOW_FOR);
-        } else if served {
-            self.0.remove(&node);
         }
     }
 
