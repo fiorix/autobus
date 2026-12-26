@@ -5,6 +5,7 @@
 use autobus_core::registry::{
     EpochView, Rejected, ReviewedEnd, SettingsChange, ShardView, StopEvidence,
 };
+use autobus_registry::{Plan, rewrite};
 
 use super::moves::one_queue_per_shard;
 use super::*;
@@ -77,10 +78,16 @@ impl Cluster {
             1 => NEXT,
             _ => THIRD,
         };
-        let voters: Vec<NodeId> = voters.iter().copied().map(NodeId).collect();
-        let gone = destroyed.iter().copied().map(NodeId).collect();
-        let view = log.registry.go_on_from(through, next, &voters, &gone);
-        check_anew(&before, &view, &voters, &gone);
+        let plan = Plan {
+            generation: next,
+            voters: voters.iter().copied().map(NodeId).collect(),
+            destroyed: destroyed.iter().copied().map(NodeId).collect(),
+        };
+        let (snapshot, genesis, _) = log.registry.snapshot(through);
+        let made = rewrite(&snapshot, &genesis, &plan).expect("a state that can go on");
+        log.registry.begin(&made);
+        let view = made.view;
+        check_anew(&before, &view, &plan);
         hold(log.oracle.begun_anew(through, &view, now));
         drop(log);
         let aftermath = self.aftermath(through, &view, &left);
@@ -162,24 +169,23 @@ impl Cluster {
             let is_gone = |member: &Incarnation| !left.contains(&member.node.0);
             let members: Vec<_> = epoch.replicas.iter().copied().filter(is_gone).collect();
             // Whoever says that a node is gone names the last boot that it had.
-            // Another node than a member can have had a copy, too.
-            let copies = epoch.locations.iter().map(|copy| copy.node);
-            let held = members.iter().map(|member| member.node).chain(copies);
-            let held: BTreeSet<NodeId> = held.filter(|node| !left.contains(&node.0)).collect();
-            let gone: Vec<_> = held.iter().filter_map(|n| view.incarnation(*n)).collect();
+            let last_boots = |nodes: BTreeSet<NodeId>| {
+                let gone = nodes.into_iter().filter(|node| !left.contains(&node.0));
+                gone.filter_map(|node| view.incarnation(node)).collect()
+            };
             let reason = || "destroyed with the voters".to_owned();
             let expect = ExpectedState {
                 phase: epoch.phase,
                 version: epoch.decision.as_ref().map(|decision| decision.version),
             };
-            let end = |range, reviewed| Command::ForceEnd {
+            let end = |range, reviewed, gone| Command::ForceEnd {
                 request_id: id,
                 by: ADMIN,
                 key: epoch.key,
                 expect,
                 range,
                 reviewed,
-                gone: gone.clone(),
+                gone,
                 answers: Vec::new(),
                 accept_loss: true,
                 reason: reason(),
@@ -205,24 +211,14 @@ impl Cluster {
                         end: Offset::ZERO,
                         losses: Vec::new(),
                     };
-                    return Some(end(None, Some(nothing)));
+                    let gone = members.iter().map(|member| member.node).collect();
+                    return Some(end(None, Some(nothing), last_boots(gone)));
                 }
                 Phase::Decided | Phase::Recovered => {
-                    let losses = &epoch.decision.as_ref().expect("an end").losses;
-                    let missing = self.without_a_copy(epoch, left);
-                    let needs_stop = missing.is_some() || !losses.is_empty();
-                    if needs_stop && !epoch.stopped && is_gone(&epoch.sequencer) {
-                        return Some(Command::StopSequencer {
-                            key: epoch.key,
-                            sequencer: epoch.sequencer,
-                            evidence: StopEvidence::Operator {
-                                key: ADMIN,
-                                reason: reason(),
-                            },
-                        });
-                    }
-                    if missing.is_some() {
-                        return Some(end(missing, None));
+                    if let Some(range) = self.without_a_copy(epoch, left) {
+                        // Others than the members can have had a copy, too.
+                        let gone = last_boots(epoch.may_hold(range));
+                        return Some(end(Some(range), None, gone));
                     }
                 }
             }
@@ -309,12 +305,7 @@ struct Aftermath {
 
 // The state `after` a disaster has all of the one `before` that says what was,
 // and nothing of what was going on.
-fn check_anew(
-    before: &RegistryView,
-    after: &RegistryView,
-    voters: &[NodeId],
-    gone: &BTreeSet<NodeId>,
-) {
+fn check_anew(before: &RegistryView, after: &RegistryView, plan: &Plan) {
     let (was, is) = (&before.cluster, &after.cluster);
     let slot = before.applied;
     assert_eq!((was.cluster_id, was.shard_count), (is.cluster_id, is.shard_count));
@@ -323,15 +314,18 @@ fn check_anew(
     assert_eq!(is.generations[..was.generations.len()], was.generations);
     assert_eq!(is.begins[..was.begins.len()], was.begins);
     assert_eq!(is.begins[was.begins.len()..], [Slot(slot.0 + 1)]);
-    assert_eq!((&is.change, &is.rebalance), (&None, &None));
+    assert_eq!(is.change, None);
+    let left = is.rebalance.as_ref().and_then(|moves| moves.next);
+    assert_eq!((is.rebalance.is_some(), left), (was.rebalance.is_some(), None));
     let replica = |node: &NodeId| after.nodes[node].replica;
-    assert_eq!(is.voters, voters.iter().map(replica).collect::<Vec<_>>());
+    let voters: BTreeSet<_> = plan.voters.iter().map(replica).collect();
+    assert!(is.voters.iter().eq(&voters));
     assert!(before.nodes.keys().eq(after.nodes.keys()));
     for (id, node) in after.nodes.iter() {
         let was = &before.nodes[id];
         assert_eq!((was.key, was.replica), (node.key, node.replica));
         assert_eq!((was.boot, node.up), (node.boot, false));
-        match gone.contains(id) && was.state != NodeState::Removed {
+        match plan.destroyed.contains(id) && was.state != NodeState::Removed {
             true => {
                 assert_eq!(node.state, NodeState::Blocked, "{id:?}");
                 let last = before.incarnation(*id);
@@ -352,6 +346,17 @@ fn check_anew(
                 then.superseded = is.superseded;
                 then.last_transition_ms = is.last_transition_ms;
                 assert_eq!(is.superseded, Some(slot));
+            }
+            if then.phase != Phase::Recovered && then.evidence.stop.is_none() {
+                let generation = plan.generation;
+                let evidence = Arc::make_mut(&mut then.evidence);
+                evidence.stop = Some(StopEvidence::Recovery { generation });
+                then.stopped = true;
+            }
+            // A mark can prove more than the epoch says itself. The account
+            // of the run knows whether it is too much.
+            if then.decision.is_none() {
+                then.committed_prefix = is.committed_prefix.max(then.committed_prefix);
             }
             assert_eq!(format!("{then:?}"), format!("{is:?}"));
         }

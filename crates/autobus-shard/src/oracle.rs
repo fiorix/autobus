@@ -281,6 +281,15 @@ impl Oracle {
             .extend(gone.filter(|key| !known.contains_key(key)));
         // The sequencers that committed more than the state says are gone.
         let epochs = view.shards.iter().flat_map(|shard| &shard.epochs);
+        for epoch in epochs.clone().filter(|epoch| epoch.decision.is_none()) {
+            // Members can have told more of an epoch than the state said that
+            // an earlier recovery began with.
+            let last = (epoch.key, epoch.committed_prefix);
+            ensure!(
+                last.1 == Offset::ZERO || self.accepted.contains_key(&last),
+                "the new generation takes {last:?} for committed, and nobody committed it"
+            );
+        }
         let known = epochs.map(|epoch| (epoch.key, epoch.committed_prefix));
         let known: BTreeMap<_, _> = known.collect();
         self.commits.retain(|key, commit| {
@@ -2795,6 +2804,19 @@ mod tests {
             next_after: Cursor::GenerationStart(NEXT),
             reason: Some(GapReason::ClusterRecovery),
         })
+    }
+
+    #[test]
+    fn a_new_generation_takes_nothing_for_committed_that_nobody_committed() {
+        let seq = incarnation(1, 5);
+        let begun = |through| {
+            let mut epoch = epoch_view(2, seq, &[seq], 9, Phase::Closing);
+            epoch.committed_prefix = offset(through);
+            struck().begun_anew(Slot(14), &after(14, epoch, false), 10_000)
+        };
+        assert_eq!((begun(0), begun(1), begun(2)), (Ok(()), Ok(()), Ok(())));
+        let error = failure(begun(3));
+        assert!(error.contains("nobody committed it"), "{error}");
     }
 
     #[test]

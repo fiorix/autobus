@@ -48,6 +48,7 @@ use crate::{Answer, Clock, Config, Core, Outbound, Status};
 mod counts;
 mod epochs;
 mod moves;
+mod recovery;
 mod trims;
 
 // How many of the nodes vote when a cluster begins. They come first.
