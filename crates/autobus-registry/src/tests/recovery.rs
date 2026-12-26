@@ -682,17 +682,19 @@ fn tail_reports_must_agree_with_themselves_and_their_past() {
     // The next boot can have less, and nothing that joined a clean tail.
     s.boot(a);
     assert_eq!(report(&mut s, tail(true, 11, 0)), contradiction);
-    assert_eq!(report(&mut s, tail(true, 9, 0)), contradiction);
     assert_eq!(report(&mut s, tail(false, 11, 0)), contradiction);
-    // Damage found later withdraws the clean claim for good.
-    report(&mut s, tail(false, 7, 0)).expect("damaged");
-    s.boot(a);
-    assert_eq!(report(&mut s, tail(true, 10, 0)), contradiction);
-    assert_eq!(report(&mut s, tail(true, 7, 0)), contradiction);
-    // That it was clean before stays true, and changes nothing.
-    let by = reported(&s, a).1;
+    // With less it can be clean, on a copy of the disk. The member itself is
+    // not heard any more then, and its node can be back with all it had.
+    for (clean, end) in [(true, 9), (false, 7), (true, 10), (true, 7)] {
+        let said = tail(clean, end, 0);
+        report(&mut s, said.clone()).expect("what it has now");
+        assert_eq!(reported(&s, a), (said, s.incarnation(a).boot_slot));
+        s.boot(a);
+    }
+    // That it had more before stays true, and changes nothing.
+    let last = reported(&s, a);
     s.run(repeat).expect("true when it was said");
-    assert_eq!(reported(&s, a), (tail(false, 7, 0), by));
+    assert_eq!(reported(&s, a), last);
     // The sync itself stays history.
     assert_eq!(s.epoch(key).durable[0], offset(10));
 }
@@ -2668,23 +2670,266 @@ fn only_an_admin_with_a_reason_confirms_a_stop_that_is_on_record() {
 }
 
 #[test]
-fn two_clean_reports_that_differ_are_refused_in_either_order() {
-    // No store says both. A disk that was put back from a copy can, and
-    // the end must not be fixed below what the member once proved.
-    for (early, late) in [(8, 6), (6, 8)] {
+fn what_a_later_boot_has_stands_for_the_node() {
+    // Whatever comes first, also if it says the same as the member itself. It
+    // cannot have more: nothing joins a clean tail.
+    for (own, late) in [(8, 8), (8, 6), (6, 8)] {
         for first in [0, 1] {
             let mut s = closing(0);
             let [a, ..] = s.members;
             let key = s.key;
-            let old = s.answers(key, &[(a, tail(true, early, 0))]);
-            s.boot(a);
+            let old = s.answers(key, &[(a, tail(true, own, 0))]);
+            let boot = s.boot(a).boot_slot;
             let new = s.answers(key, &[(a, tail(true, late, 0))]);
             let mut said = [old, new].map(|answers| Command::Fenced { key, answers });
             said.rotate_left(first);
             let [one, other] = said;
             s.run(one).expect("the first");
-            let refused = Err(Rejected::Contradiction { node: NodeId(a) });
-            assert_eq!(s.run(other), refused, "{early}, {late}, {first}");
+            let outcome = s.run(other);
+            if late > own {
+                let refused = Err(Rejected::Contradiction { node: NodeId(a) });
+                assert_eq!(outcome, refused, "{first}");
+                continue;
+            }
+            outcome.expect("both can be true");
+            assert_eq!(reported(&s, a), (tail(true, late, 0), boot), "{first}");
+        }
+    }
+}
+
+/// What an epoch ends with through `committed` proven, by what its members
+/// say: each itself, or a later process of its node. If that is not enough, by
+/// position whose word is missing.
+fn end_by(committed: u64, said: &[(bool, TailReport)]) -> Result<ReviewedEnd, Vec<usize>> {
+    let mut s = closing(committed);
+    let (key, by, members) = (s.key, s.spare, s.members);
+    let mut answers = Vec::new();
+    for (node, (is_own, tail)) in members.into_iter().zip(said) {
+        if !is_own {
+            s.boot(node);
+        }
+        answers.extend(s.answers(key, &[(node, tail.clone())]));
+    }
+    let outcome = s.by(
+        by,
+        Command::Decided {
+            key,
+            answers,
+            commits: Vec::new(),
+            durable: Vec::new(),
+        },
+    );
+    match outcome {
+        Ok(_) => {
+            let decision = s.epoch(key).decision.expect("decided");
+            let (end, losses) = (decision.end, decision.losses);
+            Ok(ReviewedEnd { end, losses })
+        }
+        Err(Rejected::IncompleteEvidence { missing }) => {
+            let is_missing = |at: &usize| missing.contains(&NodeId(members[*at]));
+            Err((0..3).filter(is_missing).collect())
+        }
+        Err(refused) => panic!("{refused:?} for {said:?}"),
+    }
+}
+
+/// The disk of a node can be a copy from before the last records, which is
+/// clean where the epoch had been quiet. Only the process that took the records
+/// knows that it has all of them. Of the others at most one runs on a copy.
+#[test]
+fn one_clean_tail_of_a_later_process_does_not_end_an_epoch() {
+    let own = |last| (true, tail(true, last, 0));
+    let later = |last| (false, tail(true, last, 0));
+    let dirty = |last| (false, tail(false, last, 0));
+    let whole = |last| {
+        let (end, losses) = (offset(last), Vec::new());
+        Ok(ReviewedEnd { end, losses })
+    };
+    let lossy = |last: u64| {
+        let (end, losses) = (offset(last), vec![unknown_tail(last + 1)]);
+        Ok(ReviewedEnd { end, losses })
+    };
+    let cases = [
+        // The member itself decides, whatever a later process of another has.
+        (0, vec![own(8)], whole(8)),
+        (0, vec![own(8), later(3)], whole(8)),
+        (0, vec![later(3), own(9), own(8)], whole(8)),
+        (0, vec![later(3), dirty(9), own(8)], whole(8)),
+        // One other is not enough, and two are.
+        (0, vec![later(8)], Err(vec![1, 2])),
+        (0, vec![later(3), dirty(8)], Err(vec![2])),
+        (0, vec![later(3), later(8)], whole(8)),
+        (0, vec![later(8), later(3)], whole(8)),
+        (0, vec![later(9), later(3), later(8)], whole(8)),
+        (0, vec![dirty(9), later(3), later(8)], whole(8)),
+        // With one of them all have to report. What the copy lacks is with the
+        // others, and nobody knows whether more followed.
+        (0, vec![later(3), dirty(8), dirty(6)], lossy(8)),
+        (0, vec![later(8), dirty(3), dirty(6)], lossy(8)),
+        // One that ends before what is proved is the copy, so the lowest of
+        // the others has all. If all of them do, none says anything.
+        (5, vec![later(3), later(8)], whole(8)),
+        (5, vec![later(3), later(4)], Err(vec![2])),
+        (5, vec![later(3), later(4), later(8)], whole(8)),
+        (5, vec![later(3), later(4), dirty(8)], lossy(8)),
+        (5, vec![later(3), dirty(4), dirty(4)], lossy(4)),
+    ];
+    for (committed, said, end) in cases {
+        assert_eq!(end_by(committed, &said), end, "{committed} of {said:?}");
+    }
+}
+
+/// The member itself was heard before its node came back with less. So it is
+/// known which of them is the copy, and the lowest of the others has all.
+#[test]
+fn a_known_copy_leaves_no_doubt_about_the_others() {
+    for (is_known, end) in [(false, 6), (true, 5)] {
+        let mut s = closing(0);
+        let (key, by) = (s.key, s.spare);
+        let [a, b, c] = s.members;
+        if is_known {
+            let answers = s.answers(key, &[(a, tail(true, 7, 0))]);
+            s.by(by, Command::Fenced { key, answers }).expect("fenced");
+        }
+        for node in s.members {
+            s.boot(node);
+        }
+        // The copy has a record that none of the others got.
+        let tails = [(a, 6), (b, 5), (c, 7)].map(|(node, end)| (node, tail(true, end, 0)));
+        let decide = s.decided(key, &tails);
+        s.by(by, decide).expect("decided");
+        let decision = s.epoch(key).decision.expect("decided");
+        assert_eq!((decision.end, decision.losses), (offset(end), Vec::new()));
+    }
+}
+
+/// The word of the member itself is on record, and its disk is a copy by now.
+/// Nobody repairs an epoch after a clean handoff.
+#[test]
+fn a_clean_handoff_needs_the_whole_epoch_with_everybody_who_answers() {
+    for is_on_record in [true, false] {
+        let mut s = closing(0);
+        let (key, by) = (s.key, s.spare);
+        let [a, ..] = s.members;
+        if is_on_record {
+            let answers = s.answers(key, &[(a, tail(true, 8, 0))]);
+            s.by(by, Command::Fenced { key, answers }).expect("fenced");
+        }
+        s.boot(a);
+        let tails = |last| {
+            let mut tails = s.members.map(|node| (node, tail(true, 8, 0)));
+            tails[0].1 = tail(true, last, 0);
+            tails
+        };
+        let (short, whole) = (tails(7), tails(8));
+        let seal = s.seal_clean(key, &short);
+        let missing = vec![NodeId(a)];
+        assert_eq!(
+            s.by(by, seal),
+            Err(Rejected::IncompleteEvidence { missing })
+        );
+        // It ends all the same where the copies are verified.
+        let mut other = s.rig.clone();
+        let decide = other.decided(key, &short);
+        other.by(by, decide).expect("decided");
+        let epoch = other.epoch(key);
+        assert_eq!(epoch.phase, Phase::Decided);
+        assert_eq!(epoch.decision.expect("decided").end, offset(8));
+
+        let seal = s.seal_clean(key, &whole);
+        s.by(by, seal).expect("all of them have it");
+        assert_eq!(s.epoch(key).phase, Phase::Recovered);
+    }
+}
+
+/// A cluster that was stopped in order comes back, and nobody has to repair
+/// anything, although one had taken a record that the others had not.
+#[test]
+fn an_epoch_of_later_processes_alone_is_handed_over_clean() {
+    let mut s = closing(100);
+    let (key, by) = (s.key, s.spare);
+    for node in s.members {
+        s.boot(node);
+    }
+    let [a, b, c] = s.members;
+    let tails = [(a, 101), (b, 100), (c, 100)].map(|(node, end)| (node, tail(true, end, 0)));
+    let seal = s.seal_clean(key, &tails);
+    s.by(by, seal).expect("all of them have it");
+    let epoch = s.epoch(key);
+    assert_eq!(epoch.phase, Phase::Recovered);
+    assert_eq!(epoch.decision.expect("decided").end, offset(100));
+}
+
+/// Then no word gives the end, and what follows it is lost. That is no clean
+/// handoff, although each of them is clean and has all that is left.
+#[test]
+fn a_clean_handoff_loses_nothing() {
+    for members in [1, 3] {
+        let mut rig = Rig::new(members, 1, 3);
+        let key = rig.current();
+        rig.reseat(&[], 5).expect("reseat");
+        let nodes: Vec<u64> = rig.epoch(key).replicas.iter().map(|r| r.node.0).collect();
+        for node in &nodes {
+            rig.boot(*node);
+        }
+        let tails: Vec<_> = nodes.iter().map(|node| (*node, tail(true, 4, 0))).collect();
+        let seal = rig.seal_clean(key, &tails);
+        let refused = rig.run(seal);
+        assert!(
+            matches!(refused, Err(Rejected::IncompleteEvidence { .. })),
+            "{refused:?}: {:?}",
+            rig.epoch(key)
+        );
+        let decide = rig.decided(key, &tails);
+        rig.run(decide).expect("decided");
+        let epoch = rig.epoch(key);
+        assert_eq!(epoch.phase, Phase::Decided);
+        let decision = epoch.decision.expect("decided");
+        assert_eq!(
+            (decision.end, decision.losses),
+            (offset(4), vec![unknown_tail(5)])
+        );
+    }
+}
+
+/// A copy ends before what the member had proved, and that is no contradiction.
+/// Whichever is told first, both stay on record.
+#[test]
+fn what_is_proven_can_be_more_than_a_later_process_has() {
+    for first in [0, 1] {
+        for is_commit in [true, false] {
+            let mut s = closing(0);
+            let (key, by) = (s.key, s.spare);
+            let [a, b, _] = s.members;
+            let (commits, durable) = match is_commit {
+                true => (vec![s.commit(key, 5)], Vec::new()),
+                false => (Vec::new(), vec![s.durable(key, a, 5)]),
+            };
+            let boot = s.boot(a).boot_slot;
+            let answers = s.answers(key, &[(a, tail(true, 3, 0))]);
+            let mut both = [
+                Command::Fenced { key, answers },
+                Command::AdvanceProven {
+                    key,
+                    commits,
+                    durable,
+                },
+            ];
+            both.rotate_left(first);
+            for command in both {
+                s.by(by, command).expect("both can be true");
+            }
+            assert_eq!(reported(&s, a), (tail(true, 3, 0), boot));
+            let epoch = s.epoch(key);
+            let proven = match is_commit {
+                true => epoch.committed_prefix,
+                false => epoch.durable[0],
+            };
+            assert_eq!(proven, offset(5));
+            s.boot(b);
+            let decide = s.decided(key, &[(b, tail(true, 8, 0))]);
+            s.by(by, decide).expect("the other is no copy");
+            assert_eq!(s.epoch(key).decision.expect("decided").end, offset(8));
         }
     }
 }

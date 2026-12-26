@@ -43,11 +43,13 @@ fn holds(mask: u64, offset: u64) -> bool {
     mask >> (offset - 1) & 1 == 1
 }
 
-/// An end can be fixed at a clean tail, so none may leave out what its
-/// member proved to have.
+/// An end can be fixed at the clean tail of a member itself, so none of those
+/// may leave out what it proved to have.
 fn hold_clean_tails(epoch: &EpochView) {
-    for (known, durable) in epoch.evidence.members.iter().zip(&epoch.durable) {
-        let clean = known.tail.as_ref().filter(|tail| tail.clean);
+    let members = epoch.replicas.iter().zip(&epoch.evidence.members);
+    for ((member, known), durable) in members.zip(&epoch.durable) {
+        let is_own = known.reported_by == Some(member.boot_slot);
+        let clean = known.tail.as_ref().filter(|tail| tail.clean && is_own);
         let below = clean.is_some_and(|tail| tail.tail < *durable);
         assert!(!below, "{known:?} is proven through {durable:?}");
     }
@@ -124,6 +126,34 @@ struct Truth {
     whole: Option<u64>,
     /// The timestamp of each record, by the clock of the sequencer.
     stamps: [u64; MAX_OFFSET as usize + 1],
+}
+
+/// A member that says that it lost nothing.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Clean {
+    /// Whether that is the process that took the records.
+    pub is_own: bool,
+    pub tail: u64,
+    /// Whether it is known that its node once had more.
+    pub is_copy: bool,
+}
+
+/// The end that clean words give an epoch of so many members by themselves.
+/// One of the later processes can run on a copy of its disk that lacks the
+/// last records. If it is not known which, that is taken to be the lowest.
+pub(super) fn clean_end(clean: &[Clean], members: usize) -> Option<u64> {
+    let own = clean.iter().filter(|word| word.is_own);
+    if let Some(lowest) = own.map(|word| word.tail).min() {
+        return Some(lowest);
+    }
+    let whole = clean.iter().filter(|word| !word.is_copy);
+    let mut whole: Vec<u64> = whole.map(|word| word.tail).collect();
+    whole.sort_unstable();
+    let is_told_apart = members == 1 || clean.iter().any(|word| word.is_copy);
+    if !is_told_apart && !whole.is_empty() {
+        whole.remove(0);
+    }
+    whole.first().copied()
 }
 
 /// What readers of an epoch had learned when a disaster cut the history off.
@@ -899,6 +929,8 @@ impl World {
         let key = epoch.key;
         let speakers: Vec<Incarnation> = answers.iter().map(|a| a.fence.answered_by).collect();
         let over = !speakers.iter().all(|by| self.is_last(*by));
+        let tails = answers.iter().filter_map(|a| a.tail.as_ref());
+        let tails: BTreeSet<Offset> = tails.map(|tail| tail.tail).collect();
         let banned = speakers.iter().any(|by| self.is_banned(*by));
         let command = Command::SealClean {
             key,
@@ -930,6 +962,10 @@ impl World {
             Err(Rejected::Contradiction { .. }) => return,
             Err(Rejected::NotPermitted) if banned => return,
             Err(Rejected::Invalid) if self.is_cut_off(e) => "a clean end that is refused",
+            // Somebody would have to make up for what others have.
+            Err(Rejected::IncompleteEvidence { .. }) if tails.len() > 1 => {
+                "a clean end that needs a copy"
+            }
             other => panic!("{other:?} for {command:?}"),
         };
         *self.applied.entry(name).or_default() += 1;
@@ -1719,17 +1755,27 @@ impl World {
                 gone.extend(&view.cluster.destroyed);
                 let members = epoch.replicas.iter().zip(&epoch.evidence.members);
                 let left = members.filter(|(member, _)| !gone.contains(&member.node));
-                let tails = left.filter_map(|(_, known)| known.tail.as_ref());
-                let clean = tails.clone().filter(|tail| tail.clean);
-                let lowest = clean.clone().map(|tail| tail.tail.get().max(floor)).min();
-                let is_whole = tails.count() == epoch.replicas.len();
-                let are_clean = clean.count() == epoch.replicas.len();
+                let words = left.filter_map(|(member, known)| {
+                    let is_own = known.reported_by == Some(member.boot_slot);
+                    Some((is_own, known.tail.as_ref()?))
+                });
+                let clean = words.clone().filter(|(_, tail)| tail.clean);
+                let clean = clean.map(|(is_own, tail)| Clean {
+                    is_own,
+                    tail: tail.tail.get().max(floor),
+                    is_copy: false,
+                });
+                let clean: Vec<_> = clean.collect();
+                let lowest = clean.iter().map(|word| word.tail).min();
+                let is_whole = words.count() == epoch.replicas.len();
+                let are_clean = clean.len() == epoch.replicas.len();
                 is_doubtful = !(truth.was_open && is_whole);
                 let name = if !is_doubtful {
-                    let is_kept = lowest.is_none_or(|lowest| end == lowest);
-                    assert!(is_kept, "{end} is not the lowest clean tail {lowest:?}");
-                    assert!(lowest.is_none() || decision.losses.is_empty());
-                    match lowest {
+                    let clean = clean_end(&clean, epoch.replicas.len());
+                    let is_kept = clean.is_none_or(|clean| end == clean);
+                    assert!(is_kept, "{end} is not what the clean tails give, {clean:?}");
+                    assert!(clean.is_none() || decision.losses.is_empty());
+                    match clean {
                         Some(_) if are_clean => "all of it is kept",
                         Some(_) => "kept as after a crash",
                         None => "kept by all of them together",

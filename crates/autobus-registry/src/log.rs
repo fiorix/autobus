@@ -49,8 +49,11 @@ const SNAPSHOT_TMP: &str = "snapshot.tmp";
 const BOUNDARY: &str = "boundary";
 const BOUNDARY_TMP: &str = "boundary.tmp";
 
-/// Version of the files and of the state in them.
-pub const FORMAT: u32 = 34;
+/// Version of the files and of the state in them. A command that applies in
+/// another way is another version too, like the end that the words of its
+/// members give an epoch. A log goes on from a state, and read back by
+/// another rule it would lead to one that no other voter has.
+pub const FORMAT: u32 = 35;
 const FRAME_HEADER: usize = 12;
 /// Largest record the log takes. More bytes than one such frame after the
 /// boundary cannot come from a single interrupted append.

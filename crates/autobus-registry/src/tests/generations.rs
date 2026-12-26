@@ -116,13 +116,14 @@ fn an_epoch_that_was_open_keeps_what_all_its_members_hold() {
     let mut rig = begun(rig, 0x22);
     let ends = [(1, 9), (2, 8), (3, 9)];
     let tails = ends.map(|(node, end)| (node, tail(true, end, 7)));
-    // One way is enough, and that one has the copies verified.
+    // One way is enough, and that one has the copies verified. The lowest of
+    // them could be of a copy of the disk, and only that one.
     let clean = rig.seal_clean(old, &tails);
     assert_eq!(rig.run(clean), Err(Rejected::Invalid));
     let command = rig.decided(old, &tails);
     rig.run(command).expect("decided");
     let decision = rig.epoch(old).decision.expect("decided");
-    assert_eq!((decision.end, &decision.losses[..]), (offset(8), &[][..]));
+    assert_eq!((decision.end, &decision.losses[..]), (offset(9), &[][..]));
 }
 
 /// What destroys some nodes often takes the power of the others too. As
@@ -135,31 +136,40 @@ fn an_epoch_that_was_open_outlives_the_crash_of_its_members() {
         ..tail(false, 6, 2)
     };
     let cases = [
-        // One lost nothing, so it has whatever the others accepted.
-        ([tail(false, 9, 2), tail(true, 8, 2)], 8, vec![]),
+        // Two lost nothing, so one of them has whatever the others accepted.
+        (
+            [tail(false, 9, 2), tail(true, 7, 2), tail(true, 8, 2)],
+            8,
+            vec![],
+        ),
+        // One alone can be of a copy of the disk.
+        (
+            [tail(false, 9, 2), tail(true, 8, 2), tail(false, 6, 2)],
+            9,
+            vec![lost_after(9)],
+        ),
         // Together they have all but two in between.
         (
-            [tail(false, 5, 2), crashed(11)],
+            [tail(false, 5, 2), crashed(11), tail(false, 6, 2)],
             11,
             vec![LossRange::bounded(range(7, 8)), lost_after(11)],
         ),
         (
-            [tail(false, 5, 2), tail(false, 4, 2)],
+            [tail(false, 5, 2), tail(false, 4, 2), tail(false, 6, 2)],
             6,
             vec![lost_after(6)],
         ),
     ];
-    for ([first, second], end, losses) in cases {
+    for (said, end, losses) in cases {
         let rig = Rig::new(3, 1, 4);
         let old = rig.current();
         let nodes = members(&rig, old);
         let mut rig = begun(rig, 0x22);
-        let mut tails = vec![(nodes[0], first), (nodes[1], second)];
-        let command = rig.decided(old, &tails);
+        let tails: Vec<_> = nodes.iter().copied().zip(said).collect();
+        let command = rig.decided(old, &tails[..2]);
         let missing = vec![NodeId(nodes[2])];
         let refused = Err(Rejected::IncompleteEvidence { missing });
         assert_eq!(rig.run(command), refused, "it may know better");
-        tails.push((nodes[2], tail(false, 6, 2)));
         let command = rig.decided(old, &tails);
         rig.run(command).expect("decided");
         let decision = rig.epoch(old).decision.expect("decided");
@@ -189,6 +199,24 @@ fn an_epoch_that_was_superseded_in_the_last_slot_tells_of_a_gap() {
         (decision.end, &decision.losses[..]),
         (offset(8), &[lost][..])
     );
+}
+
+/// The lowest of them can be of a copy of the disk. What is proved was in the
+/// epoch wherever its end was.
+#[test]
+fn a_clean_tail_below_what_is_proved_does_not_end_what_was_superseded() {
+    for (lowest, known, end) in [(3, 5, 5), (5, 5, 5), (6, 5, 6)] {
+        let rig = Rig::new(3, 1, 3);
+        let old = rig.current();
+        let mut rig = begun(superseded(rig), 0x22);
+        let said = [(1, 9, known), (2, lowest, 0), (3, 9, 0)];
+        let tails = said.map(|(node, end, committed)| (node, tail(true, end, committed)));
+        let command = rig.decided(old, &tails);
+        rig.run(command).expect("decided");
+        let decision = rig.epoch(old).decision.expect("decided");
+        let lost = LossRange::unknown_tail(offset(end + 1)).expect("tail");
+        assert_eq!((decision.end, decision.losses), (offset(end), vec![lost]));
+    }
 }
 
 /// The first disaster has decided what can have become of an epoch. It counts

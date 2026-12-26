@@ -436,9 +436,10 @@ impl EpochState {
     /// than what is proved.
     fn count_mark(&mut self, marked: Offset) {
         if self.decision.is_none() {
-            // If a clean tail is below it, one of the two is false. With both
-            // on record the epoch could never end.
-            let clean = self.members.iter().filter_map(MemberState::clean_tail);
+            // If the clean tail of a member itself is below it, one of the two
+            // is false. With both on record the epoch could never end. That of
+            // a later process can be of a copy, and takes nothing back.
+            let clean = self.members.iter().filter_map(MemberState::own_clean_tail);
             let possible = clean.min().unwrap_or(Offset::MAX);
             self.committed = self.committed.max(marked.min(possible));
         }

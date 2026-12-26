@@ -410,7 +410,7 @@ fn a_destroyed_node_is_blocked_with_the_last_process_that_ran_there() {
 /// trimmed some day. Consumers can have read everything through there.
 #[test]
 fn a_mark_is_a_commit_as_well() {
-    let ends_at = |tails: [u64; 3], said_clean: Option<u64>| {
+    let ends_at = |tails: [u64; 3], said_clean: Option<(bool, u64)>| {
         let mut rig = short_lived(3, 1, 3);
         let key = rig.current();
         release(&mut rig, key, 6).expect("noted");
@@ -425,13 +425,17 @@ fn a_mark_is_a_commit_as_well() {
             let slot = Slot(state.shards[0].epochs[0].created.0 + 1);
             state.supersede(slot, S0);
         });
-        if let Some(end) = said_clean {
+        if let Some((is_own, end)) = said_clean {
+            if !is_own {
+                rig.boot(1);
+            }
             let answers = rig.answers(key, &[(1, tail(true, end, 0))]);
             rig.run(Command::Fenced { key, answers }).expect("fenced");
         }
         let (mut rig, _) = recovered(&rig, &plan(&[1], &[]));
         boot_all(&mut rig, 1..=3);
-        let said = tails.map(|end| tail(said_clean == Some(end), end, 0));
+        let is_said = |end| said_clean.is_some_and(|(_, said)| said == end);
+        let said = tails.map(|end| tail(is_said(end), end, 0));
         let said = [1, 2, 3].into_iter().zip(said);
         let command = rig.decided(key, &said.collect::<Vec<_>>());
         rig.run(command).expect("decided");
@@ -442,7 +446,9 @@ fn a_mark_is_a_commit_as_well() {
     // Below it every member has all that was committed.
     assert_eq!(ends_at([4, 5, 4], None), (5, 6));
     // One of the two cannot be true, and still the epoch has to end.
-    assert_eq!(ends_at([4, 4, 4], Some(4)), (4, 5));
+    assert_eq!(ends_at([4, 4, 4], Some((true, 4))), (4, 5));
+    // A later process of the member can have less, as a copy of its disk has.
+    assert_eq!(ends_at([4, 8, 9], Some((false, 4))), (6, 7));
 }
 
 /// Of an epoch whose end is on record nothing is lost with the later slots.

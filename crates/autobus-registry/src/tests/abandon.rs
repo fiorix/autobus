@@ -536,12 +536,15 @@ fn nothing_is_taken_from_a_banned_incarnation() {
     assert_eq!(rig.apply(None, repeat), REFUSED);
     assert_eq!(rig.state_bytes(), command_before);
 
-    // Later boots of the same nodes are taken at their word.
+    // Later boots of the same nodes are heard.
     let second = rig.boot(sequencer);
     rig.by(speaker, exited(second)).expect("the exit");
-    let tails = [(speaker, tail(false, 5, 0)), (sequencer, tail(true, 6, 0))];
+    let tails = [(speaker, tail(true, 6, 0)), (sequencer, tail(true, 6, 0))];
     let command = rig.decided(y, &tails);
     rig.by(speaker, command).expect("decided");
+    let epoch = rig.epoch(y);
+    let heard = epoch.evidence_of(NodeId(sequencer)).expect("on record");
+    assert_eq!(heard.reported_by, Some(second.boot_slot));
     let whole = [range(1, 6)];
     let nodes = [speaker, sequencer, silent].map(|node| (node, &whole[..]));
     for command in [rig.recovered(y, &nodes), rig.repaired(y, &nodes)] {

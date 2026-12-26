@@ -405,6 +405,82 @@ fn shards_come_back_by_themselves_and_no_publish_waits_for_it() {
     assert!(longest <= 500, "{longest} ms");
 }
 
+/// All nodes were stopped in order, and the last one comes back long after the
+/// others.
+#[test]
+fn after_a_cold_start_shards_wait_for_all_nodes_and_go_to_a_late_one_unnoticed() {
+    let mut cluster = Cluster::with(4, Settings::default());
+    cluster.strict = true;
+    let names = one_queue_per_shard();
+    let seats = |cluster: &Cluster| Vec::from_iter((1..=4).map(|node| cluster.seats(node)));
+    let mut acked: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut publish = |cluster: &mut Cluster, from: u64| {
+        let mut errors = Vec::new();
+        for name in &names {
+            match cluster.publish(from, name, None) {
+                Ok((epoch, offset, _)) => {
+                    let place = format!("{epoch}:{offset}");
+                    acked.entry(name).or_default().push(place);
+                }
+                Err(error) => errors.push(error),
+            }
+        }
+        (errors, acked.clone())
+    };
+    assert_eq!(publish(&mut cluster, 1).0, []);
+    let before = seats(&cluster);
+    let holddown_ms = cluster.view().cluster.settings.placement_holddown_ms;
+    for node in (1..=4).rev() {
+        cluster.core(node).stop();
+        // The last voters have no majority to tell of it. They end when their
+        // time for that is up.
+        for _ in 0..6 {
+            cluster.pass(1_000);
+        }
+        cluster.stop(node);
+    }
+
+    for node in 1..=3 {
+        cluster.start(node);
+    }
+    // Enough for every shard, and none of them is placed. A publisher is told
+    // to try again.
+    let mut waited = 0;
+    while waited < holddown_ms {
+        assert_eq!(seats(&cluster), [0; 4], "after {waited} ms");
+        let (errors, _) = publish(&mut cluster, 1 + waited / 1_000 % 3);
+        assert_eq!(errors.len(), names.len(), "after {waited} ms");
+        assert!(errors.iter().all(PublishError::is_retryable), "{errors:?}");
+        cluster.pass(1_000);
+        waited += 1_000;
+    }
+    let all = SHARDS as usize;
+    assert_eq!(seats(&cluster), [all, all, all, 0]);
+
+    // From here on nobody is turned away, whatever moves.
+    for _ in 0..60 {
+        assert_eq!(publish(&mut cluster, 2).0, []);
+        cluster.pass(1_000);
+    }
+    cluster.start(4);
+    let mut moved = 0;
+    for half in 0..2 * 60 * (1 + before[3]) as u64 {
+        assert_eq!(publish(&mut cluster, 1 + half % 4).0, [], "{half}");
+        cluster.pass(500);
+        let now = cluster.seats(4);
+        assert!(now == moved || now == moved + 1, "one at a time");
+        moved = now;
+    }
+    assert_eq!(seats(&cluster), before);
+    let (_, acked) = publish(&mut cluster, 4);
+    cluster.pass(1_000);
+    for name in &names {
+        for node in 1..=4 {
+            assert_eq!(cluster.read(node, name), acked[name.as_str()], "{name}");
+        }
+    }
+}
+
 #[test]
 fn shards_come_back_by_a_rebalance_and_leave_a_node_that_stores_no_more() {
     let mut cluster = Cluster::strict(4);

@@ -464,19 +464,21 @@ fn every_epoch_before_has_an_end_before_the_next_one_stores() {
         cluster.core(member).store_mut().hold = true;
     }
     // The sequencer is lost to the voters and taken down. The next epoch
-    // has not stored anything when one of its own members crashes, and
-    // another follows it.
+    // has not stored anything when one of its own members stops, says that
+    // it has everything, and another epoch follows.
     for node in (1..=6).filter(|node| ![old, first, second].contains(node)) {
         cluster.cut(old, node);
     }
     cluster.seconds(7);
-    let crashed = cluster
+    let new = cluster
         .copies("orders")
         .into_iter()
         .find(|node| ![first, second].contains(node));
-    let crashed = crashed.expect("a member that is new");
-    cluster.crash(crashed);
-    cluster.start(crashed);
+    let new = new.expect("a member that is new");
+    cluster.core(new).stop();
+    cluster.seconds(6);
+    cluster.stop(new);
+    cluster.start(new);
     cluster.seconds(3);
     let epochs = cluster.epochs("orders");
     let phases: Vec<Phase> = epochs.iter().map(|epoch| epoch.phase).collect();

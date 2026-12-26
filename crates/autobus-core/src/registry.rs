@@ -393,7 +393,8 @@ codec_struct!(FenceReceipt {
 pub struct TailReport {
     /// Whether the tail holds every record the member accepted. A member
     /// that may have lost accepted records reports dirty and offers only
-    /// its verified prefix.
+    /// its verified prefix. A copy of the member's disk can be clean and
+    /// lack what came later.
     pub clean: bool,
     /// The floor the member's store was told: everything through it is
     /// trimmed. It can be behind the floor of the registry, never ahead.
@@ -742,7 +743,7 @@ pub enum Command {
         answers: Vec<SealAnswer>,
     },
     /// Completes a handoff in one step when every original member answered
-    /// clean. The end is the lowest clean tail.
+    /// clean, and none of them ends before the end that they give.
     SealClean {
         /// The superseded epoch.
         key: EpochKey,
@@ -751,8 +752,9 @@ pub enum Command {
         /// Commit evidence, kept for message ID reconstruction.
         commits: Vec<CommitReport>,
     },
-    /// Fixes the end of an epoch from a clean tail, or from the longest
-    /// verified prefix when every member answered dirty.
+    /// Fixes the end of an epoch from the clean tails that are enough for it,
+    /// or from what all members hold together. See
+    /// [`end_of`](crate::evidence::end_of).
     Decided {
         /// The superseded epoch.
         key: EpochKey,
@@ -1346,7 +1348,7 @@ pub enum Applied {
         /// The phase of the epoch afterwards.
         phase: Phase,
     },
-    /// The epoch is recovered at the lowest clean tail.
+    /// The epoch is recovered, and every member has all of it.
     SealClean {
         /// The slot that fixed the end.
         decided_at: Slot,
