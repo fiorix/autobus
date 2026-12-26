@@ -610,6 +610,7 @@ mod tests {
                 NodeId(id),
                 NodeView {
                     replica: ReplicaId(id as u32),
+                    rebind: None,
                     key: signer.node_key(),
                     url: format!("ws://127.0.0.1:{port}"),
                     zone: None,

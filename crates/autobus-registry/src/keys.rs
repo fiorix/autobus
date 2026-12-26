@@ -90,7 +90,7 @@ impl State {
         slot: Slot,
         from: NodeId,
         grant: [u8; 16],
-        id: ClientKey,
+        (id, seen): (ClientKey, Slot),
         changes: &mut Changes,
     ) -> Outcome {
         let votes = self.is_voter(from);
@@ -105,8 +105,14 @@ impl State {
         if !votes {
             return Err(Rejected::NotVoter);
         }
-        node.used_grants.insert(grant);
         let known = self.keys.get(&id);
+        // A revoked key stays known, so this holds for good.
+        if let Some(key) = known.filter(|key| key.changed > seen) {
+            return Err(Rejected::Changed {
+                current: key.changed,
+            });
+        }
+        node.used_grants.insert(grant);
         if let Some(key) = known.filter(|key| key.is_admin()) {
             return Ok(Applied::NodeGrant {
                 changed: key.changed,

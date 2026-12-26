@@ -1,4 +1,4 @@
-//! What of a shard is released, as stretches of offsets.
+//! What of a shard is released, as stretches of offsets, and what waits.
 //!
 //! A read takes one stretch after the other and stops when it has enough.
 //! Whoever counts what is there needs all of them, and can ask for several
@@ -14,39 +14,57 @@ use autobus_core::registry::{Phase, ShardView};
 
 use crate::reader::unrecovered_limit;
 
-/// The stretches of `shard` that hold released records, in history order:
-/// all that a read from the oldest record on asks a store for. What is
-/// trimmed or lost is in none of them.
+/// What a shard has, as one look at the registry finds it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Released {
+    /// The stretches that hold released records, in history order: all that
+    /// a read from the oldest record on asks a store for. What is trimmed or
+    /// lost is in none of them.
+    pub stretches: Vec<(EpochKey, OffsetRange)>,
+    /// How many offsets are committed and not released yet, because an epoch
+    /// is not recovered. A read waits in front of them. An epoch of which
+    /// nobody knows yet where it ends counts one for that.
+    pub waiting: u64,
+}
+
+/// What of `shard` is released.
 ///
 /// `open_committed` is what is known to be committed in the open epoch, and
 /// `local` caps epochs of which this node has the only copy, as
 /// [`Reader::limit_local`](crate::reader::Reader::limit_local) does.
-pub fn stretches(
+pub fn released(
     shard: &ShardView,
     open_committed: Offset,
     local: &BTreeMap<EpochKey, Offset>,
-) -> Vec<(EpochKey, OffsetRange)> {
-    let mut found = Vec::new();
+) -> Released {
+    let mut found = Released::default();
+    let mut waits = false;
     for epoch in &shard.epochs {
-        let key = epoch.key;
-        let recovered = epoch.phase == Phase::Recovered;
-        let decision = epoch.decision.as_ref().filter(|_| recovered);
-        let end = match epoch.phase {
-            Phase::Recovered => decision.map_or(Offset::ZERO, |decision| decision.end),
-            Phase::Open if shard.current == Some(key) => open_committed,
+        let (key, decision) = (epoch.key, epoch.decision.as_ref());
+        // As far as anybody knows today.
+        let end = decision.map_or(epoch.committed_prefix, |decision| decision.end);
+        let (end, limit) = match epoch.phase {
+            Phase::Recovered => (end, end),
+            Phase::Open if shard.current == Some(key) => (open_committed, open_committed),
             _ => {
-                let released = unrecovered_limit(epoch);
-                local.get(&key).map_or(released, |cap| released.min(*cap))
+                found.waiting += u64::from(decision.is_none());
+                let limit = unrecovered_limit(epoch);
+                (end, local.get(&key).map_or(limit, |cap| limit.min(*cap)))
             }
         };
         let losses = decision.map_or(&[][..], |decision| &decision.losses);
+        let len = |ranges: &[OffsetRange]| ranges.iter().map(OffsetRange::len).sum::<u64>();
         // What is trimmed ends at the floor of the first epoch that is left.
-        let kept = retained(epoch.floor, end, losses);
-        found.extend(kept.into_iter().map(|range| (key, range)));
-        // Nothing behind it is released before it is recovered.
-        if !recovered {
-            break;
+        let mut now = retained(epoch.floor, limit, losses);
+        if waits {
+            now.clear();
         }
+        found.waiting += len(&retained(epoch.floor, end, losses)) - len(&now);
+        found
+            .stretches
+            .extend(now.into_iter().map(|range| (key, range)));
+        // Nothing behind it is released before it is recovered.
+        waits |= epoch.phase != Phase::Recovered;
     }
     found
 }
@@ -244,7 +262,7 @@ mod tests {
         for _ in 0..20_000 {
             let (view, committed) = history(&mut dice);
             let shard = view.shard(ShardId(0)).expect("the shard");
-            let found = stretches(shard, committed, &BTreeMap::new());
+            let found = released(shard, committed, &BTreeMap::new()).stretches;
             let read = read(&view, committed, ReadStart::Oldest);
             assert_eq!(offsets(found.clone()), read, "{shard:?}");
             with_some += u32::from(!found.is_empty());
@@ -261,7 +279,7 @@ mod tests {
             let (view, committed) = history(&mut dice);
             let shard = view.shard(ShardId(0)).expect("the shard");
             let known = &view.cluster.generations;
-            let found = stretches(shard, committed, &BTreeMap::new());
+            let found = released(shard, committed, &BTreeMap::new()).stretches;
             let mut cursors: Vec<Cursor> =
                 known.iter().copied().map(Cursor::GenerationStart).collect();
             // Any place that a read can have been left at.
@@ -292,5 +310,64 @@ mod tests {
             }
         }
         assert!(split > 10_000, "{split}");
+    }
+
+    #[test]
+    fn whatever_is_committed_and_not_released_waits() {
+        let mut dice = Dice(0xd1b5_4a32_d192_ed03);
+        let (mut nothing, mut some, mut unknown) = (0, 0, 0);
+        for _ in 0..20_000 {
+            let (view, committed) = history(&mut dice);
+            let shard = view.shard(ShardId(0)).expect("the shard");
+            // Now and then the only copy is here, and this node cannot vouch
+            // for all of it.
+            let mut local = BTreeMap::new();
+            for epoch in &shard.epochs {
+                if dice.roll(4) == 0 {
+                    local.insert(epoch.key, offset(epoch.floor.get() + dice.roll(8)));
+                }
+            }
+            let found = released(shard, committed, &local);
+            let (mut there, mut open_end) = (0, 0);
+            for epoch in &shard.epochs {
+                let decision = epoch.decision.as_ref();
+                let end = match (epoch.phase, decision) {
+                    (_, Some(decision)) => decision.end,
+                    (Phase::Open, _) if shard.current == Some(epoch.key) => committed,
+                    _ => {
+                        open_end += 1;
+                        epoch.committed_prefix
+                    }
+                };
+                let is_lost = |at: u64| {
+                    let mut losses = decision.iter().flat_map(|decision| &decision.losses);
+                    losses.any(|loss| {
+                        let last = loss.last().map_or(u64::MAX, Offset::get);
+                        (loss.first().get()..=last).contains(&at)
+                    })
+                };
+                let kept = epoch.floor.get() + 1..=end.get();
+                there += kept.filter(|at| !is_lost(*at)).count() as u64;
+            }
+            let released = offsets(found.stretches.clone()).len() as u64;
+            assert_eq!(
+                released + found.waiting,
+                there + open_end,
+                "{shard:?} {local:?}"
+            );
+            // A read that the cap does not hold up gets all of it, or
+            // something waits.
+            if found.waiting == 0 {
+                let read = read(&view, committed, ReadStart::Oldest);
+                assert_eq!((read.len() as u64, open_end), (there, 0), "{shard:?}");
+            }
+            nothing += u32::from(found.waiting == 0);
+            some += u32::from(found.waiting > open_end);
+            unknown += u32::from(open_end > 0);
+        }
+        assert!(
+            nothing > 2_000 && some > 2_000 && unknown > 2_000,
+            "{nothing} {some} {unknown}"
+        );
     }
 }

@@ -83,6 +83,7 @@ pub struct Replica {
     view: Arc<RegistryView>,
     pending: BTreeMap<Ticket, Pending>,
     commits: BTreeMap<ShardId, (EpochKey, Offset)>,
+    stored: BTreeMap<ShardId, (EpochKey, Offset)>,
     faults: BTreeSet<EpochKey>,
     range_count: usize,
     // At most one waiting retry per active verification. It occupies
@@ -103,6 +104,7 @@ impl Replica {
             view,
             pending: BTreeMap::new(),
             commits: BTreeMap::new(),
+            stored: BTreeMap::new(),
             faults: BTreeSet::new(),
             range_count: 0,
             rechecks: Vec::new(),
@@ -131,6 +133,30 @@ impl Replica {
             .get(&key.shard)
             .filter(|(epoch, _)| *epoch == key && !self.faults.contains(&key))
             .map_or(Offset::ZERO, |(_, offset)| *offset)
+    }
+
+    /// How far this replica has answered its sequencer that it stored the open
+    /// epoch, be it in memory alone. Nothing beyond that is acknowledged, as
+    /// that takes every member. So if [`open_committed`](Self::open_committed)
+    /// is as far, everything that is acknowledged is known here as committed.
+    ///
+    /// It stays when the store fails, though nothing is committed here then:
+    /// there is something to miss. It is zero for an epoch that is not open.
+    pub fn open_stored(&self, key: EpochKey) -> Offset {
+        if self.view.shard(key.shard).and_then(|s| s.current) != Some(key) {
+            return Offset::ZERO;
+        }
+        let stored = self.stored.get(&key.shard);
+        let stored = stored.filter(|(epoch, _)| *epoch == key);
+        stored.map_or(Offset::ZERO, |(_, through)| *through)
+    }
+
+    fn note_stored(&mut self, key: EpochKey, tail: Offset) {
+        // As for a commit, a predecessor can be late.
+        if self.view.shard(key.shard).and_then(|s| s.current) == Some(key) {
+            let through = self.open_stored(key).max(tail);
+            self.stored.insert(key.shard, (key, through));
+        }
     }
 
     fn note_commit(&mut self, key: EpochKey, committed: Offset) {
@@ -427,6 +453,7 @@ impl Replica {
                 let answer = match result {
                     Ok(StoreReply::Stored { tail }) => {
                         self.note_commit(member.key, committed);
+                        self.note_stored(member.key, tail);
                         StoreAnswer::Stored { tail }
                     }
                     Ok(_) => StoreAnswer::Refused(Refusal::Invalid),

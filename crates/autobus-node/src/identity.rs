@@ -1,6 +1,7 @@
 //! What a node has on record of itself, beside its store and its registry.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use autobus_core::id::{GenerationId, NodeId, ReplicaId};
@@ -8,7 +9,7 @@ use autobus_core::registry::{Genesis, RegistryView};
 use autobus_nats::peer::NodeSigner;
 use serde::{Deserialize, Serialize};
 
-use crate::daemon::{Error, failed, replace};
+use crate::daemon::{Error, failed, replace, sync_dir};
 
 pub(crate) const NODE_FILE: &str = "node.json";
 /// The node file while it is being written. The store knows this name as
@@ -22,7 +23,7 @@ pub(crate) const REGISTRY_DIR: &str = "registry";
 
 // The node's local record of who it is. The registry is the authority for
 // everything else.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct NodeFile {
     pub(crate) format: u32,
     pub(crate) node_id: u64,
@@ -59,6 +60,38 @@ impl NodeFile {
         meta.join(&self.registry)
     }
 
+    /// Has the node go on as `replica` of the generation of `genesis`, with
+    /// the registry that `fill` writes into the empty directory it is given.
+    /// Cut off at any point, the node is what it was.
+    pub(crate) fn move_to(
+        &mut self,
+        meta: &Path,
+        genesis: &Genesis,
+        replica: ReplicaId,
+        fill: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> Result<(), Error> {
+        let generation = genesis.generation.to_string();
+        let name = format!("{REGISTRY_DIR}-{generation:.8}-{replica}");
+        let dir = meta.join(&name);
+        if name == self.registry {
+            return Err(failed("create", &dir, "it is the registry of the node now"));
+        }
+        // An earlier run can have been cut off here. Nothing uses what it left.
+        match fs::remove_dir_all(&dir) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                return Err(failed("remove", &dir, error));
+            }
+            _ => fs::create_dir(&dir).map_err(|error| failed("create", &dir, error))?,
+        }
+        sync_dir(meta)?;
+        fill(&dir).map_err(|why| failed("create the registry in", &dir, why))?;
+        self.generation = generation;
+        self.consensus = ConsensusFile::of(genesis);
+        self.replica = replica.0;
+        self.registry = name;
+        self.publish(meta)
+    }
+
     /// Makes this what the node has on record of itself, whole or not at all.
     pub(crate) fn publish(&self, meta: &Path) -> Result<(), Error> {
         let path = meta.join(NODE_FILE);
@@ -78,7 +111,7 @@ impl NodeFile {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct ConsensusFile {
     voters: Vec<u32>,
     leader_order: Vec<u32>,
@@ -112,7 +145,7 @@ impl ConsensusFile {
 }
 
 // A name and not a path: what it names can be removed one day.
-fn is_registry_name(name: &str) -> bool {
+pub(crate) fn is_registry_name(name: &str) -> bool {
     let rest = name.strip_prefix(REGISTRY_DIR);
     rest.is_some_and(|rest| {
         rest.bytes()

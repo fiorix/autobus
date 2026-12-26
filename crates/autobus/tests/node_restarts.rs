@@ -610,3 +610,171 @@ fn a_stopped_node_can_be_looked_at_and_a_running_one_cannot() {
     assert!(text.contains("records: not read"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[ignore = "needs real files under the target directory and a free port"]
+fn an_admin_key_left_with_a_voter_counts_from_its_next_start_and_once() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("node-grant-{}", std::process::id()));
+    let (data, client) = cluster(&dir);
+    let seed = dir.join("second.nk");
+    let made = client.run(&[
+        "key",
+        "gen",
+        "--json",
+        "--out",
+        seed.to_str().expect("a path"),
+    ]);
+    assert!(made.status.success(), "{made:?}");
+    let pubkey = field(&String::from_utf8_lossy(&made.stdout), "public_key").map(str::to_owned);
+    let pubkey = pubkey.expect("a public key");
+    let second = Client {
+        server: client.server.clone(),
+        key: seed,
+    };
+    // Whether the key can list keys, once the node admits clients.
+    let is_admin = |client: &Client| {
+        let started = Instant::now();
+        loop {
+            let out = client.run(&["key", "list", "--json"]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if out.status.success() || !stderr.contains("503") {
+                return out.status.success();
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "{stderr}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let node = Node::start(&data);
+    assert!(is_admin(&client) && !is_admin(&second));
+    node.stop_gracefully();
+
+    let left = Command::new(BIN)
+        .args(["--json", "local", "add-admin-key", "--pubkey", &pubkey])
+        .arg("--data")
+        .arg(&data)
+        .output()
+        .expect("the command runs");
+    assert!(left.status.success(), "{left:?}");
+    let file = field(&String::from_utf8_lossy(&left.stdout), "file").map(PathBuf::from);
+    let file = file.expect("a file");
+    let copy = std::fs::read(&file).expect("it is there");
+    let is_gone = || {
+        let started = Instant::now();
+        while file.exists() {
+            assert!(started.elapsed() < Duration::from_secs(20), "it stays");
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let node = Node::start(&data);
+    is_gone();
+    assert!(is_admin(&second));
+    // The first admin takes it back.
+    let revoked = client.run(&["key", "revoke", &pubkey]);
+    assert!(revoked.status.success(), "{revoked:?}");
+    assert!(!is_admin(&second));
+    node.stop_gracefully();
+
+    // The file comes back, as after a crash before its removal was on disk.
+    std::fs::write(&file, copy).expect("written");
+    let node = Node::start(&data);
+    is_gone();
+    assert!(is_admin(&client) && !is_admin(&second));
+    node.stop_gracefully();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "needs real files under the target directory and free ports"]
+fn a_node_that_lost_its_registry_goes_on_as_the_same_node() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("node-rebind-{}", std::process::id()));
+    let (first, client) = cluster(&dir);
+    let one = Node::start(&first);
+    let before: Vec<_> = (1..=5)
+        .map(|n| (client.publish(&format!("record-{n}")), n))
+        .collect();
+    let token = client.run(&["token", "create", "--ttl", "10m", "--uses", "1"]);
+    assert!(token.status.success(), "{token:?}");
+    let token_file = dir.join("token");
+    std::fs::write(&token_file, &token.stdout).expect("written");
+    let second = dir.join("second");
+    let address = format!("127.0.0.1:{}", free_port());
+    let url = format!("ws://{address}");
+    let text = |path: &Path| path.to_str().expect("a path").to_owned();
+    let joined = Command::new(BIN)
+        .args(["join", "--seed", &client.server, "--advertise", &url])
+        .args(["--listen", &address, "--data", &text(&second)])
+        .args(["--token-file", &text(&token_file)])
+        .output()
+        .expect("join runs");
+    assert!(joined.status.success(), "{joined:?}");
+    // What the cluster says of the second node.
+    let look = |wanted: &dyn Fn(&serde_json::Value) -> bool| {
+        let started = Instant::now();
+        loop {
+            let out = client.run(&["node", "list", "--json"]);
+            let found: Option<serde_json::Value> = serde_json::from_slice(&out.stdout).ok();
+            let nodes = found.as_ref().and_then(|found| found["nodes"].as_array());
+            let node = nodes.and_then(|nodes| nodes.iter().find(|node| node["node_id"] == 2));
+            if let Some(node) = node.filter(|node| wanted(node)) {
+                return node.clone();
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "{out:?}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let two = Node::start(&second);
+    let known = look(&|node| node["up"] == true);
+    let rebind = |ends_well: bool| {
+        let out = Command::new(BIN)
+            .args(["--json", "local", "rebind-registry", "--seed"])
+            .args([&client.server, "--data", &text(&second)])
+            .output()
+            .expect("the command runs");
+        assert_eq!(out.status.success(), ends_well, "{out:?}");
+        out
+    };
+    // Not while it runs.
+    rebind(false);
+    two.stop_gracefully();
+
+    let lost = second.join("registry");
+    std::fs::remove_dir_all(&lost).expect("removed");
+    let why = refused(&second);
+    assert!(why.contains("rebind-registry"), "{why}");
+    let rebound = rebind(true);
+    let rebound: serde_json::Value = serde_json::from_slice(&rebound.stdout).expect("one object");
+    assert_eq!(rebound["node"], 2);
+    assert_eq!(rebound["previous_replica"], known["replica_id"]);
+    let two = Node::start(&second);
+    let now = look(&|node| node["up"] == true);
+    assert_eq!(now["replica_id"], rebound["replica"]);
+    assert_ne!(now["replica_id"], known["replica_id"]);
+    for same in ["key", "url", "voter", "state"] {
+        assert_eq!(now[same], known[same], "{same}");
+    }
+
+    // It serves what there was and what comes.
+    let through = Client {
+        server: url,
+        key: client.key.clone(),
+    };
+    let after = (through.publish("record-6"), 6);
+    let items: Vec<_> = before.into_iter().chain([after]).collect();
+    let items: Vec<_> = items
+        .into_iter()
+        .map(|(at, n)| Item::Record {
+            at,
+            body: format!("record-{n}"),
+        })
+        .collect();
+    assert_eq!(through.read_all(), items);
+    // From here on it starts like any other node.
+    two.stop_gracefully();
+    let two = Node::start(&second);
+    look(&|node| node["up"] == true && node["replica_id"] == now["replica_id"]);
+    two.stop_gracefully();
+    one.stop_gracefully();
+    let _ = std::fs::remove_dir_all(&dir);
+}

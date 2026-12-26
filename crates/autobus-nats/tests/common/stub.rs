@@ -23,9 +23,9 @@ use autobus_core::queue::QueueName;
 use autobus_core::range::{LossRange, OffsetRange, intersect, retained, union};
 use autobus_core::record::{Record, RecordFields};
 use autobus_core::registry::{
-    Abandoned, Applied, Command, Concern, Decision, ForcedLoss, KeyView, Location, MAX_KEY_NAME,
-    NodeChange, NodeState, Outcome, Phase, Rebalance, RegistryView, Rejected, StopEvidence,
-    TokenView, VoterChange, keeps_seat,
+    Abandoned, Applied, Command, Concern, Decision, ForcedLoss, KeyAuthor, KeyView, Location,
+    MAX_KEY_NAME, NodeChange, NodeState, Outcome, Phase, Rebalance, RegistryView, Rejected,
+    StopEvidence, TokenView, VoterChange, keeps_seat,
 };
 use autobus_nats::batch::compare_within_generation;
 use autobus_nats::read_item_wire_bytes;
@@ -2392,7 +2392,7 @@ fn eval_ops_command(view_opt: &mut Option<Arc<RegistryView>>, command: Command) 
                     KeyView {
                         permissions,
                         name: resolved_name,
-                        by: Some(by),
+                        by: Some(KeyAuthor::Admin(by)),
                         changed: slot,
                     },
                 );

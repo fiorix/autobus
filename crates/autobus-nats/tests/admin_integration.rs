@@ -20,9 +20,9 @@ use autobus_core::queue::QueueName;
 use autobus_core::range::{LossRange, OffsetRange};
 use autobus_core::registry::{
     Abandoned, Applied, ClusterView, Command, Concern, Decision, EpochEvidence, EpochView,
-    FenceReceipt, ForcedLoss, IdHold, KeyView, Location, Mark, MemberEvidence, NodeState, NodeView,
-    Phase, Rebalance, RegistryView, Rejected, RepairReceipt, Settings, ShardView, StopEvidence,
-    Suspicion, TailReport, TokenView, VoterChange, WriteCap,
+    FenceReceipt, ForcedLoss, IdHold, KeyAuthor, KeyView, Location, Mark, MemberEvidence,
+    NodeState, NodeView, Phase, Rebalance, RegistryView, Rejected, RepairReceipt, Settings,
+    ShardView, StopEvidence, Suspicion, TailReport, TokenView, VoterChange, WriteCap,
 };
 use autobus_nats::envelope::{
     ERR_CODE_CONFLICT, ERR_CODE_HISTORY_UNAVAILABLE, ERR_CODE_INVALID_CURSOR,
@@ -94,6 +94,7 @@ fn build_rich_view() -> Arc<RegistryView> {
             NodeId(id),
             NodeView {
                 replica: ReplicaId(id as u32),
+                rebind: None,
                 key: NodeKey([id as u8; 32]),
                 url: format!("wss://node-{id}.cluster.example.com:7422"),
                 zone: Some(format!("az-{}", (id % 3) + 1)),
@@ -364,7 +365,7 @@ fn build_rich_view() -> Arc<RegistryView> {
             KeyView {
                 permissions: perms,
                 name: name.map(str::to_owned),
-                by,
+                by: by.map(KeyAuthor::Admin),
                 changed,
             },
         );
@@ -503,7 +504,7 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
             KeyView {
                 permissions: Permissions::PUBLISH,
                 name: Some("writer".into()),
-                by: Some(admin_seed.client_key()),
+                by: Some(KeyAuthor::Admin(admin_seed.client_key())),
                 changed: Slot(10),
             },
         );
@@ -512,7 +513,7 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
             KeyView {
                 permissions: Permissions::READ,
                 name: None,
-                by: Some(admin_seed.client_key()),
+                by: Some(KeyAuthor::Admin(admin_seed.client_key())),
                 changed: Slot(11),
             },
         );
@@ -3053,6 +3054,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
             NodeId(4),
             autobus_core::registry::NodeView {
                 replica: autobus_core::id::ReplicaId(4),
+                rebind: None,
                 key: autobus_core::id::NodeKey([4; 32]),
                 url: "ws://127.0.0.1:18004".into(),
                 zone: None,
@@ -3072,6 +3074,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
             NodeId(5),
             autobus_core::registry::NodeView {
                 replica: autobus_core::id::ReplicaId(5),
+                rebind: None,
                 key: autobus_core::id::NodeKey([5; 32]),
                 url: "ws://127.0.0.1:18005".into(),
                 zone: None,
@@ -3679,6 +3682,7 @@ fn build_ops_view() -> RegistryView {
             NodeId(id),
             NodeView {
                 replica: ReplicaId(id as u32),
+                rebind: None,
                 key: NodeKey([id as u8; 32]),
                 url: format!("wss://node-{id}.example:4222"),
                 zone: Some(format!("az-{id}")),
@@ -5202,6 +5206,7 @@ async fn update_roles_keys_tokens_rebalance_and_multipage_lists_at_edge() {
             NodeId(5),
             NodeView {
                 replica: ReplicaId(5),
+                rebind: None,
                 key: NodeKey([5; 32]),
                 url: "ws://127.0.0.1:7425".into(),
                 zone: Some("z3".into()),
@@ -5232,7 +5237,7 @@ async fn update_roles_keys_tokens_rebalance_and_multipage_lists_at_edge() {
             KeyView {
                 permissions: Permissions::READ,
                 name: Some("reader".into()),
-                by: Some(admin_seed.client_key()),
+                by: Some(KeyAuthor::Admin(admin_seed.client_key())),
                 changed: Slot(2),
             },
         );

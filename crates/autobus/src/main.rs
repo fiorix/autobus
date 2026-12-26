@@ -219,7 +219,7 @@ fn main() -> ExitCode {
             Commands::Queue(args) => cmd_admin::run_queue(&cli.global, args).await,
             Commands::Token(args) => cmd_admin::run_token(&cli.global, args).await,
             Commands::Key(args) => cmd_admin::run_key(&cli.global, args).await,
-            Commands::Local(args) => cmd_local::run(&cli.global, args),
+            Commands::Local(args) => cmd_local::run(&cli.global, args).await,
         }
     });
     ExitCode::from(code)

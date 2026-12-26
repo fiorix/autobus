@@ -37,9 +37,9 @@ const MAX_RESTARTS: u8 = 3;
 /// the progress to the next read.
 ///
 /// A read that is still looking for its starting time is not cut before it
-/// has searched what was released when it began: the watermark of an empty
+/// has searched what was there when it began: the watermark of an empty
 /// batch would let the next read start before that time, and a time newer
-/// than every record must report the released tip. Past that tip the bound
+/// than every record must report the released tip. Past that the bound
 /// applies again, or the search could chase a tip that keeps moving.
 const MAX_PAGES: u32 = 64;
 
@@ -81,8 +81,10 @@ pub struct Reader {
     // Where the read began, to begin again from.
     start: Cursor,
     start_since_ms: Option<u64>,
-    // The released tip when a read by time began: how far its search for
-    // the starting time may run without counting pages.
+    // The released tip when a read by time first found every epoch before
+    // it recovered: how far its search for the starting time may run without
+    // counting pages. Until then more that is old can be released, however
+    // long the read is under way.
     seek_until: Option<Cursor>,
     // What the batch drew from each epoch, and under which decision.
     seen: BTreeMap<EpochKey, Drawn>,
@@ -173,7 +175,7 @@ impl Reader {
             local: BTreeMap::new(),
             start: at,
             start_since_ms: since_ms,
-            seek_until: since_ms.map(|_| tip),
+            seek_until: None,
             seen: BTreeMap::new(),
             restarts: 0,
             pages: 0,
@@ -212,6 +214,10 @@ impl Reader {
                 return Step::Done(Err(ReadError::Unavailable));
             }
             self.restart();
+        }
+        if self.seek_until.is_none() && first_unrecovered(shard).is_none() {
+            let active = self.generations.last();
+            self.seek_until = active.map(|active| release_tip(shard, *active, open_committed));
         }
         loop {
             if self.is_full() && self.since_ms.is_none() {
@@ -322,12 +328,10 @@ impl Reader {
     }
 
     // Whether the read is still searching for its starting time within
-    // what was released when it began.
+    // what was there when it began.
     fn seeking(&self) -> bool {
-        let (Some(_), Some(tip)) = (self.since_ms, self.seek_until) else {
-            return false;
-        };
-        self.is_before(self.at, tip)
+        let is_within = |tip| self.is_before(self.at, tip);
+        self.since_ms.is_some() && self.seek_until.is_none_or(is_within)
     }
 
     // Whether `a` stands before `b` in the history of the cluster.
@@ -366,11 +370,17 @@ impl Reader {
     }
 
     // Puts the gap that ends where the read stands now into the batch. A
-    // search goes on behind it, however many there are. The last ones stay:
-    // each says that something in front of it may be missing.
+    // search goes on behind it, however many there are. If there is no room
+    // for all, a loss is worse news than what was only trimmed, and of the
+    // same kind the last ones stay: each says that something in front of it
+    // may be missing.
     fn tell_gap(&mut self, kind: GapKind, reason: Option<GapReason>) {
         if self.is_full() {
-            self.items.remove(0);
+            let is_trim = |item: &ReadItem| matches!(item, ReadItem::Gap(gap) if gap.kind == GapKind::Trimmed);
+            match self.items.iter().position(is_trim) {
+                None if kind == GapKind::Trimmed => return,
+                trimmed => self.items.remove(trimmed.unwrap_or(0)),
+            };
         }
         self.items.push(ReadItem::Gap(Gap {
             kind,
@@ -764,8 +774,9 @@ pub fn check_cursor(
     let tail_lost = decision.is_some_and(|d| d.losses.iter().any(|loss| loss.last().is_none()));
     match (offset, decision) {
         // The decision that this one goes back to can be among what the
-        // cluster has forgotten, and another one can stand in its place.
-        (None, _) if !active => Ok(()),
+        // cluster has forgotten, and another one can stand in its place,
+        // also with a lower end.
+        _ if !active => Ok(()),
         // The cursor after an unknown tail exists only once the epoch is
         // recovered with one.
         (None, _) if !tail_lost => Err(ReadError::InvalidCursor),
@@ -1910,21 +1921,17 @@ mod tests {
         assert_eq!(asked, MAX_PAGES);
     }
 
-    #[test]
-    fn a_time_seek_is_not_cut_short_by_the_page_bound() {
-        // More epochs than one batch may take pages, one record each. Only
-        // the last is stamped at or after the time asked for.
-        const EPOCHS: u32 = MAX_PAGES + 2;
-        let base = 1_800_000_000_000_u64;
+    // More epochs than one batch may take pages.
+    const EPOCHS: u32 = MAX_PAGES + 2;
+
+    // Recovered epochs of one record each, and an empty one that is open.
+    // Only the last record is stamped at `base` plus 500, the others before.
+    fn one_record_each(count: u32, base: u64) -> (ModelStore, Vec<EpochView>) {
         let seq = incarnation(1, 5);
         let mut store = booted();
         let mut epochs = Vec::new();
-        for epoch in 1..=EPOCHS {
-            let stamp = if epoch == EPOCHS {
-                base + 500
-            } else {
-                base + 1
-            };
+        for epoch in 1..=count {
+            let stamp = if epoch == count { base + 500 } else { base + 1 };
             let key = key(0, epoch);
             let record = autobus_core::record::Record::new(autobus_core::record::RecordFields {
                 position: autobus_core::position::Position::new(
@@ -1964,7 +1971,46 @@ mod tests {
             });
             epochs.push(ended);
         }
-        epochs.push(epoch_view(EPOCHS + 1, seq, &[seq], 500, Phase::Open));
+        epochs.push(epoch_view(count + 1, seq, &[seq], 500, Phase::Open));
+        (store, epochs)
+    }
+
+    #[test]
+    fn a_time_seek_goes_on_through_what_is_recovered_meanwhile() {
+        // When it begins, the first epoch has ended and is not recovered, so
+        // nothing behind it is released.
+        let base = 1_800_000_000_000_u64;
+        let (mut store, epochs) = one_record_each(EPOCHS, base);
+        let after = view(600, epochs.clone());
+        let mut epochs = epochs;
+        epochs[0].phase = Phase::Closing;
+        epochs[0].decision = None;
+        let before = view(400, epochs);
+        let shard_id = autobus_core::id::ShardId(0);
+        let shard = before.shard(shard_id).expect("shard");
+        let start = request(ReadStart::Time(base + 500), 100);
+        let mut reader = Reader::new(start, &before, shard, Offset::ZERO).expect("valid");
+        let first = reader.step(shard, Offset::ZERO, MonoTime::ZERO);
+        let (op, page) = page_for(&mut store, first);
+        let shard = after.shard(shard_id).expect("shard");
+        reader.on_page(shard, Offset::ZERO, &op, page);
+        let batch = loop {
+            match reader.step(shard, Offset::ZERO, MonoTime::ZERO) {
+                Step::Done(result) => break result.expect("batch"),
+                Step::Idle => break reader.finish().expect("batch"),
+                step => {
+                    let (op, page) = page_for(&mut store, step);
+                    reader.on_page(shard, Offset::ZERO, &op, page);
+                }
+            }
+        };
+        assert_eq!(shape(&batch).0, [format!("{EPOCHS}:1")]);
+    }
+
+    #[test]
+    fn a_time_seek_is_not_cut_short_by_the_page_bound() {
+        let base = 1_800_000_000_000_u64;
+        let (mut store, epochs) = one_record_each(EPOCHS, base);
         let state = view(600, epochs);
         // The seek goes on past the page bound to its first record.
         let batch = run(
@@ -2742,7 +2788,7 @@ mod tests {
                     let tail =
                         decision.is_some_and(|d| d.losses.iter().any(|l| l.last().is_none()));
                     let most = match (known, decision) {
-                        (Some(_), Some(d)) if !tail => d.end.get(),
+                        (Some(_), Some(d)) if !tail && !is_old => d.end.get(),
                         (Some(x), _) if !is_old => released(x, committed),
                         (None, _) if !is_old => continue,
                         _ => MOST + 2,
@@ -2846,7 +2892,10 @@ mod tests {
                 let max = 1 + dice.below(4) as usize;
                 let mut expected = owed[..due].to_vec();
                 expected.retain(|told| !matches!(told, Told::Record(_)));
-                full += usize::from(expected.len() > max);
+                if expected.len() > max {
+                    full += 1;
+                    expected.retain(|told| !matches!(told, Told::Trimmed(_)));
+                }
                 expected.drain(..expected.len().saturating_sub(max));
                 expected.extend(&owed[due..]);
                 empty += usize::from(expected.is_empty());

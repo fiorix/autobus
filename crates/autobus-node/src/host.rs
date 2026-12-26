@@ -33,21 +33,25 @@ use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::position::Cursor;
 use autobus_core::queue::QueueName;
 use autobus_core::registry::{
-    Command, NodeChange, NodeState, Outcome, RegistryClient, RegistryView,
+    Command, NodeChange, NodeState, Outcome, RegistryClient, RegistryView, Rejected,
 };
 use autobus_core::store::LocalStore;
 use autobus_core::time::MonoTime;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinSet;
 
-use autobus_core::wire::{JoinRequest, RegistryMessage};
+use autobus_core::wire::{JoinRequest, RebindRequest, RegistryMessage};
 
 use crate::core::{Alert, Answer, Clock, Core, Outbound, Probe};
 use crate::count::{About, Counted};
+use crate::grants::Fate;
 
 /// The longest the loop sleeps. The store's own timers, such as its flush
 /// interval, run on calls from the loop.
 const IDLE_TICK: Duration = Duration::from_millis(50);
+
+/// How often the loop looks for reads that nobody waits for any more.
+const READ_CALLERS: Duration = Duration::from_millis(100);
 
 /// The most control events the loop takes in a row before it looks at
 /// everything else that waits. Control goes first, and never alone for
@@ -83,6 +87,8 @@ enum Call {
     // authenticated as, or this node's own.
     Propose(Option<ClientKey>, Command, OutcomeReply),
     Rehearse(ClientKey, Command, OutcomeReply),
+    // An admin key that an operator left with this node, and its ID.
+    Grant([u8; 16], ClientKey, OutcomeReply),
 }
 
 type ViewReply = oneshot::Sender<Result<Arc<RegistryView>, NotReady>>;
@@ -255,6 +261,25 @@ impl Handle {
         )
     }
 
+    /// Asks the cluster for a new member ID on behalf of a node that has lost
+    /// its registry. The caller has checked that the link proved the key of
+    /// that node.
+    pub(crate) fn rebind(
+        &self,
+        request: RebindRequest,
+    ) -> impl Future<Output = Result<Outcome, AdminError>> + Send + use<> {
+        self.ask(
+            None,
+            Command::Rebind {
+                generation: request.generation,
+                node: request.node,
+                expect: request.previous,
+                operation: request.operation,
+                last_boot: request.last_boot,
+            },
+        )
+    }
+
     fn ask(
         &self,
         caller: Option<ClientKey>,
@@ -281,6 +306,20 @@ impl Handle {
             return Err(ReadError::Unavailable);
         }
         counted.await.unwrap_or(Err(ReadError::Unavailable))
+    }
+
+    /// Proposes an admin key on the word of this node, once.
+    pub(crate) async fn grant(&self, id: [u8; 16], key: ClientKey) -> Fate {
+        let (reply, outcome) = oneshot::channel();
+        if self.calls.send(Call::Grant(id, key, reply)).await.is_err() {
+            return Fate::Open;
+        }
+        match outcome.await.unwrap_or(Err(AdminError::UnknownOutcome)) {
+            Ok(Ok(_) | Err(Rejected::GrantUsed)) => Fate::Used,
+            Ok(Err(why)) => Fate::Refused(why),
+            // Not proposed, or without an answer.
+            Err(_) => Fate::Open,
+        }
     }
 
     /// Has this node reach others through `dial` from now on.
@@ -788,6 +827,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
         let mut next_id = 0_u64;
         let mut calls_open = true;
         let mut stop_passed_on = false;
+        let mut look_at_reads = self.clock.now();
         loop {
             if !stop_passed_on && self.shared.stopping.load(Ordering::Acquire) {
                 stop_passed_on = true;
@@ -821,6 +861,17 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 }
                 !reply.is_closed()
             });
+            // So does a read. One that looks for its starting time can have
+            // a long way to go, and there can be many that only wait.
+            if self.clock.now() >= look_at_reads {
+                look_at_reads = self.clock.now() + READ_CALLERS;
+                reads.retain(|id, reply| {
+                    if reply.is_closed() {
+                        self.core.drop_read(*id);
+                    }
+                    !reply.is_closed()
+                });
+            }
             for (id, answer) in self.core.take_answers() {
                 match (asks.remove(&id), answer) {
                     (Some(Asker::View(reply)), Answer::View(view)) => {
@@ -906,9 +957,11 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                         Some(Call::Fresh(reply)) if stopping => {
                             let _ = reply.send(Err(NotReady));
                         }
-                        Some(Call::Propose(_, _, reply) | Call::Rehearse(_, _, reply))
-                            if stopping =>
-                        {
+                        Some(
+                            Call::Propose(_, _, reply)
+                            | Call::Rehearse(_, _, reply)
+                            | Call::Grant(_, _, reply),
+                        ) if stopping => {
                             let _ = reply.send(Err(AdminError::NotReady));
                         }
                         Some(Call::Publish(publish, arrived, reply)) => {
@@ -961,6 +1014,22 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                             next_id += 1;
                             asks.insert(next_id, Asker::Outcome(reply));
                             self.core.rehearse(next_id, caller, command);
+                        }
+                        Some(Call::Grant(grant, key, reply)) => {
+                            if let Some(from) = self.core.boot() {
+                                next_id += 1;
+                                asks.insert(next_id, Asker::Outcome(reply));
+                                let command = Command::NodeGrant {
+                                    from,
+                                    grant,
+                                    key,
+                                    // The file does not say it yet.
+                                    seen: Slot(u64::MAX),
+                                };
+                                self.core.propose(next_id, command);
+                            } else {
+                                let _ = reply.send(Err(AdminError::NotReady));
+                            }
                         }
                         // Every handle is gone: nobody is left to serve.
                         // A closed channel stays readable, so it is not

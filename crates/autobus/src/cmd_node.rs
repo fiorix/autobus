@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use autobus_core::id::JoinToken;
 use autobus_core::peer::LinkClass;
+use autobus_core::registry::Rejected;
+use autobus_nats::nkey::encode_user_public_key;
 use autobus_nats::parse_roles;
 use autobus_node::Alert;
 use autobus_node::daemon::{self, InitOptions, JoinOptions, Notice, RunOptions};
@@ -475,6 +477,26 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
                 hex(&theirs.sha256)
             );
         }
+        Notice::KeyTaken { key, error } => {
+            let key = encode_user_public_key(key);
+            eprintln!("autobus: the admin key {key} that was left with this node is on record");
+            if let Some(error) = error {
+                eprintln!("autobus: its file is still there until the next start: {error}");
+            }
+        }
+        Notice::KeyWaits { key, reason } => {
+            let reason = match reason {
+                Rejected::NotVoter => "the node does not vote".to_owned(),
+                Rejected::NodeIs { state } => format!("the node is {state:?}").to_lowercase(),
+                other => format!("{other:?}"),
+            };
+            eprintln!(
+                "autobus: the admin key {} that was left with this node does not count: {reason}. \
+                 It is tried again with the next start",
+                encode_user_public_key(key)
+            );
+        }
+        Notice::KeyIgnored(error) => eprintln!("autobus: an admin key is left out: {error}"),
         Notice::Ready(true) => eprintln!("autobus: ready: clients are admitted"),
         Notice::Ready(false) => eprintln!("autobus: not ready: clients are turned away"),
     };
