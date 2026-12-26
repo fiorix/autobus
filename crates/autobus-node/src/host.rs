@@ -24,15 +24,16 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Wake, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use autobus_core::id::{ClientKey, NodeId, NodeKey, Permissions, Slot};
+use autobus_core::id::{ClientKey, EpochKey, NodeId, NodeKey, Permissions, Slot};
 use autobus_core::ingress::{
-    AdminError, Backend, NotReady, Publish, PublishAck, PublishError, PublishInfo, QueueInfo,
-    QueuePage, ReadBatch, ReadError, ReadRequest, ServerInfo,
+    AdminError, Backend, Holding, NotReady, Publish, PublishAck, PublishError, PublishInfo,
+    QueueInfo, QueuePage, ReadBatch, ReadError, ReadRequest, ServerInfo,
 };
 use autobus_core::metrics::{Histogram, Page};
 use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::position::Cursor;
 use autobus_core::queue::QueueName;
+use autobus_core::range::OffsetRange;
 use autobus_core::registry::{
     Command, NodeChange, NodeState, Outcome, RegistryClient, RegistryView, Rejected,
 };
@@ -91,10 +92,13 @@ enum Call {
     // An admin key that an operator left with this node, and its ID.
     Grant(Grant, OutcomeReply),
     Metrics(oneshot::Sender<Page>),
+    // Who has these records.
+    WhoHas(EpochKey, OffsetRange, HoldingsReply),
 }
 
 type ViewReply = oneshot::Sender<Result<Arc<RegistryView>, NotReady>>;
 type OutcomeReply = oneshot::Sender<Result<Outcome, AdminError>>;
+type HoldingsReply = oneshot::Sender<Option<Vec<Holding>>>;
 
 // Who waits for an answer of the registry.
 enum Asker {
@@ -596,6 +600,20 @@ impl Backend for Handle {
         }
     }
 
+    fn who_has(
+        &self,
+        key: EpochKey,
+        range: OffsetRange,
+    ) -> impl Future<Output = Result<Vec<Holding>, NotReady>> + Send {
+        let calls = self.calls.clone();
+        async move {
+            let (reply, said) = oneshot::channel();
+            let sent = calls.send(Call::WhoHas(key, range, reply)).await;
+            sent.map_err(|_| NotReady)?;
+            said.await.ok().flatten().ok_or(NotReady)
+        }
+    }
+
     fn metrics(&self) -> impl Future<Output = Result<Page, NotReady>> + Send {
         let calls = self.calls.clone();
         async move {
@@ -848,6 +866,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
         let mut reads: HashMap<u64, ReadReply> = HashMap::new();
         let mut counts: HashMap<u64, CountReply> = HashMap::new();
         let mut asks: HashMap<u64, Asker> = HashMap::new();
+        let mut looks: HashMap<u64, HoldingsReply> = HashMap::new();
         let mut next_id = 0_u64;
         let mut calls_open = true;
         let mut stop_passed_on = false;
@@ -879,6 +898,11 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
             for (id, result) in self.core.take_counts() {
                 if let Some(reply) = counts.remove(&id) {
                     let _ = reply.send(result);
+                }
+            }
+            for (id, said) in self.core.take_looks() {
+                if let Some(reply) = looks.remove(&id) {
+                    let _ = reply.send(said);
                 }
             }
             // A count is work for every disk, and ends with its caller.
@@ -1064,6 +1088,11 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                             } else {
                                 let _ = reply.send(Err(AdminError::NotReady));
                             }
+                        }
+                        Some(Call::WhoHas(key, range, reply)) => {
+                            next_id += 1;
+                            looks.insert(next_id, reply);
+                            self.core.who_has(next_id, key, range);
                         }
                         Some(Call::Metrics(reply)) => {
                             let _ = reply.send(self.metrics(&waits));

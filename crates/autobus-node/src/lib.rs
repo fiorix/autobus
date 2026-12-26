@@ -15,6 +15,7 @@ mod holdings;
 pub mod host;
 mod identity;
 pub mod local;
+mod look;
 mod mend;
 mod peers;
 mod piece;

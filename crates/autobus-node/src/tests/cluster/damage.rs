@@ -8,11 +8,13 @@ const NAME: &str = "orders";
 
 impl Cluster {
     // Three records, in an epoch that has ended since and is on record as
-    // held by all three nodes. Every node has compared what it holds.
+    // held by all three nodes. Every node has compared what it holds. Each
+    // record is in a block of its own, as damage takes a whole block.
     fn with_an_epoch_that_ended() -> Self {
         let mut cluster = Self::new();
         for _ in 0..3 {
             cluster.publish(3, NAME, None).expect("acknowledged");
+            cluster.pass(2_000);
         }
         cluster.end_epoch();
         cluster
@@ -168,4 +170,34 @@ fn what_nobody_surely_has_is_waited_for() {
     for node in 1..=3 {
         assert_eq!(cluster.read(node, NAME), ["1:1", "1:2", "1:3"]);
     }
+}
+
+/// Before records are given up every node reads what it has of them. One that
+/// is down says nothing, which is not that it has nothing.
+#[test]
+fn every_node_says_what_it_has_of_a_stretch() {
+    let mut cluster = Cluster::with_an_epoch_that_ended();
+    let (file, at) = cluster.on_its_disk(1)[1].clone();
+    let disk = &cluster.members[0].disk;
+    disk.corrupt(&file, at, 1).expect("a bit flips");
+    let key = cluster.first_epoch().key;
+    let range = |first, last| OffsetRange::new(Offset::new(first)?, Offset::new(last)?);
+    let whole = range(1, 9).expect("a range");
+    let said = |cluster: &mut Cluster, ms: u64| {
+        cluster.core(3).who_has(7, key, whole);
+        cluster.settle();
+        cluster.pass(ms);
+        let mut looks = cluster.core(3).take_looks();
+        let (id, said) = looks.pop().expect("an answer");
+        assert_eq!((id, looks.len()), (7, 0));
+        let said = said.expect("it could look").into_iter();
+        said.map(|held| (held.node.0, held.has)).collect::<Vec<_>>()
+    };
+    let all = Some(Vec::from_iter(range(1, 3)));
+    let some = Some(Vec::from_iter(range(1, 1).into_iter().chain(range(3, 3))));
+    let wanted = vec![(1, some.clone()), (2, all.clone()), (3, all.clone())];
+    assert_eq!(said(&mut cluster, 1), wanted);
+    cluster.crash(2);
+    let wanted = vec![(1, some), (2, None), (3, all)];
+    assert_eq!(said(&mut cluster, 30_000), wanted);
 }
