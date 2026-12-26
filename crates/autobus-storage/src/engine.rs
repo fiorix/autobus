@@ -62,6 +62,7 @@ struct Epoch {
     fence: Option<FenceReceipt>,
     sealed: Option<TailReport>,
     last: MonoTime,
+    // Of the last record. None before it has a later one.
     timestamp: u64,
 }
 
@@ -96,6 +97,10 @@ impl Epoch {
             unavailable: self.unavailable.clone(),
             committed: self.committed,
             retained_bytes: self.durable_bytes,
+            newest_ms: match self.durable == self.floor && self.beyond.is_empty() {
+                true => 0,
+                false => self.timestamp,
+            },
         }
     }
     // Whether the report says that anything of `range` is here. It speaks
@@ -261,6 +266,7 @@ impl Store {
             e.floor = s.floor;
             e.tail = s.durable;
             e.hold(coverage.held(s.floor));
+            e.timestamp = coverage.newest_ms;
             e.committed = saved.committed.max(coverage.commit).max(s.floor);
             e.unavailable = s.unavailable.clone();
             e.dirty = !s.clean;

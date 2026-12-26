@@ -1138,7 +1138,7 @@ mod ext4 {
         fs::write(&journal, &bytes).unwrap();
         let error = ProvisionLock::acquire(&dir.0, None, false).map(drop);
         let said = error.unwrap_err().to_string();
-        for part in ["meta.journal", "ABMETA01", "ABMETA02"] {
+        for part in ["meta.journal", "ABMETA01", "ABMETA03"] {
             assert!(said.contains(part), "{said}");
         }
         assert_eq!(fs::read(&journal).unwrap(), bytes);
