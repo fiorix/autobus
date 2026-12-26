@@ -946,7 +946,7 @@ impl State {
         ensure(
             self.tokens
                 .values()
-                .all(|t| t.expires_ms > self.clock.time_ms && t.uses_left <= t.uses),
+                .all(|t| t.is_possible(self.clock.time_ms, self.last_expiry_ms())),
             "a token beyond its terms",
         )?;
         for (index, shard) in self.shards.iter().enumerate() {

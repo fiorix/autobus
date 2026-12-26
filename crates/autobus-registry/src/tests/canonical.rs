@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use autobus_core::id::{Paths, Permissions, ShardId, TokenId};
 use autobus_core::registry::{
-    Applied, Changed, Command, ExpectedState, NodeChange, Phase, SettingsChange, StopEvidence,
+    Applied, Changed, Command, ExpectedState, MAX_TOKEN_LIFE_MS, NodeChange, Phase, SettingsChange,
+    StopEvidence,
 };
 
 use sha2::{Digest, Sha256};
@@ -921,7 +922,7 @@ fn restore(applied: Slot, state: crate::state::State) -> Result<Registry, Snapsh
 #[test]
 fn impossible_states_are_refused() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [Edit; 72] = [
+    let edits: [Edit; 73] = [
         |s| s.cluster.shard_count += 1,
         |s| s.cluster.settings.liveness_interval_ms = s.cluster.settings.node_timeout_ms,
         |s| s.cluster.generations.clear(),
@@ -952,6 +953,7 @@ fn impossible_states_are_refused() {
         |s| node_of(s).replica = ReplicaId(2),
         |s| token_of(s).uses_left = 3,
         |s| token_of(s).expires_ms = s.clock.time_ms,
+        |s| token_of(s).expires_ms = s.clock.time_ms + MAX_TOKEN_LIFE_MS + 1,
         |s| s.cluster.voters.clear(),
         |s| s.cluster.voters.push(ReplicaId(1)),
         |s| s.cluster.voters.push(ReplicaId(9)),

@@ -2,7 +2,9 @@
 //! longer make any.
 
 use autobus_core::id::{Permissions, TokenId};
-use autobus_core::registry::{ExpectedState, KeyView, NodeChange, SettingsChange, StopEvidence};
+use autobus_core::registry::{
+    ExpectedState, KeyView, MAX_TOKEN_LIFE_MS, NodeChange, SettingsChange, StopEvidence,
+};
 
 use super::leaving::{cancel, demote};
 use super::moves::{drain, set_config, undrain};
@@ -319,8 +321,6 @@ fn a_revoked_token_admits_nobody_and_stays_until_it_expires() {
         by: ADMIN,
         token: TOKEN,
     };
-    let unknown = rig.run(revoke.clone());
-    assert_eq!(unknown, Err(Rejected::TokenRefused));
     rig.run(token(ADMIN, TOKEN, 5_000)).expect("token");
     assert_eq!(rig.run(revoke.clone()), Ok(Applied::RevokeToken));
     let before = rig.state_bytes();
@@ -335,7 +335,65 @@ fn a_revoked_token_admits_nobody_and_stays_until_it_expires() {
     assert!(rig.view().tokens.contains_key(&TOKEN));
     rig.elapse(1);
     assert!(rig.view().tokens.is_empty());
-    assert_eq!(rig.run(revoke), Err(Rejected::TokenRefused));
     let late = rig.run(token(ADMIN, TOKEN, 5_000));
     assert_eq!(late, Err(Rejected::TokenRefused));
+}
+
+/// Whoever does not know what became of a creation revokes the token, and
+/// the creation may come after that.
+#[test]
+fn a_token_that_is_revoked_before_it_is_made_admits_nobody() {
+    let mut rig = Rig::new(1, 1, 1);
+    rig.set_key(ADMIN, SECOND, Permissions::ALL).expect("set");
+    rig.elapse(700);
+    let revoke = |by| Command::RevokeToken { by, token: TOKEN };
+    let stranger = rig.run(revoke(THIRD));
+    assert_eq!(stranger, Err(Rejected::NotPermitted));
+    assert!(rig.view().tokens.is_empty());
+    assert_eq!(rig.run(revoke(SECOND)), Ok(Applied::RevokeToken));
+    let until_ms = 700 + MAX_TOKEN_LIFE_MS;
+    let noted = rig.view().tokens[&TOKEN];
+    assert_eq!((noted.by, noted.uses_left), (SECOND, 0));
+    assert_eq!((noted.roles, noted.expires_ms), (Roles::NONE, until_ms));
+
+    // The longest that can have been asked for before.
+    let creations = [
+        token(ADMIN, TOKEN, 5_000),
+        token(SECOND, TOKEN, until_ms),
+        // Nobody asks for this, and it is what is on record.
+        Command::TokenCreate {
+            by: SECOND,
+            token: TOKEN,
+            secret_sha256: [0; 32],
+            expires_ms: until_ms,
+            uses: 0,
+            roles: Roles::NONE,
+        },
+    ];
+    let hold = |rig: &mut Rig| {
+        let before = rig.state_bytes();
+        for creation in &creations {
+            let refused = rig.run(creation.clone());
+            assert_eq!(refused, Err(Rejected::TokenRefused), "{creation:?}");
+        }
+        let refused = rig.run(admit(TOKEN, 5_000, 2));
+        assert_eq!(refused, Err(Rejected::TokenRefused));
+        assert_eq!(rig.state_bytes(), before);
+    };
+    hold(&mut rig);
+    // Again it changes nothing, also not for how long that is on record.
+    rig.tick(100).expect("tick");
+    let before = rig.state_bytes();
+    assert_eq!(rig.run(revoke(ADMIN)), Ok(Applied::RevokeToken));
+    assert_eq!(rig.state_bytes(), before);
+
+    rig.edit(|state| state.clock.time_ms = until_ms - 1);
+    hold(&mut rig);
+    rig.tick(1).expect("tick");
+    assert!(rig.view().tokens.is_empty());
+    // Now they have expired by themselves.
+    for creation in &creations[..2] {
+        let refused = rig.run(creation.clone());
+        assert_eq!(refused, Err(Rejected::TokenRefused));
+    }
 }

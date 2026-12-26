@@ -448,11 +448,18 @@ impl Crowd {
                 self.seen.insert("the last admin");
                 self.admins() == [*key]
             }
-            (Err(Rejected::TokenRefused), Command::TokenCreate { expires_ms, .. }) => {
-                *expires_ms <= before.time_ms
-            }
-            (Err(Rejected::TokenRefused), Command::RevokeToken { token, .. }) => {
-                !before.tokens.contains_key(token)
+            (
+                Err(Rejected::TokenRefused),
+                Command::TokenCreate {
+                    token, expires_ms, ..
+                },
+            ) => {
+                let noted = before.tokens.get(token);
+                let is_revoked = noted.is_some_and(|token| token.uses_left == 0);
+                if is_revoked {
+                    self.seen.insert("revoked before it was made");
+                }
+                *expires_ms <= before.time_ms || is_revoked
             }
             (Err(Rejected::NodeIs { state }), _) => Some(*state) == was_in,
             (Err(Rejected::StillVotes), _) => {
@@ -884,6 +891,7 @@ fn every_schedule_of_operators_and_failures_ends_in_place() {
         "no slot",
         "other times",
         "removed",
+        "revoked before it was made",
         "revoked on the way",
         "several in a slot",
         "several moves at once",
