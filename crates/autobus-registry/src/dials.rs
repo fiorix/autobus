@@ -266,7 +266,7 @@ impl Dials {
             (self.is_void, self.enough) = (false, None);
             for node in self.nodes.values_mut() {
                 if let Some(failed) = &mut node.failed {
-                    (failed.is_vouched, failed.proven) = (false, None);
+                    failed.proven = None;
                 }
             }
         }
