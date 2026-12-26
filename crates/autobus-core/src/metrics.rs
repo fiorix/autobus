@@ -118,6 +118,20 @@ impl Page {
         self.labelled(name, label, values);
     }
 
+    /// Adds times that go up and down, one for each value of `label`.
+    pub fn ages(
+        &mut self,
+        name: &'static str,
+        help: &'static str,
+        label: &'static str,
+        values: impl IntoIterator<Item = (&'static str, Duration)>,
+    ) {
+        debug_assert!(name.ends_with("_seconds"), "{name} is a time");
+        self.head(name, help, Kind::Gauge);
+        let values = values.into_iter();
+        self.labelled(name, label, values.map(|(of, value)| (of, seconds(value))));
+    }
+
     /// Adds how long something took.
     pub fn histogram(&mut self, name: &'static str, help: &'static str, values: &Histogram) {
         debug_assert!(name.ends_with("_seconds"), "{name} is a time");
@@ -175,7 +189,7 @@ impl Page {
         &mut self,
         name: &str,
         label: &str,
-        values: impl IntoIterator<Item = (&'static str, u64)>,
+        values: impl IntoIterator<Item = (&'static str, impl std::fmt::Display)>,
     ) {
         debug_assert!(is_plain(label), "{label} is no label");
         for (of, value) in values {
@@ -218,6 +232,12 @@ mod tests {
             "pool",
             [("append", 10), ("read", 0)],
         );
+        page.ages(
+            "autobus_silent_seconds",
+            "Time without an answer.",
+            "disk",
+            [("journal", Duration::from_millis(1_500))],
+        );
         let expected = "\
 # HELP autobus_stores_total Records stored.
 # TYPE autobus_stores_total counter
@@ -232,6 +252,9 @@ autobus_oldest_unsynced_seconds 1.250003
 # TYPE autobus_pool_bytes gauge
 autobus_pool_bytes{pool=\"append\"} 10
 autobus_pool_bytes{pool=\"read\"} 0
+# HELP autobus_silent_seconds Time without an answer.
+# TYPE autobus_silent_seconds gauge
+autobus_silent_seconds{disk=\"journal\"} 1.500000
 ";
         assert_eq!(page.into_text(), expected);
     }

@@ -205,12 +205,12 @@ async fn auth_permissions_and_non_fatal_err_keep_connection_open() {
     );
 
     // 4. Connection is STILL open: subscribe to valid reply inbox and check 403
-    //    envelope with reply + 501 for unsupported $AB.API.CLUSTER.UPGRADE_FINALIZE.
+    //    envelope with reply + 501 for unsupported $AB.API.UNKNOWN.ENDPOINT.
     let mut batch = Vec::new();
     batch.extend_from_slice(&encode_sub("_INBOX.mux.*", "2"));
     batch.extend_from_slice(&encode_pub("orders", Some("_INBOX.mux.1"), b"hi"));
     batch.extend_from_slice(&encode_pub(
-        "$AB.API.CLUSTER.UPGRADE_FINALIZE",
+        "$AB.API.UNKNOWN.ENDPOINT",
         Some("_INBOX.mux.2"),
         b"{}",
     ));
@@ -1838,6 +1838,7 @@ async fn revoke_key_barrier_enforces_permission_changes_across_pub_read_admin_an
             full: false,
             up: true,
             boot: Some(Slot(1)),
+            binary: None,
             stopped: false,
             suspected_by: BTreeMap::new(),
             banned: Vec::new(),

@@ -486,6 +486,10 @@ impl LocalStore for Stepped {
     fn disks(&self) -> StoreWork {
         self.disks
     }
+
+    fn metrics(&self, page: &mut autobus_core::metrics::Page) {
+        self.store.metrics(page);
+    }
 }
 
 fn storage_config() -> autobus_storage::Config {

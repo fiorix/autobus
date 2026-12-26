@@ -109,6 +109,7 @@ fn build_rich_view() -> Arc<RegistryView> {
                 full: id == 3,
                 up: id != 4 && id != 6,
                 boot: if id == 6 { None } else { Some(Slot(10 + id)) },
+                binary: None,
                 stopped: id == 6,
                 suspected_by,
                 banned: Vec::new(),
@@ -736,7 +737,7 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
         br#"{"unexpected":true}"#,
     ));
     batch.extend_from_slice(&encode_pub(
-        "$AB.API.CLUSTER.UPGRADE_FINALIZE",
+        "$AB.API.UNKNOWN.ENDPOINT",
         Some("_INBOX.adm.4"),
         b"{}",
     ));
@@ -3077,6 +3078,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
                 full: false,
                 up: false,
                 boot: Some(Slot(14)),
+                binary: None,
                 stopped: false,
                 suspected_by: std::collections::BTreeMap::new(),
                 banned: Vec::new(),
@@ -3097,6 +3099,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
                 full: false,
                 up: false,
                 boot: Some(Slot(15)),
+                binary: None,
                 stopped: false,
                 suspected_by: std::collections::BTreeMap::new(),
                 banned: Vec::new(),
@@ -3713,6 +3716,7 @@ fn build_ops_view() -> RegistryView {
                 full: id == 4,
                 up: true,
                 boot: Some(Slot(5 + id)),
+                binary: None,
                 stopped: false,
                 suspected_by: BTreeMap::new(),
                 banned: Vec::new(),
@@ -5242,6 +5246,7 @@ async fn update_roles_keys_tokens_rebalance_and_multipage_lists_at_edge() {
                 full: false,
                 up: false,
                 boot: None,
+                binary: None,
                 stopped: false,
                 suspected_by: BTreeMap::new(),
                 banned: Vec::new(),
@@ -7666,6 +7671,7 @@ async fn force_end_cut_off_epochs_and_non_member_declared_loss_end_to_end() {
                 full: false,
                 up,
                 boot: Some(Slot(boot_slot)),
+                binary: None,
                 stopped: !up,
                 suspected_by: BTreeMap::new(),
                 banned: Vec::new(),
@@ -8427,6 +8433,463 @@ async fn admit_clients_admins_only_edge_behavior_and_node_destroyed_flag() {
     assert!(
         matches!(unknown_after, ClientError::Auth(_)),
         "expected permanent Auth refusal after admit-clients, got {unknown_after:?}"
+    );
+
+    admin_client.close().await;
+    handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+#[tokio::test]
+async fn cluster_upgrade_finalize_scenarios_and_node_list_binary_versions() {
+    use std::collections::BTreeSet;
+
+    use autobus_core::registry::{Applied, BinaryVersion, Command};
+    use autobus_nats::{ClusterUpgradeFinalizeRequest, NodeListRequest, OldNodeInfo};
+    use tokio_tungstenite::connect_async;
+    use tokio_tungstenite::tungstenite::Message;
+
+    type NodeSpec<'a> = (u64, NodeState, bool, Option<(&'a str, u32)>);
+
+    const UPGRADE_CLUSTER: ClusterId = ClusterId([0x62; 16]);
+    const GEN: GenerationId = GenerationId([0x61; 16]);
+
+    let make_view = |cluster_version: u32,
+                     admin_key: autobus_core::id::ClientKey,
+                     read_key: autobus_core::id::ClientKey,
+                     specs: &[NodeSpec<'_>]|
+     -> Arc<RegistryView> {
+        let mut nodes = BTreeMap::new();
+        for &(id, state, up, bin) in specs {
+            nodes.insert(
+                NodeId(id),
+                NodeView {
+                    replica: ReplicaId(id as u32),
+                    rebind: None,
+                    key: NodeKey([id as u8; 32]),
+                    url: format!("ws://127.0.0.1:{}", 17_500 + id),
+                    zone: Some("z1".into()),
+                    roles: Roles::ALL,
+                    weight: 10,
+                    state,
+                    changed: Slot(1),
+                    full: false,
+                    up,
+                    boot: bin.map(|_| Slot(10 + id)),
+                    binary: bin.map(|(name, max_cluster)| BinaryVersion {
+                        name: name.to_owned(),
+                        max_cluster,
+                    }),
+                    stopped: false,
+                    suspected_by: BTreeMap::new(),
+                    banned: Vec::new(),
+                },
+            );
+        }
+        let mut keys = BTreeMap::new();
+        keys.insert(
+            admin_key,
+            KeyView {
+                permissions: Permissions::ALL,
+                name: Some("admin".into()),
+                by: None,
+                changed: Slot(1),
+            },
+        );
+        keys.insert(
+            read_key,
+            KeyView {
+                permissions: Permissions::READ,
+                name: Some("reader".into()),
+                by: Some(KeyAuthor::Admin(admin_key)),
+                changed: Slot(1),
+            },
+        );
+        Arc::new(RegistryView {
+            applied: Slot(20),
+            time_ms: 10_000,
+            tick_seq: 1,
+            cluster: Arc::new(ClusterView {
+                cluster_id: UPGRADE_CLUSTER,
+                cluster_version,
+                generations: vec![GEN],
+                begins: vec![Slot(1)],
+                destroyed: BTreeSet::new(),
+                admins_only: false,
+                shard_count: 1,
+                max_payload: 1 << 20,
+                max_dedup_window_ms: 120_000,
+                settings: Settings::default(),
+                configured: Slot(1),
+                voters: vec![ReplicaId(1)],
+                elected: Slot(1),
+                change: None,
+                rebalance: None,
+            }),
+            nodes: Arc::new(nodes),
+            keys: Arc::new(keys),
+            tokens: Arc::default(),
+            shards: Vec::new(),
+        })
+    };
+
+    let backend = StubBackend::new(UPGRADE_CLUSTER, GEN);
+    let admin_seed = NKeySeed::generate_user();
+    let read_seed = NKeySeed::generate_user();
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    backend.grant_key(read_seed.client_key(), Permissions::READ);
+
+    backend.set_registry_view(Some(make_view(
+        1,
+        admin_seed.client_key(),
+        read_seed.client_key(),
+        &[
+            (1, NodeState::Active, true, Some(("0.1.0", 1))),
+            (2, NodeState::Active, false, None),
+        ],
+    )));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let (server, handle) =
+        Server::from_listener(listener, Arc::clone(&backend), ServerConfig::default())
+            .expect("server");
+    let ws_url = format!("ws://{}", handle.local_addr());
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+
+    let admin_client = Client::connect(ClientConfig {
+        servers: vec![ws_url.clone()],
+        seed: admin_seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(5),
+        verbose: false,
+    })
+    .await
+    .expect("admin connect");
+
+    let read_client = Client::connect(ClientConfig {
+        servers: vec![ws_url.clone()],
+        seed: read_seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(5),
+        verbose: false,
+    })
+    .await
+    .expect("read connect");
+
+    // 1. Read-only key is refused with 403 permission_denied.
+    let perm_err = read_client
+        .upgrade_finalize(&ClusterUpgradeFinalizeRequest::default())
+        .await
+        .expect_err("read key must be refused");
+    assert!(
+        matches!(
+            perm_err,
+            ClientError::Server(ref env)
+                if env.error.code == 403 && env.error.reason == "permission_denied"
+        ),
+        "perm_err={perm_err:?}"
+    );
+    read_client.close().await;
+
+    // 2. NODE.LIST exposes binary_version and max_cluster_version (None when unbooted).
+    let list = admin_client
+        .node_list(&NodeListRequest::default())
+        .await
+        .expect("node list");
+    assert_eq!(list.nodes.len(), 2);
+    assert_eq!(list.nodes[0].binary_version.as_deref(), Some("0.1.0"));
+    assert_eq!(list.nodes[0].max_cluster_version, Some(1));
+    assert_eq!(list.nodes[1].binary_version, None);
+    assert_eq!(list.nodes[1].max_cluster_version, None);
+
+    // 3. Unknown request field (such as an operator-supplied target) is rejected.
+    {
+        let (mut raw_ws, _) = connect_async(&ws_url).await.expect("raw ws connect");
+        let mut parser = autobus_nats::ServerParser::new(4096, 65_536);
+        let ServerOp::Info(info) = next_op(&mut raw_ws, &mut parser).await else {
+            panic!("expected INFO");
+        };
+        let nonce = info.nonce.expect("nonce");
+        let connect = ConnectInfo {
+            verbose: false,
+            pedantic: false,
+            nkey: Some(admin_seed.public_key()),
+            sig: Some(admin_seed.sign_nonce(&nonce).expect("sign")),
+            headers: true,
+            name: Some("upgrade-bad-field".into()),
+            lang: Some("test".into()),
+            version: Some("1".into()),
+            protocol: Some(1),
+            echo: Some(false),
+            no_responders: Some(true),
+        };
+        let mut batch = Vec::new();
+        batch.extend_from_slice(&encode_connect(&connect));
+        batch.extend_from_slice(&encode_sub("_INBOX.upg.*", "1"));
+        batch.extend_from_slice(&encode_pub(
+            "$AB.API.CLUSTER.UPGRADE_FINALIZE",
+            Some("_INBOX.upg.1"),
+            br#"{"target":2}"#,
+        ));
+        raw_ws
+            .send(Message::Binary(Bytes::from(batch)))
+            .await
+            .expect("send bad upgrade request");
+        let ServerOp::Msg { payload, .. } = next_op(&mut raw_ws, &mut parser).await else {
+            panic!("expected MSG");
+        };
+        let bad_env: ErrorEnvelope = serde_json::from_slice(&payload).expect("error envelope");
+        assert_eq!(bad_env.error.code, 400);
+        assert_eq!(bad_env.error.reason, "invalid_request");
+        let _ = raw_ws.close(None).await;
+    }
+
+    // 4. Never-booted counting node blocks even when all booted nodes are at version 1.
+    let unbooted_resp = admin_client
+        .upgrade_finalize(&ClusterUpgradeFinalizeRequest::default())
+        .await
+        .expect("unbooted check");
+    assert_eq!(unbooted_resp.current_version, 1);
+    assert_eq!(unbooted_resp.target_version, 1);
+    assert!(!unbooted_resp.changed);
+    assert!(!unbooted_resp.nodes[0].blocking);
+    assert!(unbooted_resp.nodes[1].counts && unbooted_resp.nodes[1].blocking);
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // 5. Nothing to do: all booted nodes can follow only version 1.
+    backend.set_registry_view(Some(make_view(
+        1,
+        admin_seed.client_key(),
+        read_seed.client_key(),
+        &[
+            (1, NodeState::Active, true, Some(("0.1.0", 1))),
+            (2, NodeState::Active, true, Some(("0.1.0", 1))),
+        ],
+    )));
+    let noop = admin_client
+        .upgrade_finalize(&ClusterUpgradeFinalizeRequest::default())
+        .await
+        .expect("noop");
+    assert_eq!(noop.current_version, 1);
+    assert_eq!(noop.target_version, 1);
+    assert!(!noop.changed);
+    assert!(noop.nodes.iter().all(|n| !n.blocking));
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // 6. One active node cannot follow 2; one down active node cannot follow 2;
+    //    one never-booted node while another supports 2.
+    for (label, specs) in [
+        (
+            "active old",
+            vec![
+                (1, NodeState::Active, true, Some(("0.2.0", 2))),
+                (2, NodeState::Active, true, Some(("0.1.0", 1))),
+            ],
+        ),
+        (
+            "down old",
+            vec![
+                (1, NodeState::Active, true, Some(("0.2.0", 2))),
+                (2, NodeState::Active, false, Some(("0.1.0", 1))),
+            ],
+        ),
+        (
+            "never booted",
+            vec![
+                (1, NodeState::Active, true, Some(("0.2.0", 2))),
+                (2, NodeState::Active, false, None),
+            ],
+        ),
+    ] {
+        backend.set_registry_view(Some(make_view(
+            1,
+            admin_seed.client_key(),
+            read_seed.client_key(),
+            &specs,
+        )));
+        let resp = admin_client
+            .upgrade_finalize(&ClusterUpgradeFinalizeRequest::default())
+            .await
+            .expect(label);
+        assert_eq!(resp.current_version, 1, "{label}");
+        assert_eq!(resp.target_version, 1, "{label}");
+        assert!(!resp.changed, "{label}");
+        assert!(!resp.nodes[0].blocking, "{label}");
+        assert!(resp.nodes[1].counts && resp.nodes[1].blocking, "{label}");
+        assert!(backend.recorded_admin_commands().is_empty(), "{label}");
+    }
+
+    // 7. Old/unbooted nodes that are blocked or removed are excluded; dry_run
+    //    rehearses without changing cluster_version, and real call advances to 2.
+    backend.set_registry_view(Some(make_view(
+        1,
+        admin_seed.client_key(),
+        read_seed.client_key(),
+        &[
+            (1, NodeState::Active, true, Some(("0.2.0", 2))),
+            (2, NodeState::Draining, false, Some(("0.2.0", 2))),
+            (3, NodeState::Blocked, false, Some(("0.1.0", 1))),
+            (4, NodeState::Removed, false, None),
+        ],
+    )));
+    let dry = admin_client
+        .upgrade_finalize(&ClusterUpgradeFinalizeRequest { dry_run: true })
+        .await
+        .expect("dry run");
+    assert!(dry.dry_run);
+    assert_eq!(dry.current_version, 1);
+    assert_eq!(dry.target_version, 2);
+    assert!(!dry.changed);
+    assert!(dry.nodes[0].counts && !dry.nodes[0].blocking);
+    assert!(dry.nodes[1].counts && !dry.nodes[1].blocking);
+    assert!(!dry.nodes[2].counts && !dry.nodes[2].blocking);
+    assert!(!dry.nodes[3].counts && !dry.nodes[3].blocking);
+    assert_eq!(
+        backend.recorded_rehearse_commands(),
+        vec![(
+            admin_seed.client_key(),
+            Command::UpgradeFinalize {
+                by: admin_seed.client_key(),
+                target: 2,
+            }
+        )]
+    );
+    assert!(backend.recorded_admin_commands().is_empty());
+    assert_eq!(
+        admin_client
+            .cluster_info()
+            .await
+            .expect("info")
+            .cluster_version,
+        1
+    );
+
+    let real = admin_client
+        .upgrade_finalize(&ClusterUpgradeFinalizeRequest { dry_run: false })
+        .await
+        .expect("real finalize");
+    assert!(!real.dry_run);
+    assert_eq!(real.current_version, 1);
+    assert_eq!(real.target_version, 2);
+    assert!(real.changed);
+    assert_eq!(
+        admin_client
+            .cluster_info()
+            .await
+            .expect("info")
+            .cluster_version,
+        2
+    );
+
+    // 8. Reply lost after apply and command repeated: first call applies
+    //    cluster_version=2 then loses its reply (UnknownOutcome); retry sees
+    //    cluster_version=2 and returns 200 OK with changed=false.
+    backend.clear_admin_commands();
+    backend.set_registry_view(Some(make_view(
+        1,
+        admin_seed.client_key(),
+        read_seed.client_key(),
+        &[
+            (1, NodeState::Active, true, Some(("0.2.0", 2))),
+            (2, NodeState::Active, true, Some(("0.2.0", 2))),
+        ],
+    )));
+    backend.script_admin_apply_then_err(AdminError::UnknownOutcome);
+    let lost_err = admin_client
+        .upgrade_finalize(&ClusterUpgradeFinalizeRequest::default())
+        .await
+        .expect_err("lost reply must return UnknownOutcome");
+    assert!(
+        matches!(
+            lost_err,
+            ClientError::Server(ref env)
+                if env.error.code == 504 && env.error.reason == "unknown_outcome"
+        ),
+        "lost_err={lost_err:?}"
+    );
+    assert_eq!(
+        admin_client
+            .cluster_info()
+            .await
+            .expect("info")
+            .cluster_version,
+        2
+    );
+
+    let repeated = admin_client
+        .upgrade_finalize(&ClusterUpgradeFinalizeRequest::default())
+        .await
+        .expect("safe repeat after lost reply");
+    assert_eq!(repeated.current_version, 2);
+    assert_eq!(repeated.target_version, 2);
+    assert!(!repeated.changed);
+    assert!(repeated.nodes.iter().all(|n| !n.blocking));
+    assert_eq!(backend.recorded_admin_commands().len(), 1);
+
+    // Racing idempotent repeat where registry itself replies is_new=false.
+    backend.set_registry_view(Some(make_view(
+        1,
+        admin_seed.client_key(),
+        read_seed.client_key(),
+        &[(1, NodeState::Active, true, Some(("0.2.0", 2)))],
+    )));
+    backend.script_admin(Ok(Ok(Applied::UpgradeFinalize { is_new: false })));
+    let idempotent = admin_client
+        .upgrade_finalize(&ClusterUpgradeFinalizeRequest::default())
+        .await
+        .expect("is_new=false repeat");
+    assert_eq!(idempotent.current_version, 2);
+    assert_eq!(idempotent.target_version, 2);
+    assert!(!idempotent.changed);
+
+    // 9. Race rejections between view read and apply: NodesTooOld and VersionOver.
+    backend.script_admin(Ok(Err(Rejected::NodesTooOld {
+        nodes: vec![(NodeId(2), Some(1)), (NodeId(3), None)],
+    })));
+    let too_old_err = admin_client
+        .upgrade_finalize(&ClusterUpgradeFinalizeRequest::default())
+        .await
+        .expect_err("NodesTooOld must fail");
+    assert!(
+        matches!(
+            too_old_err,
+            ClientError::Server(ref env)
+                if env.error.code == 409
+                    && env.error.reason == "nodes_too_old"
+                    && env.error.description.contains("node 2 (max cluster version 1)")
+                    && env.error.description.contains("node 3 (not booted)")
+                    && env.error.old_nodes
+                        == Some(vec![
+                            OldNodeInfo {
+                                node_id: 2,
+                                max_cluster_version: Some(1),
+                            },
+                            OldNodeInfo {
+                                node_id: 3,
+                                max_cluster_version: None,
+                            },
+                        ])
+        ),
+        "too_old_err={too_old_err:?}"
+    );
+
+    backend.script_admin(Ok(Err(Rejected::VersionOver { now: 3 })));
+    let version_over_err = admin_client
+        .upgrade_finalize(&ClusterUpgradeFinalizeRequest::default())
+        .await
+        .expect_err("VersionOver must fail");
+    assert!(
+        matches!(
+            version_over_err,
+            ClientError::Server(ref env)
+                if env.error.code == 409
+                    && env.error.reason == "version_over"
+                    && env.error.cluster_version == Some(3)
+                    && env.error.description.contains("version 3")
+        ),
+        "version_over_err={version_over_err:?}"
     );
 
     admin_client.close().await;

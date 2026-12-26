@@ -32,6 +32,12 @@ impl Watch {
             .map(|at| at + BETWEEN_LOOKS)
     }
 
+    /// For how long calls have been open and none has returned, as of the last
+    /// look.
+    pub fn silent(&self) -> Duration {
+        self.silent
+    }
+
     /// Takes the count at `now`, and says whether the disk has stopped
     /// answering.
     pub fn stuck(&mut self, now: MonoTime, work: DiskWork) -> bool {

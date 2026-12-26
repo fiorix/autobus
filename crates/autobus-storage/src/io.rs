@@ -30,13 +30,16 @@ pub(crate) struct AlignedBuf {
 }
 
 impl AlignedBuf {
+    /// The memory that one of this length takes.
+    pub fn allocated(len: usize, align: usize) -> usize {
+        len.saturating_add(align - 1)
+    }
+
     pub fn new(len: usize, align: usize) -> io::Result<Self> {
         if !align.is_power_of_two() || align < PAGE || len == 0 || !len.is_multiple_of(align) {
             return Err(invalid("invalid direct IO size or alignment"));
         }
-        let size = len
-            .checked_add(align - 1)
-            .ok_or_else(|| invalid("buffer overflow"))?;
+        let size = Self::allocated(len, align);
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(size).map_err(Error::other)?;
         bytes.resize(size, 0u8);
