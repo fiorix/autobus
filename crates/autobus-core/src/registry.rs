@@ -14,6 +14,7 @@ use crate::id::{
     ClientKey, ClusterId, Epoch, EpochKey, GenerationId, Incarnation, Member, NodeId, NodeKey,
     Offset, Paths, Permissions, ReplicaId, Roles, ShardId, Slot, TokenId,
 };
+use crate::metrics::Page;
 use crate::peer::PeerId;
 use crate::position::{Cursor, LogPoint};
 use crate::range::{LossRange, OffsetRange, retained};
@@ -2848,6 +2849,13 @@ pub trait RegistryClient {
     /// handle that does not count shows a disk that owes nothing.
     fn disk(&self) -> DiskWork {
         DiskWork::default()
+    }
+
+    /// Writes the numbers that the registry of this node keeps of itself onto
+    /// `page`. It is asked often and between other calls, so it only reads
+    /// what is counted already.
+    fn metrics(&self, page: &mut Page) {
+        let _ = page;
     }
 }
 

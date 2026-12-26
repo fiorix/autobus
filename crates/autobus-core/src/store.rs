@@ -11,6 +11,7 @@ use bytes::Bytes;
 
 use crate::disk::StoreWork;
 use crate::id::{EpochKey, Incarnation, Member, Offset, Slot};
+use crate::metrics::Page;
 use crate::queue::QueueName;
 use crate::range::OffsetRange;
 use crate::record::Record;
@@ -58,6 +59,13 @@ pub trait LocalStore {
     /// count shows disks that owe nothing.
     fn disks(&self) -> StoreWork {
         StoreWork::default()
+    }
+
+    /// Writes the numbers that the store keeps of itself onto `page`. It is
+    /// asked often and between other calls, so it only reads what is counted
+    /// already.
+    fn metrics(&self, page: &mut Page) {
+        let _ = page;
     }
 }
 

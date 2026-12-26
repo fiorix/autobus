@@ -13,6 +13,7 @@ pub mod evidence;
 pub mod hash;
 pub mod id;
 pub mod ingress;
+pub mod metrics;
 pub mod peer;
 pub mod position;
 pub mod queue;

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use crate::id::{ClientKey, ClusterId, Epoch, GenerationId, NodeId, Permissions, ShardId};
+use crate::metrics::Page;
 use crate::position::{Cursor, Position, stream_name};
 use crate::queue::QueueName;
 use crate::record::Record;
@@ -585,6 +586,13 @@ pub trait Backend: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Outcome, AdminError>> + Send {
         let _ = (caller, command);
         async { Err(AdminError::NotReady) }
+    }
+
+    /// The numbers that the node keeps of itself, without those of the edge.
+    /// A node answers this also when it admits no clients. One that does not
+    /// answer at all hangs, and whoever asks has to give up at some point.
+    fn metrics(&self) -> impl Future<Output = Result<Page, NotReady>> + Send {
+        async { Err(NotReady) }
     }
 }
 
