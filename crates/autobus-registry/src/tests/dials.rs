@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use autobus_core::id::{NodeId, Slot};
+use autobus_core::id::{NodeId, Paths, Slot};
 use autobus_core::peer::PeerId;
 use autobus_core::time::MonoTime;
 
@@ -34,6 +34,8 @@ struct Caller {
     boots: BTreeMap<u64, u64>,
     ends: BTreeMap<u64, End>,
     questions: u64,
+    /// When the last round left that a majority answered, if not just now.
+    heard: Option<MonoTime>,
     /// Who was dialed when.
     calls: Vec<(MonoTime, u64)>,
 }
@@ -48,6 +50,7 @@ impl Caller {
             boots: others.iter().map(|node| (*node, 1)).collect(),
             ends: BTreeMap::new(),
             questions: 0,
+            heard: None,
             calls: Vec::new(),
         };
         caller.observe();
@@ -107,6 +110,7 @@ impl Caller {
             steps += 1;
             assert!(steps < 100_000, "it never waits");
             self.now = self.now.max(next);
+            self.weigh();
             let (due, rest) = waiting.into_iter().partition(|(at, ..)| *at <= self.now);
             waiting = rest;
             for (_, question, answer) in due {
@@ -117,19 +121,36 @@ impl Caller {
             self.dials.answered(question, answer);
         }
         self.now = end;
+        self.weigh();
         self.calls[before..].to_vec()
+    }
+
+    fn weigh(&mut self) {
+        self.dials.weigh(self.now, self.heard.unwrap_or(self.now));
     }
 
     fn works(&self, node: u64) -> Option<bool> {
         self.dials.works(NodeId(node), self.now)
     }
 
-    fn reaches(&mut self) -> Option<bool> {
-        self.dials.reaches(self.now)
+    /// Whether too few are reached for a failure to count.
+    fn are_too_few(&self) -> Option<bool> {
+        let few = self.dials.too_few(self.heard.unwrap_or(self.now))?;
+        Some(few.is_some())
+    }
+
+    /// How many are reached, which are too few.
+    fn reached(&self) -> u32 {
+        let few = self.dials.too_few(self.now).flatten();
+        few.expect("too few").nodes
     }
 
     fn suspect(&mut self, node: u64, is_suspected: bool) {
-        self.dials.suspect(self.now, NodeId(node), is_suspected);
+        let paths = match is_suspected {
+            true => Paths::FRESH_DIAL,
+            false => Paths::NONE,
+        };
+        self.dials.suspect(self.now, NodeId(node), paths);
     }
 }
 
@@ -502,82 +523,145 @@ fn a_cut_between_those_that_fail_counts_against_nobody() {
 }
 
 #[test]
-fn nobody_is_reached_once_all_have_failed_twice() {
-    for others in [vec![2], vec![2, 3], (2..=12).collect()] {
+fn failures_count_until_more_than_half_of_the_nodes_have_failed_twice() {
+    for others in [vec![2], vec![2, 3], vec![2, 3, 4], (2..=12).collect()] {
         let mut caller = Caller::new(1, &others);
-        assert_eq!(caller.reaches(), None, "nothing is known yet");
+        assert_eq!(caller.are_too_few(), None, "nothing is known yet");
         caller.pass(MINUTE);
-        assert_eq!(caller.reaches(), Some(true));
+        assert_eq!(caller.are_too_few(), Some(false));
         caller.ends(&others, End::Nobody);
         let mut calls = Vec::new();
         loop {
-            let counts = others.iter().map(|node| times_of(&calls, *node).len());
-            let all_failed = counts.min() >= Some(2);
-            assert_eq!(caller.reaches(), Some(!all_failed), "{calls:?}");
-            if all_failed {
+            let has_failed = |node: &&u64| times_of(&calls, **node).len() >= 2;
+            let missed = others.iter().filter(has_failed).count();
+            let are_too_few = missed * 2 > others.len();
+            assert_eq!(caller.dials.count(), !are_too_few, "{calls:?}");
+            if missed == others.len() {
                 break;
             }
             calls.extend(caller.pass(SECOND / 10));
         }
         for _ in 0..600 {
             caller.pass(SECOND);
-            assert_eq!(caller.reaches(), Some(false));
+            assert_eq!(caller.are_too_few(), Some(true));
+            assert_eq!(caller.reached(), 0);
         }
-        // One is enough.
-        caller.ends(&others[..1], End::Boot(1));
-        caller.pass(MINUTE);
-        assert_eq!(caller.reaches(), Some(true));
     }
     let mut alone = Caller::new(1, &[]);
     alone.pass(MINUTE * 5);
-    assert_eq!(alone.reaches(), None, "there is nobody to reach");
+    assert_eq!(alone.are_too_few(), None, "there is nobody to reach");
+}
+
+/// Otherwise the nodes that fail would come and go with one that is reached now
+/// and then.
+#[test]
+fn failures_count_again_once_half_of_the_nodes_were_reached_for_an_interval() {
+    let half = |caller: &mut Caller| {
+        while caller.reached() < 2 {
+            assert_eq!(caller.are_too_few(), Some(true));
+            caller.pass(SECOND / 10);
+        }
+        caller.now
+    };
+    for is_interrupted in [false, true] {
+        let mut caller = Caller::new(1, &[2, 3, 4, 5]);
+        caller.pass(MINUTE * 3);
+        caller.ends(&[2, 3, 4, 5], End::Nobody);
+        caller.pass(MINUTE * 5);
+        caller.ends(&[2, 3], End::Boot(1));
+        let mut since = half(&mut caller);
+        if is_interrupted {
+            caller.pass(SECOND * 50);
+            // One that fails once is reached no more.
+            caller.ends(&[2], End::Nobody);
+            caller.suspect(2, true);
+            caller.pass(SECOND / 10);
+            assert_eq!(caller.reached(), 1);
+            caller.ends(&[2], End::Boot(1));
+            since = half(&mut caller);
+        }
+        while caller.are_too_few() == Some(true) {
+            caller.pass(SECOND / 10);
+        }
+        let took = caller.now.saturating_since(since);
+        assert!(took >= MINUTE && took <= MINUTE + SECOND / 5, "{took:?}");
+        // What failed until then is not held against the other two. They are
+        // tried again at once, and that counts.
+        assert_eq!([4, 5].map(|node| caller.works(node)), [None; 2]);
+        caller.pass(SECOND * 5);
+        assert_eq!([4, 5].map(|node| caller.works(node)), [Some(false); 2]);
+    }
+}
+
+/// Such a node is reported for the link, and its dials fail for the same
+/// reason.
+#[test]
+fn a_node_with_a_silent_link_is_not_among_those_that_have_to_be_reached() {
+    let mut caller = Caller::new(1, &[2, 3, 4, 5, 6]);
+    caller.pass(MINUTE * 3);
+    for node in [4, 5, 6] {
+        let link = [Paths::HEARTBEAT, Paths::PROBE, Paths::ALL][node as usize - 4];
+        caller.dials.suspect(caller.now, NodeId(node), link);
+    }
+    caller.ends(&[3, 4, 5, 6], End::Nobody);
+    caller.pass(MINUTE * 3);
+    assert_eq!(caller.are_too_few(), Some(false), "one of two is reached");
+    assert_eq!(caller.works(3), Some(false));
+    // It is among them once the link lives.
+    caller.suspect(4, true);
+    caller.pass(SECOND * 3);
+    assert_eq!(caller.are_too_few(), Some(true), "one of three");
 }
 
 /// Each certificate has its own last day.
 #[test]
-fn nobody_is_reached_either_if_one_fails_after_the_other() {
+fn too_few_are_reached_also_if_one_fails_after_the_other() {
     let mut caller = Caller::new(1, &[2, 3, 4]);
     caller.pass(MINUTE * 2);
-    for node in [2, 3, 4] {
-        assert_eq!(caller.reaches(), Some(true), "before {node}");
+    for (node, are_too_few) in [(2, false), (3, true)] {
+        assert_eq!(caller.are_too_few(), Some(false), "before {node}");
         caller.ends(&[node], End::Nobody);
         caller.pass(MINUTE * 3);
+        assert_eq!(caller.are_too_few(), Some(are_too_few), "after {node}");
     }
-    assert_eq!(caller.reaches(), Some(false));
-    // The last one can be the fault of this voter.
-    let works = [2, 3, 4].map(|node| caller.works(node));
-    assert_eq!(works, [Some(false), Some(false), None]);
     // Another boot is somebody, although not the one that was looked for.
     caller.ends(&[3], End::Boot(9));
-    caller.pass(MINUTE);
+    caller.pass(MINUTE * 2 + SECOND);
+    let before = caller.calls.len();
     for _ in 0..300 {
-        assert_eq!(caller.reaches(), Some(true));
+        assert_eq!(caller.are_too_few(), Some(false));
         caller.pass(SECOND);
     }
-    assert_eq!(caller.works(3), Some(false));
+    let works = [2, 3, 4].map(|node| caller.works(node));
+    assert_eq!(works, [Some(false), None, Some(true)]);
+    assert!(caller.calls.len() - before < 20, "nobody is in doubt");
 }
 
 #[test]
-fn a_cut_does_not_show_that_nobody_is_reached() {
+fn a_cut_does_not_show_that_too_few_are_reached() {
     let mut caller = Caller::new(1, &[2, 3]);
     caller.pass(MINUTE);
     caller.ends(&[2, 3], End::Nobody);
-    let last = caller.now;
+    let cut = caller.now;
+    caller.heard = Some(cut);
     caller.pass(MINUTE * 2);
     // No round got through since.
-    assert_eq!(caller.dials.reaches(last), Some(true));
+    assert_eq!(caller.are_too_few(), None);
     // The next one does, and what failed until then is forgotten.
     for node in [2, 3] {
         caller.dials.forget(NodeId(node), caller.now);
     }
-    assert_eq!(caller.reaches(), Some(true));
+    caller.dials.weigh(caller.now, caller.now);
+    assert!(caller.dials.count());
     // What fails from then on counts, up to the last round.
     let calls = caller.pass(MINUTE * 2);
     let second = [2, 3].map(|node| times_of(&calls, node)[1]);
     let last = second[0].max(second[1]);
     let before = MonoTime::from_nanos(last.as_nanos() - 1);
-    assert_eq!(caller.dials.reaches(before), Some(true));
-    assert_eq!(caller.dials.reaches(last), Some(false));
+    for (end, counts) in [(before, true), (last, false)] {
+        caller.dials.weigh(caller.now, end);
+        assert_eq!(caller.dials.count(), counts);
+    }
 }
 
 #[test]

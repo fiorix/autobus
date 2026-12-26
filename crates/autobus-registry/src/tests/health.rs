@@ -1258,14 +1258,43 @@ fn a_node_that_takes_no_new_connections_goes_down_and_comes_back() {
     }
 }
 
-/// What `node` said since the last time of whether it reaches nobody.
-fn dials_nobody(network: &mut Cluster, node: NodeId) -> Vec<bool> {
+/// What `node` said since the last time of reaching too few: how many of how
+/// many, or that it is over.
+fn dials_few(network: &mut Cluster, node: NodeId) -> Vec<Option<(u32, u32)>> {
     let events = network.events(node).into_iter();
     let news = events.filter_map(|event| match event {
-        RegistryEvent::DialsNobody(nobody) => Some(nobody),
+        RegistryEvent::DialsFew(few) => Some(few.map(|few| (few.nodes, few.of))),
         _ => None,
     });
     news.collect()
+}
+
+/// Since the last time `node` has reached one after the other of `of` no more,
+/// and said so from when they were too few.
+fn assert_said_that_nobody_is_left(network: &mut Cluster, node: NodeId, of: u32) {
+    let said = dials_few(network, node);
+    let first = (of - 1) / 2;
+    let expected: Vec<_> = (0..=first).rev().map(|left| Some((left, of))).collect();
+    assert!(
+        expected.ends_with(&said) && !said.is_empty(),
+        "{node}: {said:?}"
+    );
+}
+
+/// Since the last time `node` has reached one after the other again.
+fn assert_said_that_it_is_over(network: &mut Cluster, node: NodeId, of: u32) {
+    let said = dials_few(network, node);
+    let Some((None, before)) = said.split_last() else {
+        panic!("{node}: {said:?}");
+    };
+    assert!(
+        before.is_sorted() && before.iter().all(Option::is_some),
+        "{node}: {said:?}"
+    );
+    assert!(
+        before.last() >= Some(&Some((of.div_ceil(2), of))),
+        "{node}: {said:?}"
+    );
 }
 
 #[test]
@@ -1281,18 +1310,16 @@ fn a_voter_that_can_dial_nobody_takes_nobody_down() {
             network.pass(SECOND);
             assert_well(&mut network);
         }
-        for node in &nodes {
-            let said = dials_nobody(&mut network, *node);
-            assert_eq!(said, vec![true; usize::from(*node == FIRST)], "{node}");
-        }
+        let of = nodes.len() as u32 - 1;
+        assert_said_that_nobody_is_left(&mut network, FIRST, of);
         network.refused.clear();
-        for _ in 0..90 {
+        for _ in 0..130 {
             network.pass(SECOND);
             assert_well(&mut network);
         }
-        for node in &nodes {
-            let said = dials_nobody(&mut network, *node);
-            assert_eq!(said, vec![false; usize::from(*node == FIRST)], "{node}");
+        assert_said_that_it_is_over(&mut network, FIRST, of);
+        for node in &nodes[1..] {
+            assert_eq!(dials_few(&mut network, *node), [], "{node}");
         }
     }
 }
@@ -1306,7 +1333,7 @@ fn a_cluster_that_can_open_no_new_connections_goes_on_with_those_it_has() {
         network.pass(INTERVAL);
         let nodes: Vec<NodeId> = network.up();
         let all: Vec<u64> = (1..=voters as u64).collect();
-        let votes = |node: &NodeId| usize::from(all.contains(&node.0));
+        let of = nodes.len() as u32 - 1;
         let epochs = |network: &mut Cluster| {
             let view = network.view(FIRST);
             let epochs = view.shards.iter().map(|shard| shard.current);
@@ -1321,21 +1348,105 @@ fn a_cluster_that_can_open_no_new_connections_goes_on_with_those_it_has() {
             assert_well(&mut network);
             assert_eq!(epochs(&mut network), before);
         }
-        for node in &nodes {
-            let said = dials_nobody(&mut network, *node);
-            assert_eq!(said, vec![true; votes(node)], "{node}");
+        for voter in &all {
+            assert_said_that_nobody_is_left(&mut network, NodeId(*voter), of);
         }
         network.refused.clear();
-        for _ in 0..2 * INTERVAL.as_secs() {
+        for _ in 0..2 * INTERVAL.as_secs() + 10 {
             network.pass(SECOND);
             assert_well(&mut network);
             assert_eq!(epochs(&mut network), before);
         }
-        for node in &nodes {
-            let said = dials_nobody(&mut network, *node);
-            assert_eq!(said, vec![false; votes(node)], "{node}");
+        for voter in &all {
+            assert_said_that_it_is_over(&mut network, NodeId(*voter), of);
+        }
+        for node in &nodes[voters..] {
+            assert_eq!(dials_few(&mut network, *node), [], "{node}");
         }
     }
+}
+
+fn down(network: &mut Cluster) -> Vec<u64> {
+    let view = network.view(FIRST);
+    let down = view.nodes.iter().filter(|(_, node)| !node.up);
+    down.map(|(id, _)| id.0).collect()
+}
+
+/// A node whose own certificate has expired still reaches the ones that are
+/// good, so its word would count against all the others. With one good node
+/// left all but that one would be down, although every link lives.
+#[test]
+fn certificates_that_expire_one_after_the_other_leave_half_of_the_nodes_up() {
+    // Who expires, and how many are down after each.
+    let cases: [(usize, usize, Vec<u64>, &[usize]); 4] = [
+        (3, 0, vec![3, 2, 1], &[1, 0, 0]),
+        (5, 0, vec![5, 4, 3, 2, 1], &[1, 2, 0, 0, 0]),
+        (
+            3,
+            7,
+            (4..=10).chain([3, 2, 1]).collect(),
+            &[1, 2, 3, 4, 0, 0, 0, 0, 0, 0],
+        ),
+        (3, 7, vec![3, 2, 1, 4, 5, 6, 7], &[1, 2, 3, 4, 5, 0, 0]),
+    ];
+    for (voters, others, order, expected) in cases {
+        let mut network = cluster(voters, others, 4, 9);
+        network.boot_all();
+        network.pass(2 * INTERVAL);
+        assert_well(&mut network);
+        let all: Vec<u64> = (1..=voters as u64).collect();
+        let most = (voters + others) / 2;
+        let settled = |network: &mut Cluster| {
+            for _ in 0..3 * INTERVAL.as_secs() {
+                network.pass(SECOND);
+                assert!(down(network).len() <= most, "{:?}", down(network));
+            }
+            down(network).len()
+        };
+        let mut seen = Vec::new();
+        for node in &order {
+            refuse(&mut network, &all, &[NodeId(*node)]);
+            seen.push(settled(&mut network));
+        }
+        assert_eq!(seen, expected, "{order:?}");
+        // They are renewed in the same order.
+        for node in &order {
+            network.refused.retain(|(_, to)| to.0 != *node);
+            settled(&mut network);
+        }
+        assert_well(&mut network);
+    }
+}
+
+/// One node more or less that is reached decides on all that are not.
+#[test]
+fn nodes_at_the_limit_go_down_no_more_than_once_per_interval() {
+    let mut all_falls = 0;
+    for (bad, good) in [(3, 4), (20, 45), (90, 150)] {
+        let mut network = cluster(1, 4, 4, 3);
+        network.boot_all();
+        network.pass(2 * INTERVAL);
+        refuse(&mut network, &[1], &[NodeId(4), NodeId(5)]);
+        let (mut falls, mut was_down) = (Vec::new(), false);
+        for second in 0..40 * INTERVAL.as_secs() {
+            match second % (bad + good) {
+                0 => refuse(&mut network, &[1], &[NodeId(3)]),
+                at if at == bad => network.refused.retain(|(_, to)| to.0 != 3),
+                _ => {}
+            }
+            network.pass(SECOND);
+            let is_down = down(&mut network).contains(&5);
+            if is_down && !was_down {
+                falls.push(second);
+            }
+            was_down = is_down;
+        }
+        let gaps = falls.windows(2).map(|pair| pair[1] - pair[0]);
+        let least = gaps.min().unwrap_or(u64::MAX);
+        assert!(least >= INTERVAL.as_secs(), "{bad}, {good}: {falls:?}");
+        all_falls += falls.len();
+    }
+    assert!(all_falls > 5, "{all_falls}");
 }
 
 #[test]
@@ -1375,7 +1486,7 @@ fn a_voter_that_is_cut_off_says_nothing_of_its_new_connections() {
     network.pass(2 * INTERVAL);
     assert_well(&mut network);
     for node in network.up() {
-        assert_eq!(dials_nobody(&mut network, node), [], "{node}");
+        assert_eq!(dials_few(&mut network, node), [], "{node}");
     }
 }
 

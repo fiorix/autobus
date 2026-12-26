@@ -9,7 +9,7 @@ use autobus_core::codec::Encode;
 use autobus_core::id::{Incarnation, NodeId, Slot};
 use autobus_core::peer::{LinkClass, Origin};
 use autobus_core::registry::{
-    Command, HaltReason, Proposal, ProposalId, RegistryEvent, RegistryView,
+    Command, HaltReason, Proposal, ProposalId, Reached, RegistryEvent, RegistryView,
 };
 use autobus_core::wire::{Digest, Health, RegistryMessage};
 
@@ -33,8 +33,8 @@ pub(super) struct Contact {
     /// Numbers the proposals of this process, its client's and its own.
     pub next_proposal: Arc<AtomicU64>,
     owed: Vec<Owed>,
-    /// Whether the client was told last that new connections reach nobody.
-    dials_nobody: bool,
+    /// What the client was told last of new connections that reach too few.
+    dials_few: Option<Reached>,
     /// The latest slot that each other node said to have applied. What it
     /// said once holds for good, because it was durable there.
     applied: BTreeMap<NodeId, Slot>,
@@ -170,10 +170,10 @@ impl<F: Files> Engine<F> {
         for commands in commands.chunks(MAX_REPORTS) {
             self.report(me, &view, commands.to_vec());
         }
-        let nobody = self.contact.liveness.reaches().map(|reaches| !reaches);
-        if let Some(nobody) = nobody.filter(|now| *now != self.contact.dials_nobody) {
-            self.contact.dials_nobody = nobody;
-            events.push(RegistryEvent::DialsNobody(nobody));
+        let few = self.contact.liveness.too_few();
+        if let Some(few) = few.filter(|few| *few != self.contact.dials_few) {
+            self.contact.dials_few = few;
+            events.push(RegistryEvent::DialsFew(few));
         }
     }
 

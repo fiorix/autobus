@@ -27,7 +27,7 @@ use autobus_core::position::Position;
 use autobus_core::queue::QueueName;
 use autobus_core::range::{OffsetRange, retained};
 use autobus_core::registry::{
-    Applied, Command, CommitReport, HaltReason, NodeState, Outcome, Phase, RegistryClient,
+    Applied, Command, CommitReport, HaltReason, NodeState, Outcome, Phase, Reached, RegistryClient,
     RegistryEvent, RegistryView, Rejected, Release, RequestId, ShardView, SubmitError,
 };
 use autobus_core::store::{
@@ -270,9 +270,9 @@ pub enum Alert {
         /// What the other one reported.
         theirs: Digest,
     },
-    /// New connections of this node fail to every node that it dials, or,
-    /// with `false`, do so no longer.
-    DialsNobody(bool),
+    /// New connections of this node reach too few of the others, or, with
+    /// `None`, enough again.
+    DialsFew(Option<Reached>),
 }
 
 /// A question the registry has, before it lets a boot through or to see
@@ -2490,8 +2490,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             RegistryEvent::DigestDiffers { node, own, theirs } => {
                 self.alerts.push(Alert::DigestDiffers { node, own, theirs });
             }
-            RegistryEvent::DialsNobody(nobody) => {
-                self.alerts.push(Alert::DialsNobody(nobody));
+            RegistryEvent::DialsFew(reached) => {
+                self.alerts.push(Alert::DialsFew(reached));
             }
             RegistryEvent::Leads(leads) => {
                 self.leads = leads;
