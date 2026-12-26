@@ -163,12 +163,25 @@ impl Cluster {
     }
 
     // Flips a bit of the record of publish `token` on the disk of a node
-    // that is down.
+    // that is down. Once it is up and the epoch is recovered, the node copies
+    // the record again from whoever surely has it.
     fn damage(&mut self, node: u64, token: u64) {
         assert!(!self.running(node));
+        self.damage_unnoticed(node, token);
+    }
+
+    // The same, also while the node runs. It finds out when it reads the
+    // record.
+    fn damage_unnoticed(&mut self, node: u64, token: u64) {
         let (file, at) = self.on_disk(node, token).expect("a record on that disk");
         let disk = &self.members[node as usize - 1].disk;
         disk.corrupt(&file, at, 1).expect("a byte that is there");
+    }
+
+    // The nodes with the record of publish `token` on their disks.
+    fn all_with(&self, token: u64) -> BTreeSet<u64> {
+        let has = |node: &u64| self.on_disk(*node, token).is_some();
+        self.nodes().filter(has).collect()
     }
 
     // The boots that the registry knows of these nodes.
@@ -2163,20 +2176,27 @@ fn history_is_read_from_members_that_never_answered_the_seal() {
         let read = cluster.read(node, "orders");
         assert_eq!(read, ["1:1", "1:2"], "at {node}");
     }
-    // What was proved once is no promise. One of them has lost the record
-    // since, and whoever asks it goes on to the next, as it does itself.
-    cluster.crash(one);
-    cluster.damage(one, 1);
-    cluster.start(one);
-    cluster.seconds(10);
-    for node in cluster.nodes().filter(|node| *node != old) {
+    // What was proved once is no promise. The one that is asked first has
+    // lost the record since, and nobody knows. Whoever asks it goes on to
+    // the next, as it does itself, and it copies the record again.
+    assert!(one < other);
+    for node in cluster.nodes().filter(|node| ![old, other].contains(node)) {
+        cluster.damage_unnoticed(one, 1);
+        assert_eq!(cluster.all_with(1), BTreeSet::from([old, other]));
         let read = cluster.read(node, "orders");
         assert_eq!(read, ["1:1", "1:2"], "at {node}");
+        cluster.seconds(10);
+        assert!(cluster.all_with(1).contains(&one), "{node} did not ask it");
     }
-    // The last copy is damaged too. That is an error, and no gap.
-    cluster.crash(other);
-    cluster.damage(other, 1);
-    cluster.start(other);
+    // Both copies are damaged before one can help the other. That is an
+    // error, and no gap.
+    for node in [one, other] {
+        cluster.crash(node);
+        cluster.damage(node, 1);
+    }
+    for node in [one, other] {
+        cluster.start(node);
+    }
     cluster.seconds(10);
     for node in cluster.nodes().filter(|node| *node != old) {
         cluster
@@ -2196,9 +2216,13 @@ fn a_sequencer_knows_ids_it_never_reported_as_long_as_its_disk_has_them() {
         cluster.full.clear();
         cluster.recovered_epoch();
         if damaged {
+            // The one that is still there does not get to help them.
+            cluster.lost.insert("Fetch");
             for other in others {
                 cluster.crash(other);
                 cluster.damage(other, 1);
+            }
+            for other in others {
                 cluster.start(other);
             }
         }
@@ -2214,9 +2238,11 @@ fn a_sequencer_knows_ids_it_never_reported_as_long_as_its_disk_has_them() {
             }
         }
         cluster.crash(old);
+        cluster.lost.clear();
         cluster.seconds(8);
         let next = cluster.sequencer("orders").expect("an epoch");
         assert!(others.contains(&next), "it is another one: {next}");
+        assert_eq!(cluster.on_disk(next, 1).is_none(), damaged);
         let known = match damaged {
             false => Ok((1, 1, true)),
             // It cannot tell, and does not take the retry for a new one.
@@ -2490,7 +2516,7 @@ impl Cluster {
 
 // A member is away while its epoch of two records is recovered, and comes
 // back with both on its disk. Then everybody who was listed until then
-// loses the second one.
+// loses the second one, and does not get to copy it again at first.
 fn the_only_one_left_was_away(
     case: &str,
     place: usize,
@@ -2510,15 +2536,18 @@ fn the_only_one_left_was_away(
     for at in [1, 2] {
         assert!(listed(epoch, at).contains(&away), "{case}: {epoch:?}");
     }
+    cluster.lost.insert("Fetch");
     cluster.lose(&others, 2);
+    let only = BTreeSet::from([away]);
+    assert_eq!(cluster.all_with(2), only, "{case}");
 
     // An operator who does not know of it is told whom to ask, and nobody
     // has to give up the record.
     let epoch = cluster.shown(away);
     let done = cluster.admin(away, stopped(&epoch));
     assert!(done.is_ok(), "{case}: {done:?}");
-    let others: Vec<u64> = others.into_iter().collect();
-    let gone = cluster.boots(&others);
+    let named: Vec<u64> = others.iter().copied().collect();
+    let gone = cluster.boots(&named);
     let lost = cluster.admin(away, declare_lost(&epoch, just(2), gone));
     let missing = vec![NodeId(away)];
     assert_eq!(
@@ -2526,12 +2555,18 @@ fn the_only_one_left_was_away(
         Err(Rejected::IncompleteEvidence { missing }),
         "{case}"
     );
+    cluster.lost.clear();
     for node in cluster.nodes() {
         // Where all members had crashed, readers are told that nobody
         // knows what came after the two.
         let read = cluster.read(node, "orders");
         assert_eq!(read[..2], ["1:1", "1:2"], "{case}: at {node}");
     }
+    assert_eq!(cluster.all_with(2), only, "{case}");
+    // The others copy it from there once they have given up the calls that
+    // were lost.
+    cluster.seconds(150);
+    assert!(cluster.all_with(2).is_superset(&others), "{case}");
 }
 
 #[test]
@@ -2597,17 +2632,33 @@ fn a_member_that_left_before_it_was_verified_is_the_one_that_still_has_a_record(
 fn a_member_that_comes_back_with_a_damaged_record_tells_of_the_others() {
     let (mut cluster, [.., away]) = Cluster::with_records(3);
     cluster.crash(away);
-    cluster.recovered_epoch();
+    let mut others = listed(&cluster.recovered_epoch(), 2);
+    // Nobody can help it: the others have lost the record as well, but for
+    // one that is down.
+    let last = others.pop_last().expect("a copy");
+    cluster.crash(last);
+    cluster.lose(&others, 2);
     cluster.damage(away, 2);
     cluster.start(away);
     cluster.seconds(20);
-    let epoch = &cluster.epochs("orders")[0];
-    let has = [1, 2, 3].map(|at| listed(epoch, at).contains(&away));
-    assert_eq!(has, [true, false, true]);
+    assert_eq!(cluster.all_with(2), BTreeSet::from([last]));
+    let has = |cluster: &Cluster| {
+        let epoch = &cluster.epochs("orders")[0];
+        [1, 2, 3].map(|at| listed(epoch, at).contains(&away))
+    };
+    assert_eq!(has(&cluster), [true, false, true]);
     // What it does not have is not asked for or told of again and again.
     let told = cluster.told_by(away);
+    let carried = cluster.carried.len();
     cluster.seconds(600);
     assert_eq!(cluster.told_by(away), told);
+    assert!(!cluster.carried[carried..].contains(&"Fetch"));
+    // Once that one is back, all of them copy the record from it.
+    cluster.start(last);
+    cluster.seconds(90);
+    others.extend([away, last]);
+    assert_eq!(cluster.all_with(2), others);
+    assert_eq!(has(&cluster), [true, true, true]);
 }
 
 #[test]
@@ -2629,7 +2680,8 @@ fn a_member_that_comes_back_after_a_loss_was_declared_fills_no_gap() {
     cluster.start(away);
     cluster.seconds(20);
     // It has the record that was given up, and tells of the two others.
-    assert!(cluster.on_disk(away, 2).is_some());
+    // Nobody copies that from it.
+    assert_eq!(cluster.all_with(2), BTreeSet::from([away]));
     let told = cluster.told_by(away).into_values().flatten().flatten();
     let told: BTreeSet<_> = told.collect();
     assert_eq!(told, BTreeSet::from([just(1), just(3)]));
