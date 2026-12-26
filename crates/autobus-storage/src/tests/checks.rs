@@ -10,10 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const HOUR: Duration = Duration::from_secs(3600);
-const DAY: Duration = Duration::from_secs(24 * 3600);
+pub(super) const DAY: Duration = Duration::from_secs(24 * 3600);
 
 // Many small blocks in one file, or one large one.
-fn wide() -> Config {
+pub(super) fn wide() -> Config {
     Config {
         buffer_bytes: 1 << 16,
         segment_bytes: 1 << 15,
@@ -24,7 +24,7 @@ fn wide() -> Config {
     }
 }
 
-fn open(d: &Memory, cfg: Config) -> Store {
+pub(super) fn open(d: &Memory, cfg: Config) -> Store {
     let mut s = d.open(cfg).unwrap();
     let boots = s.startup().last_boot.map_or(1, |of| of.boot_slot.0 + 20);
     call(&mut s, StoreOp::BeginBoot(boot(boots))).unwrap();
@@ -32,14 +32,14 @@ fn open(d: &Memory, cfg: Config) -> Store {
     s
 }
 
-fn write(first: u64, last: u64, s: &mut Store) {
+pub(super) fn write(first: u64, last: u64, s: &mut Store) {
     call(s, append(first, last)).unwrap();
     call(s, StoreOp::Flush).unwrap();
 }
 
 // Lets time go by, a second at a time where anything is read. Returns how much
 // that was.
-fn pass(s: &mut Store, now: &mut MonoTime, time: Duration) -> u64 {
+pub(super) fn pass(s: &mut Store, now: &mut MonoTime, time: Duration) -> u64 {
     let before = shown(s, "checked_bytes_total");
     *now = *now + time;
     loop {
@@ -312,7 +312,9 @@ fn one_read_that_fails_costs_nothing_that_was_seen_to_be_good() {
             }
             // The second of these reads.
             assert!(s.step(Worker::Checker) && s.step(Worker::Checker));
-            assert_eq!(s.poll(), None);
+            let key = member().key;
+            let told = (look == 1).then_some(StoreEvent::Damage { key });
+            assert_eq!(s.poll(), told);
             assert!(!d.is_armed());
         }
         assert_eq!(shown(&s, "damaged_blocks_total"), 1.0);

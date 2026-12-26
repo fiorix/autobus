@@ -868,13 +868,17 @@ mod ext4 {
         s.advance(now, 0);
         let until = Instant::now() + Duration::from_secs(10);
         // Three blocks, and one of them twice.
+        let mut told = Vec::new();
         while shown(&s, "checked_bytes_total") < 4.0 * 4096.0 {
             assert!(Instant::now() < until, "nobody was woken");
             thread::park_timeout(until.saturating_duration_since(Instant::now()));
-            assert_eq!(s.poll(), None);
+            told.extend(std::iter::from_fn(|| s.poll()));
             now = now + Duration::from_secs(1);
             s.advance(now, 0);
         }
+        let key = member().key;
+        assert_eq!(told, [StoreEvent::Damage { key }]);
+        assert_eq!(s.lacks(key, &[]), [range(4, 6)]);
         assert_eq!(shown(&s, "check_damaged_blocks_total"), 1.0);
         let missing = StoreOp::Read(ReadOp {
             select: Select::Copy,
@@ -3055,6 +3059,7 @@ mod format;
 mod generations;
 mod inspect;
 mod install;
+mod kept;
 mod numbers;
 mod pages;
 mod pins;

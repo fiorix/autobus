@@ -105,11 +105,11 @@ impl Installation {
         let page = self.request;
         let mut held = vec![false; page.records.len()];
         let mut slot = ReadSlot::default();
-        for (entry, part) in self.existing {
+        for (entry, part) in &self.existing {
             // What is damaged is a hole, and so is what the disk does not give
             // back. Only verified records can contradict the source or
             // satisfy part of the install.
-            let read = read::load(d, &mut slot, &entry, broken).await;
+            let read = read::load(d, &mut slot, entry, broken).await;
             let Some(decoded) = read.map_err(|_| StoreError::Io)? else {
                 continue;
             };
@@ -124,6 +124,16 @@ impl Installation {
                     }
                     held[index] = true;
                 }
+            }
+        }
+        // A block that counts for several parts is read for each of them. One
+        // that was broken once is withdrawn, so nothing of it may be relied on
+        // because it read well another time.
+        for (entry, part) in &self.existing {
+            let same = broken.iter().filter(|of| Arc::ptr_eq(&of.block, entry));
+            for lost in same.flat_map(|of| of.lost(page.key, &[*part])) {
+                let at = |offset: Offset| (offset.get() - page.range.first().get()) as usize;
+                held[at(lost.first())..=at(lost.last())].fill(false);
             }
         }
         let records = page

@@ -67,6 +67,7 @@ mod index;
 pub mod inspect;
 mod io;
 mod journal;
+mod kept;
 mod memory;
 mod numbers;
 mod partition;

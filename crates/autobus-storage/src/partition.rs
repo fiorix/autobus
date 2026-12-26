@@ -1,7 +1,7 @@
 //! Payload allocation, sequential writes and restart verification.
 
 use crate::index::{self, Index, Pointer, extend};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, OnceLock};
 
@@ -11,6 +11,7 @@ use crate::blocks::{Blocks, Placed};
 use crate::inspect::Trouble;
 use crate::io::{Device, Reads, finish, invalid, step};
 use crate::journal::{Entry, Journal, State, Status};
+use crate::kept::Kept;
 use crate::pins::{self, File, Files, Update, Window};
 use crate::read::damage;
 use crate::trim::{Held, above, shared};
@@ -627,6 +628,7 @@ pub(crate) struct Recovery {
     pub coverage: BTreeMap<EpochKey, Verified>,
     /// The copies on record that are not there, or are broken.
     pub lost: BTreeMap<EpochKey, Vec<OffsetRange>>,
+    pub kept: Kept,
     pub estimate: u64,
     /// Files that are given up and could not be removed.
     pub left: Vec<u64>,
@@ -643,6 +645,7 @@ pub(crate) struct Scan {
     pub coverage: BTreeMap<EpochKey, Verified>,
     /// The copies on record that are not there, or are broken.
     pub lost: BTreeMap<EpochKey, Vec<OffsetRange>>,
+    pub kept: Kept,
     /// Those that are there and not on record.
     pub news: BTreeMap<EpochKey, Vec<OffsetRange>>,
     /// Epochs of which the journal has it differently.
@@ -650,7 +653,8 @@ pub(crate) struct Scan {
     /// Those that are trimmed whole.
     pub retired: Vec<EpochKey>,
     /// The damaged blocks, by file and place. One that nobody was told of can
-    /// be half written, and is not among them.
+    /// be half written, and is not among them, nor is one of which another
+    /// copy was made since.
     pub damaged: Vec<(u64, u64)>,
     // Through where files are in use that the journal does not know of.
     ends: Vec<(u64, u64)>,
@@ -953,12 +957,13 @@ pub(crate) fn scan(
             let next = addr.offset + u64::from(addr.len);
             let Some(decoded) = whole(d, addr)? else {
                 unreadable = true;
-                damaged.push((part, addr.offset));
+                damaged.push((part, addr.offset, None));
                 continue;
             };
             let is_whole = decoded.as_ref().is_ok_and(|of| of.bad.is_empty());
             if !is_whole && next <= confirmed {
-                damaged.push((part, addr.offset));
+                let bad = decoded.as_ref().ok().map(|of| of.bad.clone());
+                damaged.push((part, addr.offset, bad));
             }
             let Some(decoded) = decoded.ok().filter(|_| is_whole || next <= confirmed) else {
                 continue;
@@ -1052,7 +1057,7 @@ pub(crate) fn scan(
         let unknown = unknown.filter(|at| *at < end);
         file.unknown = unknown.is_some();
         // How many blocks there were from there on, nobody knows.
-        damaged.extend(unknown.map(|at| (part, at)));
+        damaged.extend(unknown.map(|at| (part, at, None)));
         finish(file.measure(d, part));
         allocations.insert(part, file);
     }
@@ -1083,6 +1088,33 @@ pub(crate) fn scan(
     for (&key, v) in &coverage {
         epochs.push(v.survivor(key, state)?);
     }
+    let mut kept = Kept::default();
+    let own = coverage.iter();
+    let own = own.flat_map(|(key, own)| own.spans.iter().map(|range| (*key, *range)));
+    let copied = copies.iter().map(|copy| (copy.key, copy.range));
+    let here: Vec<_> = own.chain(copied).collect();
+    let missing = epochs.iter().map(|of| (of.key, &of.unavailable));
+    for (key, ranges) in missing.chain(lost.iter().map(|(key, of)| (*key, of))) {
+        kept.lose(key, ranges);
+    }
+    // What the member lost itself can have been copied since.
+    for (key, range) in here {
+        for range in above(state.floors.of(key), &[range]) {
+            kept.add(key, range);
+        }
+    }
+    let is_missed = |bad: &Option<Vec<(EpochKey, Offset)>>| match bad {
+        Some(bad) => {
+            let keys: BTreeSet<_> = bad.iter().map(|(key, _)| *key).collect();
+            let mut keys = keys.into_iter();
+            keys.any(|key| kept.is_gone(key, &damage(bad, key)))
+        }
+        // Nobody can tell what it had.
+        None => kept.is_any_gone(),
+    };
+    damaged.retain(|(_, _, bad)| is_missed(bad));
+    let damaged = damaged.into_iter().map(|(part, at, _)| (part, at));
+    let damaged = damaged.collect();
     // An epoch that is not clean stays so, also when a later start finds
     // nothing wrong: a block can be read again, or be trimmed.
     let tails: Vec<_> = epochs
@@ -1115,6 +1147,7 @@ pub(crate) fn scan(
         blocks,
         coverage,
         lost,
+        kept,
         news,
         tails,
         retired,
@@ -1213,6 +1246,7 @@ pub(crate) fn recover(
         blocks: found.blocks,
         coverage: found.coverage,
         lost: found.lost,
+        kept: found.kept,
         estimate: found.estimate,
         left,
         damaged: found.damaged,

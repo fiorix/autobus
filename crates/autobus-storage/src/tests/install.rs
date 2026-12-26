@@ -179,7 +179,7 @@ fn a_copy_for_a_member_waits_for_what_the_member_has_still_to_write() {
     call(&mut s, StoreOp::Install(page(1, 3, Some(member())))).unwrap();
 }
 
-fn record_with(n: u64, payload: &'static [u8]) -> Record {
+pub(super) fn record_with(n: u64, payload: &'static [u8]) -> Record {
     Record::new(RecordFields {
         position: record(n).position(),
         timestamp_ms: record(n).timestamp_ms(),

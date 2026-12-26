@@ -322,7 +322,7 @@ impl Numbers {
 
         page.counter(
             "autobus_store_damaged_blocks_total",
-            "Blocks that were found damaged, by the start or since.",
+            "Blocks that were found damaged, by the start or since, and that something is missed of. One whose records were all copied again does not count at the next start.",
             self.damaged_blocks,
         );
         page.counter(
