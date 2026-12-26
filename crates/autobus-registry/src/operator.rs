@@ -29,9 +29,11 @@ impl<'a> Order<'a> {
         Self { by, expect, force }
     }
 
-    /// Requires that nothing changed since the operator looked.
-    pub fn require_seen(&self, changed: Slot) -> Result<(), Rejected> {
-        if self.expect == changed {
+    /// Requires that nothing changed since the operator looked. What changed
+    /// in `slot` itself nobody can have seen, so who names it has guessed.
+    /// Such a command would apply again if a copy came later in the slot.
+    pub fn require_seen(&self, changed: Slot, slot: Slot) -> Result<(), Rejected> {
+        if self.expect == changed && changed < slot {
             Ok(())
         } else {
             Err(Rejected::Changed { current: changed })
@@ -61,7 +63,7 @@ impl State {
         self.require_admin(order.by)?;
         let node = self.nodes.get(&id).ok_or(Rejected::UnknownNode)?;
         if node.state != NodeState::Draining {
-            order.require_seen(node.changed)?;
+            order.require_seen(node.changed, slot)?;
             node.require_state(&[NodeState::Active])?;
             order.weigh(self.concerns_without(id, node.roles))?;
         }
@@ -79,7 +81,7 @@ impl State {
         self.require_admin(order.by)?;
         let node = self.nodes.get(&id).ok_or(Rejected::UnknownNode)?;
         if node.state != NodeState::Active {
-            order.require_seen(node.changed)?;
+            order.require_seen(node.changed, slot)?;
             node.require_state(&[NodeState::Draining])?;
         }
         let changed = self.set_state(slot, id, NodeState::Active, changes)?;
@@ -99,7 +101,7 @@ impl State {
             let changed = node.changed;
             return Ok(Applied::Block { changed });
         }
-        order.require_seen(node.changed)?;
+        order.require_seen(node.changed, slot)?;
         node.require_state(&[NodeState::Active, NodeState::Draining])?;
         // Who votes next was weighed with this node in its place.
         if self.cluster.change.is_some() {
@@ -141,7 +143,7 @@ impl State {
         self.require_admin(order.by)?;
         let node = self.nodes.get(&id).ok_or(Rejected::UnknownNode)?;
         if node.state != NodeState::Active {
-            order.require_seen(node.changed)?;
+            order.require_seen(node.changed, slot)?;
             node.require_state(&[NodeState::Blocked])?;
         }
         let changed = self.set_state(slot, id, NodeState::Active, changes)?;
@@ -164,7 +166,7 @@ impl State {
             let changed = node.changed;
             return Ok(Applied::Remove { changed });
         }
-        order.require_seen(node.changed)?;
+        order.require_seen(node.changed, slot)?;
         node.require_state(&[NodeState::Draining, NodeState::Blocked])?;
         let change = self.cluster.change.iter();
         let mut voters = change
@@ -229,7 +231,7 @@ impl State {
         let mut changed = node.clone();
         changed.adopt(change);
         if changed != *node {
-            order.require_seen(node.changed)?;
+            order.require_seen(node.changed, slot)?;
             let loses = |role: &Roles| node.keeps_seat(*role) && !changed.keeps_seat(*role);
             let lost = [Roles::STORAGE, Roles::SEQUENCER].into_iter().filter(loses);
             let mut concerns = self.concerns_without(id, lost.fold(Roles::NONE, Roles::union));
@@ -276,7 +278,7 @@ impl State {
         if let Some(Rebalance { started, .. }) = last.filter(is_same) {
             return Ok(Applied::Rebalance { started });
         }
-        order.require_seen(last.map_or(Slot(0), |last| last.started))?;
+        order.require_seen(last.map_or(Slot(0), |last| last.started), slot)?;
         self.cluster.rebalance = Some(Rebalance {
             by: *order.by,
             expected: order.expect,
@@ -345,7 +347,7 @@ impl State {
         let now = &self.cluster.settings;
         let settings = now.with(change);
         if settings != *now {
-            order.require_seen(self.cluster.configured)?;
+            order.require_seen(self.cluster.configured, slot)?;
             if !settings_are_valid(&settings, self.cluster.max_dedup_window_ms) {
                 return Err(Rejected::Invalid);
             }

@@ -86,6 +86,23 @@ fn seen_by(view: &RegistryView, command: &Command) -> Option<(Slot, Slot)> {
     })
 }
 
+/// The same command by somebody who claims to have seen `slot`.
+fn naming(mut command: Command, slot: Slot) -> Command {
+    if let Command::Drain { expect, .. }
+    | Command::Undrain { expect, .. }
+    | Command::Block { expect, .. }
+    | Command::Unblock { expect, .. }
+    | Command::Remove { expect, .. }
+    | Command::UpdateNode { expect, .. }
+    | Command::SetConfig { expect, .. }
+    | Command::SetKey { expect, .. }
+    | Command::Rebalance { expect, .. } = &mut command
+    {
+        *expect = slot;
+    }
+    command
+}
+
 /// Whether the author of `command` insists on it.
 fn is_forced(command: &Command) -> bool {
     matches!(
@@ -175,6 +192,7 @@ impl Crowd {
                 self.submit(command);
             }
             17 => self.revoke_on_the_way(id),
+            20 | 21 => self.several(),
             18 | 19 => self.reseat(id),
             _ => {
                 let shards = self.rig.unresolved();
@@ -283,6 +301,44 @@ impl Crowd {
             }
         };
         signed(by, command)
+    }
+
+    /// Has several commands land in one slot, of which some come late, twice,
+    /// or name that very slot, which nobody can have seen.
+    fn several(&mut self) {
+        let (from, view) = (self.rig.speaker(), self.rig.view());
+        let slot = self.rig.registry.next_slot();
+        let mut commands: Vec<Command> = Vec::new();
+        for _ in 0..2 + self.random.below(4) {
+            let by = self.admins()[0];
+            let id = 1 + self.random.below(NODES);
+            let command = match self.random.below(5) {
+                0 if !self.late.is_empty() => self.one_of(&self.late.clone()),
+                1 if !commands.is_empty() => self.one_of(&commands),
+                2 | 3 => naming(self.ask(by, id), slot),
+                _ => self.ask(by, id),
+            };
+            commands.push(command);
+        }
+        let is_seen = |command: &&Command| {
+            let expect = seen_by(&view, command).map(|(expect, _)| expect);
+            expect != Some(slot)
+        };
+        let seen: Vec<_> = commands.iter().filter(is_seen).cloned().collect();
+        let mut without = self.rig.clone();
+        if !seen.is_empty() {
+            without.entry(from, seen);
+        }
+        let what = format!("{commands:?}");
+        let outcomes = self.rig.entry(from, commands).outcomes;
+        let same = self.rig.state_bytes() == without.state_bytes();
+        assert!(same, "a guess changed something: {what}, {outcomes:?}");
+        if outcomes.iter().filter(|outcome| outcome.is_ok()).count() > 1 {
+            self.seen.insert("several in a slot");
+        }
+        if outcomes.contains(&Err(Rejected::Changed { current: slot })) {
+            self.seen.insert("a change in the same slot");
+        }
     }
 
     /// Applies `command` and holds the answer to what was so before.
@@ -788,6 +844,7 @@ fn every_schedule_of_operators_and_failures_ends_in_place() {
         }
     }
     let all = [
+        "a change in the same slot",
         "a late copy",
         "a late request for voters",
         "a move beside a stall",
@@ -811,6 +868,7 @@ fn every_schedule_of_operators_and_failures_ends_in_place() {
         "other times",
         "removed",
         "revoked on the way",
+        "several in a slot",
         "several moves at once",
         "the last admin",
         "times that do not fit",
