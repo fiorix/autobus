@@ -619,14 +619,16 @@ impl Stopped {
     }
 
     // The last boot of this node in the state of `old`, if a process of its own
-    // asked for that and was cut off before the store knew of it.
+    // asked for that with this store and was cut off before the store knew of
+    // it.
     fn late_boot(&self, old: (&Bytes, &Genesis)) -> Result<Option<Slot>, Error> {
-        let unsettled = starts::read(&self.itself.meta)?;
-        let last = last_start(old.0, old.1, self.itself.node);
         // What cannot be read is refused elsewhere, and excuses nothing.
-        let last = last.ok().flatten();
-        let last = last.filter(|(_, nonce)| unsettled.contains(nonce));
-        Ok(last.map(|(slot, _)| slot))
+        let last = last_start(old.0, old.1, self.itself.node).ok().flatten();
+        let Some((slot, nonce)) = last else {
+            return Ok(None);
+        };
+        let is_ours = starts::has(&self.itself.meta, self.store.last_boot, nonce)?;
+        Ok(is_ours.then_some(slot))
     }
 
     // Whether this node, which is in the generation of `made`, got it from
