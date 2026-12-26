@@ -25,6 +25,10 @@ pub(crate) struct Holder {
 /// up before the ones that do not. `saved` is the most this node can vouch
 /// for in its own copy, where its store came back without its tail.
 ///
+/// Whoever said that it lacks the first record comes after all others, and
+/// is asked nevertheless: a node can name good records as lacking. Whoever
+/// lacks a later one is asked for what is before that.
+///
 /// A recovered epoch is where its recorded locations say. Before that the
 /// members have it. Bytes that a node has beside that are not on record,
 /// and nobody has checked them.
@@ -69,8 +73,15 @@ pub(crate) fn holders(
             let near = zone.is_some() && node.zone.as_ref() == zone;
             // The sequencer knows the latest commit first.
             let sequences = !recovered && epoch.sequencer == boot;
-            let rank = (*id != me, !near, !node.up, !sequences);
-            let through = last.min(wanted.last());
+            let mut through = last.min(wanted.last());
+            let mut holes = epoch.lacks(*id).iter();
+            let hole = holes.find(|hole| hole.last() >= wanted.first());
+            let lacks = hole.is_some_and(|hole| hole.contains(wanted.first()));
+            if let Some(hole) = hole.filter(|hole| !lacks && hole.first() <= through) {
+                let before = Offset::new(hole.first().get() - 1);
+                through = before.unwrap_or(wanted.first());
+            }
+            let rank = (lacks, *id != me, !near, !node.up, !sequences);
             found.push((rank, Holder { boot, through }));
         }
     }
@@ -131,7 +142,7 @@ mod tests {
     use autobus_core::position::Position;
     use autobus_core::queue::QueueName;
     use autobus_core::record::{Record, RecordFields};
-    use autobus_core::registry::{ClusterView, Location, NodeView, Settings};
+    use autobus_core::registry::{ClusterView, Lacking, Location, NodeView, Settings};
     use autobus_core::time::MonoTime;
     use bytes::Bytes;
 
@@ -189,6 +200,7 @@ mod tests {
                 boot: Some(boot(id).boot_slot),
                 binary: None,
                 stopped: false,
+                compared: false,
                 suspected_by: BTreeMap::new(),
                 banned: Vec::new(),
                 changed: Slot(0),
@@ -249,6 +261,7 @@ mod tests {
                     range: OffsetRange::new(offset(*first), offset(*last)).expect("range"),
                 })
                 .collect(),
+            lacking: Vec::new(),
             evidence: Arc::default(),
         }
     }
@@ -305,6 +318,32 @@ mod tests {
         assert_eq!(asked(&nodes, &closed, &stretch(4, 9), 3, None), [(4, 9)]);
         assert_eq!(asked(&nodes, &closed, &stretch(5, 8), 4, None), [(4, 8)]);
         assert_eq!(asked(&nodes, &closed, &stretch(9, 12), 3, None), []);
+    }
+
+    #[test]
+    fn whoever_lacks_a_record_is_asked_for_it_last() {
+        let lacks = |node, first, last| Lacking {
+            node: NodeId(node),
+            ranges: vec![OffsetRange::new(offset(first), offset(last)).expect("range")],
+            at: Slot(25),
+        };
+        for phase in [Phase::Open, Phase::Recovered] {
+            let mut known = epoch(phase, &[(1, 1, 9), (2, 1, 9), (3, 1, 9)]);
+            known.lacking = vec![lacks(1, 4, 6)];
+            let nodes = view("aaaaa");
+            let ask = |after, me| asked(&nodes, &known, &stretch(after, 9), me, None);
+            // Node 1 has the first three itself.
+            assert_eq!(ask(0, 1), [(1, 3), (2, 9), (3, 9)]);
+            assert_eq!(ask(2, 1), [(1, 3), (2, 9), (3, 9)]);
+            assert_eq!(ask(3, 1), [(2, 9), (3, 9), (1, 9)]);
+            assert_eq!(ask(5, 1), [(2, 9), (3, 9), (1, 9)]);
+            // Behind the hole it is as good as any.
+            assert_eq!(ask(6, 1), [(1, 9), (2, 9), (3, 9)]);
+        }
+        // It is asked if nobody else is there: it may have the record.
+        let mut known = epoch(Phase::Recovered, &[(1, 1, 9)]);
+        known.lacking = vec![lacks(1, 1, 9)];
+        assert_eq!(asked(&view("a"), &known, &stretch(0, 9), 1, None), [(1, 9)]);
     }
 
     #[test]

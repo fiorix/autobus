@@ -2511,6 +2511,7 @@ mod tests {
             boot: Some(Slot(boot)),
             binary: None,
             stopped: false,
+            compared: false,
             suspected_by: std::collections::BTreeMap::new(),
             banned: Vec::new(),
             changed: Slot(0),

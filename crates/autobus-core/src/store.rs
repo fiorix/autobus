@@ -55,6 +55,14 @@ pub trait LocalStore {
     /// uses it for diagnostics only and never to expire data.
     fn advance(&mut self, now: MonoTime, registry_ms: u64);
 
+    /// What the store lacks of the epoch `key`, ascending, as far as it has
+    /// looked: of `ranges`, and of whatever else it took. It answers from
+    /// memory, for an epoch that is open as for one that has ended.
+    ///
+    /// Of an epoch that it does not know it lacks all of `ranges`. It names
+    /// nothing below its floor, where nobody asks any more.
+    fn lacks(&self, key: EpochKey, ranges: &[OffsetRange]) -> Vec<OffsetRange>;
+
     /// What the disks were asked and have answered. An engine that does not
     /// count shows disks that owe nothing.
     fn disks(&self) -> StoreWork {
@@ -286,6 +294,13 @@ pub enum StoreEvent {
         last_durable: Offset,
         /// What failed.
         error: StoreError,
+    },
+    /// The store found that records of an epoch that it had are damaged or
+    /// gone. All that it lacks is asked with [`LocalStore::lacks`]. An epoch
+    /// that is open goes on: this says nothing of what is written next.
+    Damage {
+        /// The epoch.
+        key: EpochKey,
     },
     /// The store can take no further work: its journal or its writer
     /// failed for good. It is reported once. Every later submission is

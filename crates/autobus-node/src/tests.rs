@@ -22,6 +22,7 @@ use autobus_core::ingress::{
     ReadRequest, ReadStart,
 };
 use autobus_core::queue::QueueName;
+use autobus_core::range::OffsetRange;
 use autobus_core::registry::{
     Applied, Bootstrap, Command, HaltReason, KeyView, MAX_TOKEN_LIFE_MS, Outcome, Phase, Proposal,
     ProposalId, Reached, RegistryClient, RegistryEvent, RegistryView, Rejected, RequestId,
@@ -437,6 +438,10 @@ impl LocalStore for Stepped {
             }
         }
         Ok(started)
+    }
+
+    fn lacks(&self, key: EpochKey, ranges: &[OffsetRange]) -> Vec<OffsetRange> {
+        self.store.lacks(key, ranges)
     }
 
     fn poll(&mut self) -> Option<StoreEvent> {
