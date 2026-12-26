@@ -326,6 +326,46 @@ fn a_node_drains_while_everybody_publishes() {
 }
 
 #[test]
+fn shards_come_back_by_themselves_and_no_publish_waits_for_it() {
+    let mut cluster = Cluster::with(4, Settings::default());
+    cluster.strict = true;
+    let names = one_queue_per_shard();
+    let before: Vec<usize> = (1..=4).map(|node| cluster.seats(node)).collect();
+    let node = (1..=4)
+        .max_by_key(|node| cluster.seats(*node))
+        .expect("one");
+    let through = 1 + node % 4;
+    let drain = cluster.drain_of(node, false);
+    assert!(matches!(cluster.ask(through, drain, false), Ok(Ok(_))));
+    cluster.seconds(5);
+    assert_eq!(cluster.seats(node), 0);
+    let back = cluster.undrain_of(node);
+    assert!(matches!(cluster.ask(through, back, false), Ok(Ok(_))));
+    // One shard a minute, at most. Every publish is made at the moment in
+    // which something moves, or half a second after.
+    let mut longest = 0;
+    let mut waiting: BTreeMap<&str, u64> = BTreeMap::new();
+    for half in 0..2 * 60 * (1 + before.iter().sum::<usize>()) {
+        for name in &names {
+            let now = cluster.clock.0.0.get();
+            let id = format!("{name}-{half}");
+            match cluster.publish(1 + half as u64 % 4, name, Some(&id)) {
+                Ok(_) => longest = longest.max(now - waiting.remove(&**name).unwrap_or(now)),
+                Err(_) => _ = waiting.entry(name).or_insert(now),
+            }
+        }
+        cluster.pass(500);
+        let seats = |node| cluster.seats(node);
+        if (1..=4).map(seats).eq(before.iter().copied()) {
+            break;
+        }
+    }
+    let after: Vec<usize> = (1..=4).map(|node| cluster.seats(node)).collect();
+    assert_eq!(after, before);
+    assert!(longest <= 500, "{longest} ms");
+}
+
+#[test]
 fn shards_come_back_by_a_rebalance_and_leave_a_node_that_stores_no_more() {
     let mut cluster = Cluster::strict(4);
     let names = one_queue_per_shard();

@@ -330,9 +330,14 @@ impl Cluster {
     }
 
     // The same with `count` nodes. With more than three, every epoch has
-    // nodes that are none of its members.
+    // nodes that are none of its members. No shard moves without a reason,
+    // however much time passes.
     fn of(count: usize) -> Self {
-        Self::with(count, Settings::default())
+        let settings = Settings {
+            trickle_rebalance_rate: 0,
+            ..Settings::default()
+        };
+        Self::with(count, settings)
     }
 
     // The same with other settings. No epoch has a longer window for its
@@ -2873,7 +2878,7 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     let mut operator = Dice(seed.wrapping_mul(0xa076_1d64_78bd_642f) | 1);
     let mut cluster = match trims {
         true => Cluster::with(count, short_retention()),
-        false => Cluster::of(count),
+        false => Cluster::with(count, Settings::default()),
     };
     cluster.strict = strict;
     let mut seen: BTreeMap<u64, Seen> = BTreeMap::new();
