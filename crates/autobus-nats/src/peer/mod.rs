@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autobus_core::id::{NodeId, NodeKey, Slot};
+use autobus_core::metrics::Page;
 use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::RegistryView;
 use autobus_core::wire::{JoinAnswer, SeedRequest};
@@ -417,6 +418,11 @@ impl PeerHandle {
         self.state.anonymous_handshake_failures()
     }
 
+    /// Writes the peer transport's current numbers (`autobus_peer_*`) onto `page`.
+    pub fn write_metrics(&self, page: &mut Page) {
+        self.state.write_metrics(page);
+    }
+
     /// Opens a fresh connection to `url` (`/_autobus/peer`), verifying TLS
     /// against this transport's configured CA bundle when `wss://`, and returns
     /// the answering process's verified [`NodeKey`] and optional [`PeerId`].
@@ -531,6 +537,12 @@ impl PeerAcceptor {
         match &self.mode {
             AcceptorMode::Full(state) => state.is_shutting_down(),
             AcceptorMode::ProbeOnly { .. } => false,
+        }
+    }
+
+    pub(crate) fn write_metrics(&self, page: &mut Page) {
+        if let AcceptorMode::Full(state) = &self.mode {
+            state.write_metrics(page);
         }
     }
 

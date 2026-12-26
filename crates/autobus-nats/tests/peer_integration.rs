@@ -141,6 +141,7 @@ async fn spawn_peer_node(
         limits: edge_limits,
         health_check: None,
         peer: Some(acceptor),
+        metrics_listen: None,
     };
     let (server, ingress) =
         Server::from_listener(listener, Arc::clone(&backend), server_cfg).expect("server");
@@ -1679,6 +1680,7 @@ async fn wss_peer_links_and_probe_verify_custom_ca_reject_untrusted_and_answer_p
         limits: EdgeLimits::default(),
         health_check: None,
         peer: Some(PeerAcceptor::probe_only(joiner_signer.clone(), 8)),
+        metrics_listen: None,
     };
     let (joiner_srv, joiner_handle) =
         Server::from_listener(joiner_listener, joiner_backend, joiner_cfg).expect("joiner srv");

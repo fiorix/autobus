@@ -213,6 +213,8 @@ pub struct NodeArgs {
 enum NodeCommand {
     /// List registered cluster nodes and their liveness state.
     List(NodeListArgs),
+    /// Show details and shard counts for one node.
+    Info(NodeInfoArgs),
     /// Update a node's advertised URL, placement zone, or placement weight.
     Update(NodeUpdateArgs),
     /// Change a node's roles (`storage`, `sequencer`).
@@ -383,6 +385,14 @@ pub struct NodeListArgs {
     /// Maximum number of nodes to return (omit to fetch all pages).
     #[arg(long, value_name = "N")]
     pub limit: Option<u32>,
+}
+
+/// Arguments for `autobus node info`.
+#[derive(Args, Debug)]
+pub struct NodeInfoArgs {
+    /// Numeric node ID to inspect.
+    #[arg(value_name = "NODE")]
+    pub node: u64,
 }
 
 /// Arguments for `autobus shard`.
@@ -785,6 +795,15 @@ struct NodeBlockJsonOutput {
     note: Option<String>,
 }
 
+#[derive(Serialize)]
+struct NodeInfoJsonOutput {
+    applied_slot: u64,
+    #[serde(flatten)]
+    node: NodeInfo,
+    sequencer_shards: usize,
+    replica_shards: usize,
+}
+
 /// Runs `autobus info` and returns the process exit code.
 pub async fn run_info(global: &GlobalOpts, _args: InfoArgs) -> u8 {
     let (mut client, op_timeout) = match connect_admin_client(global, "info").await {
@@ -1169,6 +1188,7 @@ async fn run_cluster_cancel_voters(global: &GlobalOpts, args: ClusterCancelVoter
 pub async fn run_node(global: &GlobalOpts, args: NodeArgs) -> u8 {
     match args.command {
         NodeCommand::List(list) => run_node_list(global, list).await,
+        NodeCommand::Info(info) => run_node_info(global, info).await,
         NodeCommand::Update(update) => run_node_update(global, update).await,
         NodeCommand::Roles(roles) => run_node_roles(global, roles).await,
         NodeCommand::Drain(drain) => run_node_drain(global, drain).await,
@@ -1797,6 +1817,137 @@ async fn run_node_list(global: &GlobalOpts, args: NodeListArgs) -> u8 {
             write_node_list_text(out, &combined)
         }
     })
+}
+
+async fn run_node_info(global: &GlobalOpts, args: NodeInfoArgs) -> u8 {
+    let (mut client, op_timeout) = match connect_admin_client(global, "node info").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    let mut after: Option<String> = None;
+    let mut found: Option<(u64, NodeInfo)> = None;
+    loop {
+        let req = NodeListRequest {
+            after: after.clone(),
+            limit: None,
+        };
+        let page = match retry_admin(
+            &mut client,
+            global,
+            "node info",
+            op_timeout,
+            RetryPolicy::Standard,
+            async |c| c.node_list(&req).await,
+        )
+        .await
+        {
+            Ok(page) => page,
+            Err(code) => {
+                client.close().await;
+                return code;
+            }
+        };
+        if let Some(node) = page.nodes.into_iter().find(|n| n.node_id == args.node) {
+            found = Some((page.applied_slot, node));
+            break;
+        }
+        if page.next_cursor.is_none() || page.next_cursor == after {
+            break;
+        }
+        after = page.next_cursor;
+    }
+
+    let Some((applied_slot, node)) = found else {
+        eprintln!(
+            "autobus node info: node {} was not found in the cluster",
+            args.node
+        );
+        client.close().await;
+        return EXIT_ERR;
+    };
+
+    let shards = match fetch_all_shards(&mut client, global, "node info", op_timeout).await {
+        Ok(shards) => shards,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    client.close().await;
+
+    let (sequencer_shards, replica_shards) = count_node_shards(args.node, &shards);
+
+    write_stdout("node info", |out| {
+        if global.json {
+            write_json_line(
+                out,
+                &NodeInfoJsonOutput {
+                    applied_slot,
+                    node,
+                    sequencer_shards,
+                    replica_shards,
+                },
+            )
+        } else {
+            write_node_info_text(out, applied_slot, &node, sequencer_shards, replica_shards)
+        }
+    })
+}
+
+async fn fetch_all_shards(
+    client: &mut Client,
+    global: &GlobalOpts,
+    cmd: &str,
+    op_timeout: Duration,
+) -> Result<Vec<ShardSummary>, u8> {
+    let mut after: Option<String> = None;
+    let mut all_shards: Vec<ShardSummary> = Vec::new();
+    loop {
+        let req = ShardListRequest {
+            after: after.clone(),
+            limit: None,
+            stalled: false,
+        };
+        let page = retry_admin(
+            client,
+            global,
+            cmd,
+            op_timeout,
+            RetryPolicy::Standard,
+            async |c| c.shard_list(&req).await,
+        )
+        .await?;
+        all_shards.extend(page.shards);
+        if page.next_cursor.is_none() || page.next_cursor == after {
+            break;
+        }
+        after = page.next_cursor;
+    }
+    Ok(all_shards)
+}
+
+fn count_node_shards(node_id: u64, shards: &[ShardSummary]) -> (usize, usize) {
+    let mut sequencer_shards = 0usize;
+    let mut replica_shards = 0usize;
+    for shard in shards {
+        if shard
+            .sequencer
+            .as_deref()
+            .and_then(|s| s.parse::<Incarnation>().ok())
+            .is_some_and(|inc| inc.node.0 == node_id)
+        {
+            sequencer_shards += 1;
+        }
+        if shard.replicas.iter().any(|r| {
+            r.parse::<Incarnation>()
+                .ok()
+                .is_some_and(|inc| inc.node.0 == node_id)
+        }) {
+            replica_shards += 1;
+        }
+    }
+    (sequencer_shards, replica_shards)
 }
 
 /// Runs `autobus shard ...` and returns the process exit code.
@@ -5562,6 +5713,81 @@ fn write_node_list_text(out: &mut impl Write, resp: &NodeListResponse) -> io::Re
     Ok(())
 }
 
+fn write_node_info_text(
+    out: &mut impl Write,
+    applied_slot: u64,
+    node: &NodeInfo,
+    sequencer_shards: usize,
+    replica_shards: usize,
+) -> io::Result<()> {
+    writeln!(out, "node_id: {}", node.node_id)?;
+    writeln!(out, "replica_id: {}", node.replica_id)?;
+    if let Some(prev) = node.previous_replica {
+        writeln!(out, "previous_replica: {prev}")?;
+    }
+    writeln!(out, "applied_slot: {applied_slot}")?;
+    if node.destroyed {
+        writeln!(out, "state: {}(destroyed)", node.state)?;
+    } else {
+        writeln!(out, "state: {}", node.state)?;
+    }
+    writeln!(out, "up: {}", if node.up { "yes" } else { "no" })?;
+    writeln!(out, "voter: {}", if node.voter { "yes" } else { "no" })?;
+    writeln!(
+        out,
+        "roles: {}",
+        if node.roles.is_empty() {
+            "-".to_owned()
+        } else {
+            node.roles.join(",")
+        }
+    )?;
+    writeln!(out, "weight: {}", node.weight)?;
+    writeln!(out, "zone: {}", node.zone.as_deref().unwrap_or("-"))?;
+    writeln!(out, "url: {}", node.url)?;
+    writeln!(out, "key: {}", node.key)?;
+    writeln!(out, "changed_slot: {}", node.changed_slot)?;
+    writeln!(
+        out,
+        "boot_slot: {}",
+        node.boot_slot
+            .map_or_else(|| "-".to_owned(), |s| s.to_string())
+    )?;
+    writeln!(out, "stopped: {}", if node.stopped { "yes" } else { "no" })?;
+    writeln!(out, "full: {}", if node.full { "yes" } else { "no" })?;
+    writeln!(
+        out,
+        "draining: {}",
+        if node.draining { "yes" } else { "no" }
+    )?;
+    writeln!(out, "shards_to_give_up: {}", node.shards_to_give_up)?;
+    writeln!(out, "sequencer_shards: {sequencer_shards}")?;
+    writeln!(out, "replica_shards: {replica_shards}")?;
+    if node.suspected_by.is_empty() {
+        writeln!(out, "suspected_by: 0")?;
+    } else {
+        writeln!(out, "suspected_by: {}", node.suspected_by.len())?;
+        for s in &node.suspected_by {
+            let paths = if s.failed_paths.is_empty() {
+                "-".to_owned()
+            } else {
+                s.failed_paths.join(",")
+            };
+            writeln!(
+                out,
+                "  node {} ({}) seq={} failed={}",
+                s.reporter_node_id, s.reporter, s.seq, paths
+            )?;
+        }
+    }
+    if node.banned.is_empty() {
+        writeln!(out, "banned: 0")?;
+    } else {
+        writeln!(out, "banned: {}", node.banned.join(", "))?;
+    }
+    Ok(())
+}
+
 fn write_token_list_text(out: &mut impl Write, resp: &TokenListResponse) -> io::Result<()> {
     writeln!(out, "TOKEN_ID\tUSES_LEFT\tEXPIRES_MS\tROLES\tBY")?;
     for t in &resp.tokens {
@@ -8884,5 +9110,95 @@ mod tests {
             Some("2 custom,fresh_dial,heartbeat,probe")
         );
         assert_eq!(lines[4].split('\t').nth(9), Some("1"));
+    }
+
+    #[test]
+    fn count_node_shards_and_write_node_info_text_show_all_fields() {
+        let gen_id = "aa".repeat(16);
+        let mk_shard = |shard: u32, seq: Option<u64>, reps: &[u64]| ShardSummary {
+            shard,
+            current_generation: seq.map(|_| gen_id.clone()),
+            current_epoch: seq.map(|_| 1),
+            phase: seq.map(|_| "open".to_owned()),
+            sequencer: seq.map(|n| format!("{gen_id}:{n}:10")),
+            replicas: reps.iter().map(|n| format!("{gen_id}:{n}:10")).collect(),
+            retained_epochs: usize::from(seq.is_some()),
+            unresolved_count: 0,
+            high_water: seq.map(|_| 1),
+            trim: None,
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+            id_ready: true,
+            stalled: false,
+            has_to_move: false,
+            move_waiting_for: None,
+            oldest_unresolved_age_ms: None,
+            blocked_on: Vec::new(),
+            loss_ranges_count: 0,
+            forced_loss_count: 0,
+            abandoned_epochs: 0,
+            receipt_count: 0,
+            retained_bytes: 0,
+            retained_bytes_lower_bound: false,
+            reported_bytes: None,
+            oldest_unresolved_stop_kind: None,
+            oldest_unresolved_final_commit: None,
+            oldest_unresolved_tails_reported: None,
+        };
+        let shards = vec![
+            mk_shard(0, Some(1), &[1, 2]),
+            mk_shard(1, Some(1), &[2, 3]),
+            mk_shard(2, Some(3), &[1, 2]),
+            mk_shard(3, None, &[]),
+        ];
+        assert_eq!(count_node_shards(1, &shards), (2, 2));
+        assert_eq!(count_node_shards(2, &shards), (0, 3));
+        assert_eq!(count_node_shards(3, &shards), (1, 1));
+        assert_eq!(count_node_shards(99, &shards), (0, 0));
+
+        let mut node = mk_node(2, false, Some(11), false);
+        node.previous_replica = Some(7);
+        node.state = "draining".into();
+        node.draining = true;
+        node.full = true;
+        node.stopped = true;
+        node.shards_to_give_up = 3;
+        node.zone = Some("az-b".into());
+        node.banned = vec![format!("{gen_id}:2:4")];
+        node.suspected_by = vec![SuspicionInfo {
+            reporter_node_id: 1,
+            reporter: format!("{gen_id}:1:10"),
+            seq: 5,
+            failed_paths: vec!["fresh_dial".into(), "probe".into()],
+        }];
+        let mut buf = Vec::new();
+        write_node_info_text(&mut buf, 42, &node, 0, 3).expect("write node info");
+        let text = String::from_utf8(buf).expect("utf8");
+        for expected in [
+            "node_id: 2\n",
+            "replica_id: 2\n",
+            "previous_replica: 7\n",
+            "applied_slot: 42\n",
+            "state: draining\n",
+            "up: no\n",
+            "voter: no\n",
+            "roles: storage,sequencer\n",
+            "weight: 10\n",
+            "zone: az-b\n",
+            "url: ws://127.0.0.1:7402\n",
+            "boot_slot: 11\n",
+            "stopped: yes\n",
+            "full: yes\n",
+            "draining: yes\n",
+            "shards_to_give_up: 3\n",
+            "sequencer_shards: 0\n",
+            "replica_shards: 3\n",
+            "suspected_by: 1\n",
+            "failed=fresh_dial,probe\n",
+            &format!("banned: {gen_id}:2:4\n"),
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+        }
     }
 }

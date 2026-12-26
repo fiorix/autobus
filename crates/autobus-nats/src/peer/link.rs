@@ -24,6 +24,7 @@ use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
 };
 
+use crate::metrics::PeerMetrics;
 use crate::peer::manager::{
     HandshakePermit, HandshakeStage, LinkAdmission, PeerState, wait_for_true,
 };
@@ -132,6 +133,15 @@ impl fmt::Display for HandshakeError {
 struct OutboundFrames {
     frames: Vec<Bytes>,
     bytes: usize,
+    metrics: Option<(Arc<PeerMetrics>, LinkClass)>,
+}
+
+impl Drop for OutboundFrames {
+    fn drop(&mut self) {
+        if let Some((metrics, class)) = self.metrics.take() {
+            metrics.queue_dec(class, self.bytes);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -158,6 +168,7 @@ pub(crate) struct LinkOutbound {
     next_stream_id: Arc<AtomicU32>,
     control: Arc<Mutex<ControlSlots>>,
     control_notify: Arc<Notify>,
+    metrics: Option<Arc<PeerMetrics>>,
 }
 
 struct OutboundPair {
@@ -166,7 +177,12 @@ struct OutboundPair {
 }
 
 impl LinkOutbound {
-    fn create(class: LinkClass, max_bytes: usize, max_msgs: usize) -> OutboundPair {
+    fn create(
+        class: LinkClass,
+        max_bytes: usize,
+        max_msgs: usize,
+        metrics: Option<Arc<PeerMetrics>>,
+    ) -> OutboundPair {
         let cap = max_msgs.max(1);
         let (tx, rx) = mpsc::channel(cap);
         let outbound = Self {
@@ -179,13 +195,14 @@ impl LinkOutbound {
             next_stream_id: Arc::new(AtomicU32::new(1)),
             control: Arc::new(Mutex::new(ControlSlots::default())),
             control_notify: Arc::new(Notify::new()),
+            metrics,
         };
         OutboundPair { outbound, rx }
     }
 
     #[cfg(test)]
     pub(crate) fn for_test(class: LinkClass, max_bytes: usize, max_msgs: usize) -> Self {
-        Self::create(class, max_bytes, max_msgs).outbound
+        Self::create(class, max_bytes, max_msgs, None).outbound
     }
 
     pub(crate) fn try_send(&self, message: PeerMessage) -> Result<(), PeerSendError> {
@@ -201,6 +218,9 @@ impl LinkOutbound {
         let prev_msgs = self.queued_msgs.fetch_add(1, Ordering::AcqRel);
         if prev_msgs >= self.max_msgs {
             self.queued_msgs.fetch_sub(1, Ordering::AcqRel);
+            if let Some(ref m) = self.metrics {
+                m.queue_full(self.class);
+            }
             return Err(PeerSendError::Full {
                 class: self.class,
                 queued_bytes: self.queued_bytes.load(Ordering::Acquire),
@@ -210,15 +230,30 @@ impl LinkOutbound {
         if prev_msgs > 0 && prev_bytes.saturating_add(bytes) > self.max_bytes {
             self.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
             self.queued_msgs.fetch_sub(1, Ordering::AcqRel);
+            if let Some(ref m) = self.metrics {
+                m.queue_full(self.class);
+            }
             return Err(PeerSendError::Full {
                 class: self.class,
                 queued_bytes: prev_bytes,
             });
         }
 
-        match self.tx.try_send(OutboundFrames { frames, bytes }) {
+        let item_metrics = self.metrics.as_ref().map(|m| {
+            m.queue_inc(self.class, bytes);
+            (Arc::clone(m), self.class)
+        });
+        let item = OutboundFrames {
+            frames,
+            bytes,
+            metrics: item_metrics,
+        };
+        match self.tx.try_send(item) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => {
+                if let Some(ref m) = self.metrics {
+                    m.queue_full(self.class);
+                }
                 self.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
                 self.queued_msgs.fetch_sub(1, Ordering::AcqRel);
                 Err(PeerSendError::Full {
@@ -1325,7 +1360,8 @@ async fn run_inbound_join<S>(
                 admitted_through: Some(through),
             };
             let (max_bytes, max_msgs) = state.limits.queue_bounds(origin.class);
-            let pair = LinkOutbound::create(origin.class, max_bytes, max_msgs);
+            let pair =
+                LinkOutbound::create(origin.class, max_bytes, max_msgs, Some(state.metrics()));
             let (close_tx, close_rx) = watch::channel::<Option<DisconnectReason>>(None);
             if state
                 .register_link(origin, pair.outbound.clone(), close_tx, &admission)
@@ -1500,7 +1536,7 @@ pub(crate) async fn run_inbound_connection<S>(
         link: link_id,
     };
     let (max_bytes, max_msgs) = state.limits.queue_bounds(origin.class);
-    let pair = LinkOutbound::create(origin.class, max_bytes, max_msgs);
+    let pair = LinkOutbound::create(origin.class, max_bytes, max_msgs, Some(state.metrics()));
     let (close_tx, close_rx) = watch::channel::<Option<DisconnectReason>>(None);
 
     // Register atomically under the links lock BEFORE answering ServerAuthAck::Ok
@@ -1625,7 +1661,7 @@ where
         link: link_id,
     };
     let (max_bytes, max_msgs) = state.limits.queue_bounds(origin.class);
-    let pair = LinkOutbound::create(origin.class, max_bytes, max_msgs);
+    let pair = LinkOutbound::create(origin.class, max_bytes, max_msgs, Some(state.metrics()));
     let (close_tx, close_rx) = watch::channel::<Option<DisconnectReason>>(None);
 
     if let Err(view_reject) =
@@ -2182,6 +2218,8 @@ where
     let writer_msgs = Arc::clone(&outbound.queued_msgs);
     let writer_control = Arc::clone(&outbound.control);
     let writer_notify = Arc::clone(&outbound.control_notify);
+    let writer_metrics = state.metrics();
+    let link_class = origin.class;
     let write_timeout = state.limits.write_timeout;
 
     let (writer_done_tx, mut writer_done_rx) = tokio::sync::oneshot::channel::<DisconnectReason>();
@@ -2194,9 +2232,13 @@ where
             };
             if let Some(seq) = pong {
                 let frame = Bytes::from(PeerFrame::Pong { seq }.to_bytes());
+                let frame_len = frame.len();
                 match tokio::time::timeout(write_timeout, ws_tx.send(Message::Binary(frame))).await
                 {
-                    Ok(Ok(())) => continue,
+                    Ok(Ok(())) => {
+                        writer_metrics.bytes_out(link_class, frame_len);
+                        continue;
+                    }
                     Ok(Err(err)) => {
                         exit_reason = DisconnectReason::IoError(err.to_string());
                         break;
@@ -2209,9 +2251,13 @@ where
             }
             if let Some(seq) = ping {
                 let frame = Bytes::from(PeerFrame::Ping { seq }.to_bytes());
+                let frame_len = frame.len();
                 match tokio::time::timeout(write_timeout, ws_tx.send(Message::Binary(frame))).await
                 {
-                    Ok(Ok(())) => continue,
+                    Ok(Ok(())) => {
+                        writer_metrics.bytes_out(link_class, frame_len);
+                        continue;
+                    }
                     Ok(Err(err)) => {
                         exit_reason = DisconnectReason::IoError(err.to_string());
                         break;
@@ -2242,18 +2288,21 @@ where
                 biased;
                 () = &mut notified => continue,
                 item = out_rx.recv() => {
-                    let Some(item) = item else {
+                    let Some(mut item) = item else {
                         break;
                     };
                     let mut failed = false;
-                    for frame in item.frames {
+                    for frame in std::mem::take(&mut item.frames) {
+                        let frame_len = frame.len();
                         match tokio::time::timeout(
                             write_timeout,
                             ws_tx.send(Message::Binary(frame)),
                         )
                         .await
                         {
-                            Ok(Ok(())) => {}
+                            Ok(Ok(())) => {
+                                writer_metrics.bytes_out(link_class, frame_len);
+                            }
                             Ok(Err(err)) => {
                                 exit_reason = DisconnectReason::IoError(err.to_string());
                                 failed = true;
@@ -2268,6 +2317,7 @@ where
                     }
                     writer_bytes.fetch_sub(item.bytes, Ordering::AcqRel);
                     writer_msgs.fetch_sub(1, Ordering::AcqRel);
+                    drop(item);
                     if failed {
                         break;
                     }
@@ -2277,6 +2327,7 @@ where
         let _ = writer_done_tx.send(exit_reason);
     });
     guard.attach_writer(writer_handle);
+    let rx_metrics = state.metrics();
 
     let mut shutdown_rx = state.subscribe_shutdown();
     let event_tx = state.event_sender(origin.class);
@@ -2369,6 +2420,7 @@ where
                 last_rx = Instant::now();
                 match frame {
                     Message::Binary(data) => {
+                        rx_metrics.bytes_in(origin.class, data.len());
                         match decoder.feed(&data) {
                             Ok(DecodedFrame::Message(message)) => {
                                 if origin.peer.boot.is_none() && !message.allowed_before_boot() {
