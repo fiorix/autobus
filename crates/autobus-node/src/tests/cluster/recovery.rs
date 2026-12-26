@@ -91,7 +91,14 @@ impl Cluster {
         let plan = Plan {
             generation: next,
             voters: voters.iter().copied().map(NodeId).collect(),
-            destroyed: destroyed.iter().copied().map(NodeId).collect(),
+            // An operator names those that are gone since the last time. What
+            // is known of the ones before has to outlive that.
+            destroyed: destroyed
+                .iter()
+                .copied()
+                .map(NodeId)
+                .filter(|node| !before.cluster.destroyed.contains(node))
+                .collect(),
         };
         let (snapshot, genesis, _) = log.registry.snapshot(through);
         let made = rewrite(&snapshot, &genesis, &plan).expect("a state that can go on");
