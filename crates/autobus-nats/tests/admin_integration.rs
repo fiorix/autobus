@@ -8863,8 +8863,8 @@ async fn node_list_shard_info_and_uncompared_remove_block_refusals_at_edge() {
     backend.set_registry_view(Some(Arc::new(view.clone())));
 
     // 3. NODE.REMOVE (dry_run and real) refused with TakesLastCopy while up node 2
-    //    has not compared yet -> names node 2 and a few seconds after a start,
-    //    NOT last/only copy.
+    //    has not compared yet -> keeps registry text, appends uncompared note,
+    //    leaves has_copies untouched.
     for dry_run in [true, false] {
         let err_outcome = Ok(Err(Rejected::Unsafe {
             concerns: vec![
@@ -8897,22 +8897,17 @@ async fn node_list_shard_info_and_uncompared_remove_block_refusals_at_edge() {
         assert_eq!(concerns[0].kind, "takes_last_copy");
         assert!(!concerns[0].forceable);
         assert_eq!(concerns[0].uncompared_nodes, vec![2]);
-        assert!(concerns[0].uncompared_only);
-        assert!(concerns[0].description.contains("node 2 has not compared"));
-        assert!(
-            concerns[0]
-                .description
-                .contains("few seconds after a start")
-        );
-        assert!(!concerns[0].description.contains("only copy"));
+        assert!(concerns[0].description.contains("only copy"));
+        assert!(concerns[0].description.contains(
+            "node 2 has not compared what it holds since it started, which takes a few seconds; what it has counts after that, so try again then"
+        ));
         assert_eq!(concerns[1].kind, "has_copies");
-        assert_eq!(concerns[1].uncompared_nodes, vec![2]);
-        assert!(concerns[1].uncompared_only);
-        assert!(!concerns[1].description.contains("no copy left"));
+        assert!(concerns[1].uncompared_nodes.is_empty());
+        assert!(concerns[1].description.contains("no copy left"));
     }
 
     // 4. NODE.BLOCK (dry_run and real) refused with HidesLastCopy while up node 2
-    //    has not compared yet -> same concern kind, names node 2.
+    //    has not compared yet -> keeps registry text, appends uncompared note.
     for dry_run in [true, false] {
         let err_outcome = Ok(Err(Rejected::Unsafe {
             concerns: vec![Concern::HidesLastCopy { shards: 1 }],
@@ -8938,18 +8933,14 @@ async fn node_list_shard_info_and_uncompared_remove_block_refusals_at_edge() {
         assert_eq!(concerns[0].kind, "hides_last_copy");
         assert!(concerns[0].forceable);
         assert_eq!(concerns[0].uncompared_nodes, vec![2]);
-        assert!(concerns[0].uncompared_only);
-        assert!(concerns[0].description.contains("node 2 has not compared"));
-        assert!(
-            concerns[0]
-                .description
-                .contains("few seconds after a start")
-        );
-        assert!(!concerns[0].description.contains("only copy"));
+        assert!(concerns[0].description.contains("only copy"));
+        assert!(concerns[0].description.contains(
+            "node 2 has not compared what it holds since it started, which takes a few seconds; what it has counts after that, so try again then"
+        ));
     }
 
-    // 5. Once node 2 is down (genuine last copy), remove refusal reports only copy
-    //    with empty uncompared_nodes.
+    // 5. Once node 2 is down, remove refusal leaves uncompared_nodes empty
+    //    and adds no note.
     Arc::make_mut(&mut view.nodes)
         .get_mut(&NodeId(2))
         .expect("n2")
@@ -8973,8 +8964,8 @@ async fn node_list_shard_info_and_uncompared_remove_block_refusals_at_edge() {
     let concerns = env.error.concerns.as_ref().expect("concerns");
     assert_eq!(concerns[0].kind, "takes_last_copy");
     assert!(concerns[0].uncompared_nodes.is_empty());
-    assert!(!concerns[0].uncompared_only);
     assert!(concerns[0].description.contains("only copy"));
+    assert!(!concerns[0].description.contains("not compared"));
 
     admin_client.close().await;
     read_client.close().await;
