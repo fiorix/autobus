@@ -14,11 +14,12 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use autobus_core::id::{ClientKey, NodeId, Permissions, ShardId, Slot};
-use autobus_core::ingress::{AdminError, Backend, InvalidPublish, Publish, ReadError};
+use autobus_core::id::{ClientKey, EpochKey, NodeId, Permissions, ShardId, Slot};
+use autobus_core::ingress::{AdminError, Backend, Holding, InvalidPublish, Publish, ReadError};
 use autobus_core::queue::{QueueName, QueueNameError};
+use autobus_core::range::OffsetRange;
 use autobus_core::registry::{
-    Applied, Command, Concern, NodeChange, Outcome, Phase, Rejected, StopEvidence,
+    Applied, Command, Concern, NodeChange, Outcome, Phase, RegistryView, Rejected, StopEvidence,
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -2720,118 +2721,22 @@ fn handle_publish_op<B: Backend>(
                                             Ok(resp) => serde_json::to_vec(&resp).expect(
                                                 "ShardForceEndResponse serialization cannot fail",
                                             ),
-                                            Err(ForceEndReviewError::StillHeld {
-                                                range,
-                                                holders,
-                                                unheld_ranges,
-                                            }) => format_still_held_envelope(
-                                                range,
-                                                holders,
-                                                unheld_ranges,
-                                            )
-                                            .to_json_bytes(),
-                                            Err(ForceEndReviewError::HolderNoAnswer {
-                                                range,
-                                                holders,
-                                            }) => format_holder_no_answer_envelope(range, holders)
-                                                .to_json_bytes(),
-                                            Err(ForceEndReviewError::MissingGone {
-                                                missing,
-                                                ..
-                                            }) => {
-                                                let checked = evaluate_range_holdings(
-                                                    &view, parsed.key, range, &holdings,
-                                                )
-                                                .unwrap_or_default();
-                                                let desc = format_missing_gone_after_check(
-                                                    range, &missing, &view, &checked,
-                                                );
-                                                ErrorEnvelope::from_body(ErrorBody::new(
-                                                    409,
-                                                    ERR_CODE_CONFLICT,
-                                                    desc,
-                                                    false,
-                                                    "incomplete_evidence",
-                                                ))
-                                                .to_json_bytes()
-                                            }
-                                            Err(ForceEndReviewError::InvalidRange(msg)) => {
-                                                ErrorEnvelope::invalid_request(msg).to_json_bytes()
-                                            }
-                                            Err(ForceEndReviewError::Rejected(rejected)) => {
-                                                force_end_rejected_envelope(rejected)
-                                                    .to_json_bytes()
-                                            }
+                                            Err(err) => force_end_review_error_bytes(
+                                                err,
+                                                Some((&view, parsed.key, range, &holdings)),
+                                            ),
                                         }
                                     }
                                     Err(_) => ErrorEnvelope::from_admin_error(AdminError::NotReady)
                                         .to_json_bytes(),
                                 },
-                                Err(ForceEndReviewError::InvalidRange(msg)) => {
-                                    ErrorEnvelope::invalid_request(msg).to_json_bytes()
-                                }
-                                Err(ForceEndReviewError::Rejected(rejected)) => {
-                                    force_end_rejected_envelope(rejected).to_json_bytes()
-                                }
-                                Err(ForceEndReviewError::MissingGone {
-                                    range_form,
-                                    missing,
-                                }) => {
-                                    let desc =
-                                        format_missing_gone_description(range_form, &missing);
-                                    ErrorEnvelope::from_body(ErrorBody::new(
-                                        409,
-                                        ERR_CODE_CONFLICT,
-                                        desc,
-                                        false,
-                                        "incomplete_evidence",
-                                    ))
-                                    .to_json_bytes()
-                                }
-                                Err(ForceEndReviewError::StillHeld {
-                                    range,
-                                    holders,
-                                    unheld_ranges,
-                                }) => format_still_held_envelope(range, holders, unheld_ranges)
-                                    .to_json_bytes(),
-                                Err(ForceEndReviewError::HolderNoAnswer { range, holders }) => {
-                                    format_holder_no_answer_envelope(range, holders).to_json_bytes()
-                                }
+                                Err(err) => force_end_review_error_bytes(err, None),
                             }
                         } else {
                             match build_force_end_review(&view, &parsed) {
                                 Ok(resp) => serde_json::to_vec(&resp)
                                     .expect("ShardForceEndResponse serialization cannot fail"),
-                                Err(ForceEndReviewError::MissingGone {
-                                    range_form,
-                                    missing,
-                                }) => {
-                                    let desc =
-                                        format_missing_gone_description(range_form, &missing);
-                                    ErrorEnvelope::from_body(ErrorBody::new(
-                                        409,
-                                        ERR_CODE_CONFLICT,
-                                        desc,
-                                        false,
-                                        "incomplete_evidence",
-                                    ))
-                                    .to_json_bytes()
-                                }
-                                Err(ForceEndReviewError::InvalidRange(msg)) => {
-                                    ErrorEnvelope::invalid_request(msg).to_json_bytes()
-                                }
-                                Err(ForceEndReviewError::Rejected(rejected)) => {
-                                    force_end_rejected_envelope(rejected).to_json_bytes()
-                                }
-                                Err(ForceEndReviewError::StillHeld {
-                                    range,
-                                    holders,
-                                    unheld_ranges,
-                                }) => format_still_held_envelope(range, holders, unheld_ranges)
-                                    .to_json_bytes(),
-                                Err(ForceEndReviewError::HolderNoAnswer { range, holders }) => {
-                                    format_holder_no_answer_envelope(range, holders).to_json_bytes()
-                                }
+                                Err(err) => force_end_review_error_bytes(err, None),
                             }
                         }
                     }
@@ -2922,60 +2827,8 @@ fn handle_publish_op<B: Backend>(
                 };
                 match evaluate_range_holdings(&view, parsed.key, range, &holdings) {
                     Ok(holders) => checked_holders = holders,
-                    Err(ForceEndReviewError::StillHeld {
-                        range,
-                        holders,
-                        unheld_ranges,
-                    }) => {
-                        let body = format_still_held_envelope(range, holders, unheld_ranges)
-                            .to_json_bytes();
-                        return CompletedOp {
-                            reply: reply_subj,
-                            inflight_bytes: op_bytes,
-                            messages: vec![ReplyPayload::Msg(Bytes::from(body))],
-                            publish_started: None,
-                        };
-                    }
-                    Err(ForceEndReviewError::HolderNoAnswer { range, holders }) => {
-                        let body = format_holder_no_answer_envelope(range, holders).to_json_bytes();
-                        return CompletedOp {
-                            reply: reply_subj,
-                            inflight_bytes: op_bytes,
-                            messages: vec![ReplyPayload::Msg(Bytes::from(body))],
-                            publish_started: None,
-                        };
-                    }
-                    Err(ForceEndReviewError::InvalidRange(msg)) => {
-                        let body = ErrorEnvelope::invalid_request(msg).to_json_bytes();
-                        return CompletedOp {
-                            reply: reply_subj,
-                            inflight_bytes: op_bytes,
-                            messages: vec![ReplyPayload::Msg(Bytes::from(body))],
-                            publish_started: None,
-                        };
-                    }
-                    Err(ForceEndReviewError::Rejected(rejected)) => {
-                        let body = force_end_rejected_envelope(rejected).to_json_bytes();
-                        return CompletedOp {
-                            reply: reply_subj,
-                            inflight_bytes: op_bytes,
-                            messages: vec![ReplyPayload::Msg(Bytes::from(body))],
-                            publish_started: None,
-                        };
-                    }
-                    Err(ForceEndReviewError::MissingGone {
-                        range_form,
-                        missing,
-                    }) => {
-                        let desc = format_missing_gone_description(range_form, &missing);
-                        let body = ErrorEnvelope::from_body(ErrorBody::new(
-                            409,
-                            ERR_CODE_CONFLICT,
-                            desc,
-                            false,
-                            "incomplete_evidence",
-                        ))
-                        .to_json_bytes();
+                    Err(err) => {
+                        let body = force_end_review_error_bytes(err, None);
                         return CompletedOp {
                             reply: reply_subj,
                             inflight_bytes: op_bytes,
@@ -4489,6 +4342,49 @@ fn admin_build_error_envelope(err: AdminBuildError) -> ErrorEnvelope {
         AdminBuildError::NotFound(msg) => ErrorEnvelope::not_found(msg),
         AdminBuildError::TooLarge { required_bytes } => {
             ErrorEnvelope::too_large(err.to_string(), required_bytes)
+        }
+    }
+}
+
+fn force_end_review_error_bytes(
+    err: ForceEndReviewError,
+    checked: Option<(&RegistryView, EpochKey, OffsetRange, &[Holding])>,
+) -> Vec<u8> {
+    match err {
+        ForceEndReviewError::StillHeld {
+            range,
+            holders,
+            unheld_ranges,
+        } => format_still_held_envelope(range, holders, unheld_ranges).to_json_bytes(),
+        ForceEndReviewError::HolderNoAnswer { range, holders } => {
+            format_holder_no_answer_envelope(range, holders).to_json_bytes()
+        }
+        ForceEndReviewError::MissingGone {
+            range_form,
+            missing,
+        } => {
+            let desc = match checked {
+                Some((view, key, range, holdings)) => {
+                    let holders =
+                        evaluate_range_holdings(view, key, range, holdings).unwrap_or_default();
+                    format_missing_gone_after_check(range, &missing, view, &holders)
+                }
+                None => format_missing_gone_description(range_form, &missing),
+            };
+            ErrorEnvelope::from_body(ErrorBody::new(
+                409,
+                ERR_CODE_CONFLICT,
+                desc,
+                false,
+                "incomplete_evidence",
+            ))
+            .to_json_bytes()
+        }
+        ForceEndReviewError::InvalidRange(msg) => {
+            ErrorEnvelope::invalid_request(msg).to_json_bytes()
+        }
+        ForceEndReviewError::Rejected(rejected) => {
+            force_end_rejected_envelope(rejected).to_json_bytes()
         }
     }
 }
