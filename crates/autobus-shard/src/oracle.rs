@@ -26,7 +26,7 @@ use autobus_core::id::{EpochKey, GenerationId, Offset, ShardId, Slot};
 use autobus_core::ingress::{
     GapKind, GapReason, Publish, PublishAck, PublishError, ReadBatch, ReadItem, ReadStart,
 };
-use autobus_core::position::{Cursor, Position};
+use autobus_core::position::{Cursor, LogPoint, Position};
 use autobus_core::queue::QueueName;
 use autobus_core::range::LossRange;
 use autobus_core::record::Record;
@@ -914,6 +914,34 @@ impl Oracle {
             );
             let (generation, epoch) = self.order(&first.key);
             ended.insert(generation, (generation, epoch, floor));
+        }
+        // A mark that ages faster than what it covers was readable would let
+        // records go too early, and that shows here long before any does.
+        for mark in &shard.marks {
+            let Some(since) = mark.since_ms else {
+                continue;
+            };
+            let aged = view.time_ms.saturating_sub(since);
+            let LogPoint {
+                generation,
+                epoch,
+                offset,
+            } = mark.through;
+            let last = (self.generation(generation), epoch.get());
+            for key in history.iter().filter(|key| self.order(key) <= last) {
+                let through = match self.order(key) == last {
+                    true => offset.get(),
+                    false => u64::MAX,
+                };
+                let readable = readable_for(key, through);
+                ensure!(
+                    through == 0 || readable.is_some_and(|ms| ms >= aged),
+                    "a mark through {:?} of {:?} is {aged} ms old, and {key:?} could be read \
+                     through {through} for {readable:?}",
+                    mark.through,
+                    shard.shard
+                );
+            }
         }
         let most = match first.phase {
             Phase::Open => Offset::MAX,
