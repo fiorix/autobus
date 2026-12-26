@@ -107,6 +107,7 @@ fn view(epoch: EpochView, applied: u64) -> Arc<RegistryView> {
                         NodeId(n),
                         NodeView {
                             replica: ReplicaId(n as u32),
+                            rebind: None,
                             key: NodeKey([n as u8; 32]),
                             url: format!("ws://node-{n}"),
                             zone: None,
