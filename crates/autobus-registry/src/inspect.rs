@@ -1,6 +1,7 @@
 //! A look into the registry of a node that does not run, without a change to
 //! it.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -43,6 +44,7 @@ pub struct Inspection {
     pub node: Option<NodeId>,
     /// The digests that nodes compare with each other, the oldest first. They
     /// are only of slots behind the checkpoint, so there can be none at all.
+    /// With [`inspect_at`] also those that were asked for.
     pub digests: Vec<Digest>,
     /// The start of a record at the end of the log. It does not keep the
     /// registry from being opened.
@@ -85,10 +87,28 @@ pub struct Export {
 /// Nothing in `dir` changes, and nothing is sent. It takes as long as a start
 /// and as much memory.
 pub fn inspect(dir: &Path, genesis: &Genesis, replica: ReplicaId) -> Inspection {
-    look(Untouched(dir.into()), genesis, replica)
+    inspect_at(dir, genesis, replica, BTreeSet::new())
 }
 
-pub(crate) fn look(mut files: impl Reads, genesis: &Genesis, replica: ReplicaId) -> Inspection {
+/// [`inspect`] with the digests after `slots` among the
+/// [`digests`](Inspection::digests), apart from those before the checkpoint
+/// and after the last slot. So the state where another node has stopped can be
+/// compared with the one that this node had there.
+pub fn inspect_at(
+    dir: &Path,
+    genesis: &Genesis,
+    replica: ReplicaId,
+    slots: BTreeSet<Slot>,
+) -> Inspection {
+    look(Untouched(dir.into()), genesis, replica, slots)
+}
+
+pub(crate) fn look(
+    mut files: impl Reads,
+    genesis: &Genesis,
+    replica: ReplicaId,
+    slots: BTreeSet<Slot>,
+) -> Inspection {
     let mut found = Found::default();
     let tip = found.read(&mut files);
     let mut inspection = Inspection {
@@ -107,6 +127,7 @@ pub(crate) fn look(mut files: impl Reads, genesis: &Genesis, replica: ReplicaId)
         let log = Log::at(Discarding(files), *tip.as_ref().unwrap_or(&Tip::NOWHERE));
         let (parts, result) = match Engine::read(log, contents, seat) {
             Ok(mut engine) => {
+                engine.ask(slots);
                 let mut result = engine.catch_up();
                 // What comes next takes the files for whole.
                 if result.is_ok() && tip.is_ok() {

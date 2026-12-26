@@ -539,6 +539,11 @@ impl<F: Files> Engine<F> {
         Ok(engine)
     }
 
+    /// Has the second step keep the digests after `slots` as well.
+    pub fn ask(&mut self, slots: BTreeSet<Slot>) {
+        self.registry.ask(slots);
+    }
+
     /// The second step: applies what the log proves to be decided. If that
     /// fails, the registry is at the last slot before.
     pub fn catch_up(&mut self) -> Result<(), OpenError> {

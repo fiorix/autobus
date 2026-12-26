@@ -30,7 +30,7 @@ use crate::{Inspection, OpenError, Place, Torn};
 /// this start does and to change nothing.
 pub(crate) fn open_as_seen(memory: &Memory, seat: Seat) -> Result<Engine<Memory>, OpenError> {
     let before = memory.disk().clone();
-    let seen = look(memory.clone(), &seat.genesis, seat.replica);
+    let seen = look(memory.clone(), &seat.genesis, seat.replica, BTreeSet::new());
     assert!(*memory.disk() == before, "the look changed something");
     let opened = Engine::open(memory.clone(), seat);
     if let Some(Torn { offset, bytes }) = seen.torn {
@@ -72,7 +72,12 @@ fn applied(seen: &Inspection) -> Option<Slot> {
 
 fn look_at(disk: Disk) -> Inspection {
     let seat = seat(1);
-    look(Memory::new(disk), &seat.genesis, seat.replica)
+    look(
+        Memory::new(disk),
+        &seat.genesis,
+        seat.replica,
+        BTreeSet::new(),
+    )
 }
 
 /// A registry that stopped with a checkpoint of slot 4 and seven more slots
@@ -224,7 +229,12 @@ fn what_comes_before_an_unreadable_place_counts() {
             let at = Place { file, offset };
             let memory = Memory::new(disk.clone());
             let seat = seat(1);
-            let seen = look(Failing { memory, at }, &seat.genesis, seat.replica);
+            let seen = look(
+                Failing { memory, at },
+                &seat.genesis,
+                seat.replica,
+                BTreeSet::new(),
+            );
             let refusal = seen.refusal.as_ref().expect("a start fails");
             assert!(matches!(refusal.error, OpenError::Io(_)), "{at:?}");
             assert_eq!(refusal.place, Some(at));
@@ -242,7 +252,12 @@ fn what_comes_before_an_unreadable_place_counts() {
         offset: 50,
     };
     let (memory, seat) = (Memory::new(alone), seat(1));
-    let seen = look(Failing { memory, at }, &seat.genesis, seat.replica);
+    let seen = look(
+        Failing { memory, at },
+        &seat.genesis,
+        seat.replica,
+        BTreeSet::new(),
+    );
     let refusal = seen.refusal.expect("a start fails");
     assert!(matches!(refusal.error, OpenError::Io(_)));
     assert_eq!(refusal.place, Some(at));
@@ -280,13 +295,18 @@ fn a_registry_is_only_looked_at_as_the_replica_that_it_is_of() {
     let cut = disk.with_file("log", &log[..log.len() - 20]);
     for seat in seats {
         // Damage is told first. It may be all that is wrong.
-        let damaged = look(Memory::new(cut.clone()), &seat.genesis, seat.replica);
+        let damaged = look(
+            Memory::new(cut.clone()),
+            &seat.genesis,
+            seat.replica,
+            BTreeSet::new(),
+        );
         assert_eq!(applied(&damaged), Some(Slot(4)), "the checkpoint is whole");
         let refusal = damaged.refusal.expect("a start fails");
         assert_eq!(refusal.place.map(|place| place.file), Some("log"));
 
         let memory = Memory::new(disk.clone());
-        let seen = look(memory.clone(), &seat.genesis, seat.replica);
+        let seen = look(memory.clone(), &seat.genesis, seat.replica, BTreeSet::new());
         assert!(open_as_seen(&memory, seat).is_err());
         let refusal = seen.refusal.as_ref().expect("a start fails");
         assert_eq!(refusal.place, None, "the files are whole");
@@ -454,6 +474,36 @@ fn a_look_has_the_digests_of_the_slots_behind_the_checkpoint() {
     let seen = look_at(memory.disk().clone());
     assert_eq!(seen.checkpoint, Some(Slot(2_100)));
     assert_eq!(seen.digests, []);
+}
+
+/// Another node has stopped anywhere, and not where digests are kept anyway.
+#[test]
+fn a_look_has_the_digests_of_the_slots_that_it_is_asked_for() {
+    let (disk, snapshots) = stopped();
+    let seen = |slots: &[u64]| {
+        let slots = slots.iter().copied().map(Slot).collect();
+        let Seat {
+            genesis, replica, ..
+        } = seat(1);
+        look(Memory::new(disk.clone()), &genesis, replica, slots)
+    };
+    assert_eq!(seen(&[]).digests, []);
+    // The checkpoint is of slot 4 and the last slot is 11. Nobody can tell of
+    // the others.
+    let found = seen(&[3, 4, 7, 11, 12]);
+    let slots: Vec<_> = found.digests.iter().map(|digest| digest.through).collect();
+    assert_eq!(slots, [Slot(4), Slot(7), Slot(11)]);
+    for digest in &found.digests {
+        let state = &snapshots[digest.through.0 as usize];
+        assert_eq!(digest.sha256, <[u8; 32]>::from(Sha256::digest(state)));
+        assert_eq!(digest.generation, GENERATION);
+    }
+    // They leave the state as it is.
+    let export = |seen: &Inspection| seen.export().expect("it opens");
+    assert_eq!(export(&found), export(&seen(&[])));
+    // However many, none takes the place of another.
+    let all: Vec<_> = (4..=11).collect();
+    assert_eq!(seen(&all).digests.len(), all.len());
 }
 
 /// All that a look could change: each name with its bytes, its inode and its

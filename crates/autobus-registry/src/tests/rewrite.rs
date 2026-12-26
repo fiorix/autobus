@@ -1,5 +1,7 @@
 //! What a new generation begins with, made out of a snapshot of the last one.
 
+use std::collections::BTreeSet;
+
 use autobus_core::position::LogPoint;
 use autobus_core::registry::{Genesis, NodeView, Phase, Rebind, RegistryClient, VoterChange};
 use bytes::Bytes;
@@ -547,7 +549,12 @@ fn lose_two_of_three(seed: u64) -> (Cluster, Rewritten) {
     }
     let voters = ids(&[1, 2, 3]);
     let genesis = genesis_of(GENERATION, voters.clone(), voters);
-    let seen = crate::inspect::look(network.disk(NodeId(4)), &genesis, ReplicaId(4));
+    let seen = crate::inspect::look(
+        network.disk(NodeId(4)),
+        &genesis,
+        ReplicaId(4),
+        BTreeSet::new(),
+    );
     let export = seen.export().expect("exported");
     assert!(export.state.through < ahead, "it missed nothing");
     let made = rewrite(&export.bytes, &genesis, &plan(&[4, 3, 5], &[1, 2]));
