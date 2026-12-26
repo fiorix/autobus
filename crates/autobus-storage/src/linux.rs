@@ -374,15 +374,37 @@ impl StoreLock {
         &self.pair.meta
     }
 
-    pub(crate) fn device(&self, config: Config) -> io::Result<Device> {
+    // Nobody else gets any before these are dropped.
+    fn files(&self, config: Config) -> io::Result<Files> {
         let align = alignment(&self.pair.locks[0])?;
         let shared = self.pair.on_one_disk()?;
         if self.pair.running.swap(true, Ordering::AcqRel) {
             return Err(Error::other("store already running"));
         }
-        let files = Arc::new(Files::new(self.pair.clone(), align, shared, config));
+        Ok(Files::new(self.pair.clone(), align, shared, config))
+    }
+
+    pub(crate) fn device(&self, config: Config) -> io::Result<Device> {
+        let files = Arc::new(self.files(config)?);
         Ok(Device(Arc::new(Linux { files, role: None })))
     }
+
+    /// Looks into the store as [`ReadLock::inspect`] does, for somebody who
+    /// is about to change what lies beside it. No node and nobody else who
+    /// looks can come in between, as long as this lock is held.
+    ///
+    /// Fails while the store runs on this lock.
+    pub fn inspect(&self, config: Config, look: Look) -> io::Result<Report> {
+        inspect(&self.reads(config)?, Some(self.node), look)
+    }
+
+    fn reads(&self, config: Config) -> io::Result<impl Reads + use<>> {
+        let mut files = self.files(config)?;
+        files.only_read = true;
+        let files = Arc::new(files);
+        Ok(Linux { files, role: None })
+    }
+
     /// Checks node.json identity, verifies history, then starts the
     /// flusher and readers. A wake means the host should drain poll().
     pub fn start(
@@ -955,6 +977,8 @@ mod tests {
         let lock = StoreLock::create(&root, None, NodeId(1), false).unwrap();
         let error = read(lock.device(Config::default()).unwrap().reads()).unwrap_err();
         assert!(error.to_string().contains("direct IO"), "{error}");
+        let bytes = read(&lock.reads(Config::default()).unwrap()).unwrap();
+        assert_eq!(bytes, fs::read(file).unwrap());
         drop(lock);
         let look = ReadLock::open(&root, None).unwrap();
         let bytes = read(&look.reads(Config::default()).unwrap()).unwrap();
