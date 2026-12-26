@@ -281,7 +281,7 @@ fn whatever_was_under_way_is_over() {
         assert_eq!(last.evidence.stop, Some(recovery));
         assert!(last.stopped);
     }
-    // How a node did in a shard before says nothing of how it does now.
+    // A reseat from before keeps nobody away and delays no other.
     assert_eq!(given_up(&rig), (0, 0));
     // Every shard can have accepted something since, also an idle one. So
     // its IDs come back a whole window after the last handoff.
