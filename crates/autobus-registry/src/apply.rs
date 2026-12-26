@@ -437,6 +437,7 @@ fn bootstrap(slot: Slot, version: u32, request: &Bootstrap) -> Result<State, Rej
         tokens: BTreeMap::new(),
         cold_since_ms: None,
         trickled_ms: 0,
+        in_place: 0,
         admin_results: Vec::new(),
         shards: (0..request.shard_count).map(|_| Shard::default()).collect(),
     })
@@ -521,7 +522,12 @@ impl State {
         let cooldown_ms = settings.reseat_cooldown_ms;
         let trim_after_ms = settings.trim_after_ms(self.cluster.max_dedup_window_ms);
         for (shard, id) in self.shards.iter_mut().zip(0..) {
+            let was_reseated = !shard.reseats.is_empty();
             let waited = shard.elapse(time_ms, cooldown_ms);
+            if was_reseated && shard.reseats.is_empty() {
+                // Nothing keeps it where it is any longer.
+                self.in_place = self.in_place.min(id);
+            }
             let aged = shard.age(time_ms, trim_after_ms);
             if waited || aged {
                 changes.shards.insert(ShardId(id));
@@ -741,6 +747,7 @@ impl State {
     pub(crate) fn install(&mut self, epoch: EpochState) {
         let shard = &mut self.shards[epoch.key.shard.0 as usize];
         shard.high_water = Some(epoch.key.epoch);
+        self.in_place = self.in_place.min(epoch.key.shard.0);
         shard.epochs.push(Arc::new(epoch));
         self.cold_since_ms = None;
     }

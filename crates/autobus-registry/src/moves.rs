@@ -8,15 +8,16 @@
 //! Every new epoch keeps the nodes of the one before it. So after a node was
 //! away its shards are still where they went, and a new node has none. Two
 //! things bring them to where a placement from nothing would put them: a
-//! rebalance that an operator asks for goes once through all shards, and a
-//! cluster at rest moves one every now and then.
+//! rebalance that an operator asks for goes through all shards, and a second
+//! time for those that had failed lately, and a cluster at rest moves one
+//! every now and then.
 
 use autobus_core::id::{NodeId, Roles, ShardId, Slot};
 use autobus_core::registry::{Moves, STALLED_AFTER_MS};
 
 use crate::apply::Changes;
 use crate::placement::{Seats, can_place};
-use crate::state::{Node, Shard, State};
+use crate::state::{Left, Node, Shard, State};
 
 /// How many shards a tick compares with a placement from nothing. That is
 /// the costly part, one score for each node and unit of its weight.
@@ -52,8 +53,8 @@ impl State {
                 free -= 1;
             }
         }
-        if let Some(next) = self.cluster.rebalance.and_then(|last| last.next) {
-            self.rebalance_from(slot, next, free, changes);
+        if let Some(left) = self.cluster.rebalance.and_then(|last| last.left) {
+            self.rebalance(slot, left, free, changes);
         } else {
             self.trickle(slot, changes);
         }
@@ -83,33 +84,53 @@ impl State {
         })
     }
 
-    /// Goes on with a rebalance at `next`, with `free` moves to start. It
-    /// waits for a shard that is handed off or was reseated lately, because
-    /// that one lies elsewhere for now, but not for one that does not get on.
-    fn rebalance_from(&mut self, slot: Slot, next: ShardId, mut free: u32, changes: &mut Changes) {
+    /// Goes on with a rebalance that has `left` to look at, with `free` moves
+    /// to start. It waits for a shard that is handed off, because that one
+    /// lies elsewhere for now, but not for one that does not get on.
+    ///
+    /// A shard that was reseated lately can fail for as long as it likes. It
+    /// is passed over, and looked at once more when all the others are done
+    /// and the last reseat from before that is forgotten.
+    fn rebalance(&mut self, slot: Slot, mut left: Left, mut free: u32, changes: &mut Changes) {
+        let now = self.clock.time_ms;
+        if left.again_ms.is_some_and(|from| now < from) {
+            return;
+        }
         let count = self.cluster.shard_count;
-        let end = count.min(next.0.saturating_add(COMPARED_PER_TICK));
-        let mut at = next.0;
+        let first = left.next.0;
+        let end = count.min(first.saturating_add(COMPARED_PER_TICK));
+        let mut at = first;
         while at < end && free > 0 {
             let id = ShardId(at);
             let shard = &self.shards[at as usize];
             let last_ms = shard.last_transition_ms();
-            let waits = last_ms.map_or(!shard.reseats.is_empty(), |last_ms| {
-                !self.is_stalled_since(last_ms)
-            });
-            if waits {
-                break;
-            }
-            let better = last_ms.is_none().then(|| self.better_seats(id)).flatten();
-            if better.is_some_and(|seats| self.hand_off(slot, id, &seats, changes)) {
+            if !shard.reseats.is_empty() {
+                if left.again_ms.is_none() {
+                    left.passed.get_or_insert(id);
+                }
+            } else if let Some(last_ms) = last_ms {
+                if !self.is_stalled_since(last_ms) {
+                    break;
+                }
+            } else if let Some(seats) = self.better_seats(id)
+                && self.hand_off(slot, id, &seats, changes)
+            {
                 free -= 1;
             }
             at += 1;
         }
-        if at != next.0
-            && let Some(rebalance) = &mut self.cluster.rebalance
-        {
-            rebalance.next = (at < count).then_some(ShardId(at));
+        if at == first {
+            return;
+        }
+        left.next = ShardId(at);
+        let cooldown_ms = self.cluster.settings.reseat_cooldown_ms;
+        let again = left.passed.map(|passed| Left {
+            next: passed,
+            passed: None,
+            again_ms: Some(now.saturating_add(cooldown_ms)),
+        });
+        if let Some(rebalance) = &mut self.cluster.rebalance {
+            rebalance.left = if at < count { Some(left) } else { again };
             changes.cluster = true;
         }
     }
@@ -117,11 +138,17 @@ impl State {
     /// Moves one shard to where a placement from nothing would put it, if
     /// that is due and nothing else is going on. The failures and joins of
     /// nodes leave shards elsewhere, and nobody has to ask for this.
+    ///
+    /// Once every shard is in its place, nothing is compared until something
+    /// changes. A cluster at rest has little else to do in a tick.
     fn trickle(&mut self, slot: Slot, changes: &mut Changes) {
+        // What came earlier in this slot counts already.
+        self.look_again(changes);
         let now = self.clock.time_ms;
         let rate = u64::from(self.cluster.settings.trickle_rebalance_rate);
         let waited_ms = now.saturating_sub(self.trickled_ms);
-        if rate == 0 || waited_ms < MINUTE_MS.div_ceil(rate) {
+        let count = self.cluster.shard_count;
+        if self.in_place == count || rate == 0 || waited_ms < MINUTE_MS.div_ceil(rate) {
             return;
         }
         let is_away = |node: &Node| node.keeps_seat(Roles::STORAGE) && (!node.up || node.full);
@@ -129,18 +156,24 @@ impl State {
         if self.nodes.values().any(is_away) || shards.any(|shard| shard.chain.is_some()) {
             return;
         }
-        // The number of the tick says where to look, so nothing about that
-        // is on record.
-        let count = self.cluster.shard_count;
-        let part = self.clock.seq % u64::from(count.div_ceil(COMPARED_PER_TICK));
-        let looked_at = (0..count).skip(part as usize * COMPARED_PER_TICK as usize);
-        for id in looked_at.take(COMPARED_PER_TICK as usize).map(ShardId) {
+        let end = count.min(self.in_place.saturating_add(COMPARED_PER_TICK));
+        for id in (self.in_place..end).map(ShardId) {
             if let Some(seats) = self.better_seats(id)
                 && self.hand_off(slot, id, &seats, changes)
             {
                 self.trickled_ms = now;
                 return;
             }
+            self.in_place = id.0 + 1;
+        }
+    }
+
+    /// Has the trickle compare every shard again if `changes` can have moved
+    /// the place of any. What only concerns one shard is not in here: it is
+    /// set back for that one where it happens.
+    pub(crate) fn look_again(&mut self, changes: &Changes) {
+        if changes.cluster || !changes.nodes.is_empty() {
+            self.in_place = 0;
         }
     }
 

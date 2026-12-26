@@ -49,6 +49,9 @@ pub(crate) struct State {
     /// Registry time of the last move that brought a shard closer to an even
     /// spread without anybody asking.
     pub trickled_ms: u64,
+    /// How many shards, from the first one on, lie where a placement from
+    /// nothing would put them. Whoever changes what that goes by sets it back.
+    pub in_place: u32,
     /// Results of the latest accepted admin requests, oldest first, so that
     /// a relay retry returns the first result instead of acting twice.
     pub admin_results: Vec<AdminResult>,
@@ -65,6 +68,7 @@ codec_struct!(State {
     tokens,
     cold_since_ms,
     trickled_ms,
+    in_place,
     admin_results,
     shards
 });
@@ -165,7 +169,7 @@ codec_struct!(Cluster {
     rebalance
 });
 
-/// One pass through all shards that moves each to where a placement from
+/// A pass through all shards that moves each to where a placement from
 /// nothing would put it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Rebalance {
@@ -174,16 +178,41 @@ pub(crate) struct Rebalance {
     /// tells a repeated request.
     pub expected: Slot,
     pub started: Slot,
-    /// The next shard to look at, or `None` once it went through all.
-    pub next: Option<ShardId>,
+    /// `None` once it is through.
+    pub left: Option<Left>,
 }
 
 codec_struct!(Rebalance {
     by,
     expected,
     started,
-    next
+    left
 });
+
+/// What a rebalance has not looked at yet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Left {
+    /// The next shard to look at.
+    pub next: ShardId,
+    /// The first one that was passed over, to come back to.
+    pub passed: Option<ShardId>,
+    /// From which registry time on the second look goes on, once it is that.
+    pub again_ms: Option<u64>,
+}
+
+codec_struct!(Left {
+    next,
+    passed,
+    again_ms
+});
+
+impl Left {
+    pub const ALL: Self = Self {
+        next: ShardId(0),
+        passed: None,
+        again_ms: None,
+    };
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Clock {
@@ -832,10 +861,16 @@ impl State {
         )?;
         ensure(
             cluster.rebalance.is_none_or(|last| {
+                let is_possible = |left: Left| {
+                    left.next.0 < cluster.shard_count
+                        && left.passed.is_none_or(|passed| passed < left.next)
+                        && (left.passed.is_none() || left.again_ms.is_none())
+                };
                 last.expected < last.started
                     && last.started <= applied
-                    && last.next.is_none_or(|next| next.0 < cluster.shard_count)
-            }) && self.trickled_ms <= self.clock.time_ms,
+                    && last.left.is_none_or(is_possible)
+            }) && self.trickled_ms <= self.clock.time_ms
+                && self.in_place <= cluster.shard_count,
             "a rebalance that nobody can have begun",
         )?;
         self.check_keys()?;
@@ -911,7 +946,7 @@ impl State {
         ensure(
             self.tokens
                 .values()
-                .all(|t| t.expires_ms > self.clock.time_ms && t.uses_left <= t.uses),
+                .all(|t| t.is_possible(self.clock.time_ms, self.last_expiry_ms())),
             "a token beyond its terms",
         )?;
         for (index, shard) in self.shards.iter().enumerate() {

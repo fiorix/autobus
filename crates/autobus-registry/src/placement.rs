@@ -31,6 +31,15 @@ pub(crate) struct Seats {
     pub replicas: Vec<NodeId>,
 }
 
+const ROLES: [Roles; 2] = [Roles::STORAGE, Roles::SEQUENCER];
+
+/// A node that may be given a seat.
+struct Candidate<'a> {
+    id: NodeId,
+    node: &'a Node,
+    score: Option<u64>,
+}
+
 /// Whether there are enough eligible nodes to place any shard.
 pub(crate) fn can_place(nodes: &BTreeMap<NodeId, Node>, replication: u8) -> bool {
     let eligible = |role| nodes.values().filter(|n| n.is_eligible(role)).count();
@@ -40,51 +49,59 @@ pub(crate) fn can_place(nodes: &BTreeMap<NodeId, Node>, replication: u8) -> bool
 /// The nodes of the next epoch, or `None` when there are too few eligible
 /// storage nodes or no eligible sequencer.
 pub(crate) fn place(nodes: &BTreeMap<NodeId, Node>, vacancy: &Vacancy<'_>) -> Option<Seats> {
-    let score = |id: NodeId, node: &Node| rendezvous_score(vacancy.shard, id, node.weight);
+    // Scores are what this costs, so each node gets its own only once.
+    let takes_any = |node: &Node| ROLES.iter().any(|role| node.is_eligible(*role));
+    let nodes = nodes.iter().filter(|(_, node)| takes_any(node));
+    let candidates: Vec<Candidate<'_>> = nodes
+        .map(|(id, node)| Candidate {
+            id: *id,
+            node,
+            score: rendezvous_score(vacancy.shard, *id, node.weight),
+        })
+        .collect();
     let eligible = |role: Roles| {
-        nodes
-            .iter()
-            .filter(move |(_, node)| node.is_eligible(role))
-            .map(|(id, node)| (*id, node))
+        let candidates = candidates.iter();
+        candidates.filter(move |candidate| candidate.node.is_eligible(role))
     };
 
-    let mut chosen: Vec<(NodeId, &Node)> = Vec::new();
+    let mut chosen: Vec<&Candidate<'_>> = Vec::new();
     for _ in 0..vacancy.replication {
         let best = eligible(Roles::STORAGE)
-            .filter(|(id, _)| chosen.iter().all(|(taken, _)| taken != id))
-            .max_by_key(|(id, node)| {
-                let excluded_at = vacancy.exclusions.get(id).copied();
+            .filter(|new| chosen.iter().all(|taken| taken.id != new.id))
+            .max_by_key(|new| {
+                let excluded_at = vacancy.exclusions.get(&new.id).copied();
                 let stays = excluded_at.is_none()
-                    && vacancy.previous.is_some_and(|e| e.member(*id).is_some());
+                    && vacancy.previous.is_some_and(|e| e.member(new.id).is_some());
                 // Nodes without a zone share one, so a cluster that names
                 // none gets no false spread.
-                let new_zone = chosen.iter().all(|(_, taken)| taken.zone != node.zone);
+                let mut taken = chosen.iter();
+                let new_zone = taken.all(|taken| taken.node.zone != new.node.zone);
                 (
                     Reverse(excluded_at),
                     stays,
                     new_zone,
-                    score(*id, node),
-                    Reverse(*id),
+                    new.score,
+                    Reverse(new.id),
                 )
             })?;
         chosen.push(best);
     }
-    let mut replicas: Vec<NodeId> = chosen.into_iter().map(|(id, _)| id).collect();
+    let mut replicas: Vec<NodeId> = chosen.into_iter().map(|taken| taken.id).collect();
     replicas.sort_unstable();
 
     let previous = vacancy.previous.map(|epoch| epoch.sequencer.node);
-    let (sequencer, _) = eligible(Roles::SEQUENCER).max_by_key(|(id, node)| {
+    let sequencer = eligible(Roles::SEQUENCER).max_by_key(|new| {
         (
-            vacancy.leave != Some(*id),
-            !vacancy.exclusions.contains_key(id),
-            previous == Some(*id),
-            replicas.contains(id),
-            score(*id, node),
-            Reverse(*id),
+            vacancy.leave != Some(new.id),
+            !vacancy.exclusions.contains_key(&new.id),
+            previous == Some(new.id),
+            replicas.contains(&new.id),
+            new.score,
+            Reverse(new.id),
         )
     })?;
     Some(Seats {
-        sequencer,
+        sequencer: sequencer.id,
         replicas,
     })
 }

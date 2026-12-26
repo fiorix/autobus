@@ -1,12 +1,14 @@
 //! Deterministic apply: who has a copy of what is retained, for an operator
 //! who takes a node away.
 
+use std::collections::BTreeMap;
 use std::iter;
 
 use autobus_core::id::{NodeId, Offset};
 use autobus_core::range::{OffsetRange, intersect, union, without};
 use autobus_core::registry::{Location, Mark, Phase};
 
+use crate::operator::count;
 use crate::state::{EpochState, Shard, State};
 use crate::view::epoch_view;
 
@@ -18,6 +20,9 @@ pub(crate) struct Holdings {
     /// How many of them have one of which no other node that is up has a
     /// copy.
     pub last: u32,
+    /// How many other nodes that are up have a copy of the record there that
+    /// the fewest have. Means nothing if there is none.
+    pub fewest: u32,
     /// How many shards have an epoch that is not recovered and that the
     /// node has a part in.
     pub unfinished: u32,
@@ -34,6 +39,7 @@ impl State {
         let mut holdings = Holdings {
             shards: 0,
             last: 0,
+            fewest: u32::MAX,
             unfinished: 0,
             for_ms: Some(0),
         };
@@ -43,7 +49,7 @@ impl State {
             holdings.unfinished += u32::from(unfinished.next().is_some());
 
             let mut newest = None;
-            let mut is_last = false;
+            let mut fewest = u32::MAX;
             for (at, epoch) in shard.epochs.iter().enumerate() {
                 if !epoch.may_have(node) {
                     continue;
@@ -59,13 +65,17 @@ impl State {
                     continue;
                 };
                 let is_up = |copy: &Location| self.nodes.get(&copy.node).is_some_and(|n| n.up);
-                let others = ranges(others.into_iter().filter(is_up).collect());
-                is_last |= !without(&own, &others).is_empty();
+                let mut by_node = BTreeMap::<NodeId, Vec<OffsetRange>>::new();
+                for copy in others.into_iter().filter(is_up) {
+                    by_node.entry(copy.node).or_default().push(copy.range);
+                }
+                fewest = fewest.min(fewest_copies(&own, by_node.into_values()));
                 newest = Some((at, end));
             }
             if let Some((at, end)) = newest {
                 holdings.shards += 1;
-                holdings.last += u32::from(is_last);
+                holdings.last += u32::from(fewest == 0);
+                holdings.fewest = holdings.fewest.min(fewest);
                 let trimmed_in = holdings.for_ms.zip(self.trimmed_in(shard, at, end));
                 holdings.for_ms = trimmed_in.map(|(longest, this)| longest.max(this));
             }
@@ -96,6 +106,27 @@ impl State {
         let next_ms = shard.marks.last().map(|last| left(last.since_ms, every_ms));
         Some(next_ms.unwrap_or(0).saturating_add(trim_after_ms))
     }
+}
+
+/// How often the offset in `own` that `others` cover least is covered, if
+/// each of them counts once.
+pub(crate) fn fewest_copies(
+    own: &[OffsetRange],
+    others: impl Iterator<Item = Vec<OffsetRange>>,
+) -> u32 {
+    // What at least one of them covers, then what at least two do, and so on.
+    let mut covered: Vec<Vec<OffsetRange>> = Vec::new();
+    for other in others {
+        let mut more = union(other);
+        for level in &mut covered {
+            let both = without(level, &without(level, &more));
+            *level = union(level.iter().chain(&more).copied().collect());
+            more = both;
+        }
+        covered.push(more);
+    }
+    let whole = |level: &&Vec<OffsetRange>| without(own, level).is_empty();
+    count(covered.iter().take_while(whole).count())
 }
 
 impl EpochState {

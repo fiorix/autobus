@@ -286,6 +286,12 @@ impl Rig {
         self.restored = self.registry.clone();
     }
 
+    /// Changes the state behind the back of the log.
+    pub fn edit(&mut self, edit: impl FnOnce(&mut State)) {
+        self.registry.edit(edit);
+        self.restored = self.registry.clone();
+    }
+
     pub fn tick(&mut self, delta_ms: u64) -> Outcome {
         let base_seq = self.view().tick_seq;
         self.run(Command::Tick { base_seq, delta_ms })

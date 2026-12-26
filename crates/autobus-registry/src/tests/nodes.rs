@@ -66,6 +66,24 @@ impl Rig {
     }
 }
 
+/// What was asked for is so. That somebody else changed the node after that
+/// is no reason to say anything else.
+#[test]
+fn a_repeated_change_is_answered_with_the_last_change_of_the_node() {
+    let mut rig = Rig::new(3, 4, 5);
+    let first = update(5, rig.changed(5), weight(2), false);
+    let slot = rig.registry.next_slot();
+    let applied = Ok(Applied::UpdateNode { changed: slot });
+    assert_eq!(rig.run(first.clone()), applied);
+    let slot = rig.registry.next_slot();
+    let drained = Ok(Applied::Drain { changed: slot });
+    assert_eq!(rig.drain(5, false), drained);
+    let before = rig.state_bytes();
+    let again = Ok(Applied::UpdateNode { changed: slot });
+    assert_eq!(rig.run(first), again);
+    assert_eq!(rig.state_bytes(), before);
+}
+
 #[test]
 fn a_change_of_a_node_changes_what_it_names_and_nothing_else() {
     let mut rig = Rig::new(3, 4, 5);
