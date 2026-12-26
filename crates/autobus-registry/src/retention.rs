@@ -333,5 +333,6 @@ impl EpochState {
             }
         }
         self.withdraw();
+        self.trim_lacks();
     }
 }

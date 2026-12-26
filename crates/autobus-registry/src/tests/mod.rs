@@ -18,6 +18,7 @@ mod generations;
 mod health;
 pub(crate) mod inspect;
 mod keys;
+mod lacks;
 mod leaving;
 mod liveness;
 mod log;
@@ -244,7 +245,12 @@ impl Rig {
         .to_bytes();
         let latest = self.registry.latest();
         let proposal = read_proposal(slot, &payload, latest).expect("canonical proposal");
+        let deaf = lacks::deaf(&self.registry);
         let entry = self.registry.apply(slot, &proposal).expect("next slot");
+        if let Some(mut deaf) = deaf {
+            let same = deaf.apply(slot, &proposal).expect("next slot");
+            lacks::compare_deaf((&self.registry, &entry), (&deaf, &same));
+        }
         if entry.outcomes.iter().all(Result::is_err) {
             assert_eq!(self.state_bytes(), before, "a rejection left a trace");
         }

@@ -11,12 +11,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use autobus_core::hash::shard_of;
 use autobus_core::id::{
-    ClientKey, ClusterId, Epoch, GenerationId, NodeId, Offset, Permissions, Roles, ShardId, Slot,
+    ClientKey, ClusterId, Epoch, EpochKey, GenerationId, Incarnation, NodeId, NodeKey, Offset,
+    Permissions, ReplicaId, Roles, ShardId, Slot,
 };
 use autobus_core::ingress::{
-    AdminError, Backend, Gap, GapKind, GapReason, NotReady, Publish, PublishAck, PublishError,
-    PublishInfo, QueueEntry, QueueInfo, QueuePage, ReadBatch, ReadError, ReadItem, ReadRequest,
-    ReadStart, ServerInfo,
+    AdminError, Backend, Gap, GapKind, GapReason, Holding, NotReady, Publish, PublishAck,
+    PublishError, PublishInfo, QueueEntry, QueueInfo, QueuePage, ReadBatch, ReadError, ReadItem,
+    ReadRequest, ReadStart, ServerInfo,
 };
 use autobus_core::metrics::Page;
 use autobus_core::position::{Cursor, Position};
@@ -24,15 +25,63 @@ use autobus_core::queue::QueueName;
 use autobus_core::range::{LossRange, OffsetRange, intersect, retained, union};
 use autobus_core::record::{Record, RecordFields};
 use autobus_core::registry::{
-    Abandoned, Applied, Command, Concern, Decision, ForcedLoss, KeyAuthor, KeyView, Location,
-    MAX_KEY_NAME, NodeChange, NodeState, Outcome, Phase, Rebalance, RegistryView, Rejected,
-    StopEvidence, TokenView, VoterChange, keeps_seat,
+    Abandoned, Applied, Command, Concern, Decision, EpochView, ForcedLoss, KeyAuthor, KeyView,
+    Location, MAX_KEY_NAME, NodeChange, NodeState, NodeView, Outcome, Phase, Rebalance,
+    RegistryView, Rejected, StopEvidence, TokenView, VoterChange, keeps_seat,
 };
 use autobus_nats::batch::compare_within_generation;
 use autobus_nats::read_item_wire_bytes;
 use autobus_nats::{IngressHandle, MAX_OPERATOR_REASON_BYTES};
 use bytes::Bytes;
 use tokio::sync::Notify;
+
+/// Returns a plain active, up, booted, compared [`NodeView`] for tests.
+pub fn plain_node(id: u64) -> NodeView {
+    NodeView {
+        replica: ReplicaId(id as u32),
+        rebind: None,
+        key: NodeKey([id as u8; 32]),
+        url: format!("ws://127.0.0.1:{}", 7000 + id),
+        zone: None,
+        roles: Roles::ALL,
+        weight: 1,
+        state: NodeState::Active,
+        changed: Slot(1),
+        full: false,
+        up: true,
+        boot: Some(Slot(1)),
+        binary: None,
+        stopped: false,
+        compared: true,
+        suspected_by: BTreeMap::new(),
+        banned: Vec::new(),
+    }
+}
+
+/// Returns a plain open [`EpochView`] for tests.
+pub fn plain_epoch(key: EpochKey, sequencer: Incarnation, replicas: Vec<Incarnation>) -> EpochView {
+    let durable = vec![Offset::ZERO; replicas.len()];
+    EpochView {
+        key,
+        sequencer,
+        replicas,
+        dedup_window_ms: 120_000,
+        created: Slot(1),
+        floor: Offset::ZERO,
+        superseded: None,
+        phase: Phase::Open,
+        last_transition_ms: 0,
+        fenced: Vec::new(),
+        committed_prefix: Offset::ZERO,
+        durable,
+        decision: None,
+        stopped: false,
+        recovered: None,
+        locations: Vec::new(),
+        lacking: Vec::new(),
+        evidence: Arc::default(),
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ScriptedPublish {
@@ -77,6 +126,8 @@ struct StubState {
     queues_scripts: VecDeque<Result<QueuePage, ReadError>>,
     queue_info_log: Vec<(QueueName, Option<Cursor>)>,
     queues_log: Vec<(Option<QueueName>, u32)>,
+    who_has_scripts: VecDeque<Result<Vec<Holding>, NotReady>>,
+    who_has_log: Vec<(EpochKey, OffsetRange)>,
     release_cap: Option<Cursor>,
     next_timestamp_ms: u64,
 }
@@ -192,6 +243,8 @@ impl StubBackend {
                 queues_scripts: VecDeque::new(),
                 queue_info_log: Vec::new(),
                 queues_log: Vec::new(),
+                who_has_scripts: VecDeque::new(),
+                who_has_log: Vec::new(),
                 release_cap: None,
                 next_timestamp_ms: now_ms,
             }),
@@ -606,6 +659,24 @@ impl StubBackend {
 
     pub fn clear_admin_commands(&self) {
         self.state.lock().expect("stub lock").admin_log.clear();
+    }
+
+    pub fn script_who_has(&self, result: Result<Vec<Holding>, NotReady>) {
+        self.state
+            .lock()
+            .expect("stub lock")
+            .who_has_scripts
+            .push_back(result);
+    }
+
+    pub fn recorded_who_has(&self) -> Vec<(EpochKey, OffsetRange)> {
+        self.state.lock().expect("stub lock").who_has_log.clone()
+    }
+
+    pub fn clear_who_has(&self) {
+        let mut s = self.state.lock().expect("stub lock");
+        s.who_has_log.clear();
+        s.who_has_scripts.clear();
     }
 
     pub fn clear_scripts(&self) {
@@ -1227,6 +1298,39 @@ impl Backend for StubBackend {
             tokio::time::sleep(delay).await;
         }
         self.rehearse_sync(caller, command)
+    }
+
+    async fn who_has(&self, key: EpochKey, range: OffsetRange) -> Result<Vec<Holding>, NotReady> {
+        if !self.is_ready() {
+            return Err(NotReady);
+        }
+        let mut s = self.state.lock().expect("stub lock");
+        s.who_has_log.push((key, range));
+        if let Some(scripted) = s.who_has_scripts.pop_front() {
+            return scripted;
+        }
+        let Some(view) = s.registry_view.as_ref() else {
+            return Err(NotReady);
+        };
+        let Some(epoch) = view.epoch(key).filter(|ep| ep.decision.is_some()) else {
+            return Ok(Vec::new());
+        };
+        let nodes: BTreeSet<NodeId> = epoch
+            .kept(vec![range])
+            .iter()
+            .flat_map(|part| epoch.may_hold(*part))
+            .collect();
+        let holdings = nodes
+            .into_iter()
+            .map(|node| {
+                let up = view.nodes.get(&node).is_some_and(|n| n.up);
+                Holding {
+                    node,
+                    has: up.then(Vec::new),
+                }
+            })
+            .collect();
+        Ok(holdings)
     }
 
     async fn metrics(&self) -> Result<Page, NotReady> {

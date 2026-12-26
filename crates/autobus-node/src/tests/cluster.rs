@@ -49,6 +49,7 @@ use crate::{Answer, Clock, Config, Core, Outbound, Status};
 
 mod copies;
 mod counts;
+mod damage;
 mod epochs;
 mod moves;
 mod recovery;
@@ -335,6 +336,19 @@ fn has_record(file: &[u8], record: &Record) -> bool {
     let mut body = Vec::new();
     record.encode_body(&mut body);
     file.windows(body.len()).any(|part| part == body)
+}
+
+// The payloads that are in `bytes`, by their numbers.
+fn payloads(bytes: &[u8]) -> BTreeSet<u64> {
+    let body = b"payload-";
+    let parts = bytes.windows(body.len()).enumerate();
+    let here = parts.filter(|(_, part)| *part == body);
+    here.map(|(at, _)| {
+        let digits = bytes[at + body.len()..].iter();
+        let digits = digits.take_while(|byte| byte.is_ascii_digit());
+        digits.fold(0, |number, digit| number * 10 + u64::from(digit - b'0'))
+    })
+    .collect()
 }
 
 // The name the rig knows a kind of request by.
@@ -2749,16 +2763,74 @@ impl Cluster {
         self.files[at] = there;
     }
 
-    fn damage_one(&mut self, node: u64, dice: &mut Dice) -> bool {
-        let records = self.on_its_disk(node).len() as u64;
-        records > 0 && self.damage_nth(node, dice.roll(records) as usize)
+    // Spoils one block on the disk of `node`, which is down, and returns
+    // whether it did. A bit is enough for all that is in it, but here each of
+    // its records gets one, so that whoever looks at the disk sees that none
+    // is there. With `spare` nothing goes that no other disk has.
+    fn damage_one(&mut self, node: u64, spare: bool, dice: &mut Dice) -> bool {
+        // What came from the sequencer, and what was copied.
+        const BLOCKS: [&[u8]; 2] = [b"ABDATA02", b"ABCOPY03"];
+        assert!(!self.running(node));
+        let records = self.on_its_disk(node);
+        if records.is_empty() {
+            return false;
+        }
+        let (file, at) = &records[dice.roll(records.len() as u64) as usize];
+        let disk = &self.members[node as usize - 1].disk;
+        let bytes = disk.bytes(file).expect("it has a record");
+        let is_start = |at: &usize| BLOCKS.iter().any(|mark| bytes[*at..].starts_with(mark));
+        let starts: Vec<usize> = (0..bytes.len()).step_by(4096).filter(is_start).collect();
+        let first = starts.iter().rfind(|start| *start < at).expect("a block");
+        let end = starts.iter().find(|start| *start > at);
+        let block = *first..*end.unwrap_or(&bytes.len());
+        let spoiled = records
+            .iter()
+            .filter(|(other, at)| other == file && block.contains(at));
+        let spoiled: Vec<usize> = spoiled.map(|(_, at)| *at).collect();
+        if spare {
+            let mut others = BTreeSet::new();
+            for other in self.in_service().into_iter().filter(|other| *other != node) {
+                for id in self.files_of(other) {
+                    let bytes = self.file(other, id).unwrap_or_default();
+                    others.extend(payloads(&bytes));
+                }
+            }
+            if !payloads(&bytes[block]).is_subset(&others) {
+                return false;
+            }
+        }
+        for at in spoiled {
+            disk.corrupt(file, at, 1).expect("a byte that is there");
+        }
+        true
+    }
+
+    // Lets time pass until every node has all that is on record for it.
+    #[track_caller]
+    fn copy_what_is_lost(&mut self, seed: u64) {
+        for _ in 0..180 {
+            let view = self.view();
+            let nodes = self.in_service();
+            let mut is_whole = |node: &u64| {
+                let page = self.core(*node).metrics().into_text();
+                let lacks_none = page
+                    .lines()
+                    .any(|line| line == "autobus_node_lacking_epochs 0");
+                lacks_none && view.nodes[&NodeId(*node)].compared
+            };
+            if nodes.iter().all(&mut is_whole) {
+                return;
+            }
+            self.pass(1_000);
+        }
+        panic!("seed {seed}: a node still lacks records at rest");
     }
 
     // An operator declares lost what nobody has on record any more, in an
-    // epoch whose end is fixed, and what the disk of `node` in fact does
+    // epoch whose end is fixed, and what the disks of `nodes` in fact do
     // not have. Until somebody does, the epoch waits for a copy. Returns
     // how many records that were.
-    fn give_up_what_is_gone(&mut self, node: u64) -> u64 {
+    fn give_up_what_is_gone(&mut self, nodes: &[u64]) -> u64 {
         let shard = shard_of(&queue("orders"), SHARDS);
         for given_up in 0.. {
             let view = self.view();
@@ -2769,14 +2841,17 @@ impl Cluster {
             else {
                 return given_up;
             };
-            let startup = self.core(node).store_mut().startup().clone();
-            let found = startup.epochs.iter().find(|left| left.key == epoch.key);
-            let mut have: Vec<OffsetRange> = found.map_or(Vec::new(), |left| {
-                let prefix = OffsetRange::after(Offset::ZERO, left.durable);
-                prefix.into_iter().chain(left.beyond.clone()).collect()
-            });
-            let copies = startup.copies.iter().filter(|copy| copy.key == epoch.key);
-            have.extend(copies.map(|copy| copy.range));
+            let mut have = Vec::<OffsetRange>::new();
+            for node in nodes {
+                let startup = self.core(*node).store_mut().startup();
+                let found = startup.epochs.iter().find(|left| left.key == epoch.key);
+                if let Some(left) = found {
+                    have.extend(OffsetRange::after(Offset::ZERO, left.durable));
+                    have.extend(&left.beyond);
+                }
+                let copies = startup.copies.iter().filter(|copy| copy.key == epoch.key);
+                have.extend(copies.map(|copy| copy.range));
+            }
             let gone = (epoch.floor.get() + 1..=decision.end.get())
                 .filter_map(Offset::new)
                 .filter_map(|at| OffsetRange::new(at, at))
@@ -2806,9 +2881,9 @@ impl Cluster {
                 accept_loss: true,
                 reason: "the disk has it no more".to_owned(),
             };
-            self.core(node).admin(51, ADMIN, command);
+            self.core(nodes[0]).admin(51, ADMIN, command);
             self.settle();
-            let answers = self.core(node).take_answers();
+            let answers = self.core(nodes[0]).take_answers();
             assert!(
                 matches!(answers[..], [(51, Answer::Outcome(Ok(Ok(_))))]),
                 "{answers:?}"
@@ -3182,7 +3257,6 @@ fn left_of(cluster: &Cluster, history: &History) -> Vec<String> {
 }
 
 // Holds what is on the disks at rest against what the registry says of it.
-// Only for schedules in which no disk is damaged.
 fn check_disks(seed: u64, cluster: &Cluster, history: &History) {
     let History {
         view, seen, batch, ..
@@ -3275,8 +3349,10 @@ struct Setting {
     // Nothing is decided without a majority of the voters.
     strict: bool,
     // One of the nodes has a bad disk: whenever it crashes, one of its
-    // records does not read back any more.
+    // blocks does not read back any more.
     damage: bool,
+    // Each of the nodes has one, but no record goes that is on no other disk.
+    all_bad: bool,
     // A crash takes all nodes at once, and all but one are back at once.
     power: bool,
     // Two nodes lose sight of each other while both reach everybody else.
@@ -3305,6 +3381,7 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     let Setting {
         strict,
         damage,
+        all_bad,
         power,
         apart,
         trims,
@@ -3443,7 +3520,8 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
                     cluster.start(*other);
                 }
                 covered.crashes += 1;
-                if damage && bad == Some(node) && cluster.damage_one(node, &mut hits) {
+                let is_hit = all_bad || (damage && bad == Some(node));
+                if is_hit && cluster.damage_one(node, all_bad, &mut hits) {
                     covered.damaged += 1;
                 }
                 // With the power goes every process, and it is out of date.
@@ -3549,14 +3627,17 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
         cluster.pass(1_000);
         cluster.collect(&mut seen);
     }
-    if let Some(bad) = bad {
-        covered.given_up = cluster.give_up_what_is_gone(bad);
+    if bad.is_some() || all_bad {
+        let nodes = bad.map_or_else(|| cluster.in_service(), |bad| vec![bad]);
+        covered.given_up = cluster.give_up_what_is_gone(&nodes);
         // With nothing to give up it was the cut that kept it.
         if let Some(found) = held_up {
             assert!(covered.given_up > 0, "seed {seed}: {found}");
         }
         cluster.collect(&mut seen);
     }
+    cluster.copy_what_is_lost(seed);
+    cluster.collect(&mut seen);
     // One that was removed takes no clients, whether it has heard of it or
     // not. It hears of it at the latest from those that turn it away. Then its
     // process ends, and its publishers lose their connections.
@@ -3645,9 +3726,7 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
         cluster.check_moved(seed);
     }
     check_served(seed, &history);
-    if bad.is_none() {
-        check_disks(seed, &cluster, &history);
-    }
+    check_disks(seed, &cluster, &history);
     assert_eq!(cluster.counting, BTreeMap::new(), "seed {seed}");
     covered.whole_counts = cluster.whole_counts;
     // And every node counts what it serves.
@@ -4170,12 +4249,18 @@ fn a_read_ends_early_only_in_front_of_what_no_disk_has() {
             assert_eq!(epoch.phase, Phase::Recovered);
             epoch.locations.iter().map(|copy| copy.node.0).collect()
         };
+        // All of it goes bad at once, or one gets back from another what that
+        // one loses only later.
         let mut left = BTreeSet::new();
+        let down: Vec<u64> = holders
+            .iter()
+            .copied()
+            .filter(|_| dice.roll(2) > 0)
+            .collect();
+        for node in &down {
+            cluster.crash(*node);
+        }
         for node in holders {
-            let runs = dice.roll(2) == 0;
-            if !runs {
-                cluster.crash(node);
-            }
             let records = cluster.on_its_disk(node);
             assert_eq!(records.len(), RECORDS);
             for (nth, (file, at)) in records.iter().enumerate() {
@@ -4186,11 +4271,11 @@ fn a_read_ends_early_only_in_front_of_what_no_disk_has() {
                 let disk = &cluster.members[node as usize - 1].disk;
                 disk.corrupt(file, *at, 1).expect("a byte that is there");
             }
-            if !runs {
-                cluster.start(node);
-                cluster.pass(10_000);
-            }
         }
+        for node in down {
+            cluster.start(node);
+        }
+        cluster.pass(10_000);
         let whole = (0..RECORDS).take_while(|nth| left.contains(nth)).count();
         for node in 1..=4 {
             for max_items in [100, 1 + dice.roll(4) as usize] {
@@ -5305,6 +5390,33 @@ fn random_schedules_with_a_bad_disk_lose_nothing_they_acknowledged() {
     random_schedules(4, 20, setting);
 }
 
+// Every node has such a disk, and they can lose the same records one after the
+// other. What one lost is copied again before the last one that has it loses
+// it too, or that one never does.
+#[test]
+fn random_schedules_with_bad_disks_everywhere_lose_nothing_they_acknowledged() {
+    let setting = Setting {
+        strict: true,
+        all_bad: true,
+        ..Setting::default()
+    };
+    random_schedules(3, 20, setting);
+    random_schedules(4, 20, setting);
+}
+
+// And an operator takes nodes away, but never the last one that surely has a
+// record.
+#[test]
+fn random_schedules_with_bad_disks_everywhere_and_an_operator_lose_nothing_they_acknowledged() {
+    let setting = Setting {
+        strict: true,
+        all_bad: true,
+        moves: true,
+        ..Setting::default()
+    };
+    random_schedules(5, 20, setting);
+}
+
 // The power goes for every node at once, and with it what no disk had yet.
 // Epochs end without a member that closed them in order, which a schedule
 // that takes one node at a time hardly ever sees.
@@ -5532,7 +5644,8 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
         runs * 2 / 5
     };
     assert!(!setting.strict || total.taken_down >= cut_off, "{total:?}");
-    assert!(!setting.damage || total.damaged >= runs / 10, "{total:?}");
+    let damage = setting.damage || setting.all_bad;
+    assert!(!damage || total.damaged >= runs / 10, "{total:?}");
     assert!(
         !setting.old_disk || total.set_back >= runs / 10,
         "{total:?}"

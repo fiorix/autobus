@@ -14,7 +14,7 @@ use autobus_core::queue::QueueName;
 use autobus_core::registry::{NodeState, Rejected};
 use serde::{Deserialize, Serialize};
 
-use crate::admin::{ConcernInfo, LossRangeInfo};
+use crate::admin::{ConcernInfo, HolderCheckInfo, LossRangeInfo, OffsetRangeInfo};
 use crate::headers::parse_rfc3339_ceil_ms;
 use crate::proto::EdgeLimits;
 
@@ -133,6 +133,15 @@ pub struct ErrorBody {
     /// effect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster_version: Option<u32>,
+    /// Present on `still_held` and `holder_no_answer` range force-end refusals
+    /// to report what each holder on record answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holders: Option<Vec<HolderCheckInfo>>,
+    /// Present on `still_held` range force-end refusals when one or more parts
+    /// of the requested range are held by no answering node and can be given up
+    /// in requests of their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unheld_ranges: Option<Vec<OffsetRangeInfo>>,
 }
 
 impl ErrorBody {
@@ -160,6 +169,8 @@ impl ErrorBody {
             node: None,
             old_nodes: None,
             cluster_version: None,
+            holders: None,
+            unheld_ranges: None,
         }
     }
 }

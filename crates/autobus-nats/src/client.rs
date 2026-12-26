@@ -178,6 +178,10 @@ impl Drop for PendingGuard {
 /// every shard can take tens of seconds).
 pub const DEFAULT_QUEUE_LIST_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Default timeout for range `$AB.API.SHARD.FORCE_END` calls, which ask every
+/// holder on record to read the range (up to 30 seconds on the node).
+pub const DEFAULT_FORCE_END_RANGE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Authenticated NATS-over-WebSocket client with discovery and failover.
 pub struct Client {
     config: ClientConfig,
@@ -816,10 +820,23 @@ impl Client {
     }
 
     /// Reviews (`dry_run: true`) or applies (`dry_run: false`) a forced end or
-    /// explicit loss declaration via `$AB.API.SHARD.FORCE_END` (admin permission).
+    /// explicit loss declaration via `$AB.API.SHARD.FORCE_END` (admin permission)
+    /// using the client's configured `request_timeout`.
     pub async fn force_end(
         &self,
         req: &ShardForceEndRequest,
+    ) -> Result<ShardForceEndResponse, ClientError> {
+        self.force_end_with_timeout(req, self.config.request_timeout)
+            .await
+    }
+
+    /// Reviews (`dry_run: true`) or applies (`dry_run: false`) a forced end or
+    /// explicit loss declaration via `$AB.API.SHARD.FORCE_END` (admin permission)
+    /// with an explicit per-request timeout.
+    pub async fn force_end_with_timeout(
+        &self,
+        req: &ShardForceEndRequest,
+        timeout: Duration,
     ) -> Result<ShardForceEndResponse, ClientError> {
         let body = serde_json::to_vec(req).expect("ShardForceEndRequest serialization");
         let payload = self
@@ -827,7 +844,7 @@ impl Client {
                 "$AB.API.SHARD.FORCE_END",
                 Bytes::new(),
                 Bytes::from(body),
-                self.config.request_timeout,
+                timeout,
             )
             .await?;
         parse_json_or_error::<ShardForceEndResponse>(&payload)

@@ -64,9 +64,13 @@ impl State {
     }
 
     /// Stores `epoch`. What was told before changes nothing, and nobody has
-    /// to look at the shard again.
-    fn commit(&mut self, at: Place, epoch: EpochState, changes: &mut Changes) {
-        if epoch != *self.epoch(at) {
+    /// to look at the shard again. The end of an open epoch goes past this, as
+    /// all that comes with it is of processes that run.
+    fn commit(&mut self, at: Place, epoch: EpochState, slot: Slot, changes: &mut Changes) {
+        let before = &self.shards[at.shard].epochs[at.epoch];
+        if epoch != **before {
+            let before = Arc::clone(before);
+            self.ask_to_compare(slot, &before, &epoch, changes);
             changes.shards.insert(epoch.key.shard);
             self.shards[at.shard].epochs[at.epoch] = Arc::new(epoch);
         }
@@ -87,7 +91,7 @@ impl State {
             epoch.recovered.get_or_insert(slot);
         }
         let decided_at = epoch.decision.as_ref().map(|d| d.decided_at);
-        self.commit(at, epoch, changes);
+        self.commit(at, epoch, slot, changes);
         let shard = &mut self.shards[at.shard];
         shard.last_decision = shard.last_decision.max(decided_at);
         shard.settle(slot);
@@ -174,7 +178,7 @@ impl State {
         epoch.cap_progress();
         let phase = epoch.phase.max(Phase::Fenced);
         if epoch.phase == phase {
-            self.commit(at, epoch, changes);
+            self.commit(at, epoch, slot, changes);
         } else {
             self.transition(at, epoch, phase, slot, changes);
         }
@@ -275,6 +279,7 @@ impl State {
 
     pub(crate) fn advance_proven(
         &mut self,
+        slot: Slot,
         key: EpochKey,
         commits: &[CommitReport],
         durable: &[DurableReport],
@@ -289,12 +294,13 @@ impl State {
             durable_prefix: epoch.durable_prefix(),
             repair: epoch.repair(),
         };
-        self.commit(at, epoch, changes);
+        self.commit(at, epoch, slot, changes);
         Ok(applied)
     }
 
     pub(crate) fn stop_sequencer(
         &mut self,
+        slot: Slot,
         key: EpochKey,
         sequencer: Incarnation,
         evidence: &StopEvidence,
@@ -364,7 +370,7 @@ impl State {
             StopEvidence::Operator { .. } | StopEvidence::Recovery { .. } => {}
         }
         epoch.stop.get_or_insert_with(|| evidence.clone());
-        self.commit(at, epoch, changes);
+        self.commit(at, epoch, slot, changes);
         Ok(Applied::StopSequencer)
     }
 
@@ -374,6 +380,7 @@ impl State {
     /// times that a copy is told of makes a difference.
     pub(crate) fn repaired(
         &mut self,
+        slot: Slot,
         key: EpochKey,
         receipts: &[RepairReceipt],
         changes: &mut Changes,
@@ -387,7 +394,7 @@ impl State {
         }
         let told = self.check_receipts(&epoch, decision, receipts)?;
         epoch.add_copies(told);
-        self.commit(at, epoch, changes);
+        self.commit(at, epoch, slot, changes);
         Ok(Applied::Repaired)
     }
 
