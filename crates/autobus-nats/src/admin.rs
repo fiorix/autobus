@@ -1,17 +1,17 @@
 //! Admin API JSON wire types, token hashing, role/hex helpers, and sans-IO
 //! response builders shared between the NATS edge server, client, and CLI.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 
 use autobus_core::id::{
     ClientKey, Epoch, EpochKey, GenerationId, Incarnation, JoinToken, NodeId, Offset, Paths,
     Permissions, Roles, ShardId, Slot, TokenId,
 };
-use autobus_core::ingress::{QueueEntry, QueueInfo, QueuePage, ReadError};
+use autobus_core::ingress::{Holding, QueueEntry, QueueInfo, QueuePage, ReadError};
 use autobus_core::position::{Cursor, LogPoint};
 use autobus_core::queue::QueueName;
-use autobus_core::range::{LossRange, OffsetRange, retained, union, without};
+use autobus_core::range::{LossRange, OffsetRange, intersect, retained, union, without};
 use autobus_core::registry::{
     Abandoned, Concern, Decision, EpochView, ExpectedState, FenceReceipt, ForcedLoss, IdHold,
     KeyAuthor, KeyView, Lacking, Location, MAX_KEY_NAME, NodeChange, NodeState, NodeView, Phase,
@@ -2988,6 +2988,27 @@ pub struct ParsedShardForceEnd {
     pub dry_run: bool,
 }
 
+/// Result of asking one holder on record whether it still holds any records of
+/// a requested loss range (`Backend::who_has`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HolderCheckInfo {
+    /// Holder node ID.
+    pub node_id: u64,
+    /// Current boot incarnation of this node (`GENERATION:NODE:SLOT`), if
+    /// recorded in the registry view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<String>,
+    /// Whether the registry currently counts this node as up.
+    pub up: bool,
+    /// What the node reported for the requested range: `"all"`, `"parts"`,
+    /// `"none"`, or `"no_answer"`.
+    pub status: String,
+    /// Inclusive offset ranges verified intact within the requested range
+    /// (non-empty when `status` is `"all"` or `"parts"`, omitted otherwise).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub has_ranges: Vec<OffsetRangeInfo>,
+}
+
 /// JSON reply payload for `$AB.API.SHARD.FORCE_END` (both `dry_run: true`
 /// review and `dry_run: false` apply).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -3023,9 +3044,16 @@ pub struct ShardForceEndResponse {
     /// Node IDs (epoch members, or active/draining storage nodes with an
     /// unbanned boot) that are currently down and may still hold an unrecorded
     /// copy of the range. Populated on `dry_run: true` decided/recovered
-    /// reviews when `gone` is empty.
+    /// reviews when `gone` is empty and no holder is on record.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unheld_down_nodes: Vec<u64>,
+    /// Per-holder `who_has` results for decided/recovered range checks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holders: Vec<HolderCheckInfo>,
+    /// Plain operator-facing warnings (for example, naming down holders whose
+    /// contents are unknown and will be given up with the rest if they return).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// One member or potential copy holder missing from `--gone` during a
@@ -3043,7 +3071,7 @@ pub struct MissingGoneNode {
 }
 
 /// Failure building a preflight `$AB.API.SHARD.FORCE_END` (`dry_run: true`)
-/// review from a [`RegistryView`].
+/// review or checking `who_has` before applying a range force-end.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ForceEndReviewError {
     /// Required `--gone` nodes were not named; records each missing node's
@@ -3055,6 +3083,25 @@ pub enum ForceEndReviewError {
         range_form: bool,
         /// Missing nodes in ascending order.
         missing: Vec<MissingGoneNode>,
+    },
+    /// At least one holder verified that it still holds records of the
+    /// requested range.
+    StillHeld {
+        /// Requested loss range.
+        range: OffsetRange,
+        /// Per-holder `who_has` results.
+        holders: Vec<HolderCheckInfo>,
+        /// Sub-ranges of `range` held by no answering node (empty if all of
+        /// `range` is held or an up holder did not answer).
+        unheld_ranges: Vec<OffsetRangeInfo>,
+    },
+    /// At least one up holder did not answer `who_has` (timed out or disk
+    /// error); nothing can be given up until it answers or is down.
+    HolderNoAnswer {
+        /// Requested loss range.
+        range: OffsetRange,
+        /// Per-holder `who_has` results.
+        holders: Vec<HolderCheckInfo>,
     },
     /// The loss range exceeds the decided end or overlaps an existing loss.
     InvalidRange(String),
@@ -4271,6 +4318,8 @@ pub fn build_force_end_review(
                     .collect(),
                 gone: gone_strings,
                 unheld_down_nodes: Vec::new(),
+                holders: Vec::new(),
+                warnings: Vec::new(),
             }),
             Err(Rejected::IncompleteEvidence { missing }) => {
                 Err(ForceEndReviewError::MissingGone {
@@ -4351,10 +4400,479 @@ pub fn build_force_end_review(
                     .collect(),
                 gone: gone_strings,
                 unheld_down_nodes,
+                holders: Vec::new(),
+                warnings: Vec::new(),
             })
         }
         Phase::Open | Phase::Closing => unreachable!("filtered above"),
     }
+}
+
+/// Validates a decided/recovered range `$AB.API.SHARD.FORCE_END` preview
+/// request against `view` before waiting on `Backend::who_has`.
+///
+/// Unlike [`build_force_end_review`], this allows `parsed.gone` to be empty so
+/// the preview can query `who_has` and name the required incarnations in its
+/// answer.
+pub fn validate_force_end_range_preview(
+    view: &RegistryView,
+    parsed: &ParsedShardForceEnd,
+) -> Result<(), ForceEndReviewError> {
+    let Some(shard_view) = view.shard(parsed.key.shard) else {
+        return Err(ForceEndReviewError::Rejected(Rejected::UnknownEpoch));
+    };
+    let Some(epoch) = shard_view.epoch(parsed.key) else {
+        if view.trimmed(parsed.key) == Some(Trimmed::Whole)
+            && let Some(floor) = shard_view.floor()
+        {
+            return Err(ForceEndReviewError::Rejected(Rejected::Trimmed { floor }));
+        }
+        return Err(ForceEndReviewError::Rejected(Rejected::UnknownEpoch));
+    };
+    let cur_version = epoch.decision.as_ref().map(|d| d.version);
+    if !matches!(epoch.phase, Phase::Decided | Phase::Recovered)
+        || (epoch.phase, cur_version) != (parsed.expect.phase, parsed.expect.version)
+    {
+        return Err(ForceEndReviewError::Rejected(Rejected::WrongState {
+            phase: epoch.phase,
+            version: cur_version,
+        }));
+    }
+    for holder in &parsed.gone {
+        let Some(node) = view.nodes.get(&holder.node) else {
+            return Err(ForceEndReviewError::Rejected(Rejected::UnknownNode));
+        };
+        if view.incarnation(holder.node) != Some(*holder) {
+            return Err(ForceEndReviewError::Rejected(Rejected::StaleIncarnation {
+                current: node.boot,
+            }));
+        }
+    }
+    let range = parsed
+        .range
+        .ok_or(ForceEndReviewError::Rejected(Rejected::Invalid))?;
+    let decision = epoch
+        .decision
+        .as_ref()
+        .ok_or(ForceEndReviewError::Rejected(Rejected::WrongState {
+            phase: epoch.phase,
+            version: None,
+        }))?;
+    if epoch.phase == Phase::Recovered && !epoch.stopped {
+        return Err(ForceEndReviewError::Rejected(Rejected::StopRequired));
+    }
+    if range.first() <= epoch.floor {
+        return Err(ForceEndReviewError::Rejected(Rejected::Trimmed {
+            floor: LogPoint {
+                generation: epoch.key.generation,
+                epoch: epoch.key.epoch,
+                offset: epoch.floor,
+            },
+        }));
+    }
+    let overlaps = |loss: &LossRange| {
+        loss.first() <= range.last() && loss.last().is_none_or(|last| range.first() <= last)
+    };
+    if range.last() > decision.end {
+        return Err(ForceEndReviewError::InvalidRange(format!(
+            "loss range {range} exceeds decided end {}",
+            decision.end.get()
+        )));
+    }
+    if decision.losses.iter().any(overlaps) {
+        return Err(ForceEndReviewError::InvalidRange(format!(
+            "loss range {range} overlaps an existing loss declaration"
+        )));
+    }
+    Ok(())
+}
+
+/// Evaluates `Backend::who_has` results for `range` in `key` against `view`.
+///
+/// Fails closed:
+/// - Any holder on record for the kept portion of `range` that is missing from
+///   `holdings` is treated as `"no_answer"`.
+/// - If any answering holder still holds one or more offsets in `range`,
+///   returns [`ForceEndReviewError::StillHeld`] naming every holder's status
+///   and the unheld sub-ranges (unless an up holder was silent).
+/// - If no answering holder holds offsets in `range` and any up holder did not
+///   answer, returns [`ForceEndReviewError::HolderNoAnswer`].
+pub fn evaluate_range_holdings(
+    view: &RegistryView,
+    key: EpochKey,
+    range: OffsetRange,
+    holdings: &[Holding],
+) -> Result<Vec<HolderCheckInfo>, ForceEndReviewError> {
+    let mut expected: BTreeSet<NodeId> = view
+        .epoch(key)
+        .filter(|epoch| epoch.decision.is_some())
+        .map(|epoch| {
+            epoch
+                .kept(vec![range])
+                .iter()
+                .flat_map(|part| epoch.may_hold(*part))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut by_node: BTreeMap<NodeId, Option<Vec<OffsetRange>>> = BTreeMap::new();
+    for h in holdings {
+        expected.insert(h.node);
+        by_node.insert(h.node, h.has.clone());
+    }
+
+    let mut holders = Vec::with_capacity(expected.len());
+    let mut held_all = Vec::new();
+    let mut any_held = false;
+    let mut any_up_silent = false;
+
+    for node in expected {
+        let up = view.nodes.get(&node).is_some_and(|n| n.up);
+        let incarnation = view.incarnation(node).map(|inc| inc.to_string());
+        let answer = by_node.get(&node).and_then(|opt| opt.as_ref());
+        let (status, has_ranges) = match answer {
+            None => {
+                if up {
+                    any_up_silent = true;
+                }
+                ("no_answer".to_owned(), Vec::new())
+            }
+            Some(parts) => {
+                let clipped = union(
+                    parts
+                        .iter()
+                        .filter_map(|part| intersect(*part, range))
+                        .collect(),
+                );
+                if clipped.is_empty() {
+                    ("none".to_owned(), Vec::new())
+                } else {
+                    any_held = true;
+                    held_all.extend(clipped.iter().copied());
+                    let status = if without(&[range], &clipped).is_empty() {
+                        "all"
+                    } else {
+                        "parts"
+                    };
+                    let infos = clipped.into_iter().map(OffsetRangeInfo::from).collect();
+                    (status.to_owned(), infos)
+                }
+            }
+        };
+        holders.push(HolderCheckInfo {
+            node_id: node.0,
+            incarnation,
+            up,
+            status,
+            has_ranges,
+        });
+    }
+
+    if any_held {
+        let held_union = union(held_all);
+        let unheld_ranges = if any_up_silent {
+            Vec::new()
+        } else {
+            without(&[range], &held_union)
+                .into_iter()
+                .map(OffsetRangeInfo::from)
+                .collect()
+        };
+        return Err(ForceEndReviewError::StillHeld {
+            range,
+            holders,
+            unheld_ranges,
+        });
+    }
+
+    if any_up_silent {
+        return Err(ForceEndReviewError::HolderNoAnswer { range, holders });
+    }
+
+    Ok(holders)
+}
+
+/// Builds a decided/recovered range `$AB.API.SHARD.FORCE_END` preview from
+/// `view` and `Backend::who_has` results.
+///
+/// - Refuses if any holder still has records of `range` (`StillHeld`) or if an
+///   up holder did not say (`HolderNoAnswer`).
+/// - Allows empty `parsed.gone`, populating `gone` with every holder on
+///   record's current incarnation so the operator does not have to look them up.
+/// - Emits a plain warning for every down holder that did not answer.
+pub fn build_force_end_range_review(
+    view: &RegistryView,
+    parsed: &ParsedShardForceEnd,
+    holdings: &[Holding],
+) -> Result<ShardForceEndResponse, ForceEndReviewError> {
+    validate_force_end_range_preview(view, parsed)?;
+    let epoch = view
+        .epoch(parsed.key)
+        .ok_or(ForceEndReviewError::Rejected(Rejected::UnknownEpoch))?;
+    let decision = epoch
+        .decision
+        .as_ref()
+        .ok_or(ForceEndReviewError::Rejected(Rejected::WrongState {
+            phase: epoch.phase,
+            version: None,
+        }))?;
+    let range = parsed
+        .range
+        .ok_or(ForceEndReviewError::Rejected(Rejected::Invalid))?;
+
+    let holders = evaluate_range_holdings(view, parsed.key, range, holdings)?;
+
+    let required = epoch.may_hold(range);
+    let gone_strings: Vec<String> = if parsed.gone.is_empty() {
+        let mut suggested = Vec::with_capacity(required.len());
+        for node in &required {
+            let inc = view
+                .incarnation(*node)
+                .ok_or(ForceEndReviewError::Rejected(Rejected::StaleIncarnation {
+                    current: None,
+                }))?;
+            suggested.push(inc.to_string());
+        }
+        suggested
+    } else {
+        let gone_nodes: BTreeSet<NodeId> = parsed.gone.iter().map(|h| h.node).collect();
+        let missing: Vec<NodeId> = required
+            .iter()
+            .copied()
+            .filter(|node| !gone_nodes.contains(node))
+            .collect();
+        if !missing.is_empty() {
+            return Err(ForceEndReviewError::MissingGone {
+                range_form: true,
+                missing: describe_missing_gone(view, &missing),
+            });
+        }
+        parsed.gone.iter().map(ToString::to_string).collect()
+    };
+
+    let warnings: Vec<String> = holders
+        .iter()
+        .filter(|h| h.status == "no_answer" && !h.up)
+        .map(|h| match h.incarnation.as_deref() {
+            Some(inc) => format!(
+                "node {} ({inc}) is down and did not say; nobody knows what it has of {range}, and what it holds of {range} is given up with the rest if it comes back",
+                h.node_id
+            ),
+            None => format!(
+                "node {} is down and did not say; nobody knows what it has of {range}, and what it holds of {range} is given up with the rest if it comes back",
+                h.node_id
+            ),
+        })
+        .collect();
+
+    let mut resulting_losses = decision.losses.clone();
+    resulting_losses.push(LossRange::bounded(range));
+    resulting_losses.sort_unstable();
+    let unheld_down_nodes = if required.is_empty() {
+        down_candidate_nodes(view, epoch, None)
+    } else {
+        Vec::new()
+    };
+
+    Ok(ShardForceEndResponse {
+        dry_run: true,
+        shard: parsed.key.shard.0,
+        generation: parsed.key.generation.to_string(),
+        epoch: parsed.key.epoch.get(),
+        phase: phase_str(epoch.phase).to_owned(),
+        decision_version: Some(decision.version),
+        end: Some(decision.end.get()),
+        loss_range: Some(OffsetRangeInfo::from(range)),
+        losses: resulting_losses
+            .into_iter()
+            .map(LossRangeInfo::from)
+            .collect(),
+        gone: gone_strings,
+        unheld_down_nodes,
+        holders,
+        warnings,
+    })
+}
+
+fn format_offset_range_infos(ranges: &[OffsetRangeInfo]) -> String {
+    ranges
+        .iter()
+        .map(|r| format!("{}:{}", r.first, r.last))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Builds the `409 still_held` error envelope when one or more holders still
+/// hold records of `range`.
+pub fn format_still_held_envelope(
+    range: OffsetRange,
+    holders: Vec<HolderCheckInfo>,
+    unheld_ranges: Vec<OffsetRangeInfo>,
+) -> crate::envelope::ErrorEnvelope {
+    let held_parts: Vec<String> = holders
+        .iter()
+        .filter(|h| !h.has_ranges.is_empty())
+        .map(|h| {
+            if h.status == "all" {
+                format!("node {} still has all of {range}", h.node_id)
+            } else {
+                format!(
+                    "node {} still has {}",
+                    h.node_id,
+                    format_offset_range_infos(&h.has_ranges)
+                )
+            }
+        })
+        .collect();
+    let up_silent: Vec<u64> = holders
+        .iter()
+        .filter(|h| h.status == "no_answer" && h.up)
+        .map(|h| h.node_id)
+        .collect();
+    let down_silent: Vec<u64> = holders
+        .iter()
+        .filter(|h| h.status == "no_answer" && !h.up)
+        .map(|h| h.node_id)
+        .collect();
+
+    let mut description = format!(
+        "range {range} cannot be declared lost because {}",
+        held_parts.join(", ")
+    );
+    if !up_silent.is_empty() {
+        let who = if let [only] = up_silent.as_slice() {
+            format!("node {only} is up and did not say")
+        } else {
+            let ids = up_silent
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("nodes {ids} are up and did not say")
+        };
+        description.push_str(&format!("; {who} (ask again later)"));
+    } else if !unheld_ranges.is_empty() {
+        let noun = if unheld_ranges.len() == 1 {
+            "a request of its own"
+        } else {
+            "requests of their own"
+        };
+        description.push_str(&format!(
+            "; nobody answering has {}, which can be given up in {noun}",
+            format_offset_range_infos(&unheld_ranges)
+        ));
+        if !down_silent.is_empty() {
+            let who = if let [only] = down_silent.as_slice() {
+                format!("node {only} is down and did not say")
+            } else {
+                let ids = down_silent
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("nodes {ids} are down and did not say")
+            };
+            description.push_str(&format!(" ({who})"));
+        }
+    } else {
+        description.push_str(&format!(" (no part of {range} is unheld)"));
+    }
+
+    let mut body = crate::envelope::ErrorBody::new(
+        409,
+        crate::envelope::ERR_CODE_CONFLICT,
+        description,
+        false,
+        "still_held",
+    );
+    body.holders = Some(holders);
+    body.unheld_ranges = (!unheld_ranges.is_empty()).then_some(unheld_ranges);
+    crate::envelope::ErrorEnvelope::from_body(body)
+}
+
+/// Builds the `503 holder_no_answer` error envelope when one or more up
+/// holders did not answer `who_has`.
+pub fn format_holder_no_answer_envelope(
+    range: OffsetRange,
+    holders: Vec<HolderCheckInfo>,
+) -> crate::envelope::ErrorEnvelope {
+    let up_silent: Vec<u64> = holders
+        .iter()
+        .filter(|h| h.status == "no_answer" && h.up)
+        .map(|h| h.node_id)
+        .collect();
+    let description = if let [only] = up_silent.as_slice() {
+        format!(
+            "node {only} is up and did not say whether it holds {range}; nothing was given up, ask again later"
+        )
+    } else {
+        let ids = up_silent
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "nodes {ids} are up and did not say whether they hold {range}; nothing was given up, ask again later"
+        )
+    };
+    let mut body = crate::envelope::ErrorBody::new(
+        503,
+        crate::envelope::ERR_CODE_TEMPORARY_UNAVAILABLE,
+        description,
+        false,
+        "holder_no_answer",
+    );
+    body.holders = Some(holders);
+    crate::envelope::ErrorEnvelope::from_body(body)
+}
+
+/// Formats a missing-`--gone` refusal after `who_has` completed for a range
+/// request, offering the incarnation also for up nodes that confirmed they hold
+/// none of `range`.
+pub fn format_missing_gone_after_check(
+    range: OffsetRange,
+    missing: &[MissingGoneNode],
+    view: &RegistryView,
+    holders: &[HolderCheckInfo],
+) -> String {
+    let ids: Vec<String> = missing.iter().map(|m| m.node.0.to_string()).collect();
+    let mut any_confirmed_empty = false;
+    let details: Vec<String> = missing
+        .iter()
+        .map(|m| {
+            let confirmed_empty = holders
+                .iter()
+                .any(|h| h.node_id == m.node.0 && h.status == "none");
+            if m.up && confirmed_empty {
+                any_confirmed_empty = true;
+                match view.incarnation(m.node) {
+                    Some(boot) => format!(
+                        "node {} is up and answered it has nothing of {range} (--gone {boot})",
+                        m.node.0
+                    ),
+                    None => format!(
+                        "node {} is up and answered it has nothing of {range} (no boot recorded)",
+                        m.node.0
+                    ),
+                }
+            } else if m.up {
+                format!(
+                    "node {} is up and may still hold a surviving copy and answer (wait or inspect before naming it gone)",
+                    m.node.0
+                )
+            } else if let Some(ref boot) = m.down_boot {
+                format!("node {} is down (--gone {boot})", m.node.0)
+            } else {
+                format!("node {} is down (no boot recorded)", m.node.0)
+            }
+        })
+        .collect();
+    let prefix = if any_confirmed_empty {
+        "holders on record missing from --gone"
+    } else {
+        "range may still be held by nodes"
+    };
+    format!("{prefix} [{}]: {}", ids.join(","), details.join("; "))
 }
 
 /// JSON request payload for `$AB.API.SHARD.INFO`.
@@ -13974,5 +14492,339 @@ mod tests {
         let jc = disjoint_env.error.concerns.as_ref().expect("concerns");
         assert!(jc[0].uncompared_nodes.is_empty());
         assert!(!jc[0].description.contains("not compared"));
+    }
+
+    #[test]
+    fn range_force_end_who_has_rules_one_through_three() {
+        let gen_id = GenerationId([0x96; 16]);
+        let off = |v: u64| Offset::new(v).expect("offset");
+        let range = |a: u64, b: u64| OffsetRange::new(off(a), off(b)).expect("range");
+        let inc = |node: u64, slot: u64| Incarnation {
+            generation: gen_id,
+            node: NodeId(node),
+            boot_slot: Slot(slot),
+        };
+
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            NodeId(1),
+            NodeView {
+                up: true,
+                boot: Some(Slot(11)),
+                ..plain_node(1)
+            },
+        );
+        nodes.insert(
+            NodeId(2),
+            NodeView {
+                up: true,
+                boot: Some(Slot(12)),
+                ..plain_node(2)
+            },
+        );
+        nodes.insert(
+            NodeId(3),
+            NodeView {
+                up: false,
+                boot: Some(Slot(13)),
+                ..plain_node(3)
+            },
+        );
+
+        let key = EpochKey {
+            generation: gen_id,
+            shard: ShardId(0),
+            epoch: Epoch::FIRST,
+        };
+        let locs = vec![
+            Location {
+                node: NodeId(1),
+                range: range(1, 50),
+            },
+            Location {
+                node: NodeId(2),
+                range: range(1, 50),
+            },
+            Location {
+                node: NodeId(3),
+                range: range(1, 50),
+            },
+        ];
+        let s0 = Arc::new(ShardView {
+            shard: ShardId(0),
+            current: None,
+            epochs: vec![Arc::new(EpochView {
+                phase: Phase::Recovered,
+                superseded: Some(Slot(20)),
+                recovered: Some(Slot(25)),
+                stopped: true,
+                committed_prefix: off(50),
+                durable: vec![off(50), off(50), off(50)],
+                decision: Some(Decision {
+                    decided_at: Slot(22),
+                    version: 0,
+                    end: off(50),
+                    losses: Vec::new(),
+                    sources: locs.clone(),
+                    retained_bytes: Some(500),
+                }),
+                locations: locs,
+                ..plain_epoch(key, inc(1, 11), vec![inc(1, 11), inc(2, 12), inc(3, 13)])
+            })],
+            high_water: Some(Epoch::FIRST),
+            trim: None,
+            earlier_trims: Vec::new(),
+            trim_ms: 0,
+            marks: Vec::new(),
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        });
+        let view = RegistryView {
+            applied: Slot(30),
+            time_ms: 10_000,
+            tick_seq: 1,
+            cluster: Arc::new(ClusterView {
+                cluster_id: ClusterId([0x97; 16]),
+                cluster_version: 1,
+                generations: vec![gen_id],
+                begins: vec![Slot(1)],
+                destroyed: BTreeSet::new(),
+                admins_only: false,
+                shard_count: 1,
+                max_payload: 1 << 20,
+                max_dedup_window_ms: 120_000,
+                settings: Settings::default(),
+                configured: Slot(1),
+                voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+                elected: Slot(1),
+                change: None,
+                rebalance: None,
+            }),
+            nodes: Arc::new(nodes),
+            keys: Arc::default(),
+            tokens: Arc::default(),
+            shards: vec![s0],
+        };
+
+        let mk_req = |gone: Vec<Incarnation>| ParsedShardForceEnd {
+            request_id: None,
+            key,
+            expect: ExpectedState {
+                phase: Phase::Recovered,
+                version: Some(0),
+            },
+            range: Some(range(20, 30)),
+            reviewed: None,
+            gone,
+            reason: String::new(),
+            dry_run: true,
+        };
+
+        // 1. Preview without gone succeeds when up nodes answered empty and down node is silent,
+        //    naming all three incarnations and emitting a plain down-holder warning.
+        let holdings_ok = vec![
+            Holding {
+                node: NodeId(1),
+                has: Some(Vec::new()),
+            },
+            Holding {
+                node: NodeId(2),
+                has: Some(vec![range(1, 10)]), // outside 20..=30 -> clipped to none
+            },
+            Holding {
+                node: NodeId(3),
+                has: None,
+            },
+        ];
+        let review =
+            build_force_end_range_review(&view, &mk_req(Vec::new()), &holdings_ok).expect("ok");
+        assert_eq!(
+            review.gone,
+            vec![
+                inc(1, 11).to_string(),
+                inc(2, 12).to_string(),
+                inc(3, 13).to_string(),
+            ]
+        );
+        assert_eq!(review.holders.len(), 3);
+        assert_eq!(
+            (
+                review.holders[0].node_id,
+                review.holders[0].up,
+                review.holders[0].status.as_str()
+            ),
+            (1, true, "none")
+        );
+        assert_eq!(
+            (
+                review.holders[1].node_id,
+                review.holders[1].up,
+                review.holders[1].status.as_str()
+            ),
+            (2, true, "none")
+        );
+        assert_eq!(
+            (
+                review.holders[2].node_id,
+                review.holders[2].up,
+                review.holders[2].status.as_str()
+            ),
+            (3, false, "no_answer")
+        );
+        assert_eq!(review.warnings.len(), 1);
+        assert!(review.warnings[0].contains("nobody knows what it has"));
+        assert!(review.warnings[0].contains("given up with the rest if it comes back"));
+
+        // Missing-gone formatting after check uses clean wording when an up node answered none.
+        let missing_desc = format_missing_gone_after_check(
+            range(20, 30),
+            &describe_missing_gone(&view, &[NodeId(1), NodeId(3)]),
+            &view,
+            &review.holders,
+        );
+        assert!(
+            missing_desc.starts_with("holders on record missing from --gone [1,3]:"),
+            "{missing_desc}"
+        );
+        assert!(missing_desc.contains(&format!("--gone {}", inc(1, 11))));
+        assert!(missing_desc.contains(&format!("--gone {}", inc(3, 13))));
+
+        // 2. Partial holdings refuse and compute unheld sub-ranges (clipped to requested range).
+        let holdings_partial = vec![
+            Holding {
+                node: NodeId(1),
+                has: Some(vec![range(15, 22), range(26, 27)]),
+            },
+            Holding {
+                node: NodeId(2),
+                has: Some(Vec::new()),
+            },
+            Holding {
+                node: NodeId(3),
+                has: None,
+            },
+        ];
+        let err = build_force_end_range_review(&view, &mk_req(Vec::new()), &holdings_partial)
+            .expect_err("still held");
+        let ForceEndReviewError::StillHeld {
+            range: r,
+            holders,
+            unheld_ranges,
+        } = err
+        else {
+            panic!("expected StillHeld, got {err:?}");
+        };
+        assert_eq!(r, range(20, 30));
+        assert_eq!(holders[0].status, "parts");
+        assert_eq!(
+            holders[0].has_ranges,
+            vec![
+                OffsetRangeInfo {
+                    first: 20,
+                    last: 22,
+                },
+                OffsetRangeInfo {
+                    first: 26,
+                    last: 27,
+                },
+            ]
+        );
+        assert_eq!(
+            unheld_ranges,
+            vec![
+                OffsetRangeInfo {
+                    first: 23,
+                    last: 25,
+                },
+                OffsetRangeInfo {
+                    first: 28,
+                    last: 30,
+                },
+            ]
+        );
+        let env = format_still_held_envelope(r, holders, unheld_ranges);
+        assert_eq!(env.error.code, 409);
+        assert_eq!(env.error.reason, "still_held");
+        assert!(
+            env.error
+                .description
+                .contains("node 1 still has 20:22, 26:27")
+        );
+        assert!(env.error.description.contains("23:25, 28:30"));
+        assert!(env.error.description.contains("requests of their own"));
+        assert!(env.error.description.contains("node 3 is down"));
+
+        // 3. Partial holding + up silent node must NOT suggest unheld sub-ranges.
+        let holdings_partial_and_up_silent = vec![
+            Holding {
+                node: NodeId(1),
+                has: Some(vec![range(20, 24)]),
+            },
+            Holding {
+                node: NodeId(2),
+                has: None,
+            },
+            Holding {
+                node: NodeId(3),
+                has: None,
+            },
+        ];
+        let err2 = build_force_end_range_review(
+            &view,
+            &mk_req(Vec::new()),
+            &holdings_partial_and_up_silent,
+        )
+        .expect_err("still held + up silent");
+        let ForceEndReviewError::StillHeld {
+            range: r2,
+            holders: h2,
+            unheld_ranges: u2,
+        } = err2
+        else {
+            panic!("expected StillHeld, got {err2:?}");
+        };
+        assert!(
+            u2.is_empty(),
+            "must not suggest unheld while up node 2 is silent"
+        );
+        let env2 = format_still_held_envelope(r2, h2, u2);
+        assert_eq!(env2.error.unheld_ranges, None);
+        assert!(
+            env2.error
+                .description
+                .contains("node 2 is up and did not say")
+        );
+
+        // 4. Up holder omitted from holdings fails closed as HolderNoAnswer.
+        let holdings_omitted_n2 = vec![
+            Holding {
+                node: NodeId(1),
+                has: Some(Vec::new()),
+            },
+            Holding {
+                node: NodeId(3),
+                has: None,
+            },
+        ];
+        let err3 = build_force_end_range_review(&view, &mk_req(Vec::new()), &holdings_omitted_n2)
+            .expect_err("omitted up node 2 must fail closed");
+        let ForceEndReviewError::HolderNoAnswer {
+            range: r3,
+            holders: h3,
+        } = err3
+        else {
+            panic!("expected HolderNoAnswer, got {err3:?}");
+        };
+        let env3 = format_holder_no_answer_envelope(r3, h3);
+        assert_eq!(env3.error.code, 503);
+        assert!(!env3.error.retryable);
+        assert_eq!(env3.error.reason, "holder_no_answer");
+        assert!(
+            env3.error
+                .description
+                .contains("node 2 is up and did not say")
+        );
+        assert!(env3.error.description.contains("ask again later"));
     }
 }

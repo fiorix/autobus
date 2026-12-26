@@ -15,9 +15,9 @@ use autobus_core::id::{
     Permissions, ReplicaId, Roles, ShardId, Slot,
 };
 use autobus_core::ingress::{
-    AdminError, Backend, Gap, GapKind, GapReason, NotReady, Publish, PublishAck, PublishError,
-    PublishInfo, QueueEntry, QueueInfo, QueuePage, ReadBatch, ReadError, ReadItem, ReadRequest,
-    ReadStart, ServerInfo,
+    AdminError, Backend, Gap, GapKind, GapReason, Holding, NotReady, Publish, PublishAck,
+    PublishError, PublishInfo, QueueEntry, QueueInfo, QueuePage, ReadBatch, ReadError, ReadItem,
+    ReadRequest, ReadStart, ServerInfo,
 };
 use autobus_core::metrics::Page;
 use autobus_core::position::{Cursor, Position};
@@ -126,6 +126,8 @@ struct StubState {
     queues_scripts: VecDeque<Result<QueuePage, ReadError>>,
     queue_info_log: Vec<(QueueName, Option<Cursor>)>,
     queues_log: Vec<(Option<QueueName>, u32)>,
+    who_has_scripts: VecDeque<Result<Vec<Holding>, NotReady>>,
+    who_has_log: Vec<(EpochKey, OffsetRange)>,
     release_cap: Option<Cursor>,
     next_timestamp_ms: u64,
 }
@@ -241,6 +243,8 @@ impl StubBackend {
                 queues_scripts: VecDeque::new(),
                 queue_info_log: Vec::new(),
                 queues_log: Vec::new(),
+                who_has_scripts: VecDeque::new(),
+                who_has_log: Vec::new(),
                 release_cap: None,
                 next_timestamp_ms: now_ms,
             }),
@@ -655,6 +659,24 @@ impl StubBackend {
 
     pub fn clear_admin_commands(&self) {
         self.state.lock().expect("stub lock").admin_log.clear();
+    }
+
+    pub fn script_who_has(&self, result: Result<Vec<Holding>, NotReady>) {
+        self.state
+            .lock()
+            .expect("stub lock")
+            .who_has_scripts
+            .push_back(result);
+    }
+
+    pub fn recorded_who_has(&self) -> Vec<(EpochKey, OffsetRange)> {
+        self.state.lock().expect("stub lock").who_has_log.clone()
+    }
+
+    pub fn clear_who_has(&self) {
+        let mut s = self.state.lock().expect("stub lock");
+        s.who_has_log.clear();
+        s.who_has_scripts.clear();
     }
 
     pub fn clear_scripts(&self) {
@@ -1276,6 +1298,39 @@ impl Backend for StubBackend {
             tokio::time::sleep(delay).await;
         }
         self.rehearse_sync(caller, command)
+    }
+
+    async fn who_has(&self, key: EpochKey, range: OffsetRange) -> Result<Vec<Holding>, NotReady> {
+        if !self.is_ready() {
+            return Err(NotReady);
+        }
+        let mut s = self.state.lock().expect("stub lock");
+        s.who_has_log.push((key, range));
+        if let Some(scripted) = s.who_has_scripts.pop_front() {
+            return scripted;
+        }
+        let Some(view) = s.registry_view.as_ref() else {
+            return Err(NotReady);
+        };
+        let Some(epoch) = view.epoch(key).filter(|ep| ep.decision.is_some()) else {
+            return Ok(Vec::new());
+        };
+        let nodes: BTreeSet<NodeId> = epoch
+            .kept(vec![range])
+            .iter()
+            .flat_map(|part| epoch.may_hold(*part))
+            .collect();
+        let holdings = nodes
+            .into_iter()
+            .map(|node| {
+                let up = view.nodes.get(&node).is_some_and(|n| n.up);
+                Holding {
+                    node,
+                    has: up.then(Vec::new),
+                }
+            })
+            .collect();
+        Ok(holdings)
     }
 
     async fn metrics(&self) -> Result<Page, NotReady> {
