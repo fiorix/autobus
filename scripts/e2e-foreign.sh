@@ -9,6 +9,15 @@
 #   2. Reading in pieces and going on after a break, discarding an incomplete
 #      batch that loses its 204 EOB without advancing the cursor, and reading
 #      a real trimmed gap after retention expires.
+#   3. Refusals of a real cluster: token auth rejected, a read-only key, a key
+#      revoked while connected, bad publish conditions and reserved headers or
+#      subjects, and a shard without enough storage nodes (503/10008).
+#   4. Sizes: a record of exactly max_payload (1 MiB) published and read back
+#      (including 413 too_large at 1 MiB read budget and full read at 2 MiB),
+#      and max_payload + 1 rejected both client-side and server-side.
+#   5. wss:// through nginx TLS proxies with a private CA: untrusted CA fails,
+#      trusted CA connects to node 1 only, discovers nodes 2 and 3 via
+#      INFO.connect_urls, fails over when node 1 stops, and reads/publishes.
 #
 # Usage: scripts/e2e-foreign.sh [part...]
 #   AUTOBUS_BIN           path to prebuilt autobus binary (otherwise cargo builds it)
@@ -24,7 +33,7 @@ LANG_NAME=${AUTOBUS_FOREIGN_LANG:-js}
 JS_DIR=$PWD/crates/autobus-nats/tests/js
 
 if [ "$#" -eq 0 ]; then
-    PARTS="1 2"
+    PARTS="1 2 3 4 5"
 else
     PARTS="$*"
 fi
@@ -38,9 +47,9 @@ has_part() {
 
 for p in $PARTS; do
     case "$p" in
-        1|2) ;;
+        1|2|3|4|5) ;;
         *)
-            echo "e2e-foreign: unknown part '$p' (supported: 1 2)" >&2
+            echo "e2e-foreign: unknown part '$p' (supported: 1 2 3 4 5)" >&2
             exit 2
             ;;
     esac
@@ -71,6 +80,15 @@ if has_part 2; then
     }
 fi
 
+if has_part 5; then
+    for tool in nginx openssl; do
+        command -v "$tool" > /dev/null || {
+            echo "e2e-foreign: skipped, nothing was checked: $tool is not installed"
+            exit 0
+        }
+    done
+fi
+
 if [ -n "${AUTOBUS_BIN:-}" ]; then
     BIN=$AUTOBUS_BIN
 else
@@ -82,13 +100,15 @@ DIR=$(mktemp -d "$PWD/target/e2e-foreign.XXXXXX")
 BASE=${AUTOBUS_E2E_PORT:-17690}
 PIDS=""
 PLAIN_STARTED=0
+TLS_STARTED=0
 
 cleanup() {
     : > "$DIR/p1.stop" 2>/dev/null || true
+    : > "$DIR/p5.go" 2>/dev/null || true
     for pid in $PIDS; do
         kill -KILL "$pid" 2>/dev/null || true
     done
-    for name in 1 2 3 eob_proxy client1; do
+    for name in 1 2 3 tls1 tls2 tls3 nginx eob_proxy client1 client3 client5; do
         if [ -f "$DIR/pid_$name" ]; then
             pid=$(cat "$DIR/pid_$name" 2>/dev/null || true)
             [ -n "$pid" ] && kill -KILL "$pid" 2>/dev/null || true
@@ -109,15 +129,32 @@ url() {
     echo "ws://127.0.0.1:$((BASE + $1))"
 }
 
+tls_plain() {
+    echo "127.0.0.1:$((BASE + 20 + $1))"
+}
+
+tls_url() {
+    echo "wss://127.0.0.1:$((BASE + 30 + $1))"
+}
+
 dump_state() {
-    echo "--- node list (node 1) ---" >&2
-    "$BIN" --server "$(url 1)" --timeout 2s node list >&2 || true
-    echo "--- shard list (node 1) ---" >&2
-    "$BIN" --server "$(url 1)" --timeout 2s shard list >&2 || true
-    for n in 1 2 3; do
-        [ -f "$DIR/run$n.old" ] && tail -n 20 "$DIR/run$n.old" | sed "s/^/node $n (old): /" >&2
-        [ -f "$DIR/run$n.log" ] && tail -n 30 "$DIR/run$n.log" | sed "s/^/node $n: /" >&2
-    done
+    if [ "$PLAIN_STARTED" = 1 ]; then
+        echo "--- node list (node 1) ---" >&2
+        "$BIN" --key "$DIR/admin.nk" --server "$(url 1)" --timeout 2s node list >&2 || true
+        echo "--- shard list (node 1) ---" >&2
+        "$BIN" --key "$DIR/admin.nk" --server "$(url 1)" --timeout 2s shard list >&2 || true
+        for n in 1 2 3; do
+            [ -f "$DIR/run$n.old" ] && tail -n 20 "$DIR/run$n.old" | sed "s/^/node $n (old): /" >&2
+            [ -f "$DIR/run$n.log" ] && tail -n 30 "$DIR/run$n.log" | sed "s/^/node $n: /" >&2
+        done
+    fi
+    if [ "$TLS_STARTED" = 1 ]; then
+        for n in 1 2 3; do
+            [ -f "$DIR/tls/run$n.old" ] && tail -n 20 "$DIR/tls/run$n.old" | sed "s/^/tls node $n (old): /" >&2
+            [ -f "$DIR/tls/run$n.log" ] && tail -n 30 "$DIR/tls/run$n.log" | sed "s/^/tls node $n: /" >&2
+        done
+        [ -f "$DIR/tls/nginx.err" ] && tail -n 30 "$DIR/tls/nginx.err" | sed "s/^/nginx: /" >&2
+    fi
     [ -f "$DIR/client.err" ] && [ -s "$DIR/client.err" ] && sed "s/^/client err: /" "$DIR/client.err" >&2
     [ -f "$DIR/foreign.err" ] && [ -s "$DIR/foreign.err" ] && sed "s/^/foreign err: /" "$DIR/foreign.err" >&2
     [ -f "$DIR/eob-proxy.log" ] && sed "s/^/eob-proxy: /" "$DIR/eob-proxy.log" >&2
@@ -129,15 +166,19 @@ fail() {
     exit 1
 }
 
-expect() {
-    [ "$1" = "$2" ] || fail "$3: expected '$2', got '$1'"
-}
-
 client() {
     node=$1
     shift
-    "$BIN" --server "$(url "$node")" "$@" 2> "$DIR/client.err" \
+    "$BIN" --key "$DIR/admin.nk" --server "$(url "$node")" "$@" 2> "$DIR/client.err" \
         || fail "autobus $* at node $node: exit $?: $(cat "$DIR/client.err")"
+}
+
+tls_client() {
+    node=$1
+    shift
+    "$BIN" --key "$DIR/tls/admin.nk" --ca "$DIR/tls/ca.pem" --server "$(tls_url "$node")" "$@" \
+        2> "$DIR/client.err" \
+        || fail "autobus (tls) $* at node $node: exit $?: $(cat "$DIR/client.err")"
 }
 
 # Dispatches a foreign client part. Adding another language only adds a branch here.
@@ -157,7 +198,7 @@ start_node() {
     echo "$pid" > "$DIR/pid_$sn"
     for _ in $(seq 1 300); do
         if grep -q "listening on" "$DIR/run$sn.log" \
-            && "$BIN" --server "$(url "$sn")" info > /dev/null 2>&1; then
+            && "$BIN" --key "$DIR/admin.nk" --server "$(url "$sn")" info > /dev/null 2>&1; then
             return 0
         fi
         kill -0 "$pid" 2>/dev/null || fail "node $sn exited"
@@ -184,7 +225,7 @@ stop_node() {
 
 nodes_up() {
     for _ in $(seq 1 300); do
-        up=$("$BIN" --server "$(url "$1")" node list 2>/dev/null \
+        up=$("$BIN" --key "$DIR/admin.nk" --server "$(url "$1")" node list 2>/dev/null \
             | awk -F '\t' 'NR > 1 && $4 == "yes"' | wc -l)
         [ "$up" = "$2" ] && return 0
         sleep 0.1
@@ -194,7 +235,7 @@ nodes_up() {
 
 shards_open() {
     for _ in $(seq 1 600); do
-        open=$("$BIN" --server "$(url "$1")" shard list 2>/dev/null \
+        open=$("$BIN" --key "$DIR/admin.nk" --server "$(url "$1")" shard list 2>/dev/null \
             | awk -F '\t' 'NR > 1 && $3 == "open" && $4 == "0"' | wc -l)
         [ "$open" = 4 ] && return 0
         sleep 0.1
@@ -204,12 +245,24 @@ shards_open() {
 
 wait_voters() {
     for _ in $(seq 1 600); do
-        if "$BIN" --server "$(url "$1")" info 2>/dev/null | grep -Eq "^voters: +$2$"; then
+        if "$BIN" --key "$DIR/admin.nk" --server "$(url "$1")" info 2>/dev/null \
+            | grep -Eq "^voters: +$2$"; then
             return 0
         fi
         sleep 0.1
     done
     fail "voters did not become $2 at node $1"
+}
+
+gen_key() {
+    gk_file=$1
+    gk_json=$("$BIN" key gen --out "$gk_file" --json 2> "$DIR/client.err") \
+        || fail "key gen $gk_file: $(cat "$DIR/client.err")"
+    printf '%s\n' "$gk_json" | sed -n 's/.*"public_key":"\([^"]*\)".*/\1/p'
+}
+
+read_seed() {
+    grep -E '^SU[A-Z2-7]+$' "$1" | head -n 1
 }
 
 ensure_plain_cluster() {
@@ -218,7 +271,6 @@ ensure_plain_cluster() {
     "$BIN" init --data "$DIR/n1" --advertise "$(url 1)" --admin-key-out "$DIR/admin.nk" \
         --listen "127.0.0.1:$((BASE + 1))" --shards 4 --replication 3 \
         2> "$DIR/init.log" || fail "init: $(cat "$DIR/init.log")"
-    export AUTOBUS_KEY="$DIR/admin.nk"
     start_node 1
     nodes_up 1 1
 
@@ -235,13 +287,10 @@ ensure_plain_cluster() {
     wait_voters 3 "1,2,3"
     shards_open 1
 
-    # Provision a dedicated publish+read client key for foreign clients.
-    RW_GEN=$("$BIN" key gen --out "$DIR/rw.nk" --json 2> "$DIR/client.err") \
-        || fail "key gen rw: $(cat "$DIR/client.err")"
-    RW_PUB=$(printf '%s\n' "$RW_GEN" | sed -n 's/.*"public_key":"\([^"]*\)".*/\1/p')
-    [ -n "$RW_PUB" ] || fail "missing public_key in $RW_GEN"
+    RW_PUB=$(gen_key "$DIR/rw.nk")
+    [ -n "$RW_PUB" ] || fail "missing rw public_key"
     client 1 key add "$RW_PUB" --perms publish,read --name foreign-rw > /dev/null
-    RW_SEED=$(grep -E '^SU[A-Z2-7]+$' "$DIR/rw.nk" | head -n 1)
+    RW_SEED=$(read_seed "$DIR/rw.nk")
     [ -n "$RW_SEED" ] || fail "could not extract seed from rw.nk"
 
     # If Part 2 is scheduled, shorten retention and seed foreign-trim right now
@@ -257,18 +306,29 @@ ensure_plain_cluster() {
     PLAIN_STARTED=1
 }
 
+stop_plain_cluster() {
+    [ "$PLAIN_STARTED" = 1 ] || return 0
+    for n in 1 2 3; do
+        if [ -f "$DIR/pid_$n" ]; then
+            stop_node "$n" TERM 0
+        fi
+    done
+    PLAIN_STARTED=0
+}
+
 wait_event() {
     we_file=$1
     we_pat=$2
     we_after=$3
     we_tries=$4
+    we_pidfile=${5:-$DIR/pid_client1}
     for _ in $(seq 1 "$we_tries"); do
         if [ -f "$we_file" ] && tail -n "+$((we_after + 1))" "$we_file" | grep -q "$we_pat"; then
             return 0
         fi
-        if [ -f "$DIR/pid_client1" ]; then
-            cpid=$(cat "$DIR/pid_client1")
-            kill -0 "$cpid" 2>/dev/null || fail "foreign client exited early while waiting for '$we_pat'"
+        if [ -f "$we_pidfile" ]; then
+            cpid=$(cat "$we_pidfile")
+            kill -0 "$cpid" 2>/dev/null || fail "foreign client exited early while waiting for '$we_pat': $(cat "$DIR/foreign.err" 2>/dev/null || true)"
         fi
         sleep 0.1
     done
@@ -287,7 +347,7 @@ wait_lines_at_least() {
         fi
         if [ -f "$DIR/pid_client1" ]; then
             cpid=$(cat "$DIR/pid_client1")
-            kill -0 "$cpid" 2>/dev/null || fail "foreign client exited early at $wl_now/$wl_want lines"
+            kill -0 "$cpid" 2>/dev/null || fail "foreign client exited early at $wl_now/$wl_want lines: $(cat "$DIR/foreign.err" 2>/dev/null || true)"
         fi
         sleep 0.1
     done
@@ -297,14 +357,17 @@ wait_lines_at_least() {
 # Converts `autobus read --format jsonl` to tab-separated lines matching client output.
 jsonl_to_tsv() {
     node -e '
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const mode = process.argv[1];
 const text = fs.readFileSync(0, "utf8").trim();
 if (!text) process.exit(0);
-const payloadOf = (obj) =>
+const rawOf = (obj) =>
   obj.data !== undefined
-    ? obj.data
-    : Buffer.from(obj.data_base64 || "", "base64").toString("utf8");
+    ? Buffer.from(obj.data, "utf8")
+    : Buffer.from(obj.data_base64 || "", "base64");
+const payloadOf = (obj) =>
+  obj.data !== undefined ? obj.data : rawOf(obj).toString("utf8");
 for (const line of text.split("\n")) {
   const obj = JSON.parse(line);
   if (mode === "p1") {
@@ -321,6 +384,10 @@ for (const line of text.split("\n")) {
     } else {
       process.stdout.write(`record\t${obj.cursor}\t${payloadOf(obj)}\n`);
     }
+  } else if (mode === "p4") {
+    const raw = rawOf(obj);
+    const sha = crypto.createHash("sha256").update(raw).digest("hex");
+    process.stdout.write(`${obj.cursor}\t${raw.length}\t${sha}\n`);
   }
 }
 ' "$1"
@@ -346,13 +413,13 @@ run_part_1() {
     PIDS="$PIDS $cpid"
     echo "$cpid" > "$DIR/pid_client1"
 
-    wait_event "$DIR/p1.events" '^initial_pub_done$' 0 200
-    wait_event "$DIR/p1.events" '^initial_read_done$' 0 200
+    wait_event "$DIR/p1.events" '^initial_pub_done$' 0 200 "$DIR/pid_client1"
+    wait_event "$DIR/p1.events" '^initial_read_done$' 0 200 "$DIR/pid_client1"
 
     ev_before_term=$(wc -l < "$DIR/p1.events" | tr -d ' ')
     stop_node 1 TERM 0
-    wait_event "$DIR/p1.events" '^reconnected:pub:' "$ev_before_term" 200
-    wait_event "$DIR/p1.events" '^reconnected:sub:' "$ev_before_term" 200
+    wait_event "$DIR/p1.events" '^reconnected:pub:' "$ev_before_term" 200 "$DIR/pid_client1"
+    wait_event "$DIR/p1.events" '^reconnected:sub:' "$ev_before_term" 200 "$DIR/pid_client1"
     pub_srv=$(tail -n "+$((ev_before_term + 1))" "$DIR/p1.events" \
         | sed -n 's/^reconnected:pub://p' | tail -n 1)
     case "$pub_srv" in
@@ -370,7 +437,7 @@ run_part_1() {
     ev_before_kill=$(wc -l < "$DIR/p1.events" | tr -d ' ')
     ack_before_kill=$(wc -l < "$DIR/p1.acked" | tr -d ' ')
     stop_node "$kill_node" KILL 137
-    wait_event "$DIR/p1.events" '^reconnected:pub:' "$ev_before_kill" 200
+    wait_event "$DIR/p1.events" '^reconnected:pub:' "$ev_before_kill" 200 "$DIR/pid_client1"
 
     start_node "$kill_node"
     nodes_up 1 3
@@ -419,20 +486,10 @@ srv.listen(16)
 
 dropped_once = False
 
-def recv_exact(sock, buf, n):
-    while len(buf) < n:
-        chunk = sock.recv(65536)
-        if not chunk:
-            return None, buf
-        buf += chunk
-    return buf[:n], buf[n:]
-
 def handle_conn(cli):
     global dropped_once
     up = socket.create_connection(("127.0.0.1", target_port), timeout=5)
     try:
-        # Pass through HTTP upgrade before switching to WS frame inspection.
-        cli_buf = b""
         up_buf = b""
         upgraded = False
         while True:
@@ -461,7 +518,6 @@ def handle_conn(cli):
                     up_buf += data
 
                 if upgraded and not dropped_once:
-                    # Parse complete unmasked server->client WS frames.
                     while len(up_buf) >= 2:
                         b0, b1 = up_buf[0], up_buf[1]
                         masked = (b1 & 0x80) != 0
@@ -536,7 +592,6 @@ run_part_2() {
     rm -f "$DIR/p2.cursor" "$DIR/p2.read" "$DIR/p2.eob_start" "$DIR/p2.eob_out" "$DIR/p2.trim_out" \
         "$DIR/eob-proxy.log" "$DIR/eob-proxy.err" "$DIR/foreign.err"
 
-    # Publish 15 records across nodes 1 and 2 with custom headers on the second half.
     for i in $(seq 1 8); do
         client 1 pub "foreign-read" "$(printf 'p2-%02d' "$i")" > /dev/null
     done
@@ -544,7 +599,6 @@ run_part_2() {
         client 2 pub "foreign-read" "$(printf 'p2-%02d' "$i")" --header "X-Part=two" > /dev/null
     done
 
-    # 2a: read first 6 records in 2 batches of 3 on node 1, disconnect, then resume on node 2.
     FOREIGN_URL1="$(url 1)" \
     FOREIGN_RW_SEED="$RW_SEED" \
     FOREIGN_QUEUE="foreign-read" \
@@ -567,7 +621,6 @@ run_part_2() {
     diff -u "$DIR/p2.read" "$DIR/p2.autobus" \
         || fail "part 2a: resumed foreign read differs from autobus read"
 
-    # 2b: drop 204 EOB once via proxy after records 4..8 arrive; verify discard + retry.
     start_drop_eob_proxy
     FOREIGN_PROXY_URL="ws://127.0.0.1:$((BASE + 15))" \
     FOREIGN_RW_SEED="$RW_SEED" \
@@ -583,12 +636,10 @@ run_part_2() {
     diff -u "$DIR/p2.eob_expected" "$DIR/p2.eob_out" \
         || fail "part 2b: retry output after dropped 204 EOB differs from records 4..8"
 
-    # 2c: wait for retention trimming of the seeded foreign-trim records, then
-    # raise retention and verify the client sees a real trimmed gap + fresh records.
     trimmed=""
     for _ in $(seq 1 180); do
-        if "$BIN" --server "$(url 1)" read "foreign-trim" --after "$TRIM_OLD_CURSOR" \
-            --format jsonl 2>/dev/null | grep -q '"gap":"trimmed"'; then
+        if "$BIN" --key "$DIR/admin.nk" --server "$(url 1)" read "foreign-trim" \
+            --after "$TRIM_OLD_CURSOR" --format jsonl 2>/dev/null | grep -q '"gap":"trimmed"'; then
             trimmed=yes
             break
         fi
@@ -617,10 +668,345 @@ run_part_2() {
     echo "   part 2 passed in ${p2_s}s (paged break+resume, dropped 204 EOB, real trimmed gap)"
 }
 
+run_part_3() {
+    ensure_plain_cluster
+    p3_start=$(date +%s)
+    echo "== part 3: refusals of a real cluster (RO key, live revoke, bad conditions, shard without nodes)"
+    rm -f "$DIR/p3.events" "$DIR/ro.nk" "$DIR/rev.nk" "$DIR/foreign.err"
+
+    client 1 pub "foreign-refusal" "ref-seed-1" > /dev/null
+
+    # 3a: read-only key and token auth refusal.
+    RO_PUB=$(gen_key "$DIR/ro.nk")
+    [ -n "$RO_PUB" ] || fail "missing ro public_key"
+    client 1 key add "$RO_PUB" --perms read --name foreign-ro > /dev/null
+    RO_SEED=$(read_seed "$DIR/ro.nk")
+    [ -n "$RO_SEED" ] || fail "could not extract seed from ro.nk"
+
+    FOREIGN_URL1="$(url 1)" \
+    FOREIGN_RO_SEED="$RO_SEED" \
+    FOREIGN_QUEUE="foreign-refusal" \
+    run_foreign 3-ro 2> "$DIR/foreign.err" \
+        || fail "foreign part 3-ro failed: $(cat "$DIR/foreign.err")"
+
+    # 3b: revoke a key while its client connection is live.
+    REV_PUB=$(gen_key "$DIR/rev.nk")
+    [ -n "$REV_PUB" ] || fail "missing rev public_key"
+    client 1 key add "$REV_PUB" --perms publish,read --name foreign-rev > /dev/null
+    REV_SEED=$(read_seed "$DIR/rev.nk")
+    [ -n "$REV_SEED" ] || fail "could not extract seed from rev.nk"
+    : > "$DIR/p3.events"
+
+    FOREIGN_URL1="$(url 1)" \
+    FOREIGN_URL2="$(url 2)" \
+    FOREIGN_REV_SEED="$REV_SEED" \
+    FOREIGN_QUEUE="foreign-refusal" \
+    FOREIGN_EVENTS="$DIR/p3.events" \
+    run_foreign 3-revoke > "$DIR/p3b.out" 2> "$DIR/foreign.err" &
+    rpid=$!
+    PIDS="$PIDS $rpid"
+    echo "$rpid" > "$DIR/pid_client3"
+
+    wait_event "$DIR/p3.events" '^rev_connected$' 0 200 "$DIR/pid_client3"
+    client 1 key revoke "$REV_PUB" > /dev/null
+
+    code=0
+    { wait "$rpid" || code=$?; } 2>/dev/null
+    rm -f "$DIR/pid_client3"
+    [ "$code" = 0 ] || fail "foreign part 3-revoke exited $code: $(cat "$DIR/foreign.err")"
+    cat "$DIR/p3b.out"
+
+    # 3c: bad conditions, reserved headers, reserved/unknown subjects.
+    FOREIGN_URL1="$(url 1)" \
+    FOREIGN_RW_SEED="$RW_SEED" \
+    FOREIGN_QUEUE="foreign-refusal" \
+    run_foreign 3-conditions 2> "$DIR/foreign.err" \
+        || fail "foreign part 3-conditions failed: $(cat "$DIR/foreign.err")"
+
+    # 3d: shard without its nodes (stop node 3 at R=3 -> 503/10008 on publish).
+    stop_node 3 TERM 0
+    nodes_up 1 2
+
+    FOREIGN_URL1="$(url 1)" \
+    FOREIGN_RW_SEED="$RW_SEED" \
+    FOREIGN_QUEUE="foreign-refusal" \
+    run_foreign 3-no-nodes 2> "$DIR/foreign.err" \
+        || fail "foreign part 3-no-nodes failed: $(cat "$DIR/foreign.err")"
+
+    start_node 3
+    nodes_up 1 3
+    shards_open 1
+    client 1 pub "foreign-refusal" "ref-after-3d" > /dev/null
+
+    p3_s=$(($(date +%s) - p3_start))
+    echo "   part 3 passed in ${p3_s}s (RO key, live key revoke, bad conditions, shard without nodes)"
+}
+
+run_part_4() {
+    ensure_plain_cluster
+    p4_start=$(date +%s)
+    echo "== part 4: sizes (exact max_payload published and read back; max_payload + 1 refused)"
+    rm -f "$DIR/p4.out" "$DIR/foreign.err"
+
+    FOREIGN_URL1="$(url 1)" \
+    FOREIGN_RW_SEED="$RW_SEED" \
+    FOREIGN_QUEUE="foreign-sizes" \
+    FOREIGN_SIZE_OUT="$DIR/p4.out" \
+    run_foreign 4 2> "$DIR/foreign.err" \
+        || fail "foreign part 4 failed: $(cat "$DIR/foreign.err")"
+
+    client 2 read "foreign-sizes" --max-bytes 2MiB --fail-on-gap --format jsonl \
+        | jsonl_to_tsv p4 > "$DIR/p4.autobus"
+    diff -u "$DIR/p4.out" "$DIR/p4.autobus" \
+        || fail "part 4: 1 MiB record read by autobus differs from foreign client"
+
+    p4_s=$(($(date +%s) - p4_start))
+    echo "   part 4 passed in ${p4_s}s (exact 1 MiB verified against autobus read; 1 MiB + 1 refused)"
+}
+
+start_tls_node() {
+    tn=$1
+    "$BIN" --ca "$DIR/tls/ca.pem" run --data "$DIR/tls/n$tn" >> "$DIR/tls/run$tn.log" 2>&1 &
+    pid=$!
+    PIDS="$PIDS $pid"
+    echo "$pid" > "$DIR/pid_tls$tn"
+    for _ in $(seq 1 300); do
+        if grep -q "listening on" "$DIR/tls/run$tn.log" \
+            && "$BIN" --key "$DIR/tls/admin.nk" --ca "$DIR/tls/ca.pem" \
+                --server "$(tls_url "$tn")" info > /dev/null 2>&1; then
+            return 0
+        fi
+        kill -0 "$pid" 2>/dev/null || fail "tls node $tn exited"
+        sleep 0.1
+    done
+    fail "tls node $tn did not start serving"
+}
+
+stop_tls_node() {
+    tn=$1
+    tsig=$2
+    twant=$3
+    pid=$(cat "$DIR/pid_tls$tn")
+    kill "-$tsig" "$pid"
+    code=0
+    { wait "$pid" || code=$?; } 2>/dev/null
+    rm -f "$DIR/pid_tls$tn"
+    if [ -f "$DIR/tls/run$tn.log" ]; then
+        cat "$DIR/tls/run$tn.log" >> "$DIR/tls/run$tn.old"
+        : > "$DIR/tls/run$tn.log"
+    fi
+    [ "$code" = "$twant" ] || fail "tls node $tn ended with $code after SIG$tsig, expected $twant"
+}
+
+tls_nodes_up() {
+    for _ in $(seq 1 300); do
+        up=$("$BIN" --key "$DIR/tls/admin.nk" --ca "$DIR/tls/ca.pem" \
+            --server "$(tls_url "$1")" node list 2>/dev/null \
+            | awk -F '\t' 'NR > 1 && $4 == "yes"' | wc -l)
+        [ "$up" = "$2" ] && return 0
+        sleep 0.1
+    done
+    fail "tls node $1 does not see $2 nodes up"
+}
+
+tls_shards_open() {
+    for _ in $(seq 1 600); do
+        open=$("$BIN" --key "$DIR/tls/admin.nk" --ca "$DIR/tls/ca.pem" \
+            --server "$(tls_url "$1")" shard list 2>/dev/null \
+            | awk -F '\t' 'NR > 1 && $3 == "open" && $4 == "0"' | wc -l)
+        [ "$open" = 4 ] && return 0
+        sleep 0.1
+    done
+    fail "tls shards did not open at node $1"
+}
+
+tls_wait_voters() {
+    for _ in $(seq 1 600); do
+        if "$BIN" --key "$DIR/tls/admin.nk" --ca "$DIR/tls/ca.pem" \
+            --server "$(tls_url "$1")" info 2>/dev/null | grep -Eq "^voters: +$2$"; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    fail "tls voters did not become $2 at node $1"
+}
+
+start_tls_cluster() {
+    mkdir -p "$DIR/tls"
+    TLS_STARTED=1
+
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
+        -subj "/CN=autobus foreign e2e CA" \
+        -addext "basicConstraints=critical,CA:TRUE" \
+        -addext "keyUsage=critical,keyCertSign" \
+        -keyout "$DIR/tls/ca.key" -out "$DIR/tls/ca.pem" 2> "$DIR/tls/openssl.log" \
+        || fail "openssl CA: $(cat "$DIR/tls/openssl.log")"
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=127.0.0.1" \
+        -keyout "$DIR/tls/proxy.key" -out "$DIR/tls/proxy.csr" 2> "$DIR/tls/openssl.log" \
+        || fail "openssl csr: $(cat "$DIR/tls/openssl.log")"
+    cat > "$DIR/tls/proxy.ext" <<EOF
+subjectAltName=IP:127.0.0.1,DNS:localhost
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature
+extendedKeyUsage=serverAuth
+EOF
+    openssl x509 -req -in "$DIR/tls/proxy.csr" -CA "$DIR/tls/ca.pem" -CAkey "$DIR/tls/ca.key" \
+        -CAcreateserial -days 2 -extfile "$DIR/tls/proxy.ext" -out "$DIR/tls/proxy.pem" \
+        2> "$DIR/tls/openssl.log" || fail "openssl cert: $(cat "$DIR/tls/openssl.log")"
+
+    tls_proxy_block() {
+        cat <<EOF
+    server {
+        listen 127.0.0.1:$((BASE + 30 + $1)) ssl;
+        ssl_certificate $DIR/tls/proxy.pem;
+        ssl_certificate_key $DIR/tls/proxy.key;
+        location / {
+            proxy_pass http://$(tls_plain "$1");
+            proxy_http_version 1.1;
+            proxy_set_header Upgrade \$http_upgrade;
+            proxy_set_header Connection \$connection_upgrade;
+            proxy_set_header Host \$host;
+            proxy_read_timeout 300s;
+            proxy_send_timeout 300s;
+            proxy_buffering off;
+        }
+    }
+EOF
+    }
+    cat > "$DIR/tls/nginx.conf" <<EOF
+daemon off;
+master_process off;
+pid $DIR/tls/nginx.pid;
+error_log $DIR/tls/nginx.err;
+events {
+    worker_connections 256;
+}
+http {
+    access_log off;
+    client_body_temp_path $DIR/tls/tmp-body;
+    proxy_temp_path $DIR/tls/tmp-proxy;
+    fastcgi_temp_path $DIR/tls/tmp-fastcgi;
+    uwsgi_temp_path $DIR/tls/tmp-uwsgi;
+    scgi_temp_path $DIR/tls/tmp-scgi;
+    map \$http_upgrade \$connection_upgrade {
+        default upgrade;
+        '' close;
+    }
+$(tls_proxy_block 1)
+$(tls_proxy_block 2)
+$(tls_proxy_block 3)
+}
+EOF
+    nginx -p "$DIR/tls" -c "$DIR/tls/nginx.conf" -e "$DIR/tls/nginx.err" \
+        > "$DIR/tls/nginx.out" 2>&1 &
+    npid=$!
+    PIDS="$PIDS $npid"
+    echo "$npid" > "$DIR/pid_nginx"
+    for _ in $(seq 1 100); do
+        [ -s "$DIR/tls/nginx.pid" ] && break
+        kill -0 "$npid" 2>/dev/null || fail "nginx exited: $(cat "$DIR/tls/nginx.out")"
+        sleep 0.1
+    done
+    [ -s "$DIR/tls/nginx.pid" ] || fail "nginx did not start"
+
+    "$BIN" init --data "$DIR/tls/n1" --advertise "$(tls_url 1)" --admin-key-out "$DIR/tls/admin.nk" \
+        --listen "$(tls_plain 1)" --shards 4 --replication 3 2> "$DIR/tls/init.log" \
+        || fail "tls init: $(cat "$DIR/tls/init.log")"
+    start_tls_node 1
+    tls_nodes_up 1 1
+
+    (umask 077 && : > "$DIR/tls/token")
+    tls_client 1 token create --ttl 10m --uses 2 > "$DIR/tls/token"
+    for n in 2 3; do
+        "$BIN" --ca "$DIR/tls/ca.pem" join --data "$DIR/tls/n$n" --seed "$(tls_url 1)" \
+            --advertise "$(tls_url "$n")" --listen "$(tls_plain "$n")" \
+            --token-file "$DIR/tls/token" 2> "$DIR/tls/join$n.log" \
+            || fail "tls join $n: $(cat "$DIR/tls/join$n.log")"
+        start_tls_node "$n"
+    done
+    tls_nodes_up 1 3
+    tls_client 1 node promote 2 3 > /dev/null
+    tls_wait_voters 3 "1,2,3"
+    tls_shards_open 1
+
+    TLS_RW_PUB=$(gen_key "$DIR/tls/rw.nk")
+    [ -n "$TLS_RW_PUB" ] || fail "missing tls rw public_key"
+    tls_client 1 key add "$TLS_RW_PUB" --perms publish,read --name foreign-tls-rw > /dev/null
+    TLS_RW_SEED=$(read_seed "$DIR/tls/rw.nk")
+    [ -n "$TLS_RW_SEED" ] || fail "could not extract seed from tls/rw.nk"
+}
+
+run_part_5() {
+    stop_plain_cluster
+    p5_start=$(date +%s)
+    echo "== part 5: wss:// through nginx TLS proxies with private CA and connect_urls failover"
+    rm -f "$DIR/p5.events" "$DIR/p5.go" "$DIR/p5.read" "$DIR/foreign.err"
+    start_tls_cluster
+
+    # 5a: without NODE_EXTRA_CA_CERTS, private CA must be rejected.
+    (
+        unset NODE_EXTRA_CA_CERTS
+        FOREIGN_URL1="$(tls_url 1)" \
+        FOREIGN_RW_SEED="$TLS_RW_SEED" \
+        run_foreign 5-untrusted
+    ) 2> "$DIR/foreign.err" \
+        || fail "foreign part 5-untrusted failed: $(cat "$DIR/foreign.err")"
+
+    # 5b: with NODE_EXTRA_CA_CERTS, connect ONLY to proxy 1, discover proxies 2 and 3,
+    # fail over when TLS node 1 stops, read while down, then publish after node 1 returns.
+    : > "$DIR/p5.events"
+    NODE_EXTRA_CA_CERTS="$DIR/tls/ca.pem" \
+    FOREIGN_URL1="$(tls_url 1)" \
+    FOREIGN_RW_SEED="$TLS_RW_SEED" \
+    FOREIGN_QUEUE="foreign-tls" \
+    FOREIGN_EVENTS="$DIR/p5.events" \
+    FOREIGN_GO_FILE="$DIR/p5.go" \
+    FOREIGN_READ_OUT="$DIR/p5.read" \
+    run_foreign 5-tls > "$DIR/p5.out" 2> "$DIR/foreign.err" &
+    tpid=$!
+    PIDS="$PIDS $tpid"
+    echo "$tpid" > "$DIR/pid_client5"
+
+    wait_event "$DIR/p5.events" '^tls_ready$' 0 200 "$DIR/pid_client5"
+    ev_before_stop=$(wc -l < "$DIR/p5.events" | tr -d ' ')
+    stop_tls_node 1 TERM 0
+
+    wait_event "$DIR/p5.events" '^reconnected:tls:' "$ev_before_stop" 200 "$DIR/pid_client5"
+    wait_event "$DIR/p5.events" '^tls_read_while_down$' "$ev_before_stop" 200 "$DIR/pid_client5"
+    tls_srv=$(tail -n "+$((ev_before_stop + 1))" "$DIR/p5.events" \
+        | sed -n 's/^reconnected:tls://p' | tail -n 1)
+    case "$tls_srv" in
+        *":$((BASE + 32))"*|*":$((BASE + 33))"*) ;;
+        *) fail "part 5: reconnected to unexpected server over wss://: $tls_srv" ;;
+    esac
+
+    start_tls_node 1
+    tls_nodes_up 2 3
+    tls_shards_open 2
+    : > "$DIR/p5.go"
+
+    code=0
+    { wait "$tpid" || code=$?; } 2>/dev/null
+    rm -f "$DIR/pid_client5"
+    [ "$code" = 0 ] || fail "foreign part 5-tls exited $code: $(cat "$DIR/foreign.err")"
+    cat "$DIR/p5.out"
+
+    tls_client 2 read "foreign-tls" --fail-on-gap --format jsonl \
+        | jsonl_to_tsv p1 > "$DIR/p5.autobus"
+    diff -u "$DIR/p5.read" "$DIR/p5.autobus" \
+        || fail "part 5: wss:// foreign read differs from autobus read"
+
+    p5_s=$(($(date +%s) - p5_start))
+    echo "   part 5 passed in ${p5_s}s (wss:// private CA rejected without CA, connect_urls failover to $tls_srv, matched autobus read)"
+}
+
 for part in $PARTS; do
     case "$part" in
         1) run_part_1 ;;
         2) run_part_2 ;;
+        3) run_part_3 ;;
+        4) run_part_4 ;;
+        5) run_part_5 ;;
     esac
 done
 
