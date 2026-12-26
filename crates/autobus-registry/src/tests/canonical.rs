@@ -18,6 +18,7 @@ use super::shut_out::{block, remove, unblock};
 use super::*;
 use crate::record::Record;
 use crate::reports::Report;
+use crate::state::GivenUp;
 use crate::{Settled, SnapshotError};
 
 pub(super) fn hex(bytes: &[u8]) -> String {
@@ -637,7 +638,7 @@ fn a_fixed_trace_has_a_fixed_digest() {
 const TRACE_DIGESTS: [&str; 3] = [
     "5baae2633ba110845e4cc798d3374cc863e782b0fd9ef08670ddd4fe1c338d98",
     "01adf4ddd33413fc7dc5ebbdb06e59541e59ea6dc32f15cc92c2336c027409c6",
-    "a4b73102f1c3cc3110a2d052828cab903cbf59641e4d15454fd29de9176f94de",
+    "45580316d443cbd74616f87f30c7ec74bb385f723c5157021b38a2cf551fdf0f",
 ];
 
 /// Copies that are told of after the recovery, by a member that was never
@@ -797,6 +798,14 @@ fn damaged_snapshots_are_refused() {
             assert_eq!(registry.snapshot(), damaged, "byte {index}");
         }
     }
+}
+
+fn given_up_at(ms: u64) -> Option<GivenUp> {
+    Some(GivenUp {
+        first_ms: ms,
+        last_ms: ms,
+        was_ending: false,
+    })
 }
 
 fn node_of(state: &mut crate::state::State) -> &mut crate::state::Node {
@@ -975,7 +984,7 @@ fn restore(applied: Slot, state: crate::state::State) -> Result<Registry, Snapsh
 #[test]
 fn impossible_states_are_refused() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [Edit; 87] = [
+    let edits: [Edit; 89] = [
         |s| s.cluster.shard_count += 1,
         |s| s.cluster.settings.liveness_interval_ms = s.cluster.settings.node_timeout_ms,
         |s| s.cluster.generations.clear(),
@@ -1147,20 +1156,33 @@ fn impossible_states_are_refused() {
         },
         |s| s.trickled_ms = s.clock.time_ms + 1,
         // A reseat gave up on a node later than now, or an hour ago, or on
-        // one that is gone.
-        |s| node_of(s).given_up_ms = Some(s.clock.time_ms + 1),
+        // one that is gone. Or the last came before the first, or a node that
+        // is up was ending.
+        |s| node_of(s).given_up = given_up_at(s.clock.time_ms + 1),
         |s| {
             s.clock.time_ms += 3_600_000;
             for node in s.nodes.values_mut() {
-                node.given_up_ms = None;
+                node.given_up = None;
             }
-            node_of(s).given_up_ms = Some(s.clock.time_ms - 3_600_000);
+            node_of(s).given_up = given_up_at(s.clock.time_ms - 3_600_000);
+        },
+        |s| {
+            s.clock.time_ms += 1;
+            let mut given_up = given_up_at(s.clock.time_ms).expect("one");
+            given_up.last_ms -= 1;
+            node_of(s).given_up = Some(given_up);
+        },
+        |s| {
+            let mut given_up = given_up_at(s.clock.time_ms).expect("one");
+            given_up.was_ending = true;
+            let up = s.nodes.values_mut().find(|node| node.up);
+            up.expect("one is").given_up = Some(given_up);
         },
         |s| {
             let now = s.clock.time_ms;
             let mut nodes = s.nodes.values_mut();
             let removed = nodes.find(|node| node.state == NodeState::Removed);
-            removed.expect("one is").given_up_ms = Some(now);
+            removed.expect("one is").given_up = given_up_at(now);
         },
         |s| s.in_place = s.cluster.shard_count + 1,
     ];

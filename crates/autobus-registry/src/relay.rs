@@ -37,8 +37,6 @@ struct Errand {
     round: VecDeque<NodeId>,
     /// Everyone who was asked and may have proposed it.
     asked: Vec<NodeId>,
-    /// How many copies links have taken.
-    copies: u32,
     /// When the next voter is asked, or `None` once one has decided it.
     next: Option<MonoTime>,
 }
@@ -48,11 +46,8 @@ struct Errand {
 pub(crate) enum Verdict {
     /// It is in the log, which this node has yet to read that far.
     Decided,
-    /// The process that the booting one replaces still runs, and nobody
-    /// proposes this any more.
+    /// The process that the booting one replaces still runs.
     Running { boot: Slot },
-    /// The same, but somebody else may propose this.
-    Unclear,
     /// This binary is too old for the cluster.
     TooOld { need: u32 },
 }
@@ -63,7 +58,6 @@ impl Errands {
             payload,
             round: VecDeque::new(),
             asked: Vec::new(),
-            copies: 0,
             next: Some(now),
         };
         self.0.insert(id, errand);
@@ -112,7 +106,6 @@ impl Errands {
             }
             while let Some(voter) = errand.round.pop_front() {
                 if send(voter, *id, errand.payload.clone()) {
-                    errand.copies = errand.copies.saturating_add(1);
                     if !errand.asked.contains(&voter) {
                         errand.asked.push(voter);
                     }
@@ -140,15 +133,11 @@ impl Errands {
                 errand.next = None;
                 Some(Verdict::Decided)
             }
-            // The voter that says so has turned down the copy that it got.
-            // A link delivers a copy only once, so if there was no other,
-            // nobody can propose this any more. Of several, any other one
-            // can still be proposed, even by the same voter.
-            Err(RelayRefusal::Running { boot }) => Some(if errand.copies == 1 {
-                Verdict::Running { boot }
-            } else {
-                Verdict::Unclear
-            }),
+            // That process has signed for it after this one asked, so there
+            // are two. Another voter can have a copy of this and propose it
+            // all the same. Then the other process ends as well, which is
+            // better than that this one goes on with what it has.
+            Err(RelayRefusal::Running { boot }) => Some(Verdict::Running { boot }),
             Err(RelayRefusal::VersionTooOld { need }) => Some(Verdict::TooOld { need }),
             // It did not propose this. The others are asked at once, and
             // after the last of them there is a pause.
@@ -198,8 +187,8 @@ enum Stage {
     Proposed,
 }
 
-/// A process that was told that nobody proposed its boot, and never will:
-/// `boot` of the same node still ran.
+/// A process whose boot was turned down, because `boot` of the same node still
+/// ran.
 #[derive(Debug)]
 struct Refusal {
     boot: Slot,
@@ -311,15 +300,15 @@ impl Carried {
     }
 
     /// Turns down a boot because `boot` of the same node still runs, for
-    /// good: a copy that comes later finds this. Returns whether there is
-    /// room to remember it. `current` tells the boot of a node, because once
-    /// `boot` is replaced nothing that expects it can apply.
+    /// good: a copy that comes later finds this, unless there are too many to
+    /// remember. `current` tells the boot of a node, because once `boot` is
+    /// replaced nothing that expects it can apply.
     pub fn refuse(
         &mut self,
         (node, id): &Name,
         boot: Slot,
         current: impl Fn(NodeId) -> Option<Slot>,
-    ) -> bool {
+    ) {
         let process = (*node, id.process);
         if self.refused.len() >= MAX_REFUSED && !self.refused.contains_key(&process) {
             self.refused
@@ -331,14 +320,11 @@ impl Carried {
                 let known = known.get_mut();
                 known.seq = known.seq.max(id.seq);
                 known.boot = boot;
-                true
             }
-            Entry::Vacant(free) => {
-                if has_room {
-                    free.insert(Refusal { boot, seq: id.seq });
-                }
-                has_room
+            Entry::Vacant(free) if has_room => {
+                free.insert(Refusal { boot, seq: id.seq });
             }
+            Entry::Vacant(_) => {}
         }
     }
 

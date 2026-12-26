@@ -85,7 +85,7 @@ pub(crate) fn place(nodes: &BTreeMap<NodeId, Node>, vacancy: &Vacancy<'_>) -> Op
 
     let is_wary = vacancy.cause != Cause::Rebalance;
     let keeps = vacancy.cause == Cause::Handoff;
-    let is_out = |new: &Candidate<'_>| is_wary && new.node.given_up_ms.is_some();
+    let is_out = |new: &Candidate<'_>| is_wary && new.node.given_up.is_some();
 
     let mut chosen: Vec<&Candidate<'_>> = Vec::new();
     for _ in 0..vacancy.replication {

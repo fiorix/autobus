@@ -166,13 +166,9 @@ impl<F: Files> Engine<F> {
         }
         let view = self.registry.view();
         let current = |node| view.as_ref()?.nodes.get(&node)?.boot;
-        let refusal = if self.carried.refuse(&name, boot, current) {
-            RelayRefusal::Running { boot }
-        } else {
-            RelayRefusal::Unknown
-        };
+        self.carried.refuse(&name, boot, current);
         if let Some(origin) = self.carried.forget(&name) {
-            self.answer(origin, name.1, Err(refusal));
+            self.answer(origin, name.1, Err(RelayRefusal::Running { boot }));
         }
     }
 
@@ -214,7 +210,6 @@ impl<F: Files> Engine<F> {
                     reason: SubmitError::Running { boot },
                 }));
             }
-            Some(Verdict::Unclear) => self.conclude(id, None, events),
             Some(Verdict::TooOld { need }) => {
                 return Err(HaltReason::UnsupportedVersion { needed: need });
             }

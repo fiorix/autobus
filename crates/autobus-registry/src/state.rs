@@ -253,6 +253,25 @@ pub(crate) struct Clock {
 
 codec_struct!(Clock { time_ms, seq });
 
+/// The reseats that gave up on a node.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct GivenUp {
+    /// Registry time of the first one.
+    pub first_ms: u64,
+    /// That of the last one.
+    pub last_ms: u64,
+    /// Whether the node went down so soon after the first one that it must
+    /// have been ending then, and has not come up again. That says nothing
+    /// against its disk or its link, so the next boot is not held to it.
+    pub was_ending: bool,
+}
+
+codec_struct!(GivenUp {
+    first_ms,
+    last_ms,
+    was_ending
+});
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Node {
     pub replica: ReplicaId,
@@ -269,9 +288,8 @@ pub(crate) struct Node {
     pub changed: Slot,
     /// Whether the store of the current boot has no room for new epochs.
     pub full: bool,
-    /// Registry time of the last reseat that gave up on it, until that is
-    /// long ago. The next boot leaves it: it comes with the same disk.
-    pub given_up_ms: Option<u64>,
+    /// The reseats that gave up on it, until the last one is long ago.
+    pub given_up: Option<GivenUp>,
     /// Whether it runs, as [`State::is_up`] found when that last changed.
     pub up: bool,
     pub boot: Option<Boot>,
@@ -306,7 +324,7 @@ codec_struct!(Node {
     state,
     changed,
     full,
-    given_up_ms,
+    given_up,
     up,
     boot,
     stopped,
@@ -339,7 +357,7 @@ impl Node {
             state: NodeState::Active,
             changed: slot,
             full: false,
-            given_up_ms: None,
+            given_up: None,
             up: false,
             boot: None,
             stopped: false,
@@ -993,10 +1011,15 @@ impl State {
                 && self.in_place <= cluster.shard_count,
             "a rebalance that nobody can have begun",
         )?;
-        let mut given_up = self.nodes.values().filter_map(|node| node.given_up_ms);
+        let given_up = |node: &Node| node.given_up.map(|given_up| (node.up, given_up));
+        let mut given_up = self.nodes.values().filter_map(given_up);
         ensure(
-            given_up.all(|at| counts_still(at, self.clock.time_ms)),
-            "a reseat that is yet to come, or too long ago",
+            given_up.all(|(up, given_up)| {
+                given_up.first_ms <= given_up.last_ms
+                    && counts_still(given_up.last_ms, self.clock.time_ms)
+                    && !(up && given_up.was_ending)
+            }),
+            "a reseat that is yet to come, or too long ago, or of a node that did not end",
         )?;
         self.check_keys()?;
         ensure(

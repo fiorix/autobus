@@ -325,7 +325,7 @@ fn an_errand_asks_one_voter_after_the_other() {
 }
 
 #[test]
-fn a_boot_is_called_refused_only_if_nobody_can_have_proposed_it() {
+fn a_boot_is_refused_by_the_first_who_finds_the_old_process() {
     let voters = [1, 2, 3].map(NodeId);
     let running = Err(RelayRefusal::Running { boot: Slot(7) });
     let asked = |times: u64| {
@@ -337,23 +337,23 @@ fn a_boot_is_called_refused_only_if_nobody_can_have_proposed_it() {
         errands
     };
     let refused = Some(Verdict::Running { boot: Slot(7) });
+    // However many were asked by then, and whichever of them says so.
+    for (times, voter) in [(1, 1), (2, 1), (2, 2), (4, 1), (4, 3)] {
+        let now = at(times - 1);
+        let verdict = asked(times).answered(now, NodeId(voter), &name(1), running);
+        assert_eq!(verdict, refused, "{voter} of {times}");
+    }
+    // The word of one that was not asked, or that proposed nothing, does not
+    // count.
     let mut errands = asked(1);
-    let verdict = errands.answered(at(0), NodeId(1), &name(1), running);
-    assert_eq!(verdict, refused);
-
-    // A voter that was busy proposed nothing, but its copy still counts.
-    let mut errands = asked(1);
+    let verdict = errands.answered(at(0), NodeId(2), &name(1), running);
+    assert_eq!(verdict, None);
     let busy = Err(RelayRefusal::Busy);
     assert_eq!(errands.answered(at(0), NodeId(1), &name(1), busy), None);
-    errands.run(at(0), &voters, |_, _, _| true);
-    let verdict = errands.answered(at(0), NodeId(2), &name(1), running);
-    assert_eq!(verdict, Some(Verdict::Unclear));
-    let verdict = asked(2).answered(at(1), NodeId(2), &name(1), running);
-    assert_eq!(verdict, Some(Verdict::Unclear));
-    // Nor is one that was asked twice sure to remember the first time.
-    let verdict = asked(4).answered(at(3), NodeId(1), &name(1), running);
-    assert_eq!(verdict, Some(Verdict::Unclear));
+    let verdict = errands.answered(at(0), NodeId(1), &name(1), running);
+    assert_eq!(verdict, None);
 
+    // Once it is decided nobody can say that.
     let mut errands = asked(2);
     let decided = Ok(Slot(9));
     let verdict = errands.answered(at(1), NodeId(1), &name(1), decided);
@@ -454,8 +454,8 @@ fn a_refusal_lasts_as_long_as_the_boot_that_it_is_for() {
         process[..2].copy_from_slice(&nonce.to_le_bytes());
         (NodeId(node), ProposalId { process, seq })
     };
-    assert!(carried.refuse(&process(2, 0, 4), old, nobody));
-    assert!(carried.refuse(&process(2, 0, 3), old, nobody));
+    carried.refuse(&process(2, 0, 4), old, nobody);
+    carried.refuse(&process(2, 0, 3), old, nobody);
     for seq in 0..=4 {
         assert!(carried.is_refused(&process(2, 0, seq), old), "{seq}");
     }
@@ -464,18 +464,19 @@ fn a_refusal_lasts_as_long_as_the_boot_that_it_is_for() {
     assert!(!carried.is_refused(&process(2, 1, 4), old));
     assert!(!carried.is_refused(&process(3, 0, 4), old));
 
-    // It says so when it cannot promise that, instead of forgetting others.
+    // With too many it forgets none of the others for a new one.
     for nonce in 1..256 {
-        assert!(carried.refuse(&process(2, nonce, 0), old, nobody));
+        carried.refuse(&process(2, nonce, 0), old, nobody);
     }
     let runs = |_: NodeId| Some(old);
-    assert!(!carried.refuse(&process(3, 0, 0), old, runs));
+    carried.refuse(&process(3, 0, 0), old, runs);
     assert!(!carried.is_refused(&process(3, 0, 0), old));
-    assert!(carried.refuse(&process(2, 0, 6), old, runs));
+    assert!(carried.is_refused(&process(2, 255, 0), old));
+    carried.refuse(&process(2, 0, 6), old, runs);
     assert!(carried.is_refused(&process(2, 0, 6), old));
     // The second node runs as somebody else by now.
     let runs = |node: NodeId| Some(if node == NodeId(2) { new } else { old });
-    assert!(carried.refuse(&process(3, 0, 0), old, runs));
+    carried.refuse(&process(3, 0, 0), old, runs);
     assert!(!carried.is_refused(&process(2, 1, 0), old));
     assert!(carried.is_refused(&process(3, 0, 0), old));
 }

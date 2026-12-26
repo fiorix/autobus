@@ -431,6 +431,6 @@ impl Node {
         self.reports.clear();
         self.record = Record::default();
         // That a node was slow then was often the fault of those that are lost.
-        self.given_up_ms = None;
+        self.given_up = None;
     }
 }

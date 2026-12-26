@@ -501,7 +501,7 @@ impl Node {
         self.used_nonces = BTreeSet::new();
         self.reports.clear();
         self.full = false;
-        self.given_up_ms = None;
+        self.given_up = None;
         self.rebind = None;
     }
 
@@ -510,7 +510,7 @@ impl Node {
         self.reports.is_empty()
             && self.used_nonces.is_empty()
             && !self.full
-            && self.given_up_ms.is_none()
+            && self.given_up.is_none()
             && self.rebind.is_none()
     }
 }
