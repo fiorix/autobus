@@ -13090,7 +13090,7 @@ mod tests {
         assert_eq!(n4_info.state, "blocked");
         assert!(!n4_info.destroyed);
 
-        // 3. D47: cut-off all-clean was_open=true vs was_open=false.
+        // 3. Cut-off all-clean was_open=true vs was_open=false.
         let rev0 = build_force_end_review(
             &view,
             &ParsedShardForceEnd {
@@ -13137,7 +13137,7 @@ mod tests {
             }]
         );
 
-        // 4. D48 in plan:
+        // 4. Destroyed-node plan scoping:
         //    - For destroyed node 2: shard 2 (Fenced) and shard 3 (Closing) are excluded
         //      as already_destroyed; shard 4 (Recovered range) STILL enters the plan.
         let plan2 = build_force_end_plan(
