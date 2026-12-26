@@ -3313,6 +3313,23 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
         }
         cluster.collect(&mut seen);
     }
+    // One that was removed takes no clients, whether it has heard of it or
+    // not. It hears of it at the latest from those that turn it away. Then its
+    // process ends, and its publishers lose their connections.
+    let in_service = cluster.in_service();
+    for node in cluster.running_nodes() {
+        if in_service.contains(&node) {
+            continue;
+        }
+        let core = cluster.core(node);
+        assert!(
+            !core.is_ready(),
+            "seed {seed}: node {node} is removed and takes clients"
+        );
+        core.removed();
+        assert_eq!(core.status(), Status::Halted(HaltReason::Removed));
+        cluster.drop_node(node, false, &mut seen);
+    }
     // Every publish has one outcome, unless its node went away with it.
     for (token, outcome) in &seen {
         assert!(
@@ -3322,16 +3339,8 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     }
     // At rest every node runs, and the shard takes a publish and serves
     // it: whatever recovery was owed is done.
-    let in_service = cluster.in_service();
     for node in &in_service {
         assert_eq!(cluster.core(*node).status(), Status::Running, "seed {seed}");
-    }
-    for node in cluster.running_nodes() {
-        let core = cluster.core(node);
-        assert!(
-            in_service.contains(&node) || !core.is_ready(),
-            "seed {seed}: node {node} is removed and takes clients"
-        );
     }
     covered.removed = nodes - in_service.len() as u64;
     // Only the registry can have begun to move the shard at this very moment.
