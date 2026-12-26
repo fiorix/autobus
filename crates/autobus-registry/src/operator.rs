@@ -5,7 +5,8 @@
 //! Each command names the last change that the operator saw, so a copy that
 //! arrives after a later one does nothing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::mem;
 
 use autobus_core::id::{ClientKey, NodeId, ReplicaId, Roles, Slot};
 use autobus_core::registry::{
@@ -65,7 +66,9 @@ impl State {
         if node.state != NodeState::Draining {
             order.require_seen(node.changed, slot)?;
             node.require_state(&[NodeState::Active])?;
-            order.weigh(self.concerns_without(id, node.kept_roles()))?;
+            let mut concerns = self.concerns_without(id, node.kept_roles());
+            concerns.extend(self.zones_without(id));
+            order.weigh(concerns)?;
         }
         let changed = self.set_state(slot, id, NodeState::Draining, changes)?;
         Ok(Applied::Drain { changed })
@@ -107,10 +110,40 @@ impl State {
         if self.cluster.change.is_some() {
             return Err(Rejected::ChangePending);
         }
+        // A voter that is only up without what this one says of it is not in
+        // reach of all the others: some of them say the same. So it is not
+        // counted for a majority.
+        let voters = &self.cluster.voters;
+        let votes = voters.contains(&node.replica);
+        let no_majority = self.no_majority(voters, id).filter(|_| votes);
+        // Anything else that is up then takes over from it at once.
+        let others = self.nodes_without_word_of(id);
+        let now = mem::replace(&mut self.nodes, others);
+        let mut concerns = self.concerns_of_block(id);
+        self.nodes = now;
+        concerns.extend(no_majority);
+        order.weigh(concerns)?;
+
+        let changed = self.set_state(slot, id, NodeState::Blocked, changes)?;
+        self.drop_reports_of_others(changes);
+        // Without its reports another node can be up again.
+        let all: Vec<_> = self.nodes.keys().copied().collect();
+        self.count_reports(slot, &all, changes);
+        Ok(Applied::Block { changed })
+    }
+
+    /// What speaks against a block of the node `id`, but for the voters.
+    fn concerns_of_block(&self, id: NodeId) -> Vec<Concern> {
+        let kept = self.nodes.get(&id).map_or(Roles::NONE, Node::kept_roles);
         // One that keeps no seats can have some all the same, until there is
-        // somewhere for them to go. It loses them at once.
-        let roles = node.kept_roles().union(self.seated_as(id));
+        // somewhere for them to go. It loses them at once, and the next epoch
+        // takes a whole set of nodes.
+        let roles = match self.has_seat(id) {
+            true => Roles::STORAGE.union(Roles::SEQUENCER),
+            false => kept,
+        };
         let mut concerns = self.concerns_without(id, roles);
+        concerns.extend(self.zones_without(id));
         let holdings = self.holdings(id);
         if holdings.unfinished > 0 {
             let shards = holdings.unfinished;
@@ -120,18 +153,18 @@ impl State {
             let shards = holdings.last;
             concerns.push(Concern::HidesLastCopy { shards });
         }
-        let voters = &self.cluster.voters;
-        if voters.contains(&node.replica) {
-            concerns.extend(self.no_majority(voters, id));
-        }
-        order.weigh(concerns)?;
+        concerns
+    }
 
-        let changed = self.set_state(slot, id, NodeState::Blocked, changes)?;
-        self.drop_reports_of_others(changes);
-        // Without its reports another node can be up again.
-        let all: Vec<_> = self.nodes.keys().copied().collect();
-        self.count_reports(slot, &all, changes);
-        Ok(Applied::Block { changed })
+    /// The nodes as they are once nothing that `id` reported counts.
+    fn nodes_without_word_of(&self, id: NodeId) -> BTreeMap<NodeId, Node> {
+        let mut nodes = self.nodes.clone();
+        for node in nodes.values_mut() {
+            if node.reports.remove(&id).is_some() {
+                node.up = self.is_up(node);
+            }
+        }
+        nodes
     }
 
     /// Lets a node in again, with the process that it had. All epochs that
@@ -245,6 +278,15 @@ impl State {
         Ok(Applied::UpdateNode { changed })
     }
 
+    /// The concern that copies lie in fewer zones if the node `id` keeps no
+    /// seat, if that is so.
+    fn zones_without(&self, id: NodeId) -> Option<Concern> {
+        let now = self.nodes.get(&id)?;
+        let mut then = now.clone();
+        then.state = NodeState::Draining;
+        self.fewer_zones(id, now, &then)
+    }
+
     /// The concern that copies lie in fewer zones if the node `id` is `then`
     /// in place of `now`, if that is so. Whether that node is up plays no
     /// part, as with the other concerns about it.
@@ -258,7 +300,8 @@ impl State {
         };
         let (now, left) = (zones(now), zones(then));
         let need = now.min(self.cluster.settings.replication.into());
-        (left < need).then(|| Concern::FewerZones {
+        // If no store is left, there are too few of those.
+        (0 < left && left < need).then(|| Concern::FewerZones {
             left: count(left),
             need: count(need),
         })
@@ -307,17 +350,10 @@ impl State {
         Ok(node.changed)
     }
 
-    /// The roles for which the node `id` has a seat in some open epoch.
-    fn seated_as(&self, id: NodeId) -> Roles {
-        let open = self.shards.iter().filter_map(Shard::open);
-        open.fold(Roles::NONE, |roles, epoch| {
-            let stores = epoch.member(id).map_or(Roles::NONE, |_| Roles::STORAGE);
-            let sequences = match epoch.sequencer.node == id {
-                true => Roles::SEQUENCER,
-                false => Roles::NONE,
-            };
-            roles.union(stores).union(sequences)
-        })
+    /// Whether the node `id` has a seat in some open epoch.
+    fn has_seat(&self, id: NodeId) -> bool {
+        let mut open = self.shards.iter().filter_map(Shard::open);
+        open.any(|epoch| epoch.names(id))
     }
 
     /// What speaks against giving no more seats for `roles` to the node `id`.
@@ -422,7 +458,7 @@ impl Node {
     }
 
     /// The roles for which it keeps the seats that it has.
-    fn kept_roles(&self) -> Roles {
+    pub(crate) fn kept_roles(&self) -> Roles {
         let roles = [Roles::STORAGE, Roles::SEQUENCER].into_iter();
         let kept = roles.filter(|role| self.keeps_seat(*role));
         kept.fold(Roles::NONE, Roles::union)

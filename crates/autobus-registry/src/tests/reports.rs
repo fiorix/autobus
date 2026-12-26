@@ -25,7 +25,7 @@ fn rig_with(shards: u32, voters: usize, nodes: u64) -> Rig {
 }
 
 impl Rig {
-    fn suspect(&mut self, voter: u64, node: u64, seq: u64) -> Outcome {
+    pub(super) fn suspect(&mut self, voter: u64, node: u64, seq: u64) -> Outcome {
         let target = self.incarnation(node);
         let failed = PROBE;
         self.by(
@@ -38,7 +38,7 @@ impl Rig {
         )
     }
 
-    fn unsuspect(&mut self, voter: u64, node: u64, seq: u64) -> Outcome {
+    pub(super) fn unsuspect(&mut self, voter: u64, node: u64, seq: u64) -> Outcome {
         let target = self.incarnation(node);
         self.by(voter, Command::Unsuspect { target, seq })
     }
