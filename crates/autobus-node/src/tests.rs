@@ -98,6 +98,8 @@ struct Durable {
     // The registry says that another node's state differs from this
     // one's, and goes on.
     differs: Option<(NodeId, Digest, Digest)>,
+    // Whether the registry is to say next that it dials nobody.
+    dials_nobody: Option<bool>,
     // The same, found only while the handle is being ended.
     differs_at_close: Option<(NodeId, Digest, Digest)>,
     // Proposals of somebody else, which the handle only sees applied.
@@ -206,6 +208,9 @@ impl RegistryClient for Handle {
         }
         if let Some((node, own, theirs)) = self.durable.borrow_mut().differs.take() {
             return Some(RegistryEvent::DigestDiffers { node, own, theirs });
+        }
+        if let Some(nobody) = self.durable.borrow_mut().dials_nobody.take() {
+            return Some(RegistryEvent::DialsNobody(nobody));
         }
         loop {
             let Some(commands) = self.durable.borrow_mut().foreign.pop_front() else {
@@ -800,6 +805,19 @@ fn a_registry_state_that_differs_from_another_nodes_is_an_alert_and_no_stop() {
     // The node goes on: too few voters are against it.
     assert_eq!(machine.core().status(), Status::Running);
     assert_eq!(machine.publish(2, "orders", None), Ok((1, 2, false)));
+}
+
+#[test]
+fn dials_that_reach_nobody_are_told_and_the_node_serves_on() {
+    let mut machine = Machine::init();
+    for nobody in [true, false] {
+        machine.durable.borrow_mut().dials_nobody = Some(nobody);
+        machine.poll();
+        assert_eq!(machine.core().take_alerts(), [Alert::DialsNobody(nobody)]);
+        assert!(machine.core().take_alerts().is_empty());
+        assert_eq!(machine.core().status(), Status::Running);
+    }
+    assert_eq!(machine.publish(1, "orders", None), Ok((1, 1, false)));
 }
 
 #[test]

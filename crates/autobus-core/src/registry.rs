@@ -2765,6 +2765,13 @@ pub enum RegistryEvent {
         /// What the other one reported, for the same slot.
         theirs: Digest,
     },
+    /// Whether new connections of this voter fail to every node that it
+    /// dials. `true` comes once each of them has failed twice in a row and
+    /// none was reached since the first of those failures, `false` once one
+    /// is reached after that. The fault is as likely here as there, for one
+    /// where a certificate or a name server is not in order. So this voter
+    /// then holds no node for down by such dials. Links that are up go on.
+    DialsNobody(bool),
     /// The handle stopped serving for good.
     Halted(HaltReason),
 }

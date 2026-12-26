@@ -462,7 +462,7 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
             let state = if up { "up" } else { "down" };
             eprintln!("autobus: {class} link {way} node {node} is {state}");
         }
-        Notice::StateDiffers(Alert::DigestDiffers { node, own, theirs }) => {
+        Notice::Alert(Alert::DigestDiffers { node, own, theirs }) => {
             let hex = |bytes: &[u8]| -> String {
                 bytes.iter().map(|byte| format!("{byte:02x}")).collect()
             };
@@ -476,6 +476,14 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
                 hex(&own.sha256),
                 hex(&theirs.sha256)
             );
+        }
+        Notice::Alert(Alert::DialsNobody(true)) => eprintln!(
+            "autobus: ALERT: no new connection of this node works to any other node. \
+             Links that are up go on, and no node is held for down because of this: \
+             look at the certificates, the name server and the network of this node first"
+        ),
+        Notice::Alert(Alert::DialsNobody(false)) => {
+            eprintln!("autobus: new connections of this node work again");
         }
         Notice::KeyTaken { key, error } => {
             let key = encode_user_public_key(key);

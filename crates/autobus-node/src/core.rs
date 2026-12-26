@@ -254,6 +254,9 @@ pub enum Alert {
         /// What the other one reported.
         theirs: Digest,
     },
+    /// New connections of this node fail to every node that it dials, or,
+    /// with `false`, do so no longer.
+    DialsNobody(bool),
 }
 
 /// A question the registry has, before it lets a boot through or to see
@@ -2437,6 +2440,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             // two states is the wrong one nothing here can tell.
             RegistryEvent::DigestDiffers { node, own, theirs } => {
                 self.alerts.push(Alert::DigestDiffers { node, own, theirs });
+            }
+            RegistryEvent::DialsNobody(nobody) => {
+                self.alerts.push(Alert::DialsNobody(nobody));
             }
             RegistryEvent::Leads(leads) => {
                 self.leads = leads;
