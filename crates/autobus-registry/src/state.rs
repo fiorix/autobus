@@ -58,7 +58,8 @@ pub(crate) struct State {
     /// so that creating it again changes nothing.
     pub tokens: BTreeMap<TokenId, Token>,
     /// Registry time of the first boot applied while no shard had an
-    /// assignment. Set until a shard is placed.
+    /// assignment. Set until every shard has one, or the wait that begins
+    /// there is over and any shard has one.
     pub cold_since_ms: Option<u64>,
     /// Registry time of the last move that brought a shard closer to an even
     /// spread without anybody asking.
@@ -1085,6 +1086,10 @@ impl State {
         ensure(
             self.nodes.values().all(|node| node.up == self.is_up(node)),
             "a node is up or down for no reason",
+        )?;
+        ensure(
+            self.cold_since_ms.is_none() || self.shards.iter().any(|shard| shard.open().is_none()),
+            "a wait that no shard waits for",
         )?;
         let mut removed = self
             .nodes
