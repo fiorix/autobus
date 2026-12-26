@@ -141,10 +141,36 @@ pub struct RunArgs {
     /// free space on the disk sets the limit.
     #[arg(long, value_name = "SIZE", value_parser = parse_byte_size)]
     max_pinned_partition_bytes: Option<u64>,
+    /// The size at which a file of records is closed (e.g. `1GiB`), 64 MiB
+    /// at least. A file is deleted as a whole, once all in it is trimmed.
+    /// Without it, 1/64 of the disk and no more than 8 GiB.
+    #[arg(long, value_name = "SIZE", value_parser = partition_size)]
+    partition_size: Option<u64>,
+    /// The time after which a file of records is closed, whatever its size.
+    /// Without it, an hour.
+    #[arg(long, value_name = "DUR", value_parser = partition_span)]
+    partition_span: Option<Duration>,
     /// Accept a filesystem the store would otherwise refuse. For
     /// development and tests.
     #[arg(long)]
     allow_unsafe_fs: bool,
+}
+
+// The store allocates and seals its files in pieces of this size.
+const MIN_PARTITION_SIZE: u64 = 64 << 20;
+
+fn partition_size(input: &str) -> Result<u64, String> {
+    match parse_byte_size(input)? {
+        size if size < MIN_PARTITION_SIZE => Err("a file of records has 64 MiB at least".into()),
+        size => Ok(size),
+    }
+}
+
+fn partition_span(input: &str) -> Result<Duration, String> {
+    match parse_duration(input)? {
+        Duration::ZERO => Err("a file of records needs some time to take any".into()),
+        span => Ok(span),
+    }
 }
 
 /// Creates a cluster of one node, and runs the node if asked to.
@@ -189,6 +215,8 @@ pub async fn init(global: &GlobalOpts, args: InitArgs) -> u8 {
             }
             let then = RunArgs {
                 max_pinned_partition_bytes: None,
+                partition_size: None,
+                partition_span: None,
                 data: args.data,
                 meta_dir: args.meta_dir,
                 listen: Some(args.listen),
@@ -262,6 +290,8 @@ pub async fn join(global: &GlobalOpts, args: JoinArgs) -> u8 {
             }
             let then = RunArgs {
                 max_pinned_partition_bytes: None,
+                partition_size: None,
+                partition_span: None,
                 data: args.data,
                 meta_dir: options.meta,
                 listen: Some(options.listen),
@@ -383,6 +413,8 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
         listen: args.listen,
         allow_unsafe_fs: args.allow_unsafe_fs,
         max_pinned_partition_bytes: args.max_pinned_partition_bytes,
+        partition_bytes: args.partition_size,
+        partition_span: args.partition_span,
         ca: global.ca.clone(),
         verbose: global.verbose,
     };
@@ -463,5 +495,20 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
             eprintln!("autobus: run failed: {error}");
             EXIT_ERR
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_of_records_is_neither_too_small_nor_closed_at_once() {
+        for size in ["0", "1MiB", "67108863"] {
+            assert!(partition_size(size).is_err(), "{size}");
+        }
+        assert_eq!(partition_size("64MiB"), Ok(MIN_PARTITION_SIZE));
+        assert!(partition_span("0s").is_err());
+        assert_eq!(partition_span("5s"), Ok(Duration::from_secs(5)));
     }
 }
