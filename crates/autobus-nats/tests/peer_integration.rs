@@ -54,22 +54,13 @@ const GEN: GenerationId = GenerationId([0x77; 16]);
 
 fn node_view(id: u64, key: NodeKey, url: String, state: NodeState, boot: Option<Slot>) -> NodeView {
     NodeView {
-        replica: ReplicaId(id as u32),
-        rebind: None,
         key,
         url,
         zone: Some("z1".into()),
-        roles: Roles::ALL,
-        weight: 1,
         state,
-        changed: Slot(1),
-        full: false,
         up: matches!(state, NodeState::Active | NodeState::Draining),
         boot,
-        binary: None,
-        stopped: false,
-        suspected_by: BTreeMap::new(),
-        banned: Vec::new(),
+        ..stub::plain_node(id)
     }
 }
 

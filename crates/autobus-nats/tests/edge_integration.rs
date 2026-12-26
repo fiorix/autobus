@@ -1799,10 +1799,8 @@ async fn close_all_clients_spreads_disconnects_within_250ms_jitter_bound() {
 
 #[tokio::test]
 async fn revoke_key_barrier_enforces_permission_changes_across_pub_read_admin_and_handshake() {
-    use autobus_core::id::{NodeId, NodeKey, ReplicaId, Roles, Slot};
-    use autobus_core::registry::{
-        ClusterView, KeyView, NodeState, NodeView, RegistryView, Settings,
-    };
+    use autobus_core::id::{NodeId, ReplicaId, Slot};
+    use autobus_core::registry::{ClusterView, KeyView, NodeView, RegistryView, Settings};
     use autobus_nats::KeyListRequest;
     use std::collections::BTreeMap;
 
@@ -1826,22 +1824,9 @@ async fn revoke_key_barrier_enforces_permission_changes_across_pub_read_admin_an
     nodes.insert(
         NodeId(1),
         NodeView {
-            replica: ReplicaId(1),
-            rebind: None,
-            key: NodeKey([1; 32]),
             url: "ws://127.0.0.1:7421".into(),
-            zone: None,
-            roles: Roles::ALL,
             weight: 10,
-            state: NodeState::Active,
-            changed: Slot(1),
-            full: false,
-            up: true,
-            boot: Some(Slot(1)),
-            binary: None,
-            stopped: false,
-            suspected_by: BTreeMap::new(),
-            banned: Vec::new(),
+            ..stub::plain_node(1)
         },
     );
     let mut keys = BTreeMap::new();

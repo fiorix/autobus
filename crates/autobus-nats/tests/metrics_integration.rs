@@ -11,12 +11,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use autobus_core::id::{ClusterId, GenerationId, NodeId, Permissions, ReplicaId, Roles, Slot};
+use autobus_core::id::{ClusterId, GenerationId, NodeId, Permissions, ReplicaId, Slot};
 use autobus_core::ingress::{Publish, PublishError, ReadError};
 use autobus_core::metrics::Page;
 use autobus_core::peer::{Forward, LinkClass, PeerId, PeerMessage};
 use autobus_core::queue::QueueName;
-use autobus_core::registry::{ClusterView, NodeState, NodeView, RegistryView, Settings};
+use autobus_core::registry::{ClusterView, NodeView, RegistryView, Settings};
 use autobus_core::wire::RegistryMessage;
 use autobus_nats::metrics::METRICS_CONTENT_TYPE;
 use autobus_nats::{
@@ -893,22 +893,10 @@ fn peer_test_view(
         nodes.insert(
             NodeId(id),
             NodeView {
-                replica: ReplicaId(id as u32),
-                rebind: None,
                 key: signer.node_key(),
                 url,
-                zone: None,
-                roles: Roles::ALL,
-                weight: 1,
-                state: NodeState::Active,
-                changed: Slot(1),
-                full: false,
-                up: true,
                 boot: Some(Slot(5)),
-                binary: None,
-                stopped: false,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..stub::plain_node(id)
             },
         );
     }
