@@ -60,6 +60,7 @@ struct ActiveLinks {
     by_link_id: HashMap<u64, RegisteredLink>,
     outbound_index: HashMap<(NodeId, LinkClass), u64>,
     inbound_index: HashMap<(NodeId, LinkClass), u64>,
+    inbound_preboot_index: HashMap<(NodeId, LinkClass), u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -496,6 +497,7 @@ impl PeerState {
             .outbound_index
             .values()
             .chain(links.inbound_index.values())
+            .chain(links.inbound_preboot_index.values())
             .filter_map(|id| links.by_link_id.get(id))
             .filter(|reg| {
                 reg.announced && !reg.close_tx.is_closed() && reg.close_tx.borrow().is_none()
@@ -701,8 +703,29 @@ impl PeerState {
         let key = (origin.peer.node, origin.class);
         let replaced_id = if origin.dialed {
             links.outbound_index.insert(key, origin.link)
-        } else {
+        } else if let Some(new_boot) = origin.peer.boot {
+            // A booted inbound link replaces any previous booted inbound link,
+            // and supersedes a pre-boot inbound link from an older boot.
+            if let Some(&pre_id) = links.inbound_preboot_index.get(&key)
+                && let Some(pre) = links.by_link_id.get(&pre_id)
+                && pre
+                    .generation
+                    .is_none_or(|g| Some(g) == admission.generation)
+                && pre
+                    .peer_boot_at_register
+                    .is_none_or(|old_b| new_boot > old_b)
+            {
+                let _ = pre
+                    .close_tx
+                    .send(Some(DisconnectReason::Superseded { by: new_boot }));
+                links.inbound_preboot_index.remove(&key);
+            }
             links.inbound_index.insert(key, origin.link)
+        } else {
+            // A pre-boot inbound link never displaces a booted inbound link;
+            // it occupies a separate slot so both can stay until a new boot
+            // applies, while bounding pre-boot links to one per (node, class).
+            links.inbound_preboot_index.insert(key, origin.link)
         };
         if let Some(old_id) = replaced_id
             && let Some(old) = links.by_link_id.get(&old_id)
@@ -733,8 +756,10 @@ impl PeerState {
         let key = (origin.peer.node, origin.class);
         let index = if origin.dialed {
             &mut links.outbound_index
-        } else {
+        } else if origin.peer.boot.is_some() {
             &mut links.inbound_index
+        } else {
+            &mut links.inbound_preboot_index
         };
         if index.get(&key).copied() == Some(origin.link) {
             index.remove(&key);
