@@ -641,6 +641,41 @@ fn a_node_that_fails_for_a_moment_is_not_one_too_many() {
     }
 }
 
+#[test]
+fn a_dial_that_failed_is_made_again_after_a_part_of_the_interval() {
+    for (seconds, pause) in [(1, SECOND / 20), (20, SECOND), (60, PAUSE), (600, PAUSE)] {
+        let mut caller = Caller::new(1, &[2]);
+        caller.interval = SECOND * seconds;
+        caller.observe();
+        let question = next_question(&mut caller);
+        caller.dials.answered(question, None);
+        assert_eq!(caller.dials.deadline(), Some(caller.now + pause));
+    }
+}
+
+#[test]
+fn a_node_that_nobody_reached_yet_does_not_count_once_a_dial_has_failed() {
+    let mut caller = Caller::new(1, &[2, 3]);
+    caller.ends(&[2, 3], End::Nobody);
+    while caller.pass(SECOND / 10).is_empty() {}
+    assert_eq!(caller.are_too_few(), None, "one of two is not reached");
+}
+
+/// It is still the last that is known of new connections to that node.
+#[test]
+fn an_answer_of_another_boot_outlives_a_cut() {
+    let mut caller = Caller::new(1, &[2]);
+    caller.ends(&[2], End::Nobody);
+    caller.pass(MINUTE * 3);
+    assert_eq!(caller.reached(), 0);
+    caller.ends(&[2], End::Boot(9));
+    while caller.reached() == 0 {
+        caller.pass(SECOND / 10);
+    }
+    caller.dials.forget(NodeId(2), caller.now);
+    assert_eq!(caller.reached(), 1);
+}
+
 /// Otherwise one dial per interval that fails were enough for the others to
 /// stay up for good.
 #[test]
