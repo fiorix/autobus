@@ -336,6 +336,59 @@ pub struct ReadBatch {
     pub next_after: Cursor,
 }
 
+/// What a queue has, as far as it is released.
+///
+/// It is counted by the index and no record is read for it, so damage that
+/// a read would find does not show. Records that are lost or trimmed do not
+/// count.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QueueInfo {
+    /// Its first record, or `None` if it has none.
+    pub first: Option<Position>,
+    /// Its last record.
+    pub last: Option<Position>,
+    /// How many records there are: after the cursor if there was one, and
+    /// all of them otherwise.
+    pub records: u64,
+    /// How many offsets of its shard are not counted, because nobody who has
+    /// them answers now. They can belong to any queue. Unless this is zero,
+    /// there can be more records than it says, before the first one and
+    /// after the last one too.
+    pub uncounted: u64,
+}
+
+/// One queue of a [`QueuePage`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueueEntry {
+    /// The queue.
+    pub queue: QueueName,
+    /// Its first record.
+    pub first: Position,
+    /// Its last record.
+    pub last: Position,
+    /// How many records it has.
+    pub records: u64,
+}
+
+/// The queues that have records, in the order of their names, and as many
+/// as one page takes. What it says of each is what [`QueueInfo`] says.
+///
+/// The pages of one list are taken one after the other and not all at one
+/// time. A queue that comes or goes meanwhile can be on none of them.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueuePage {
+    /// The queues.
+    pub queues: Vec<QueueEntry>,
+    /// The name after which the next page begins, or `None` if this is the
+    /// last one. A page can have fewer queues than were asked for, or none,
+    /// and still not be the last.
+    pub next_after: Option<QueueName>,
+    /// How many offsets are not counted, over all shards, because nobody who
+    /// has them answers now. Unless this is zero, queues can be missing and
+    /// others can have more records than it says.
+    pub uncounted: u64,
+}
+
 /// Why a read produced no batch. None of these advances the cursor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReadError {
@@ -468,6 +521,33 @@ pub trait Backend: Send + Sync + 'static {
         &self,
         request: ReadRequest,
     ) -> impl Future<Output = Result<ReadBatch, ReadError>> + Send;
+
+    /// What `queue` has. With a cursor the count is of the records after
+    /// it, and the cursor is checked as for a read.
+    ///
+    /// The answer has what a read at this node would find at that moment.
+    fn queue_info(
+        &self,
+        queue: QueueName,
+        after: Option<Cursor>,
+    ) -> impl Future<Output = Result<QueueInfo, ReadError>> + Send {
+        let _ = (queue, after);
+        async { Err(ReadError::Unavailable) }
+    }
+
+    /// One page of all queues that have records, with the names after
+    /// `after` and at most `max_items` of them.
+    ///
+    /// Every page needs every shard, so a node counts for few callers at a
+    /// time. Beyond that it is [`ReadError::Unavailable`].
+    fn queues(
+        &self,
+        after: Option<QueueName>,
+        max_items: u32,
+    ) -> impl Future<Output = Result<QueuePage, ReadError>> + Send {
+        let _ = (after, max_items);
+        async { Err(ReadError::Unavailable) }
+    }
 
     /// The applied registry state, for the questions an operator asks.
     /// The node first proves that it has applied everything decided
