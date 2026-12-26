@@ -706,11 +706,16 @@ impl Cluster {
         let now = self.clock.0.0.get();
         let timeout = self.view().cluster.settings.node_timeout_ms;
         for target in self.nodes() {
+            // A voter watches the boot on record. A process that has yet to
+            // boot does not speak for the one before it.
+            let core = self.members[target as usize - 1].core.as_ref();
+            let boot = core.and_then(Core::boot);
+            let speaks = boot.is_some() && boot == self.view().incarnation(NodeId(target));
             let mut out_of_reach = Vec::new();
             let mut in_reach = Vec::new();
             let heard = voters.iter().copied();
             for voter in heard.filter(|voter| served.contains(&NodeId(*voter))) {
-                if self.reaches(voter, target) {
+                if speaks && self.reaches(voter, target) {
                     self.silent.remove(&(voter, target));
                     in_reach.push(NodeId(voter));
                 } else if now - *self.silent.entry((voter, target)).or_insert(now) >= timeout {
@@ -3853,14 +3858,20 @@ fn a_read_takes_from_each_holder_what_its_disk_still_has() {
         holders
     };
     assert_eq!(holders.len(), 3, "{holders:?}");
-    // Then each disk loses another record, one node after the other.
-    for (nth, node) in holders.into_iter().enumerate() {
-        cluster.crash(node);
-        assert!(cluster.damage_nth(node, nth));
-        cluster.start(node);
+    // Then each disk loses another record, one node after the other, and
+    // none gets to copy it again.
+    cluster.lost.insert("Fetch");
+    for (nth, node) in holders.iter().enumerate() {
+        cluster.crash(*node);
+        assert!(cluster.damage_nth(*node, nth));
+        cluster.start(*node);
         cluster.pass(10_000);
     }
+    cluster.lost.clear();
     // Every record is still on two disks, and no disk has them all.
+    for node in holders {
+        assert_eq!(cluster.on_its_disk(node).len(), 3, "at node {node}");
+    }
     for node in 1..=4 {
         assert_eq!(
             cluster.read(node, "orders"),
