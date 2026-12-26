@@ -144,7 +144,9 @@ impl State {
 
     /// Whether `node` runs, by its own word and by that of the voters. A
     /// banned boot does not, whoever still hears it, and neither does one of
-    /// a node that is shut out.
+    /// a node that is shut out. One that cannot follow the version of the
+    /// cluster stops as soon as it hears of it, which it may have missed while
+    /// its node was blocked.
     pub(crate) fn is_up(&self, node: &Node) -> bool {
         let voters = &self.cluster.voters;
         let votes = |id: &NodeId| {
@@ -153,7 +155,10 @@ impl State {
         };
         let standing = node.reports.iter().filter(|(_, report)| report.stands());
         let against = standing.filter(|(reporter, _)| votes(reporter)).count();
-        let may_run = node.is_member() && node.boot.is_some() && !node.is_banned();
+        let version = self.cluster.version;
+        let boot = node.boot.as_ref();
+        let can_follow = boot.is_some_and(|boot| boot.max_cluster_version >= version);
+        let may_run = node.is_member() && can_follow && !node.is_banned();
         may_run && !node.stopped && 2 * against <= voters.len()
     }
 }
