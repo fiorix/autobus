@@ -274,6 +274,10 @@ fn an_operator_reads_all_that_speaks_against_a_block() {
         panic!("no force takes the majority");
     };
     assert!(concerns.contains(&no_majority), "{concerns:?}");
+    // It takes no vote away even if there are too few already.
+    let mut few = rig.clone();
+    few.down(3).expect("stops");
+    few.block(4, true).expect("it has no vote");
     // And the one that is down can be blocked.
     rig.block(2, true).expect("it is no loss");
 }
@@ -337,6 +341,10 @@ fn a_block_is_weighed_without_what_the_node_said_of_others() {
     assert!(!rig.is_up(4));
     // One that drains still has a say.
     assert_eq!(rig.clone().drain(1, false), refused(&[too_few(2, 3)]));
+    // Nobody's word brings back one that has stopped.
+    let mut stopped = rig.clone();
+    stopped.down(4).expect("stops");
+    assert_eq!(stopped.block(1, false), refused(&[too_few(2, 3)]));
     rig.block(1, false).expect("three are left with node 4");
     assert!(rig.is_up(4));
     assert!(
