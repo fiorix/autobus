@@ -714,6 +714,7 @@ mod tests {
             stopped: false,
             recovered: None,
             locations: Vec::new(),
+            lacking: Vec::new(),
             evidence: Arc::new(EpochEvidence {
                 members,
                 ..EpochEvidence::default()

@@ -36,8 +36,8 @@ use autobus_core::store::{
 };
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{
-    Commit, Count, DecisionRef, Digest, Fetch, RangeCall, RangeDone, RangeError, RangeReply, Reply,
-    Request,
+    Commit, Count, DecisionRef, Digest, Fetch, RangeCall, RangeDone, RangeError, RangeReply,
+    Repair, Reply, Request,
 };
 use autobus_registry::TickTimer;
 use autobus_shard::coordinator::{self, Coordinator};
@@ -45,9 +45,11 @@ use autobus_shard::reader::{Reader, Step};
 use autobus_shard::replica::{self, Replica};
 use autobus_shard::sequencer::{self, IdReadiness, Limits, Sequencer, Token};
 
+use crate::compare::Compare;
 use crate::count::{About, Counted};
 use crate::disk::Watch;
 use crate::holdings::{self, Holdings};
+use crate::mend::Mend;
 use crate::remote::{Holder, answers, holders};
 use crate::trim::{self, Floors, Reports};
 
@@ -359,6 +361,8 @@ struct Process {
     sequencers: BTreeMap<EpochKey, Sequencer>,
     coordinator: Coordinator,
     holdings: Holdings,
+    compare: Compare,
+    mend: Mend,
     reports: Reports,
     // Before when the registry is not told again whether the disk is full.
     full_told: Option<MonoTime>,
@@ -370,6 +374,12 @@ enum Work {
     Request(Request),
     ToSequencer(Reply),
     ToCoordinator(Reply),
+}
+
+impl Work {
+    fn copy(copy: Repair) -> Self {
+        Self::Request(Request::Repair(copy))
+    }
 }
 
 struct Read {
@@ -1053,6 +1063,14 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     process.replica.next_deadline(),
                     process
                         .holdings
+                        .next_deadline()
+                        .filter(|_| self.status == Status::Running),
+                    process
+                        .compare
+                        .next_deadline()
+                        .filter(|_| self.status == Status::Running),
+                    process
+                        .mend
                         .next_deadline()
                         .filter(|_| self.status == Status::Running),
                     process
@@ -2856,6 +2874,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         self.process = Some(Process {
             boot,
             holdings: Holdings::new(boot, copied),
+            compare: Compare::new(boot),
+            mend: Mend::new(boot),
             reports: Reports::default(),
             full_told: None,
             replica: Replica::new(boot, Arc::clone(&self.view)),
@@ -2926,7 +2946,21 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             // The store takes no further work, so neither does the node.
             StoreEvent::Halted => self.halt(HaltReason::Storage),
             StoreEvent::Fault { .. } => self.fail(),
+            StoreEvent::Damage { key } => self.compare(key),
             other @ StoreEvent::Durable { .. } => self.replica_event(other),
+        }
+    }
+
+    // The store lacks something else of the epoch than before.
+    fn compare(&mut self, key: EpochKey) {
+        if self.status == Status::Running
+            && let Some(process) = &mut self.process
+        {
+            let lacks = |key, ranges: &[OffsetRange]| self.store.lacks(key, ranges);
+            let told = process.compare.on_store(self.now, &self.view, key, &lacks);
+            self.work.extend(told.map(|told| Work::Propose(vec![told])));
+            let copy = process.mend.on_store(self.now, &self.view, key, &lacks);
+            self.work.extend(copy.map(Work::copy));
         }
     }
 
@@ -2994,6 +3028,15 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     holdings.on_reply(now, &self.view, *reply, &mut out);
                 }
                 self.route_holdings(out);
+            }
+            Work::ToCoordinator(Reply::Range(reply)) if Mend::asked(&reply) => {
+                if self.status == Status::Running
+                    && let Some(process) = &mut self.process
+                {
+                    let lacks = |key, ranges: &[OffsetRange]| self.store.lacks(key, ranges);
+                    let copy = process.mend.on_reply(now, &self.view, &reply, &lacks);
+                    self.work.extend(copy.map(Work::copy));
+                }
             }
             Work::ToCoordinator(reply) => {
                 let mut out = Vec::new();
@@ -3142,6 +3185,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let mut held = Vec::new();
         if !stopping {
             process.holdings.on_view(now, &view, &mut held);
+            let lacks = |key, ranges: &[OffsetRange]| self.store.lacks(key, ranges);
+            let told = process.compare.on_view(now, &view, &lacks);
+            self.work.extend(told.map(|told| Work::Propose(vec![told])));
+            let copy = process.mend.on_view(now, &view, &lacks);
+            self.work.extend(copy.map(Work::copy));
         }
         // A sequencer that lacks the message IDs of earlier epochs gets
         // them from where they are stored, once every one of those epochs is
@@ -3617,8 +3665,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             {
                 let mut held = Vec::new();
                 let holdings = &mut process.holdings;
-                holdings.copied(self.now, &self.view, receipt.key, &mut held);
+                let key = receipt.key;
+                holdings.copied(self.now, &self.view, key, &mut held);
                 self.route_holdings(held);
+                self.compare(key);
             }
             match output {
                 replica::Output::Reply { origin, reply } if origin.link == LOCAL_LINK => {
@@ -3680,6 +3730,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             let mut held = Vec::new();
             if self.status == Status::Running {
                 process.holdings.on_timeout(now, &self.view, &mut held);
+                let lacks = |key, ranges: &[OffsetRange]| self.store.lacks(key, ranges);
+                let told = process.compare.on_timeout(now, &self.view, &lacks);
+                self.work.extend(told.map(|told| Work::Propose(vec![told])));
+                let copy = process.mend.on_timeout(now, &self.view, &lacks);
+                self.work.extend(copy.map(Work::copy));
                 let boot = process.boot;
                 let commits = process.sequencers.values().map(|run| Release {
                     commit: CommitReport {

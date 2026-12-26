@@ -17,7 +17,7 @@ use crate::id::{
 use crate::metrics::Page;
 use crate::peer::PeerId;
 use crate::position::{Cursor, LogPoint};
-use crate::range::{LossRange, OffsetRange, retained};
+use crate::range::{LossRange, OffsetRange, intersect, retained, union};
 use crate::time::MonoTime;
 use crate::wire::Digest;
 use crate::{codec_enum, codec_struct};
@@ -520,6 +520,46 @@ codec_struct!(RepairReceipt {
     holder,
     ranges
 });
+
+/// The most stretches that a node names of one epoch as lacking. One that
+/// lacks more joins the nearest, see [`joined`](crate::range::joined).
+pub const MAX_LACKS: usize = 8;
+
+/// All that a node lacks of one epoch, as far as its store has looked: of
+/// what is on record for it, and of what it took and is not on record yet.
+///
+/// It takes the place of what the node said of that epoch before. So a copy
+/// that was made again needs no word of its own, and nobody but the node
+/// can take back what the node said.
+///
+/// Good records can be among it, where stretches were joined. It is a
+/// reason to ask others first, to copy, and to keep other copies. It is
+/// never a reason to give a record up.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Lacks {
+    /// The epoch.
+    pub key: EpochKey,
+    /// The stretches, ascending, at most [`MAX_LACKS`], and none that
+    /// touches the next. There are none where the node has everything.
+    pub ranges: Vec<OffsetRange>,
+    /// The slot of the node's last word on this epoch that is on record, or
+    /// zero if there is none. If it is another one, this word is late and
+    /// changes nothing.
+    pub seen: Slot,
+}
+
+codec_struct!(Lacks { key, ranges, seen });
+
+impl Lacks {
+    /// Whether the stretches are as a node has to name them.
+    pub fn is_sound(&self) -> bool {
+        let apart = |pair: &[OffsetRange]| {
+            let next = pair[0].last().next();
+            next.is_some_and(|next| next < pair[1].first())
+        };
+        self.ranges.len() <= MAX_LACKS && self.ranges.windows(2).all(apart)
+    }
+}
 
 /// Proof that a superseded sequencer can no longer advance commit.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1189,6 +1229,24 @@ pub enum Command {
         /// nothing changes.
         target: u32,
     },
+    /// A node held what is on record for it against what its store knows,
+    /// and says what it lacks.
+    ///
+    /// A copy counts as one that is surely there only from a node that is up
+    /// and has compared since its last start: a disk can have been changed,
+    /// or a record have been damaged, while the process was down.
+    Compared {
+        /// The current boot of the node. Another one is refused.
+        holder: Incarnation,
+        /// What it lacks, for each epoch in which that is not what it said
+        /// before.
+        epochs: Vec<Lacks>,
+        /// With this, the node has compared everything that was on record
+        /// for it at that slot. It counts only if no word in `epochs` is
+        /// late. A node that needs several commands says it in the last,
+        /// once the others are on record.
+        whole: Option<Slot>,
+    },
 }
 
 impl Command {
@@ -1286,6 +1344,7 @@ codec_enum!(Command {
     34 => Rebind { generation, node, expect, operation, last_boot },
     35 => AdmitClients { by, generation },
     36 => UpgradeFinalize { by, target },
+    37 => Compared { holder, epochs, whole },
 });
 
 /// Names one submission across its retries and across the voters it is
@@ -1518,6 +1577,8 @@ pub enum Applied {
         /// Whether this command brought it there.
         is_new: bool,
     },
+    /// What the node said is on record, except for a word that was late.
+    Compared,
 }
 
 codec_enum!(Applied {
@@ -1558,6 +1619,7 @@ codec_enum!(Applied {
     34 => Rebind { replica },
     35 => AdmitClients,
     36 => UpgradeFinalize { is_new },
+    37 => Compared,
 });
 
 /// Why a command changed nothing. A rejected command leaves the registry
@@ -2247,6 +2309,11 @@ pub struct NodeView {
     /// Whether its current boot reported its own shutdown. Such a node
     /// stays down until it boots again, whatever voters report.
     pub stopped: bool,
+    /// Whether its current boot has held everything that is on record for it
+    /// against its store, and said what it lacks. A boot clears this. So does
+    /// a word on what an older boot had synced, if it adds to the record: that
+    /// is something the node has not looked at yet.
+    pub compared: bool,
     /// The standing reports about its current boot, by reporting node.
     pub suspected_by: BTreeMap<NodeId, Suspicion>,
     /// The boots of this node that are banned for good, because an epoch
@@ -2466,6 +2533,10 @@ pub struct EpochView {
     /// the copies made so far, if it takes longer: readers ask `replicas`,
     /// and repairs read from the sources of the decision.
     pub locations: Vec<Location>,
+    /// What nodes said they lack of it, in ascending node order, whether it
+    /// is on record for them or not. A node that lacks nothing any more is
+    /// still listed.
+    pub lacking: Vec<Lacking>,
     /// What was recorded about its end. Whoever has to judge the epoch
     /// reads it. The machines do not: what they act on is in the fields
     /// above, which come from the same state.
@@ -2556,6 +2627,43 @@ impl EpochView {
         self.replicas.iter().copied().find(|r| r.node == node)
     }
 
+    /// What of `ranges` somebody may still ask for, in ascending order: it is
+    /// not trimmed, not declared lost and not behind the end.
+    pub fn kept(&self, ranges: Vec<OffsetRange>) -> Vec<OffsetRange> {
+        let kept = self
+            .retained()
+            .unwrap_or_else(|| Vec::from_iter(OffsetRange::after(self.floor, Offset::MAX)));
+        let within = |range: &OffsetRange| {
+            let parts = kept.iter().filter_map(|part| intersect(*range, *part));
+            parts.collect::<Vec<_>>()
+        };
+        union(ranges).iter().flat_map(within).collect()
+    }
+
+    /// What is on record as held by `node` and still [`kept`](Self::kept):
+    /// what it proved as a member, and its verified copies. It can lack some
+    /// of that, see [`lacks`](Self::lacks).
+    pub fn on_record(&self, node: NodeId) -> Vec<OffsetRange> {
+        let at = self.replicas.iter().position(|r| r.node == node);
+        let proven = at.and_then(|at| self.durable.get(at));
+        let proven = proven.and_then(|proven| OffsetRange::after(Offset::ZERO, *proven));
+        let copies = self.locations.iter().filter(|copy| copy.node == node);
+        self.kept(copies.map(|copy| copy.range).chain(proven).collect())
+    }
+
+    /// What `node` said last that it lacks.
+    pub fn lacks(&self, node: NodeId) -> &[OffsetRange] {
+        let said = self.lacking.iter().find(|said| said.node == node);
+        said.map_or(&[], |said| &said.ranges)
+    }
+
+    /// The slot of what `node` said last of what it lacks, for
+    /// [`Lacks::seen`].
+    pub fn lacks_said(&self, node: NodeId) -> Slot {
+        let said = self.lacking.iter().find(|said| said.node == node);
+        said.map_or(Slot(0), |said| said.at)
+    }
+
     /// The offset through which every member is proven durable: the lowest
     /// of the per-member offsets.
     pub fn durable_prefix(&self) -> Offset {
@@ -2623,6 +2731,18 @@ pub struct Location {
     pub node: NodeId,
     /// The range it holds.
     pub range: OffsetRange,
+}
+
+/// What a node said that it lacks of an epoch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Lacking {
+    /// The node.
+    pub node: NodeId,
+    /// The stretches, ascending and without what is trimmed. Good records
+    /// can be among them, see [`Lacks`].
+    pub ranges: Vec<OffsetRange>,
+    /// The slot in which it said so.
+    pub at: Slot,
 }
 
 /// Identifies one submission or barrier of a [`RegistryClient`].
@@ -3306,6 +3426,15 @@ mod tests {
                 by: ClientKey([9; 32]),
                 target: 2,
             },
+            Command::Compared {
+                holder: incarnation(2, 6),
+                epochs: vec![Lacks {
+                    key: key(),
+                    ranges: vec![range],
+                    seen: Slot(40),
+                }],
+                whole: Some(Slot(44)),
+            },
         ]
     }
 
@@ -3315,7 +3444,7 @@ mod tests {
             .iter()
             .map(|command| command.admin_key().is_some())
             .collect();
-        let expected: Vec<bool> = (0..37)
+        let expected: Vec<bool> = (0..38)
             .map(|tag| matches!(tag, 11 | 12 | 16 | 17 | 20..=22 | 24..=32 | 35 | 36))
             .collect();
         assert_eq!(authors, expected);
@@ -3417,12 +3546,82 @@ mod tests {
             assert_eq!(Command::from_slice(&encoded), Ok(command));
         }
         assert_eq!(
-            Command::from_slice(&[37]),
+            Command::from_slice(&[38]),
             Err(DecodeError::InvalidTag {
                 type_name: "Command",
-                tag: 37
+                tag: 38
             })
         );
+    }
+
+    #[test]
+    fn a_node_names_few_stretches_that_are_apart() {
+        let lacks = |ranges: &[(u64, u64)]| {
+            let range =
+                |(first, last): &(u64, u64)| OffsetRange::new(offset(*first), offset(*last));
+            Lacks {
+                key: key(),
+                ranges: ranges.iter().filter_map(range).collect(),
+                seen: Slot(0),
+            }
+        };
+        assert!(lacks(&[]).is_sound());
+        assert!(lacks(&[(1, 2), (4, 4)]).is_sound());
+        assert!(!lacks(&[(1, 2), (3, 4)]).is_sound(), "they touch");
+        assert!(!lacks(&[(1, 3), (2, 5)]).is_sound(), "they overlap");
+        assert!(!lacks(&[(4, 4), (1, 2)]).is_sound(), "they descend");
+        assert!(!lacks(&[(4, Offset::MAX.get()), (1, 2)]).is_sound());
+        let some = |count: u64| (1..=count).map(|n| (n * 2, n * 2)).collect::<Vec<_>>();
+        assert!(lacks(&some(MAX_LACKS as u64)).is_sound());
+        assert!(!lacks(&some(MAX_LACKS as u64 + 1)).is_sound());
+    }
+
+    #[test]
+    fn what_is_on_record_for_a_node_ends_where_the_epoch_does() {
+        let range = |first, last| OffsetRange::new(offset(first), offset(last)).expect("a range");
+        let copy = |node, first, last| Location {
+            node: NodeId(node),
+            range: range(first, last),
+        };
+        let mut epoch = epoch_view(Phase::Open, 40, &[60, 50, 40]);
+        let [first, second, _] = epoch.replicas[..] else {
+            panic!("three members");
+        };
+        assert_eq!(epoch.on_record(first.node), [range(1, 60)]);
+        assert_eq!(epoch.on_record(NodeId(9)), []);
+        assert_eq!(epoch.lacks(first.node), []);
+        assert_eq!(epoch.lacks_said(first.node), Slot(0));
+
+        epoch.locations = vec![copy(9, 1, 5), copy(9, 20, 55), copy(second.node.0, 51, 55)];
+        epoch.decision = Some(Decision {
+            decided_at: Slot(50),
+            version: 0,
+            end: offset(55),
+            losses: Vec::new(),
+            sources: Vec::new(),
+            retained_bytes: None,
+        });
+        assert_eq!(epoch.on_record(first.node), [range(1, 55)]);
+        assert_eq!(epoch.on_record(second.node), [range(1, 55)]);
+        assert_eq!(epoch.on_record(NodeId(9)), [range(1, 5), range(20, 55)]);
+        // Nobody asks for what was declared lost.
+        let decision = epoch.decision.as_mut().expect("an end");
+        decision.losses = vec![LossRange::bounded(range(4, 24))];
+        assert_eq!(epoch.on_record(first.node), [range(1, 3), range(25, 55)]);
+        assert_eq!(epoch.on_record(NodeId(9)), [range(1, 3), range(25, 55)]);
+
+        epoch.floor = offset(30);
+        epoch.lacking = vec![Lacking {
+            node: NodeId(9),
+            ranges: vec![range(40, 41)],
+            at: Slot(70),
+        }];
+        assert_eq!(epoch.on_record(first.node), [range(31, 55)]);
+        assert_eq!(epoch.on_record(NodeId(9)), [range(31, 55)]);
+        assert_eq!(epoch.lacks(NodeId(9)), [range(40, 41)]);
+        assert_eq!(epoch.lacks_said(NodeId(9)), Slot(70));
+        epoch.floor = offset(55);
+        assert_eq!(epoch.on_record(NodeId(9)), []);
     }
 
     #[test]
@@ -3558,6 +3757,7 @@ mod tests {
             },
             Applied::AdmitClients,
             Applied::UpgradeFinalize { is_new: true },
+            Applied::Compared,
         ];
         for (tag, value) in applied.into_iter().enumerate() {
             let encoded = value.to_bytes();
@@ -3758,6 +3958,7 @@ mod tests {
             boot: Some(Slot(5)),
             binary: None,
             stopped: false,
+            compared: false,
             suspected_by: BTreeMap::new(),
             banned: Vec::new(),
         }
@@ -3902,6 +4103,7 @@ mod tests {
             stopped: false,
             recovered: None,
             locations: Vec::new(),
+            lacking: Vec::new(),
             evidence: Arc::default(),
         }
     }

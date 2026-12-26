@@ -531,6 +531,7 @@ impl World<'_> {
             stopped: false,
             recovered: None,
             locations: Vec::new(),
+            lacking: Vec::new(),
             evidence: Arc::new(evidence),
         }
     }

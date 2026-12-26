@@ -14,7 +14,7 @@ use autobus_core::id::{
 };
 use autobus_core::position::Position;
 use autobus_core::queue::QueueName;
-use autobus_core::range::OffsetRange;
+use autobus_core::range::{OffsetRange, without};
 use autobus_core::record::{Record, RecordFields};
 use autobus_core::registry::{
     ClusterView, EpochView, FenceReceipt, Phase, RegistryView, RepairReceipt, Settings, ShardView,
@@ -597,6 +597,12 @@ impl LocalStore for ModelStore {
         }
     }
 
+    fn lacks(&self, key: EpochKey, ranges: &[OffsetRange]) -> Vec<OffsetRange> {
+        let has = self.epochs.get(&key).map(ModelEpoch::tail);
+        let has = has.and_then(|tail| OffsetRange::after(Offset::ZERO, tail));
+        without(ranges, has.as_slice())
+    }
+
     fn poll(&mut self) -> Option<StoreEvent> {
         self.events.pop_front()
     }
@@ -678,6 +684,7 @@ pub(crate) fn epoch_view(
         stopped: false,
         recovered: None,
         locations: Vec::new(),
+        lacking: Vec::new(),
         evidence: Arc::default(),
     }
 }
@@ -701,6 +708,7 @@ pub(crate) fn with_node(view: &RegistryView, node: u64, boot: u64) -> Arc<Regist
             boot: Some(Slot(boot)),
             binary: None,
             stopped: false,
+            compared: false,
             suspected_by: BTreeMap::new(),
             banned: Vec::new(),
             changed: Slot(0),
