@@ -22,8 +22,9 @@ use autobus_core::queue::QueueName;
 use autobus_core::range::{LossRange, OffsetRange, intersect, retained, union};
 use autobus_core::record::{Record, RecordFields};
 use autobus_core::registry::{
-    Abandoned, Applied, Command, Concern, Decision, ForcedLoss, Location, NodeState, Outcome,
-    Phase, RegistryView, Rejected, StopEvidence, TokenView, VoterChange,
+    Abandoned, Applied, Command, Concern, Decision, ForcedLoss, KeyView, Location, MAX_KEY_NAME,
+    NodeChange, NodeState, Outcome, Phase, Rebalance, RegistryView, Rejected, StopEvidence,
+    TokenView, VoterChange, keeps_seat,
 };
 use autobus_nats::batch::compare_within_generation;
 use autobus_nats::read_item_wire_bytes;
@@ -79,6 +80,10 @@ struct StubState {
 pub struct StubBackend {
     ready: AtomicBool,
     authorize_not_ready: AtomicBool,
+    authorize_hold: AtomicBool,
+    authorize_entered: Notify,
+    authorize_release: Notify,
+    authorize_entered_count: AtomicUsize,
     budget_by_encoded_len: AtomicBool,
     state: Mutex<StubState>,
     notify: Notify,
@@ -90,6 +95,7 @@ pub struct StubBackend {
     accept_then_delay: Mutex<VecDeque<Duration>>,
     admin_apply_then_err: Mutex<VecDeque<AdminError>>,
     admin_apply_then_close: Mutex<VecDeque<IngressHandle>>,
+    admin_apply_then_revoke: Mutex<VecDeque<IngressHandle>>,
 }
 
 impl StubBackend {
@@ -100,6 +106,10 @@ impl StubBackend {
         Arc::new(Self {
             ready: AtomicBool::new(true),
             authorize_not_ready: AtomicBool::new(false),
+            authorize_hold: AtomicBool::new(false),
+            authorize_entered: Notify::new(),
+            authorize_release: Notify::new(),
+            authorize_entered_count: AtomicUsize::new(0),
             budget_by_encoded_len: AtomicBool::new(false),
             state: Mutex::new(StubState {
                 server_info: ServerInfo {
@@ -147,6 +157,7 @@ impl StubBackend {
             accept_then_delay: Mutex::new(VecDeque::new()),
             admin_apply_then_err: Mutex::new(VecDeque::new()),
             admin_apply_then_close: Mutex::new(VecDeque::new()),
+            admin_apply_then_revoke: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -180,6 +191,36 @@ impl StubBackend {
             .lock()
             .expect("accept_then_delay lock")
             .push_back(delay);
+    }
+
+    /// Holds `authorize()` calls after reading current permissions until
+    /// `release_authorize()` is called.
+    pub fn set_authorize_hold(&self, hold: bool) {
+        self.authorize_hold.store(hold, AtomicOrdering::Release);
+        if !hold {
+            self.authorize_release.notify_waiters();
+        }
+    }
+
+    /// Waits until at least `target` `authorize()` calls have entered the hold.
+    pub async fn wait_for_authorize_entered(&self, target: usize) {
+        loop {
+            let notified = self.authorize_entered.notified();
+            if self.authorize_entered_count.load(AtomicOrdering::Acquire) >= target {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Applies the next admin command, then calls `handle.revoke_key(caller)`
+    /// before returning (simulating a real node enforcing self-revocation
+    /// immediately upon apply).
+    pub fn script_admin_apply_then_revoke(&self, handle: IngressHandle) {
+        self.admin_apply_then_revoke
+            .lock()
+            .expect("admin_apply_then_revoke lock")
+            .push_back(handle);
     }
 
     /// Waits until a follow `read()` call is parked awaiting new records.
@@ -690,6 +731,18 @@ impl Backend for StubBackend {
             .get(&key)
             .copied()
             .unwrap_or(Permissions::NONE);
+        if self.authorize_hold.load(AtomicOrdering::Acquire) {
+            self.authorize_entered_count
+                .fetch_add(1, AtomicOrdering::AcqRel);
+            self.authorize_entered.notify_waiters();
+            loop {
+                let notified = self.authorize_release.notified();
+                if !self.authorize_hold.load(AtomicOrdering::Acquire) {
+                    break;
+                }
+                notified.await;
+            }
+        }
         Ok(perms)
     }
 
@@ -898,7 +951,12 @@ impl Backend for StubBackend {
 
     async fn admin(&self, caller: ClientKey, command: Command) -> Result<Outcome, AdminError> {
         let mut close_handle: Option<IngressHandle> = None;
-        let result = self.admin_sync(caller, command, &mut close_handle);
+        let mut revoke_handle: Option<IngressHandle> = None;
+        let result = self.admin_sync(caller, command, &mut close_handle, &mut revoke_handle);
+        if let Some(handle) = revoke_handle {
+            handle.revoke_key(caller);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         if let Some(handle) = close_handle {
             handle.close_all_clients(Duration::ZERO);
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -917,6 +975,7 @@ impl StubBackend {
         caller: ClientKey,
         command: Command,
         close_handle: &mut Option<IngressHandle>,
+        revoke_handle: &mut Option<IngressHandle>,
     ) -> Result<Outcome, AdminError> {
         if !self.is_ready() {
             return Err(AdminError::NotReady);
@@ -1440,6 +1499,7 @@ impl StubBackend {
                     tokens.insert(
                         token,
                         TokenView {
+                            by: caller,
                             secret_sha256,
                             expires_ms,
                             uses_left: uses,
@@ -1457,7 +1517,11 @@ impl StubBackend {
             | Command::Block { .. }
             | Command::Unblock { .. }
             | Command::Remove { .. }
-            | Command::SetConfig { .. }) => {
+            | Command::SetConfig { .. }
+            | Command::UpdateNode { .. }
+            | Command::SetKey { .. }
+            | Command::RevokeToken { .. }
+            | Command::Rebalance { .. }) => {
                 let is_admin = s
                     .keys
                     .get(&caller)
@@ -1467,7 +1531,22 @@ impl StubBackend {
                 if !is_admin {
                     Ok(Err(Rejected::NotPermitted))
                 } else {
+                    let set_key_sync = match &cmd {
+                        Command::SetKey {
+                            key, permissions, ..
+                        } => Some((*key, *permissions)),
+                        _ => None,
+                    };
                     let outcome = eval_ops_command(&mut s.registry_view, cmd);
+                    if outcome.is_ok()
+                        && let Some((key, permissions)) = set_key_sync
+                    {
+                        if permissions == Permissions::NONE {
+                            s.keys.remove(&key);
+                        } else {
+                            s.keys.insert(key, permissions);
+                        }
+                    }
                     if let Some(err) = self
                         .admin_apply_then_err
                         .lock()
@@ -1480,6 +1559,11 @@ impl StubBackend {
                             .admin_apply_then_close
                             .lock()
                             .expect("admin_apply_then_close lock")
+                            .pop_front();
+                        *revoke_handle = self
+                            .admin_apply_then_revoke
+                            .lock()
+                            .expect("admin_apply_then_revoke lock")
                             .pop_front();
                         Ok(outcome)
                     }
@@ -1888,6 +1972,233 @@ fn eval_ops_command(view_opt: &mut Option<Arc<RegistryView>>, command: Command) 
                 Ok(Applied::SetConfig { changed: slot })
             } else {
                 Ok(Applied::SetConfig { changed: expect })
+            }
+        }
+        Command::UpdateNode {
+            node,
+            expect,
+            change,
+            force,
+            ..
+        } => {
+            if let Some(view_arc) = view_opt {
+                let Some(nv) = view_arc.nodes.get(&node) else {
+                    return Err(Rejected::UnknownNode);
+                };
+                if nv.state == NodeState::Removed {
+                    return Err(Rejected::NodeIs { state: nv.state });
+                }
+                let valid = *change != NodeChange::default()
+                    && change
+                        .url
+                        .as_ref()
+                        .is_none_or(|u| !u.is_empty() && u.len() <= 2_048)
+                    && change
+                        .zone
+                        .as_ref()
+                        .is_none_or(|z| z.as_ref().is_none_or(|s| !s.is_empty() && s.len() <= 255))
+                    && change.weight.is_none_or(|w| w <= 64)
+                    && change.roles != Some(Roles::NONE);
+                if !valid {
+                    return Err(Rejected::Invalid);
+                }
+                let mut changed = nv.clone();
+                if let Some(ref url) = change.url {
+                    changed.url = url.clone();
+                }
+                if let Some(ref zone) = change.zone {
+                    changed.zone = zone.clone();
+                }
+                if let Some(weight) = change.weight {
+                    changed.weight = weight;
+                }
+                if let Some(roles) = change.roles {
+                    changed.roles = roles;
+                }
+                if changed.url == nv.url
+                    && changed.zone == nv.zone
+                    && changed.weight == nv.weight
+                    && changed.roles == nv.roles
+                {
+                    return Ok(Applied::UpdateNode {
+                        changed: nv.changed,
+                    });
+                }
+                if expect != nv.changed {
+                    return Err(Rejected::Changed {
+                        current: nv.changed,
+                    });
+                }
+                let mut concerns = Vec::new();
+                let need = u32::from(view_arc.cluster.settings.replication);
+                let keeps_store_now = keeps_seat(nv.state, nv.roles, nv.weight, Roles::STORAGE);
+                let keeps_store_then =
+                    keeps_seat(changed.state, changed.roles, changed.weight, Roles::STORAGE);
+                if keeps_store_now && !keeps_store_then {
+                    let left_stores = view_arc
+                        .nodes
+                        .iter()
+                        .filter(|(id, n)| **id != node && n.takes_seat(Roles::STORAGE))
+                        .count() as u32;
+                    if left_stores < need {
+                        concerns.push(Concern::TooFewStores {
+                            left: left_stores,
+                            need,
+                        });
+                    }
+                }
+                let keeps_seq_now = keeps_seat(nv.state, nv.roles, nv.weight, Roles::SEQUENCER);
+                let keeps_seq_then = keeps_seat(
+                    changed.state,
+                    changed.roles,
+                    changed.weight,
+                    Roles::SEQUENCER,
+                );
+                if keeps_seq_now && !keeps_seq_then {
+                    let has_seq = view_arc
+                        .nodes
+                        .iter()
+                        .any(|(id, n)| *id != node && n.takes_seat(Roles::SEQUENCER));
+                    if !has_seq {
+                        concerns.push(Concern::NoSequencer);
+                    }
+                }
+                let other_zones: BTreeSet<Option<&String>> = view_arc
+                    .nodes
+                    .iter()
+                    .filter(|(id, n)| **id != node && n.takes_seat(Roles::STORAGE))
+                    .map(|(_, n)| n.zone.as_ref())
+                    .collect();
+                let zones_with = |n: &autobus_core::registry::NodeView| -> usize {
+                    let own = keeps_seat(n.state, n.roles, n.weight, Roles::STORAGE);
+                    other_zones.len() + usize::from(own && !other_zones.contains(&n.zone.as_ref()))
+                };
+                let zones_now = zones_with(nv);
+                let zones_then = zones_with(&changed);
+                let zones_need = zones_now.min(usize::from(view_arc.cluster.settings.replication));
+                if zones_then < zones_need {
+                    concerns.push(Concern::FewerZones {
+                        left: zones_then as u32,
+                        need: zones_need as u32,
+                    });
+                }
+                if !concerns.is_empty() && !force {
+                    return Err(Rejected::Unsafe { concerns });
+                }
+                let view = Arc::make_mut(view_arc);
+                view.applied = Slot(view.applied.0 + 1);
+                let slot = view.applied;
+                changed.changed = slot;
+                let nodes = Arc::make_mut(&mut view.nodes);
+                nodes.insert(node, changed);
+                Ok(Applied::UpdateNode { changed: slot })
+            } else {
+                Ok(Applied::UpdateNode { changed: expect })
+            }
+        }
+        Command::SetKey {
+            by,
+            key,
+            expect,
+            permissions,
+            name,
+        } => {
+            if let Some(view_arc) = view_opt {
+                if name
+                    .as_ref()
+                    .is_some_and(|n| n.is_empty() || n.len() > MAX_KEY_NAME)
+                {
+                    return Err(Rejected::Invalid);
+                }
+                let known = view_arc.keys.get(&key);
+                let is_named =
+                    name.is_none() || known.and_then(|k| k.name.as_ref()) == name.as_ref();
+                if let Some(existing) = known.filter(|k| k.permissions == permissions && is_named) {
+                    return Ok(Applied::SetKey {
+                        changed: existing.changed,
+                    });
+                }
+                let current = known.map_or(Slot(0), |k| k.changed);
+                if expect != current {
+                    return Err(Rejected::Changed { current });
+                }
+                let other_has_admin = view_arc
+                    .keys
+                    .iter()
+                    .any(|(other, k)| *other != key && k.permissions.contains(Permissions::ADMIN));
+                if !permissions.contains(Permissions::ADMIN) && !other_has_admin {
+                    return Err(Rejected::LastAdmin);
+                }
+                let resolved_name = name.or_else(|| known.and_then(|k| k.name.clone()));
+                let view = Arc::make_mut(view_arc);
+                view.applied = Slot(view.applied.0 + 1);
+                let slot = view.applied;
+                let keys = Arc::make_mut(&mut view.keys);
+                keys.insert(
+                    key,
+                    KeyView {
+                        permissions,
+                        name: resolved_name,
+                        by: Some(by),
+                        changed: slot,
+                    },
+                );
+                if !permissions.contains(Permissions::ADMIN) {
+                    let tokens = Arc::make_mut(&mut view.tokens);
+                    for token in tokens.values_mut() {
+                        if token.by == key && token.uses_left > 0 {
+                            token.uses_left = 0;
+                        }
+                    }
+                }
+                Ok(Applied::SetKey { changed: slot })
+            } else {
+                Ok(Applied::SetKey { changed: expect })
+            }
+        }
+        Command::RevokeToken { token, .. } => {
+            if let Some(view_arc) = view_opt {
+                if !view_arc.tokens.contains_key(&token) {
+                    return Err(Rejected::TokenRefused);
+                }
+                let view = Arc::make_mut(view_arc);
+                view.applied = Slot(view.applied.0 + 1);
+                let tokens = Arc::make_mut(&mut view.tokens);
+                if let Some(tv) = tokens.get_mut(&token) {
+                    tv.uses_left = 0;
+                }
+                Ok(Applied::RevokeToken)
+            } else {
+                Ok(Applied::RevokeToken)
+            }
+        }
+        Command::Rebalance { by, expect } => {
+            if let Some(view_arc) = view_opt {
+                if let Some(last) = view_arc.cluster.rebalance
+                    && last.by == by
+                    && last.expected == expect
+                {
+                    return Ok(Applied::Rebalance {
+                        started: last.started,
+                    });
+                }
+                let current = view_arc.cluster.rebalance.map_or(Slot(0), |r| r.started);
+                if expect != current {
+                    return Err(Rejected::Changed { current });
+                }
+                let view = Arc::make_mut(view_arc);
+                view.applied = Slot(view.applied.0 + 1);
+                let slot = view.applied;
+                let cluster = Arc::make_mut(&mut view.cluster);
+                cluster.rebalance = Some(Rebalance {
+                    by,
+                    expected: expect,
+                    started: slot,
+                    next: Some(ShardId(0)),
+                });
+                Ok(Applied::Rebalance { started: slot })
+            } else {
+                Ok(Applied::Rebalance { started: expect })
             }
         }
         _ => Err(Rejected::Invalid),

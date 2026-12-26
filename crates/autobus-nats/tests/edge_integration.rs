@@ -1796,3 +1796,426 @@ async fn close_all_clients_spreads_disconnects_within_250ms_jitter_bound() {
     handle.shutdown();
     task.await.expect("server stopped");
 }
+
+#[tokio::test]
+async fn revoke_key_barrier_enforces_permission_changes_across_pub_read_admin_and_handshake() {
+    use autobus_core::id::{NodeId, NodeKey, ReplicaId, Roles, Slot};
+    use autobus_core::registry::{
+        ClusterView, KeyView, NodeState, NodeView, RegistryView, Settings,
+    };
+    use autobus_nats::KeyListRequest;
+    use std::collections::BTreeMap;
+
+    let cluster_id = ClusterId([0x71; 16]);
+    let gen_id = GenerationId([0x72; 16]);
+    let backend = StubBackend::new(cluster_id, gen_id);
+
+    let pub_seed = NKeySeed::generate_user();
+    let read_seed = NKeySeed::generate_user();
+    let admin_seed = NKeySeed::generate_user();
+    let handshake_seed = NKeySeed::generate_user();
+    let gain_seed = NKeySeed::generate_user();
+
+    backend.grant_key(pub_seed.client_key(), Permissions::PUBLISH);
+    backend.grant_key(read_seed.client_key(), Permissions::READ);
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    backend.grant_key(handshake_seed.client_key(), Permissions::ALL);
+    backend.grant_key(gain_seed.client_key(), Permissions::READ);
+
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        NodeView {
+            replica: ReplicaId(1),
+            key: NodeKey([1; 32]),
+            url: "ws://127.0.0.1:7421".into(),
+            zone: None,
+            roles: Roles::ALL,
+            weight: 10,
+            state: NodeState::Active,
+            changed: Slot(1),
+            full: false,
+            up: true,
+            boot: Some(Slot(1)),
+            stopped: false,
+            suspected_by: BTreeMap::new(),
+            banned: Vec::new(),
+        },
+    );
+    let mut keys = BTreeMap::new();
+    keys.insert(
+        admin_seed.client_key(),
+        KeyView {
+            permissions: Permissions::ALL,
+            name: None,
+            by: None,
+            changed: Slot(1),
+        },
+    );
+    backend.set_registry_view(Some(Arc::new(RegistryView {
+        applied: Slot(10),
+        time_ms: 50_000,
+        tick_seq: 1,
+        cluster: Arc::new(ClusterView {
+            cluster_id,
+            cluster_version: 1,
+            generations: vec![gen_id],
+            shard_count: 1,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            settings: Settings::default(),
+            configured: Slot(1),
+            voters: vec![ReplicaId(1)],
+            elected: Slot(1),
+            change: None,
+            rebalance: None,
+        }),
+        nodes: Arc::new(nodes),
+        keys: Arc::new(keys),
+        tokens: Arc::new(BTreeMap::new()),
+        shards: Vec::new(),
+    })));
+
+    let (addr, handle, server_task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+    let queue = QueueName::new("perm-test").expect("q");
+
+    // 1. PUBLISH permission lost while connected (including immediate pipelined PUB after revoke_key returns).
+    let (mut pub_ws, mut pub_parser) = raw_ws_connect_and_auth(&url, &pub_seed).await;
+    pub_ws
+        .send(Message::Binary(encode_sub("_INBOX.p1", "1")))
+        .await
+        .expect("sub");
+    pub_ws
+        .send(Message::Binary(encode_pub(
+            "perm-test",
+            Some("_INBOX.p1"),
+            b"before-revoke",
+        )))
+        .await
+        .expect("pub before");
+    let ack_op = next_server_op(&mut pub_ws, &mut pub_parser)
+        .await
+        .expect("ack");
+    assert!(matches!(ack_op, ServerOp::Msg { .. }));
+    assert_eq!(backend.record_count("perm-test"), 1);
+
+    // Revoke PUBLISH and call revoke_key synchronously; immediately send another PUB on the old socket.
+    backend.grant_key(pub_seed.client_key(), Permissions::READ);
+    handle.revoke_key(pub_seed.client_key());
+    let _ = pub_ws
+        .send(Message::Binary(encode_pub(
+            "perm-test",
+            Some("_INBOX.p1"),
+            b"after-revoke-must-not-append",
+        )))
+        .await;
+    let closed = tokio::time::timeout(
+        Duration::from_secs(1),
+        next_server_op(&mut pub_ws, &mut pub_parser),
+    )
+    .await
+    .expect("timeout");
+    assert_eq!(
+        closed, None,
+        "revoked publish connection must close without answering"
+    );
+    assert_eq!(
+        backend.record_count("perm-test"),
+        1,
+        "no publish may run under old permissions after revoke_key returned"
+    );
+
+    // Reconnecting gets the new READ-only permissions: publish refused (403), read succeeds.
+    let reconnected_pub = Client::connect(ClientConfig {
+        servers: vec![url.clone()],
+        seed: pub_seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(2),
+        verbose: false,
+    })
+    .await
+    .expect("reconnect with READ");
+    assert!(matches!(
+        reconnected_pub
+            .publish(&ClientPublish {
+                queue: queue.clone(),
+                msg_id: None,
+                expected_generation: None,
+                min_dedup_ms: None,
+                headers: Vec::new(),
+                payload: Bytes::from_static(b"denied"),
+            })
+            .await,
+        Err(ClientError::Server(ref env)) if env.error.code == 403
+    ));
+    let batch = reconnected_pub
+        .read_batch(&queue, &ReadRequestPayload::default(), None, 10, 1 << 20)
+        .await
+        .expect("read now allowed");
+    assert_eq!(batch.items.len(), 1);
+    reconnected_pub.close().await;
+
+    // 2. READ permission lost while a follow read (`wait_ms: 5000`) is in flight:
+    //    revoke_key aborts the in-flight read immediately without delivering items.
+    let read_client = Client::connect(ClientConfig {
+        servers: vec![url.clone()],
+        seed: read_seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(2),
+        verbose: false,
+    })
+    .await
+    .expect("read connect");
+    let first_batch = read_client
+        .read_batch(&queue, &ReadRequestPayload::default(), None, 10, 1 << 20)
+        .await
+        .expect("initial read");
+    let follow_cursor = first_batch.next_after;
+
+    let read_queue = queue.clone();
+    let follow_task = tokio::spawn(async move {
+        let req = ReadRequestPayload {
+            after: Some(follow_cursor.to_string()),
+            wait_ms: Some(5_000),
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let res = read_client
+            .read_batch(&read_queue, &req, Some(follow_cursor), 10, 1 << 20)
+            .await;
+        (res, started.elapsed())
+    });
+    backend.wait_for_read_waiting().await;
+
+    // Revoke read_seed while the follow read is parked, then push a record right after:
+    // the revoked reader must NOT receive the record and must disconnect immediately (<1s).
+    backend.revoke_key(read_seed.client_key());
+    handle.revoke_key(read_seed.client_key());
+    backend.push_record_explicit(
+        queue.clone(),
+        Position::new(gen_id, Epoch::FIRST, Offset::new(2).expect("off 2")).expect("pos"),
+        1_800_000_000_001,
+        None,
+        Bytes::new(),
+        Bytes::from_static(b"after-read-revoke"),
+    );
+    let (follow_res, elapsed) = tokio::time::timeout(Duration::from_secs(2), follow_task)
+        .await
+        .expect("follow join timeout")
+        .expect("follow join");
+    assert!(
+        follow_res.is_err(),
+        "in-flight read must abort without delivering items after revoke_key, got {follow_res:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "in-flight follow read took {elapsed:?} instead of aborting promptly"
+    );
+    // Reconnecting with revoked key fails with Auth.
+    assert!(matches!(
+        Client::connect(ClientConfig {
+            servers: vec![url.clone()],
+            seed: read_seed.clone(),
+            ca_pem: None,
+            request_timeout: Duration::from_secs(2),
+            verbose: false,
+        })
+        .await,
+        Err(ClientError::Auth(_))
+    ));
+
+    // 3. ADMIN permission lost while connected: existing connection closes and cannot run admin APIs;
+    //    reconnecting with READ-only fails admin with 403 and succeeds on INFO.
+    let admin_client = Client::connect(ClientConfig {
+        servers: vec![url.clone()],
+        seed: admin_seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(2),
+        verbose: false,
+    })
+    .await
+    .expect("admin connect");
+    admin_client
+        .key_list(&KeyListRequest::default())
+        .await
+        .expect("admin key_list works before revoke");
+
+    backend.grant_key(admin_seed.client_key(), Permissions::READ);
+    handle.revoke_key(admin_seed.client_key());
+    let admin_after = admin_client.key_list(&KeyListRequest::default()).await;
+    assert!(
+        matches!(admin_after, Err(ClientError::Disconnected(_))),
+        "revoked admin connection must disconnect instead of executing under old admin perm, got {admin_after:?}"
+    );
+    admin_client.close().await;
+
+    let demoted_client = Client::connect(ClientConfig {
+        servers: vec![url.clone()],
+        seed: admin_seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(2),
+        verbose: false,
+    })
+    .await
+    .expect("reconnect demoted");
+    assert!(matches!(
+        demoted_client.key_list(&KeyListRequest::default()).await,
+        Err(ClientError::Server(ref env)) if env.error.code == 403
+    ));
+    demoted_client
+        .cluster_info()
+        .await
+        .expect("INFO still works with READ");
+    demoted_client.close().await;
+
+    // 4. Gaining a permission while connected: revoke_key forces disconnect so client reconnects with new perms.
+    let (mut gain_ws, mut gain_parser) = raw_ws_connect_and_auth(&url, &gain_seed).await;
+    backend.grant_key(
+        gain_seed.client_key(),
+        Permissions::READ.union(Permissions::PUBLISH),
+    );
+    handle.revoke_key(gain_seed.client_key());
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            next_server_op(&mut gain_ws, &mut gain_parser),
+        )
+        .await
+        .expect("gain close timeout"),
+        None
+    );
+    let gained_client = Client::connect(ClientConfig {
+        servers: vec![url.clone()],
+        seed: gain_seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(2),
+        verbose: false,
+    })
+    .await
+    .expect("reconnect gained");
+    gained_client
+        .publish(&ClientPublish {
+            queue: queue.clone(),
+            msg_id: None,
+            expected_generation: None,
+            min_dedup_ms: None,
+            headers: Vec::new(),
+            payload: Bytes::from_static(b"after-gaining-publish"),
+        })
+        .await
+        .expect("publish works after reconnect");
+    gained_client.close().await;
+
+    // 5. In-flight publish aborted when revoke_key runs while publish is waiting in backend.
+    let inflight_pub_seed = NKeySeed::generate_user();
+    backend.grant_key(inflight_pub_seed.client_key(), Permissions::PUBLISH);
+    let inflight_client = Client::connect(ClientConfig {
+        servers: vec![url.clone()],
+        seed: inflight_pub_seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(5),
+        verbose: false,
+    })
+    .await
+    .expect("inflight pub connect");
+    backend.set_publish_delay(Duration::from_secs(5));
+    let q_pub = queue.clone();
+    let pub_task = tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        let res = inflight_client
+            .publish(&ClientPublish {
+                queue: q_pub,
+                msg_id: None,
+                expected_generation: None,
+                min_dedup_ms: None,
+                headers: Vec::new(),
+                payload: Bytes::from_static(b"slow-inflight"),
+            })
+            .await;
+        (res, started.elapsed())
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    backend.revoke_key(inflight_pub_seed.client_key());
+    handle.revoke_key(inflight_pub_seed.client_key());
+    let (pub_res, pub_elapsed) = tokio::time::timeout(Duration::from_secs(2), pub_task)
+        .await
+        .expect("pub task join")
+        .expect("pub join");
+    backend.set_publish_delay(Duration::ZERO);
+    assert!(
+        matches!(pub_res, Err(ClientError::Disconnected(_))),
+        "in-flight publish must disconnect without reply on revoke_key, got {pub_res:?}"
+    );
+    assert!(pub_elapsed < Duration::from_secs(2));
+
+    // 6. Mid-handshake `authorize()` race: connection has called `backend.authorize(key)`
+    //    (which already read the OLD `Permissions::ALL`) and has no `auth` yet when
+    //    `handle.revoke_key(key)` runs. Pipelined SUB + PUB right behind CONNECT must NEVER run.
+    let count_before_handshake = backend.record_count("perm-test");
+    backend.set_authorize_hold(true);
+
+    let (mut hs_ws, _) = connect_async(&url).await.expect("ws connect");
+    let mut hs_parser = ServerParser::new(64 * 1024, 2 * 1024 * 1024);
+    let info_op = next_server_op(&mut hs_ws, &mut hs_parser)
+        .await
+        .expect("initial INFO");
+    let ServerOp::Info(info) = info_op else {
+        panic!("expected INFO, got {info_op:?}");
+    };
+    let nonce = info.nonce.expect("nonce");
+    let sig = handshake_seed.sign_nonce(&nonce).expect("sign");
+    let connect = ConnectInfo {
+        verbose: true,
+        pedantic: false,
+        nkey: Some(handshake_seed.public_key()),
+        sig: Some(sig),
+        headers: true,
+        name: Some("race-client".into()),
+        lang: None,
+        version: None,
+        protocol: Some(1),
+        echo: None,
+        no_responders: None,
+    };
+    let mut pipelined = Vec::new();
+    pipelined.extend_from_slice(&encode_connect(&connect));
+    pipelined.extend_from_slice(&encode_sub("_INBOX.hs", "1"));
+    pipelined.extend_from_slice(&encode_pub(
+        "perm-test",
+        Some("_INBOX.hs"),
+        b"must-not-run-after-handshake-revoke",
+    ));
+    hs_ws
+        .send(Message::Binary(Bytes::from(pipelined)))
+        .await
+        .expect("send pipelined connect+pub");
+
+    // Wait until server is parked inside `backend.authorize(handshake_seed)` with old perms in hand!
+    backend.wait_for_authorize_entered(1).await;
+
+    // Now revoke the key and invoke `handle.revoke_key`, then release the stalled `authorize()`.
+    backend.revoke_key(handshake_seed.client_key());
+    handle.revoke_key(handshake_seed.client_key());
+    backend.set_authorize_hold(false);
+
+    // Connection must close immediately without +OK and without running the pipelined PUB.
+    let hs_op = tokio::time::timeout(
+        Duration::from_secs(2),
+        next_server_op(&mut hs_ws, &mut hs_parser),
+    )
+    .await
+    .expect("handshake close timeout");
+    assert_eq!(
+        hs_op, None,
+        "mid-authorize revoked connection must close with no +OK or reply, got {hs_op:?}"
+    );
+    assert_eq!(
+        backend.record_count("perm-test"),
+        count_before_handshake,
+        "pipelined PUB after mid-authorize revoke_key must not execute"
+    );
+
+    handle.shutdown();
+    server_task.await.expect("stopped");
+}
