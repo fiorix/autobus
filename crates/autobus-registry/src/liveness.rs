@@ -371,6 +371,18 @@ impl Liveness {
         self.dials.answered(question, answer);
     }
 
+    /// Whether new connections of this voter reach anybody, by the rounds that
+    /// [`poll`](Self::poll) judged the nodes by. `None` if that never showed,
+    /// as for one that does not vote.
+    pub fn reaches(&mut self) -> Option<bool> {
+        let judged = self.watched.values().map(|watched| watched.judged);
+        let ends = judged.map(|window| window.map(|window| window.end));
+        // Nothing left before the start of time, so if one was not judged yet
+        // no failure counts.
+        let end = ends.min().flatten().unwrap_or(MonoTime::ZERO);
+        self.dials.reaches(end)
+    }
+
     /// The nodes that this voter probes.
     pub fn probed(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.watched.keys().copied()
