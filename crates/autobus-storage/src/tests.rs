@@ -1330,7 +1330,7 @@ mod ext4 {
         let checked = full.checked.clone().unwrap();
         let without = Report {
             checked: None,
-            ..full
+            ..full.clone()
         };
         assert_eq!(quick, without);
         assert_eq!(quick.journal_cut, 8);
@@ -1341,10 +1341,56 @@ mod ext4 {
         };
         assert!(checked.repairs.contains(&cut), "{:?}", checked.repairs);
 
+        // One who holds it alone sees the same.
+        let before = everything(&dir.0);
         let lock = StoreLock::open(&data, None, false).unwrap();
+        let alone = [Look::Headers, Look::Records].map(|look| lock.inspect(config(), look));
+        assert!(everything(&dir.0) == before);
+        assert_eq!(alone.map(|report| report.unwrap()), [quick, full]);
         let s = lock.start(NodeId(1), id, config(), waker()).unwrap();
         assert_eq!(s.startup(), &checked.startup);
         assert_eq!(fs::metadata(&file).unwrap().len(), len);
+    }
+
+    #[test]
+    fn one_who_holds_the_store_alone_sees_what_any_look_sees_and_can_start_it() {
+        let dir = Scratch::new();
+        for (name, apart) in [("one", false), ("two", true)] {
+            let (data, meta) = (dir.0.join(name), dir.0.join(format!("{name}-meta")));
+            let meta = apart.then_some(meta.as_path());
+            let lock = StoreLock::create(&data, meta, NodeId(1), false).unwrap();
+            let id = lock.store_id();
+            drop(lock);
+            // Never used, then after a run that broke off, then after one
+            // that ended.
+            for run in 0..3 {
+                let looks = [Look::Headers, Look::Records];
+                let lock = ReadLock::open(&data, None).unwrap();
+                let any = looks.map(|look| lock.inspect(config(), look).unwrap());
+                drop(lock);
+                let before = everything(&dir.0);
+                let lock = StoreLock::open(&data, None, false).unwrap();
+                let alone = looks.map(|look| lock.inspect(config(), look).unwrap());
+                assert!(everything(&dir.0) == before);
+                assert_eq!(alone, any);
+                assert_eq!(any[0].clean_shutdown, run == 2);
+
+                let mut s = lock.start(NodeId(1), id, config(), waker()).unwrap();
+                let error = lock.inspect(config(), Look::Headers).unwrap_err();
+                assert_eq!(error.to_string(), "store already running");
+                wait(&mut s, StoreOp::BeginBoot(boot(1 + run)));
+                match run {
+                    0 => {
+                        wait(&mut s, append(1, 3));
+                        wait(&mut s, StoreOp::Flush);
+                    }
+                    _ => drop(wait(&mut s, StoreOp::Shutdown)),
+                }
+                drop(s);
+                let report = lock.inspect(config(), Look::Records).unwrap();
+                assert_eq!(report.last_boot, Some(boot(1 + run)));
+            }
+        }
     }
 
     #[test]

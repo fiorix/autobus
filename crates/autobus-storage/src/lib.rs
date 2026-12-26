@@ -17,7 +17,8 @@
 //!
 //! To see what is in a store that is not running, and what a start would do
 //! to it, take a `ReadLock` instead. It writes nothing, and [`inspect`]
-//! describes what it reports.
+//! describes what it reports. Whoever changes the registry or node.json by
+//! that takes the `StoreLock`, which looks into the store as well.
 //!
 //! Poll until empty after submissions and on wakeup. Call advance even
 //! when idle. Drain closes admission. Shutdown needs outstanding reads
