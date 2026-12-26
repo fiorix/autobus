@@ -4413,9 +4413,15 @@ async fn run_token_create(global: &GlobalOpts, args: TokenCreateArgs) -> u8 {
         Err(ClientError::Server(env))
             if env.error.reason == "token_expired" || env.error.reason == "token_refused" =>
         {
-            eprintln!(
-                "autobus token create: token expiry ({expires_ms} ms) had already passed when the command applied"
-            );
+            if env.error.description.ends_with(UNCERTAIN_TRY_WARNING) {
+                eprintln!(
+                    "autobus token create: token expiry ({expires_ms} ms) had already passed when the command applied; {UNCERTAIN_TRY_WARNING}"
+                );
+            } else {
+                eprintln!(
+                    "autobus token create: token expiry ({expires_ms} ms) had already passed when the command applied"
+                );
+            }
             client.close().await;
             return EXIT_ERR;
         }
@@ -4518,6 +4524,8 @@ where
         .map_err(|err| report_client_error(cmd, err))
 }
 
+const UNCERTAIN_TRY_WARNING: &str = "an earlier try of this command got no clear answer and may have made the change: look before you try again";
+
 fn finish_timeout_error(mut env: ErrorEnvelope, had_uncertain_try: bool) -> ClientError {
     if had_uncertain_try {
         env.error.reason = "unknown_outcome".to_owned();
@@ -4541,23 +4549,48 @@ fn finish_no_answer_error(err: ClientError) -> ClientError {
     ClientError::Server(env)
 }
 
-fn finish_changed_after_uncertain(mut env: ErrorEnvelope) -> ClientError {
-    env.error.reason = "changed_after_uncertain".to_owned();
-    env.error.description = match env.error.current_slot {
-        Some(slot) => format!(
-            "state changed (current slot is {slot}); an earlier try of this command got no clear answer and may have made the change: look before you try again"
-        ),
-        None => "state changed; an earlier try of this command got no clear answer and may have made the change: look before you try again".to_owned(),
-    };
-    ClientError::Server(env)
-}
-
-fn finish_change_pending_after_uncertain(mut env: ErrorEnvelope) -> ClientError {
-    env.error.description = format!(
-        "{}; an earlier try of this command got no clear answer and may have started this voter change: look before you try again",
-        env.error.description
-    );
-    ClientError::Server(env)
+fn finish_refusal_after_uncertain(cmd: &str, err: ClientError) -> ClientError {
+    match err {
+        ClientError::Server(mut env) => {
+            if env.error.reason == "changed" {
+                env.error.reason = "changed_after_uncertain".to_owned();
+                env.error.description = match env.error.current_slot {
+                    Some(slot) => {
+                        format!("state changed (current slot is {slot}); {UNCERTAIN_TRY_WARNING}")
+                    }
+                    None => format!("state changed; {UNCERTAIN_TRY_WARNING}"),
+                };
+            } else if env.error.reason == "change_pending"
+                && matches!(cmd, "node promote" | "node demote")
+            {
+                env.error.description = format!(
+                    "{}; an earlier try of this command got no clear answer and may have started this voter change: look before you try again",
+                    env.error.description
+                );
+            } else {
+                env.error.description =
+                    format!("{}; {UNCERTAIN_TRY_WARNING}", env.error.description);
+            }
+            ClientError::Server(env)
+        }
+        ClientError::Auth(msg) => ClientError::Auth(format!("{msg}; {UNCERTAIN_TRY_WARNING}")),
+        ClientError::Config(msg) => ClientError::Config(format!("{msg}; {UNCERTAIN_TRY_WARNING}")),
+        ClientError::ServerErr(msg) => {
+            ClientError::ServerErr(format!("{msg}; {UNCERTAIN_TRY_WARNING}"))
+        }
+        ClientError::ServiceUnavailable(msg) => {
+            ClientError::ServiceUnavailable(format!("{msg}; {UNCERTAIN_TRY_WARNING}"))
+        }
+        ClientError::Protocol(msg) => {
+            ClientError::Protocol(format!("{msg}; {UNCERTAIN_TRY_WARNING}"))
+        }
+        other => {
+            let mut env =
+                ErrorEnvelope::from_admin_error(autobus_core::ingress::AdminError::UnknownOutcome);
+            env.error.description = format!("{other}; {UNCERTAIN_TRY_WARNING}");
+            ClientError::Server(env)
+        }
+    }
 }
 
 async fn retry_admin_raw<T, F>(
@@ -4686,15 +4719,8 @@ where
                     });
                 }
             }
-            Err(ClientError::Server(env)) if had_uncertain_try && env.error.reason == "changed" => {
-                return Err(finish_changed_after_uncertain(env));
-            }
-            Err(ClientError::Server(env))
-                if had_uncertain_try
-                    && env.error.reason == "change_pending"
-                    && matches!(cmd, "node promote" | "node demote") =>
-            {
-                return Err(finish_change_pending_after_uncertain(env));
+            Err(err) if had_uncertain_try => {
+                return Err(finish_refusal_after_uncertain(cmd, err));
             }
             Err(err) => return Err(err),
         }
@@ -5862,6 +5888,9 @@ fn report_client_error(cmd: &str, err: ClientError) -> u8 {
             {
                 let mut stderr = io::stderr().lock();
                 let _ = write_unsafe_refusal(&mut stderr, cmd, concerns);
+                if env.error.description.ends_with(UNCERTAIN_TRY_WARNING) {
+                    let _ = writeln!(stderr, "autobus {cmd}: {UNCERTAIN_TRY_WARNING}");
+                }
                 return EXIT_ERR;
             }
             if env.error.reason == "changed" {
@@ -5876,9 +5905,15 @@ fn report_client_error(cmd: &str, err: ClientError) -> u8 {
                 return EXIT_ERR;
             }
             if cmd == "node block" && env.error.reason == "change_pending" {
-                eprintln!(
-                    "autobus node block: a voter reconfiguration is already pending; wait for it to finish or run `autobus cluster cancel-voters` first"
-                );
+                if env.error.description.ends_with(UNCERTAIN_TRY_WARNING) {
+                    eprintln!(
+                        "autobus node block: a voter reconfiguration is already pending; wait for it to finish or run `autobus cluster cancel-voters` first; {UNCERTAIN_TRY_WARNING}"
+                    );
+                } else {
+                    eprintln!(
+                        "autobus node block: a voter reconfiguration is already pending; wait for it to finish or run `autobus cluster cancel-voters` first"
+                    );
+                }
                 return EXIT_ERR;
             }
             eprintln!("autobus {cmd}: {}", env.error.description);
@@ -7854,6 +7889,153 @@ mod tests {
         }
         assert_eq!(write_retry_policy(true), RetryPolicy::Standard);
         assert_eq!(write_retry_policy(false), RetryPolicy::PinnedSlot);
+
+        // 9. Every refusal after an uncertain try on a changing command carries
+        //    the warning (including `not_admin`, `ClientError::Auth` on
+        //    reconnect, and `Mutate` refusals), while read-only / first-try
+        //    refusals do not.
+        let mut outcomes_not_admin: VecDeque<Result<(), ClientError>> = VecDeque::from([
+            Err(ClientError::Server(ErrorEnvelope::from_admin_error(
+                AdminError::UnknownOutcome,
+            ))),
+            Err(ClientError::Server(ErrorEnvelope::from_admin_error(
+                AdminError::NotAdmin,
+            ))),
+        ]);
+        let err_not_admin = retry_with_policy(
+            Duration::from_secs(2),
+            RetryPolicy::PinnedSlot,
+            false,
+            "key revoke",
+            async |_| {
+                outcomes_not_admin
+                    .pop_front()
+                    .unwrap_or(Err(ClientError::Timeout))
+            },
+        )
+        .await
+        .expect_err("should warn on not_admin after uncertain try");
+        match err_not_admin {
+            ClientError::Server(env) => {
+                assert_eq!(env.error.code, 403);
+                assert_eq!(env.error.reason, "permission_denied");
+                assert!(
+                    env.error.description.ends_with(UNCERTAIN_TRY_WARNING),
+                    "desc={}",
+                    env.error.description
+                );
+            }
+            other => panic!("expected Server(permission_denied), got {other:?}"),
+        }
+
+        let mut outcomes_auth: VecDeque<Result<(), ClientError>> = VecDeque::from([
+            Err(ClientError::Disconnected("eof".into())),
+            Err(ClientError::Auth("revoked key".into())),
+        ]);
+        let err_auth = retry_with_policy(
+            Duration::from_secs(2),
+            RetryPolicy::PinnedSlot,
+            false,
+            "key revoke",
+            async |_| {
+                outcomes_auth
+                    .pop_front()
+                    .unwrap_or(Err(ClientError::Timeout))
+            },
+        )
+        .await
+        .expect_err("should warn on ClientError::Auth after uncertain try");
+        match err_auth {
+            ClientError::Auth(msg) => {
+                assert!(
+                    msg.contains("revoked key") && msg.ends_with(UNCERTAIN_TRY_WARNING),
+                    "msg={msg}"
+                );
+            }
+            other => panic!("expected ClientError::Auth, got {other:?}"),
+        }
+
+        let mut outcomes_mutate: VecDeque<Result<(), ClientError>> = VecDeque::from([
+            Err(ClientError::Disconnected("eof".into())),
+            Err(ClientError::Server(ErrorEnvelope::from_rejected(
+                autobus_core::registry::Rejected::WrongState {
+                    phase: autobus_core::registry::Phase::Recovered,
+                    version: Some(1),
+                },
+            ))),
+        ]);
+        let err_mutate = retry_with_policy(
+            Duration::from_secs(2),
+            RetryPolicy::Mutate,
+            false,
+            "shard force-end",
+            async |_| {
+                outcomes_mutate
+                    .pop_front()
+                    .unwrap_or(Err(ClientError::Timeout))
+            },
+        )
+        .await
+        .expect_err("should warn on Mutate refusal after disconnect");
+        match err_mutate {
+            ClientError::Server(env) => {
+                assert_eq!(env.error.reason, "wrong_state");
+                assert!(
+                    env.error.description.ends_with(UNCERTAIN_TRY_WARNING),
+                    "desc={}",
+                    env.error.description
+                );
+            }
+            other => panic!("expected Server(wrong_state), got {other:?}"),
+        }
+
+        // Standard (read-only / --dry-run): disconnect then Auth/NotAdmin gets
+        // NO uncertain-change warning.
+        let mut outcomes_std: VecDeque<Result<(), ClientError>> = VecDeque::from([
+            Err(ClientError::Disconnected("eof".into())),
+            Err(ClientError::Auth("revoked key".into())),
+        ]);
+        let err_std = retry_with_policy(
+            Duration::from_secs(2),
+            RetryPolicy::Standard,
+            false,
+            "key list",
+            async |_| {
+                outcomes_std
+                    .pop_front()
+                    .unwrap_or(Err(ClientError::Timeout))
+            },
+        )
+        .await
+        .expect_err("should return plain Auth on Standard");
+        match err_std {
+            ClientError::Auth(msg) => {
+                assert!(!msg.contains("may have made the change"), "msg={msg}");
+            }
+            other => panic!("expected ClientError::Auth, got {other:?}"),
+        }
+
+        // First-try refusal on a changing command (no prior uncertain try): NO
+        // uncertain-change warning.
+        let err_first: ClientError = retry_with_policy(
+            Duration::from_secs(2),
+            RetryPolicy::PinnedSlot,
+            false,
+            "key revoke",
+            async |_| -> Result<(), ClientError> {
+                Err(ClientError::Server(ErrorEnvelope::from_admin_error(
+                    AdminError::NotAdmin,
+                )))
+            },
+        )
+        .await
+        .expect_err("should return plain NotAdmin on first try");
+        match err_first {
+            ClientError::Server(env) => {
+                assert!(!env.error.description.contains("may have made the change"));
+            }
+            other => panic!("expected Server(not_admin), got {other:?}"),
+        }
     }
 
     #[test]
