@@ -11365,6 +11365,155 @@ async fn ops_cli_uncertain_retry_changed_and_no_answer_messages() {
         "stderr={dry_err}"
     );
 
+    // 7. Self-revoking admin key whose first answer is lost (`UnknownOutcome`):
+    //    try 1 applies and removes the key, so try 2 is refused with `not_admin`
+    //    (403, exit 4). The CLI MUST warn that an earlier try got no clear
+    //    answer and may have made the change.
+    let second_admin_seed = NKeySeed::generate_user();
+    let second_admin_path = write_seed_file(dir.path(), "admin2.nk", &second_admin_seed);
+    let second_admin = second_admin_path.to_str().expect("utf8");
+    {
+        let mut v = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut v.keys).insert(
+            second_admin_seed.client_key(),
+            KeyView {
+                permissions: Permissions::ALL,
+                name: Some("temp-admin".into()),
+                by: Some(admin_seed.client_key()),
+                changed: Slot(2),
+            },
+        );
+        backend.set_registry_view(Some(Arc::new(v)));
+        backend.grant_key(second_admin_seed.client_key(), Permissions::ALL);
+    }
+    backend.clear_admin_commands();
+    backend.script_admin_apply_then_err(AdminError::UnknownOutcome);
+    let self_rev_lost = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            second_admin,
+            "--timeout",
+            "3s",
+            "key",
+            "revoke",
+            &second_admin_seed.public_key(),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(self_rev_lost.status.code(), Some(4));
+    let self_rev_err = String::from_utf8_lossy(&self_rev_lost.stderr);
+    assert!(
+        self_rev_err.contains("earlier try of this command")
+            && self_rev_err.contains("may have made the change")
+            && self_rev_err.contains("look before you try again"),
+        "stderr={self_rev_err}"
+    );
+
+    // 8. Reconnect failing with `ClientError::Auth` after a disconnect on a
+    //    changing command (e.g. caller's key revoked between try 1 and
+    //    reconnect): exits 4 and still warns that the earlier try may have made
+    //    the change.
+    let third_admin_seed = NKeySeed::generate_user();
+    let third_admin_path = write_seed_file(dir.path(), "admin3.nk", &third_admin_seed);
+    let third_admin = third_admin_path.to_str().expect("utf8");
+    {
+        let mut v = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut v.keys).insert(
+            third_admin_seed.client_key(),
+            KeyView {
+                permissions: Permissions::ALL,
+                name: Some("third-admin".into()),
+                by: Some(admin_seed.client_key()),
+                changed: Slot(3),
+            },
+        );
+        backend.set_registry_view(Some(Arc::new(v)));
+        backend.grant_key(third_admin_seed.client_key(), Permissions::ALL);
+    }
+    backend.script_admin_apply_then_revoke(handle.clone());
+    let auth_after_disc = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            third_admin,
+            "--timeout",
+            "3s",
+            "node",
+            "drain",
+            "4",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(auth_after_disc.status.code(), Some(4));
+    let auth_err = String::from_utf8_lossy(&auth_after_disc.stderr);
+    assert!(
+        auth_err.contains("earlier try of this command")
+            && auth_err.contains("may have made the change")
+            && auth_err.contains("look before you try again"),
+        "stderr={auth_err}"
+    );
+
+    // 9. Special-cased refusal formatters in `report_client_error` (`node block`
+    //    + `change_pending`, and `unsafe` concerns) also keep the warning after
+    //    an uncertain try.
+    backend.script_admin(Err(AdminError::UnknownOutcome));
+    backend.script_admin(Ok(Err(Rejected::ChangePending)));
+    let block_pending = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "3s",
+            "node",
+            "block",
+            "4",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(block_pending.status.code(), Some(1));
+    let block_err = String::from_utf8_lossy(&block_pending.stderr);
+    assert!(
+        block_err.contains("voter reconfiguration is already pending")
+            && block_err.contains("earlier try of this command")
+            && block_err.contains("may have made the change"),
+        "stderr={block_err}"
+    );
+
+    backend.script_admin(Err(AdminError::UnknownOutcome));
+    backend.script_admin(Ok(Err(Rejected::Unsafe {
+        concerns: vec![autobus_core::registry::Concern::NoSequencer],
+    })));
+    let unsafe_after_uncertain = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "3s",
+            "node",
+            "drain",
+            "4",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(unsafe_after_uncertain.status.code(), Some(1));
+    let unsafe_err = String::from_utf8_lossy(&unsafe_after_uncertain.stderr);
+    assert!(
+        unsafe_err.contains("earlier try of this command")
+            && unsafe_err.contains("may have made the change"),
+        "stderr={unsafe_err}"
+    );
+
     handle.shutdown();
     task.await.expect("stopped");
 }
