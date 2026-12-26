@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use autobus_core::id::{ClientKey, NodeKey, ShardId};
 use autobus_core::ingress::AdminError;
-use autobus_core::registry::{Concern, NodeChange, NodeState, Rejected, SettingsChange};
+use autobus_core::registry::{Concern, NodeChange, Rejected, SettingsChange};
 
 use super::*;
 use crate::host::{Dial, Reached, reach_all_but};
@@ -100,6 +100,28 @@ impl Cluster {
         }
     }
 
+    fn remove_of(&self, node: u64) -> Command {
+        Command::Remove {
+            by: ADMIN,
+            node: NodeId(node),
+            expect: self.view().nodes[&NodeId(node)].changed,
+            force: false,
+        }
+    }
+
+    // A node that may be removed: it votes no more or never did, takes no
+    // seats, and enough others are left.
+    fn removable(&self) -> Option<u64> {
+        let left = self.in_service();
+        let view = self.view();
+        let takes_none = |node: &u64| {
+            let state = view.nodes[&NodeId(*node)].state;
+            matches!(state, NodeState::Draining | NodeState::Blocked)
+        };
+        let mut others = left.iter().copied().filter(|node| *node > VOTERS as u64);
+        others.find(takes_none).filter(|_| left.len() > VOTERS + 1)
+    }
+
     fn rebalance(&self) -> Command {
         let last = self.view().cluster.rebalance;
         Command::Rebalance {
@@ -127,7 +149,7 @@ impl Cluster {
         let node = 1 + dice.roll(self.members.len() as u64);
         let view = self.view();
         let blocked = self.blocked();
-        let command = match dice.roll(21) {
+        let command = match dice.roll(24) {
             0..=3 => self.drain_of(node, dice.roll(4) == 0),
             4..=6 => self.undrain_of(node),
             12 | 13 => self.block_of(node),
@@ -146,7 +168,13 @@ impl Cluster {
                 }
                 self.update_of(node, change)
             }
-            19.. => self.rebalance(),
+            19 | 20 => self.rebalance(),
+            21.. if let Some(node) = self.removable() => {
+                let mut log = self.log.borrow_mut();
+                log.registry.set_voters_hold_all(NodeId(through), true);
+                drop(log);
+                self.remove_of(node)
+            }
             kind => {
                 let change = match kind {
                     7 => SettingsChange {
@@ -231,7 +259,7 @@ impl Cluster {
             self.members[node as usize - 1].disk.set_full(false);
         }
         self.pass(1_000);
-        for node in self.nodes() {
+        for node in self.in_service() {
             self.insist(|cluster| {
                 let change = NodeChange {
                     weight: Some(1),
@@ -241,7 +269,7 @@ impl Cluster {
                 cluster.update_of(node, change)
             });
         }
-        for node in self.nodes() {
+        for node in self.in_service() {
             if self.view().has_place() {
                 break;
             }
@@ -264,8 +292,11 @@ impl Cluster {
         for (id, node) in view.nodes.iter() {
             assert!(!node.full, "seed {seed}: node {id:?}");
             let left = self.seats(id.0);
-            let drains = node.state == NodeState::Draining;
-            assert!(!drains || left == 0, "seed {seed}: {left} on node {id:?}");
+            let takes_none = matches!(node.state, NodeState::Draining | NodeState::Removed);
+            assert!(
+                !takes_none || left == 0,
+                "seed {seed}: {left} on node {id:?}"
+            );
         }
     }
 }

@@ -27,8 +27,8 @@ use autobus_core::queue::QueueName;
 use autobus_core::range::OffsetRange;
 use autobus_core::record::Record;
 use autobus_core::registry::{
-    Applied, Bootstrap, Command, CommitReport, ExpectedState, HaltReason, Outcome, Phase,
-    ProposalId, RegistryClient, RegistryEvent, RegistryView, RequestId, Settings, Trimmed,
+    Applied, Bootstrap, Command, CommitReport, ExpectedState, HaltReason, NodeState, Outcome,
+    Phase, ProposalId, RegistryClient, RegistryEvent, RegistryView, RequestId, Settings, Trimmed,
 };
 use autobus_core::store::{LocalStore as _, ReadItems, ReadPage, StoreEvent};
 use autobus_core::time::MonoTime;
@@ -437,6 +437,16 @@ impl Cluster {
 
     fn nodes(&self) -> std::ops::RangeInclusive<u64> {
         1..=self.members.len() as u64
+    }
+
+    // The nodes that nobody has removed.
+    fn in_service(&self) -> Vec<u64> {
+        let view = self.view();
+        let is_removed = |node: &u64| {
+            let known = view.nodes.get(&NodeId(*node));
+            known.is_some_and(|known| known.state == NodeState::Removed)
+        };
+        self.nodes().filter(|node| !is_removed(node)).collect()
     }
 
     fn start(&mut self, node: u64) {
@@ -2506,8 +2516,9 @@ struct Covered {
     trims_told: u64,
     by_time: [u64; 2],
     behind: u64,
-    // What an operator changed.
+    // What an operator changed, and the nodes that one removed.
     orders: u64,
+    removed: u64,
     // Files that were deleted since all in them was trimmed.
     files_gone: u64,
 }
@@ -2749,6 +2760,7 @@ fn check_disks(seed: u64, cluster: &Cluster, history: &History) {
     let History {
         view, seen, batch, ..
     } = history;
+    let in_service = cluster.in_service();
     let place = |position: Position| (position.epoch(), position.offset());
     let served: BTreeSet<_> = batch
         .items
@@ -2769,7 +2781,7 @@ fn check_disks(seed: u64, cluster: &Cluster, history: &History) {
         let key = ack.position.epoch_key(ack.shard);
         let log = cluster.log.borrow();
         let record = log.oracle.record(key, ack.position.offset());
-        let disks = cluster.on_disks(record.expect("it was acknowledged"));
+        let mut disks = cluster.on_disks(record.expect("it was acknowledged"));
         if !served.contains(&place(ack.position)) {
             // An acknowledged record may be given up only when no disk
             // has it.
@@ -2781,7 +2793,8 @@ fn check_disks(seed: u64, cluster: &Cluster, history: &History) {
             continue;
         }
         // An epoch is recovered when as many nodes as it had members hold
-        // what is left of it.
+        // what is left of it. One that is removed counts no more.
+        disks.retain(|node| in_service.contains(node));
         let epoch = view.epoch(key).expect("a retained epoch");
         assert!(
             epoch.phase != Phase::Recovered || disks.len() >= epoch.replicas.len(),
@@ -2796,7 +2809,7 @@ fn check_disks(seed: u64, cluster: &Cluster, history: &History) {
 // without a record that is needed.
 fn check_files(seed: u64, cluster: &Cluster, last: u64) {
     let needed = format!("payload-{last}");
-    for node in cluster.nodes() {
+    for node in cluster.in_service() {
         let files = cluster.files_of(node);
         // None escaped the look that is taken each time that time passes.
         let seen = cluster.files[node as usize - 1].keys().copied();
@@ -2890,6 +2903,10 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
         .find(|name| shard_of(name, SHARDS) == shard_of(&queue("orders"), SHARDS))
         .expect("a queue in every shard");
     for step in 0..40 {
+        // One that is removed goes on until it hears of it. Nobody starts it
+        // again.
+        let in_service = cluster.in_service();
+        let whole = in_service.iter().all(|node| cluster.running(*node));
         let running = cluster.running_nodes();
         // Somebody reads all the while, from each node in turn. Every
         // other read waits for something to deliver. The dice have no
@@ -2966,9 +2983,9 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
                 let ms = [1, 25, 600, 3_100, 5_100][dice.roll(5) as usize];
                 cluster.pass(ms);
             }
-            70..=77 if running.len() == count => {
-                let node = running[dice.roll(nodes) as usize];
-                let others = running.iter().filter(|other| power && **other != node);
+            70..=77 if whole => {
+                let node = in_service[dice.roll(in_service.len() as u64) as usize];
+                let others = in_service.iter().filter(|other| power && **other != node);
                 for other in others.clone() {
                     cluster.drop_node(*other, true, &mut seen);
                 }
@@ -2981,14 +2998,14 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
                     covered.damaged += 1;
                 }
             }
-            78..=85 if running.len() == count => {
-                let node = running[dice.roll(nodes) as usize];
+            78..=85 if whole => {
+                let node = in_service[dice.roll(in_service.len() as u64) as usize];
                 cluster.leave(node, &mut seen);
                 covered.leaves += 1;
             }
             86..=93 => {
-                if let Some(node) = (1..=nodes).find(|node| !cluster.running(*node)) {
-                    cluster.start(node);
+                if let Some(node) = in_service.iter().find(|node| !cluster.running(**node)) {
+                    cluster.start(*node);
                 }
             }
             94..=97 => {
@@ -3023,7 +3040,7 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     for (a, b) in &pairs {
         cluster.heal(*a, *b);
     }
-    for node in 1..=nodes {
+    for node in cluster.in_service() {
         if !cluster.running(node) {
             cluster.start(node);
         }
@@ -3092,9 +3109,18 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     }
     // At rest every node runs, and the shard takes a publish and serves
     // it: whatever recovery was owed is done.
-    for node in 1..=nodes {
-        assert_eq!(cluster.core(node).status(), Status::Running, "seed {seed}");
+    let in_service = cluster.in_service();
+    for node in &in_service {
+        assert_eq!(cluster.core(*node).status(), Status::Running, "seed {seed}");
     }
+    for node in cluster.running_nodes() {
+        let core = cluster.core(node);
+        assert!(
+            in_service.contains(&node) || !core.is_ready(),
+            "seed {seed}: node {node} is removed and takes clients"
+        );
+    }
+    covered.removed = nodes - in_service.len() as u64;
     // Only the registry can have begun to move the shard at this very moment.
     // That is over in less than a second.
     let id = shard_of(&queue("orders"), SHARDS);
@@ -3127,8 +3153,9 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     );
     // Every node serves the same queue: every record with all it
     // carries, every gap, and the same cursor to go on from.
-    let mut batches: Vec<ReadBatch> = (1..=nodes)
-        .map(|node| cluster.read_whole(node, "orders"))
+    let mut batches: Vec<ReadBatch> = in_service
+        .iter()
+        .map(|node| cluster.read_whole(*node, "orders"))
         .collect();
     for other in &batches[1..] {
         assert_eq!(batches[0], *other, "seed {seed}");
@@ -3158,7 +3185,7 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     let History { seen, batch, .. } = &history;
     // Nothing is due in the past once the cluster is at rest.
     let now = MonoTime::from_millis(cluster.clock.0.0.get());
-    for node in 1..=nodes {
+    for node in in_service {
         let due = cluster.core(node).next_deadline();
         assert!(
             due.is_none_or(|due| due > now),
@@ -4789,6 +4816,7 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
         total.trims_told += covered.trims_told;
         total.behind += covered.behind;
         total.orders += covered.orders;
+        total.removed += covered.removed;
         total.files_gone += covered.files_gone;
         for (total, covered) in total.by_time.iter_mut().zip(covered.by_time) {
             *total += covered;
@@ -4821,6 +4849,9 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
     let by_time = total.by_time.iter().all(|reads| *reads >= runs);
     assert!(!setting.trims || by_time, "{total:?}");
     assert!(!setting.moves || total.orders >= 3 * runs, "{total:?}");
+    // While everything is retained, few have no copy that is still needed.
+    let removes = setting.moves && setting.trims;
+    assert!(!removes || total.removed >= runs / 20, "{total:?}");
     assert!(!setting.apart || total.apart >= runs / 4, "{total:?}");
 }
 
