@@ -12886,6 +12886,19 @@ async fn cli_cluster_admit_clients_info_admins_only_and_destroyed_node_list() {
     let v_after: serde_json::Value = serde_json::from_slice(&after_json.stdout).expect("json");
     assert_eq!(v_after["admins_only"], false);
 
+    // 7. Unblocking destroyed node 2 explains that it was destroyed and cannot be unblocked.
+    let unblock_destroyed = run_cli(
+        &["--server", &url, "--key", admin, "node", "unblock", "2"],
+        None,
+    )
+    .await;
+    assert_eq!(unblock_destroyed.status.code(), Some(1));
+    let unblock_err = String::from_utf8_lossy(&unblock_destroyed.stderr);
+    assert!(
+        unblock_err.contains("destroyed") && unblock_err.contains("cannot be unblocked"),
+        "stderr={unblock_err}"
+    );
+
     handle.shutdown();
     task.await.expect("stopped");
 }
