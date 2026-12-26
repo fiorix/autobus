@@ -583,7 +583,7 @@ fn a_stopped_node_can_be_looked_at_and_a_running_one_cannot() {
     let found = |json: &serde_json::Value| {
         let on_record = json["store"]["epochs"].as_array().cloned();
         let mut on_record = on_record.expect("epochs").into_iter();
-        let at = on_record.position(|epoch| epoch["committed"] == 20);
+        let at = on_record.position(|epoch| epoch["tail"] == 20);
         json["store"]["checked"]["epochs"][at.expect("the epoch with the records")].clone()
     };
     assert_eq!(found(&whole)["whole_through"], 20);

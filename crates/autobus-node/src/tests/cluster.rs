@@ -1966,6 +1966,49 @@ fn evidence_counts_only_from_the_node_it_is_about() {
 }
 
 #[test]
+fn a_boot_speaks_for_its_store_across_generations() {
+    use crate::core::speaks_for;
+    use autobus_core::id::{Epoch, EpochKey, ShardId};
+    use autobus_core::registry::{FenceReceipt, SealAnswer};
+    use autobus_core::wire::{Reply, Stop};
+    let boot = |generation, slot| Incarnation {
+        generation,
+        node: NodeId(2),
+        boot_slot: Slot(slot),
+    };
+    let before = autobus_core::id::GenerationId([9; 16]);
+    let (member, now) = (boot(before, 6), boot(GENERATION, 40));
+    let key = EpochKey {
+        generation: before,
+        shard: ShardId(0),
+        epoch: Epoch::new(1).expect("an epoch"),
+    };
+    let fence = FenceReceipt {
+        key,
+        member,
+        answered_by: now,
+        applied: Slot(41),
+    };
+    let stop = Stop {
+        key,
+        sequencer: member,
+        required_slot: Slot(41),
+    };
+    let exited = autobus_shard::coordinator::exited(now, &stop).expect("it attests");
+    let mut dropped = Vec::new();
+    for (what, reply) in [
+        ("Exited", exited),
+        ("Fenced", Reply::Fenced(fence)),
+        ("Sealed", Reply::Sealed(SealAnswer { fence, tail: None })),
+    ] {
+        if !speaks_for(now, &reply) {
+            dropped.push(what);
+        }
+    }
+    assert!(dropped.is_empty(), "dropped on arrival: {dropped:?}");
+}
+
+#[test]
 fn a_member_that_lost_its_tail_copies_it_back_and_the_epoch_recovers() {
     let mut cluster = Cluster::new();
     let (sequencer, member, third) = others(&cluster, "orders");
@@ -2422,7 +2465,8 @@ impl Cluster {
         unreachable!("an epoch has an end")
     }
 
-    // A node leaves in order, however long the others take to let it.
+    // A node leaves in order, however long the others take to let it. One
+    // that hears meanwhile that it is removed stops for that reason.
     fn leave(&mut self, node: u64, seen: &mut BTreeMap<u64, Seen>) {
         self.core(node).stop();
         for _ in 0..20 {
@@ -2435,7 +2479,13 @@ impl Cluster {
                 break;
             }
         }
-        assert_eq!(self.core(node).status(), Status::Stopped, "node {node}");
+        let status = self.core(node).status();
+        let is_removed = !self.in_service().contains(&node);
+        assert!(
+            status == Status::Stopped
+                || is_removed && status == Status::Halted(HaltReason::Removed),
+            "node {node}: {status:?}"
+        );
         self.drop_node(node, false, seen);
     }
 

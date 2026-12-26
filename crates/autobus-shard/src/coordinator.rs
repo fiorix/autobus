@@ -1025,8 +1025,9 @@ impl Coordinator {
     ) -> (Vec<Incarnation>, Vec<Incarnation>) {
         let here = |node: &NodeId| {
             let known = self.view.nodes.get(node)?;
+            // Booted in the generation of today, whatever that of the epoch.
             let boot = Incarnation {
-                generation: epoch.key.generation,
+                generation: self.me.generation,
                 node: *node,
                 boot_slot: known.boot?,
             };
@@ -1404,8 +1405,9 @@ impl Coordinator {
             || recovery.stop_behind.is_some_and(|at| now >= at);
         let whole = retained(epoch.repair_from(), decision.end, &decision.losses);
         let mut stretches = pieces(&whole, &recovery.cuts);
-        // The boot that holds each member's store now. A receipt counts
-        // only from that boot, so that is the one to ask. A node that has
+        // The boot that holds each member's store now, of the generation of
+        // today. A receipt counts only from that boot, so that is the one to
+        // ask. A node that has
         // not booted, or is blocked or removed, or whose boot is banned,
         // can give no word that counts and is not asked.
         let mut holders: Vec<Incarnation> = epoch
@@ -1414,8 +1416,9 @@ impl Coordinator {
             .filter_map(|member| match self.view.nodes.get(&member.node) {
                 Some(node) if matches!(node.state, NodeState::Blocked | NodeState::Removed) => None,
                 Some(node) => node.boot.map(|boot_slot| Incarnation {
+                    generation: self.me.generation,
+                    node: member.node,
                     boot_slot,
-                    ..*member
                 }),
                 // The registry never forgets a node. A view without it is
                 // a partial one, and the member is asked as assigned.
@@ -7865,5 +7868,126 @@ mod tests {
         nothing_stays_due(&coordinator, at(1_001));
         coordinator.on_timeout(at(60_000), &mut out);
         nothing_stays_due(&coordinator, at(60_000));
+    }
+
+    // An epoch of the generation before, decided, and members that run in the
+    // one of today.
+    #[test]
+    fn the_copies_of_an_old_epoch_are_asked_of_the_boots_of_today() {
+        let before = GenerationId([9; 16]);
+        let old = |inc: Incarnation| Incarnation {
+            generation: before,
+            ..inc
+        };
+        let mut view = (*handoff(3, Phase::Decided, 30, |epoch| {
+            epoch.key.generation = before;
+            epoch.sequencer = old(epoch.sequencer);
+            for replica in &mut epoch.replicas {
+                *replica = old(*replica);
+            }
+            epoch.superseded = Some(Slot(9));
+            epoch.decision = Some(Decision {
+                decided_at: Slot(25),
+                version: 0,
+                end: offset(10),
+                losses: Vec::new(),
+                sources: Vec::new(),
+                retained_bytes: Some(0),
+            });
+        }))
+        .clone();
+        let mut cluster = (*view.cluster).clone();
+        cluster.generations = vec![before, me().generation];
+        view.cluster = Arc::new(cluster);
+        let view = with_nodes(
+            Arc::new(view),
+            &[
+                (1, node_view(true, 20)),
+                (2, node_view(true, 21)),
+                (3, node_view(true, 22)),
+            ],
+        );
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        let asked: Vec<Incarnation> = out
+            .iter()
+            .filter_map(|output| match output {
+                Output::Send {
+                    request: Request::Verify(call),
+                    ..
+                } => Some(call.to),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked.len(), 3);
+        for boot in asked {
+            assert_eq!(boot.generation, me().generation, "{boot:?} never ran");
+        }
+        let calls = verifications(&out);
+        out.clear();
+        for (n, call) in calls.into_iter().enumerate() {
+            coordinator.on_reply(at(10 + n as u64), verified(call, 25), &mut out);
+        }
+        let commands = proposals(&out);
+        assert!(
+            commands
+                .iter()
+                .flatten()
+                .any(|c| matches!(c, Command::Recovered { .. })),
+            "{commands:?}"
+        );
+    }
+
+    #[test]
+    fn an_old_epoch_is_sealed_by_the_boots_of_today() {
+        let before = GenerationId([9; 16]);
+        let old = |inc: Incarnation| Incarnation {
+            generation: before,
+            ..inc
+        };
+        let mut view = (*handoff(3, Phase::Closing, 30, |epoch| {
+            epoch.key.generation = before;
+            epoch.sequencer = old(epoch.sequencer);
+            for replica in &mut epoch.replicas {
+                *replica = old(*replica);
+            }
+        }))
+        .clone();
+        let mut cluster = (*view.cluster).clone();
+        cluster.generations = vec![before, me().generation];
+        view.cluster = Arc::new(cluster);
+        let nodes = [
+            (1, node_view(true, 20)),
+            (2, node_view(true, 21)),
+            (3, node_view(true, 22)),
+        ];
+        let view = with_nodes(Arc::new(view), &nodes);
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        let asked = out
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o,
+                    Output::Send {
+                        request: Request::Seal(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(asked, 3);
+        out.clear();
+        for node in 1..=3 {
+            let mut told = answer(node, true, 100);
+            told.fence.key.generation = before;
+            told.fence.member = old(told.fence.member);
+            told.fence.answered_by = incarnation(node, 19 + node);
+            coordinator.on_reply(at(10 + node), Reply::Sealed(told), &mut out);
+        }
+        let commands = proposals(&out);
+        assert!(!commands.is_empty());
     }
 }
