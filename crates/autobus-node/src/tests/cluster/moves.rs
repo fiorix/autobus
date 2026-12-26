@@ -690,8 +690,10 @@ fn the_removal_of_a_voter_is_not_even_proposed() {
         cluster.core(2).admin(53, other, theirs.clone());
         cluster.settle();
         let answers = cluster.core(2).take_answers();
-        let refused = Answer::Outcome(Ok(Err(Rejected::NotPermitted)));
-        assert_eq!(answers, [(53, refused)]);
+        let [(53, Answer::Outcome(refused))] = &answers[..] else {
+            panic!("{answers:?}");
+        };
+        assert_eq!(*refused, Ok(Err(Rejected::NotPermitted)));
     }
 }
 
@@ -705,11 +707,8 @@ fn clients_are_sent_to_no_node_that_takes_none() {
         NodeState::Removed,
     ];
     for (node, state) in Arc::make_mut(&mut view.nodes).values_mut().zip(states) {
-        *node = Arc::new(NodeView {
-            url: node.url.replace("https", "wss"),
-            state,
-            ..(**node).clone()
-        });
+        node.url = node.url.replace("https", "wss");
+        node.state = state;
     }
     let urls = crate::daemon::connect_urls(&view);
     assert_eq!(urls, ["node-1.test:443", "node-2.test:443"]);
