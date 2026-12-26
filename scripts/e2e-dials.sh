@@ -6,18 +6,27 @@
 #      publisher and reader working without pause. All new connections work.
 #   2. Node 4's certificate expires and nginx reloads: existing peer links stay
 #      up on the old nginx worker, yet node 4 is marked down within a bounded
-#      time for fresh_dial, its shards move elsewhere, and no acknowledged
-#      record is lost.
+#      time for fresh_dial, its shards move elsewhere, operator logs say why,
+#      and no acknowledged record is lost.
 #   3. Node 4 gets a good certificate again and nginx reloads: it comes back up
-#      without a restart.
-#   4. All four certificates expire at once: no node is marked down for at
-#      least three dial intervals, publishes and reads keep going over the
-#      existing links, and every voter prints its alert.
-#   5. All four certificates are replaced with good ones: every voter prints
-#      that new connections work again.
-#   6. While all four certificates have expired again, node 4 is restarted: it
-#      cannot come back while expired, the cluster keeps serving on the other
-#      three, and node 4 comes back once good certificates are restored.
+#      without a restart and operator logs confirm it.
+#   4. Certificates expire one after the other: node 4 goes down for fresh_dial,
+#      then node 3 expires so voters 1 and 2 reach fewer than half of the other
+#      nodes, print their alert, and take back their suspicions so node 4 comes
+#      back up without its certificate being fixed; then node 2 expires while
+#      node 1 stays good (voter 1 reports reaching 0 of 3, voter 3 reports
+#      reaching 1 of 3, all four nodes remain up with zero suspects, and pub
+#      and read keep going); then certificates are restored and every voter
+#      clears its alert.
+#   5. All four certificates expire at once: every voter alerts reaching 0 of 3
+#      other nodes, no node is marked down for at least three dial intervals,
+#      and publishes and reads keep going over the existing links.
+#   6. All four certificates are replaced with good ones: every voter prints
+#      that new connections reach enough other nodes again.
+#   7. While all four certificates have expired again, node 4 is restarted:
+#      voters keep zero stale suspicions, node 4 cannot come back while
+#      expired, the cluster keeps serving on the other three, and node 4 comes
+#      back once good certificates are restored.
 #
 # nginx plays the proxies, openssl the CA and handshake probe, and curl checks
 # node readiness. Where one of them is missing the script says so and checks
@@ -311,6 +320,19 @@ wait_nodes_up() {
     fail "node $query did not see $want nodes up (saw $(nodes_up_count_plain "$query"))"
 }
 
+ALERT_PAT="ALERT: new connections of this node reach only "
+CLEAR_PAT="new connections of this node reach enough other nodes again"
+
+expect_wss_expired() {
+    node=$1
+    label=$2
+    if "$BIN" --ca "$DIR/ca.pem" --server "$(url "$node")" info > /dev/null 2> "$DIR/tls_check.err"; then
+        fail "$label: new wss:// connection to node $node succeeded after cert expired"
+    fi
+    grep -qi "certificate\|expired" "$DIR/tls_check.err" \
+        || fail "$label: new connection to node $node failed for unexpected reason: $(cat "$DIR/tls_check.err")"
+}
+
 wait_node_up_state() {
     query=$1
     target=$2
@@ -322,6 +344,19 @@ wait_node_up_state() {
         sleep 0.1
     done
     fail "node $target did not reach up=$want (stayed $(node_field_plain "$query" "$target" 4))"
+}
+
+wait_node_suspects() {
+    query=$1
+    target=$2
+    want=$3
+    limit=${4:-200}
+    for _ in $(seq 1 "$limit"); do
+        got=$(node_field_plain "$query" "$target" 10)
+        [ "$got" = "$want" ] && return 0
+        sleep 0.1
+    done
+    fail "node $target suspects did not reach '$want' (stayed '$(node_field_plain "$query" "$target" 10)')"
 }
 
 wait_shards_open() {
@@ -617,7 +652,7 @@ READ_PID=$!
 
 wait_traffic_advances 5 200
 for v in 1 2 3; do
-    expect "$(count_matches "ALERT: no new connection" "$DIR/run$v.log")" 0 \
+    expect "$(count_matches "$ALERT_PAT" "$DIR/run$v.log")" 0 \
         "no alert on voter $v in step 1"
 done
 echo "step 1: ok (4 nodes up, 3 voters, pub=$(count_lines "$DIR/pub.acks"), read=$(count_lines "$DIR/read.out"))"
@@ -633,11 +668,7 @@ set_cert 4 expired
 reload_proxy
 T2_START=$(now_ms)
 wait_tls_state 4 expired
-if "$BIN" --ca "$DIR/ca.pem" --server "$(url 4)" info > /dev/null 2> "$DIR/s2_tls.err"; then
-    fail "step 2: new wss:// connection to node 4 succeeded after cert expired"
-fi
-grep -qi "certificate\|expired" "$DIR/s2_tls.err" \
-    || fail "step 2: new connection to node 4 failed for unexpected reason: $(cat "$DIR/s2_tls.err")"
+expect_wss_expired 4 "step 2"
 for n in 1 2 3; do
     OUT=$(client "$n" info)
 done
@@ -699,8 +730,8 @@ done
 wait_new_log 4 "$S2_LINE_4" "this node counts as down: new connections to it fail from nodes " 200
 
 for v in 1 2 3; do
-    expect "$(count_matches "ALERT: no new connection" "$DIR/run$v.log")" 0 \
-        "no dials-nobody alert on voter $v in step 2"
+    expect "$(count_matches "$ALERT_PAT" "$DIR/run$v.log")" 0 \
+        "no dials-few alert on voter $v in step 2"
 done
 READY4_S2=$(ready_code 4)
 echo "step 2: ok (node 4 down in ${T2_DOWN_MS}ms via fresh_dial while old links stayed up; shards moved in ${T2_SHARDS_MS}ms: shard $SHARD4 epoch $EPOCH_BEFORE_S2->$EPOCH_AFTER_S2 seq=$SEQ_AFTER_S2; node 4 ready=$READY4_S2; acks=$ACKS_S2)"
@@ -727,6 +758,7 @@ T3_UP_MS=$(elapsed_ms "$T3_START")
 expect "$(node_field_plain 1 4 9)" "$BOOT4_S3" "step 3: node 4 boot slot unchanged (no restart)"
 wait_ready 4 200 200
 T3_READY_MS=$(elapsed_ms "$T3_START")
+wait_node_suspects 1 4 0 200
 for v in 1 2 3; do
     eval "base=\$S3_LINE_$v"
     wait_new_log "$v" "$base" "node 4 is up again" 200
@@ -741,171 +773,302 @@ for n in 1 2 3 4; do
     tail -n "+$((base + 1))" "$DIR/run$n.log" | sed "s/^/  node $n: /"
 done
 
-echo "== step 4: all four certificates expire at once"
-ALERT_PAT="ALERT: no new connection of this node works to any other node"
-CLEAR_PAT="new connections of this node work again"
+echo "== step 4: staggered expiry (node 4, then 3, then 2, with node 1 still good)"
 for n in 1 2 3 4; do
-    eval "S4_LINE_$n=$(count_lines "$DIR/run$n.log")"
+    wait_node_suspects 1 "$n" 0 100
+    eval "S4A_LINE_$n=$(count_lines "$DIR/run$n.log")"
 done
+
+# 4a: node 4 expires first and goes down for fresh_dial; no voter alerts yet.
+set_cert 4 expired
+reload_proxy
+T4A_START=$(now_ms)
+wait_tls_state 4 expired
+expect_wss_expired 4 "step 4a"
+for n in 1 2 3; do
+    OUT=$(client "$n" info)
+done
+wait_node_up_state 1 4 no 200
+T4A_DOWN_MS=$(elapsed_ms "$T4A_START")
+wait_node_suspects 1 4 "3 fresh_dial" 200
 for v in 1 2 3; do
-    eval "S4_ALERT_BEFORE_$v=$(count_matches "$ALERT_PAT" "$DIR/run$v.log")"
+    expect "$(count_matches "$ALERT_PAT" "$DIR/run$v.log")" 0 \
+        "step 4a: no alert on voter $v when only node 4 expired"
+done
+echo "step 4a: node 4 down in ${T4A_DOWN_MS}ms (suspects=$(node_field_plain 1 4 10))"
+
+# 4b: node 3 expires next (nodes 1 and 2 remain good). Voters 1 and 2 reach
+# only 1 of 3 other nodes (< half), alert, and take back their fresh_dial
+# suspicions so node 4 comes back up without its certificate being fixed.
+for n in 1 2 3 4; do
+    eval "S4B_LINE_$n=$(count_lines "$DIR/run$n.log")"
+done
+set_cert 3 expired
+reload_proxy
+T4B_START=$(now_ms)
+wait_tls_state 3 expired
+expect_wss_expired 3 "step 4b"
+for n in 1 2; do
+    OUT=$(client "$n" info)
+done
+for v in 1 2; do
+    eval "base=\$S4B_LINE_$v"
+    wait_new_log "$v" "$base" "ALERT: new connections of this node reach only 1 of 3 other nodes\." 200
+done
+T4B_ALERT_MS=$(elapsed_ms "$T4B_START")
+wait_node_up_state 1 4 yes 200
+T4B_BACK_MS=$(elapsed_ms "$T4B_START")
+wait_ready 4 200 200
+for v in 1 2 3; do
+    eval "base=\$S4B_LINE_$v"
+    wait_new_log "$v" "$base" "node 4 is up again" 200
+done
+wait_new_log 4 "$S4B_LINE_4" "this node counts as up again" 200
+expect "$(nodes_up_count_plain 1)" 4 "step 4b: all 4 nodes up once voters 1 and 2 reach fewer than half"
+expect "$(count_matches "$ALERT_PAT" "$DIR/run3.log")" 0 \
+    "step 4b: voter 3 still reaches nodes 1 and 2 (2 of 3) so must not alert yet"
+expect_wss_expired 4 "step 4b (node 4 still expired)"
+wait_traffic_advances 5 200
+echo "step 4b: voters 1 and 2 alerted (1 of 3) in ${T4B_ALERT_MS}ms; node 4 back up in ${T4B_BACK_MS}ms without cert fix (suspects=$(node_field_plain 1 4 10), node 3 up=$(node_field_plain 1 3 4))"
+
+# 4c: node 2 expires next (only node 1 stays good). Voter 1 drops from 1 of 3
+# to 0 of 3 (prints another alert), voter 3 drops to 1 of 3 (alerts and takes
+# back its suspicion of node 4), and all four nodes stay up with zero suspects.
+for n in 1 2 3 4; do
+    eval "S4C_LINE_$n=$(count_lines "$DIR/run$n.log")"
+done
+set_cert 2 expired
+reload_proxy
+T4C_START=$(now_ms)
+wait_tls_state 2 expired
+expect_wss_expired 2 "step 4c"
+OUT=$(client 1 info)
+wait_new_log 1 "$S4C_LINE_1" "ALERT: new connections of this node reach only 0 of 3 other nodes\." 200
+T4C_V1_MS=$(elapsed_ms "$T4C_START")
+wait_new_log 3 "$S4C_LINE_3" "ALERT: new connections of this node reach only 1 of 3 other nodes\." 200
+T4C_V3_MS=$(elapsed_ms "$T4C_START")
+for n in 1 2 3 4; do
+    wait_node_suspects 1 "$n" 0 200
+done
+S4C_PUB_BEFORE=$(count_lines "$DIR/pub.acks")
+S4C_READ_BEFORE=$(count_lines "$DIR/read.out")
+T4C_HOLD_START=$(now_ms)
+while [ "$(elapsed_ms "$T4C_HOLD_START")" -lt 4000 ]; do
+    check_workers_alive
+    expect "$(nodes_up_count_plain 1)" 4 "step 4c: all 4 nodes must remain up with only node 1 good"
+    for n in 1 2 3 4; do
+        expect "$(node_field_plain 1 "$n" 10)" 0 "step 4c: node $n must carry 0 suspects"
+    done
+    sleep 0.25
+done
+T4C_HOLD_MS=$(elapsed_ms "$T4C_HOLD_START")
+S4C_PUB_DELTA=$(( $(count_lines "$DIR/pub.acks") - S4C_PUB_BEFORE ))
+S4C_READ_DELTA=$(( $(count_lines "$DIR/read.out") - S4C_READ_BEFORE ))
+[ "$S4C_PUB_DELTA" -ge 5 ] || fail "step 4c: publisher stalled during hold (delta=$S4C_PUB_DELTA)"
+[ "$S4C_READ_DELTA" -ge 5 ] || fail "step 4c: reader stalled during hold (delta=$S4C_READ_DELTA)"
+OUT=$(client 1 info)
+for n in 2 3 4; do
+    expect_wss_expired "$n" "step 4c (hold end)"
+done
+echo "step 4c: v1 alerted 0 of 3 in ${T4C_V1_MS}ms, v3 alerted 1 of 3 in ${T4C_V3_MS}ms; held ${T4C_HOLD_MS}ms with 4/4 up and 0 suspects (pub +${S4C_PUB_DELTA}, read +${S4C_READ_DELTA})"
+
+# 4d: restore certificates on nodes 2, 3, and 4; all three voters clear.
+for v in 1 2 3; do
+    eval "S4D_CLEAR_BEFORE_$v=$(count_matches "$CLEAR_PAT" "$DIR/run$v.log")"
+done
+for n in 2 3 4; do
+    set_cert "$n" good
+done
+reload_proxy
+T4D_START=$(now_ms)
+for n in 2 3 4; do
+    wait_tls_state "$n" ok
+done
+S4D_CLEAR_TIMES=""
+for v in 1 2 3; do
+    eval "before=\$S4D_CLEAR_BEFORE_$v"
+    wait_matches_gt "$v" "$CLEAR_PAT" "$before" 200
+    t=$(elapsed_ms "$T4D_START")
+    S4D_CLEAR_TIMES="$S4D_CLEAR_TIMES v$v=${t}ms"
+done
+for n in 1 2 3 4; do
+    OUT=$(client "$n" info)
+    wait_node_suspects 1 "$n" 0 100
+done
+expect "$(nodes_up_count_plain 1)" 4 "step 4d: all 4 nodes up after restore"
+wait_traffic_advances 5 200
+echo "step 4: ok (staggered expiry cleared:$S4D_CLEAR_TIMES; all 4 wss:// connections work)"
+echo "step 4: voter alert/clear log lines during step 4:"
+for v in 1 2 3; do
+    eval "base=\$S4A_LINE_$v"
+    tail -n "+$((base + 1))" "$DIR/run$v.log" | sed "s/^/  node $v: /"
+done
+
+echo "== step 5: all four certificates expire at once"
+for n in 1 2 3 4; do
+    eval "S5_LINE_$n=$(count_lines "$DIR/run$n.log")"
 done
 
 for n in 1 2 3 4; do
     set_cert "$n" expired
 done
 reload_proxy
-T4_START=$(now_ms)
+T5_START=$(now_ms)
 for n in 1 2 3 4; do
     wait_tls_state "$n" expired
 done
-if "$BIN" --ca "$DIR/ca.pem" --server "$(url 1)" info > /dev/null 2> "$DIR/s4_tls.err"; then
-    fail "step 4: new wss:// connection to node 1 succeeded while all certs expired"
-fi
-grep -qi "certificate\|expired" "$DIR/s4_tls.err" \
-    || fail "step 4: new connection failed for unexpected reason: $(cat "$DIR/s4_tls.err")"
+expect_wss_expired 1 "step 5"
 
-# Every voter must print its ALERT and the TLS error on failed new connections to every other node within a bounded time (20s).
-S4_ALERT_TIMES=""
+# Every voter must print its ALERT (0 of 3) and the TLS error on failed new connections to every other node within a bounded time (20s).
+S5_ALERT_TIMES=""
 for v in 1 2 3; do
-    eval "before=\$S4_ALERT_BEFORE_$v"
-    eval "base=\$S4_LINE_$v"
-    wait_matches_gt "$v" "$ALERT_PAT" "$before" 200
-    t=$(elapsed_ms "$T4_START")
-    S4_ALERT_TIMES="$S4_ALERT_TIMES v$v=${t}ms"
+    eval "base=\$S5_LINE_$v"
+    wait_new_log "$v" "$base" "ALERT: new connections of this node reach only 0 of 3 other nodes\." 200
+    t=$(elapsed_ms "$T5_START")
+    S5_ALERT_TIMES="$S5_ALERT_TIMES v$v=${t}ms"
     for other in 1 2 3 4; do
         [ "$other" = "$v" ] && continue
         wait_new_log "$v" "$base" "new connections to node $other fail: .*certificate expired" 200
     done
 done
+for n in 1 2 3 4; do
+    wait_node_suspects 1 "$n" 0 200
+done
 
 # Hold for at least three dial intervals (4000ms > 3 * 1000ms) after all alerts:
 # no node may be marked down, and publishes + reads keep advancing over open links.
-S4_PUB_BEFORE=$(count_lines "$DIR/pub.acks")
-S4_READ_BEFORE=$(count_lines "$DIR/read.out")
-T4_HOLD_START=$(now_ms)
-while [ "$(elapsed_ms "$T4_HOLD_START")" -lt 4000 ]; do
+S5_PUB_BEFORE=$(count_lines "$DIR/pub.acks")
+S5_READ_BEFORE=$(count_lines "$DIR/read.out")
+T5_HOLD_START=$(now_ms)
+while [ "$(elapsed_ms "$T5_HOLD_START")" -lt 4000 ]; do
     check_workers_alive
     up=$(nodes_up_count_plain 1)
-    expect "$up" 4 "step 4: all 4 nodes must remain up while all certs expired"
+    expect "$up" 4 "step 5: all 4 nodes must remain up while all certs expired"
+    for n in 1 2 3 4; do
+        expect "$(node_field_plain 1 "$n" 10)" 0 "step 5: node $n must carry 0 suspects while all certs expired"
+    done
     sleep 0.25
 done
-T4_HOLD_MS=$(elapsed_ms "$T4_HOLD_START")
-S4_PUB_DELTA=$(( $(count_lines "$DIR/pub.acks") - S4_PUB_BEFORE ))
-S4_READ_DELTA=$(( $(count_lines "$DIR/read.out") - S4_READ_BEFORE ))
-[ "$S4_PUB_DELTA" -ge 5 ] || fail "step 4: publisher stalled during hold (delta=$S4_PUB_DELTA)"
-[ "$S4_READ_DELTA" -ge 5 ] || fail "step 4: reader stalled during hold (delta=$S4_READ_DELTA)"
-S4_NODE4_ALERTS=$(count_matches "$ALERT_PAT" "$DIR/run4.log")
-echo "step 4: ok (alerts:$S4_ALERT_TIMES; held ${T4_HOLD_MS}ms >= 3 dial intervals with 4/4 up; pub +${S4_PUB_DELTA}, read +${S4_READ_DELTA}; node 4 alerts=$S4_NODE4_ALERTS)"
-echo "step 4: node log lines during step 4:"
-for n in 1 2 3 4; do
-    eval "base=\$S4_LINE_$n"
-    tail -n "+$((base + 1))" "$DIR/run$n.log" | sed "s/^/  node $n: /"
-done
-
-echo "== step 5: all four certificates are replaced with good ones"
-for n in 1 2 3 4; do
-    eval "S5_LINE_$n=$(count_lines "$DIR/run$n.log")"
-done
-for v in 1 2 3; do
-    eval "S5_CLEAR_BEFORE_$v=$(count_matches "$CLEAR_PAT" "$DIR/run$v.log")"
-done
-
-for n in 1 2 3 4; do
-    set_cert "$n" good
-done
-reload_proxy
-T5_START=$(now_ms)
-for n in 1 2 3 4; do
-    wait_tls_state "$n" ok
-done
-
-S5_CLEAR_TIMES=""
-for v in 1 2 3; do
-    eval "before=\$S5_CLEAR_BEFORE_$v"
-    wait_matches_gt "$v" "$CLEAR_PAT" "$before" 200
-    t=$(elapsed_ms "$T5_START")
-    S5_CLEAR_TIMES="$S5_CLEAR_TIMES v$v=${t}ms"
-done
-
-for n in 1 2 3 4; do
-    OUT=$(client "$n" info)
-done
-expect "$(nodes_up_count_plain 1)" 4 "step 5: all 4 nodes up"
-wait_traffic_advances 5 200
-echo "step 5: ok (cleared:$S5_CLEAR_TIMES; all 4 wss:// connections work)"
+T5_HOLD_MS=$(elapsed_ms "$T5_HOLD_START")
+S5_PUB_DELTA=$(( $(count_lines "$DIR/pub.acks") - S5_PUB_BEFORE ))
+S5_READ_DELTA=$(( $(count_lines "$DIR/read.out") - S5_READ_BEFORE ))
+[ "$S5_PUB_DELTA" -ge 5 ] || fail "step 5: publisher stalled during hold (delta=$S5_PUB_DELTA)"
+[ "$S5_READ_DELTA" -ge 5 ] || fail "step 5: reader stalled during hold (delta=$S5_READ_DELTA)"
+S5_NODE4_ALERTS=$(count_matches "$ALERT_PAT" "$DIR/run4.log")
+echo "step 5: ok (alerts:$S5_ALERT_TIMES; held ${T5_HOLD_MS}ms >= 3 dial intervals with 4/4 up and 0 suspects; pub +${S5_PUB_DELTA}, read +${S5_READ_DELTA}; node 4 alerts=$S5_NODE4_ALERTS)"
 echo "step 5: node log lines during step 5:"
 for n in 1 2 3 4; do
     eval "base=\$S5_LINE_$n"
     tail -n "+$((base + 1))" "$DIR/run$n.log" | sed "s/^/  node $n: /"
 done
 
-echo "== step 6: all four certificates expire again, node 4 restarts"
+echo "== step 6: all four certificates are replaced with good ones"
+for n in 1 2 3 4; do
+    eval "S6_LINE_$n=$(count_lines "$DIR/run$n.log")"
+done
 for v in 1 2 3; do
-    eval "S6_ALERT_BEFORE_$v=$(count_matches "$ALERT_PAT" "$DIR/run$v.log")"
     eval "S6_CLEAR_BEFORE_$v=$(count_matches "$CLEAR_PAT" "$DIR/run$v.log")"
+done
+
+for n in 1 2 3 4; do
+    set_cert "$n" good
+done
+reload_proxy
+T6_START=$(now_ms)
+for n in 1 2 3 4; do
+    wait_tls_state "$n" ok
+done
+
+S6_CLEAR_TIMES=""
+for v in 1 2 3; do
+    eval "before=\$S6_CLEAR_BEFORE_$v"
+    wait_matches_gt "$v" "$CLEAR_PAT" "$before" 200
+    t=$(elapsed_ms "$T6_START")
+    S6_CLEAR_TIMES="$S6_CLEAR_TIMES v$v=${t}ms"
+done
+
+for n in 1 2 3 4; do
+    OUT=$(client "$n" info)
+done
+expect "$(nodes_up_count_plain 1)" 4 "step 6: all 4 nodes up"
+wait_traffic_advances 5 200
+echo "step 6: ok (cleared:$S6_CLEAR_TIMES; all 4 wss:// connections work)"
+echo "step 6: node log lines during step 6:"
+for n in 1 2 3 4; do
+    eval "base=\$S6_LINE_$n"
+    tail -n "+$((base + 1))" "$DIR/run$n.log" | sed "s/^/  node $n: /"
+done
+
+echo "== step 7: all four certificates expire again, node 4 restarts"
+for v in 1 2 3; do
+    eval "S7_EXPIRE_LINE_$v=$(count_lines "$DIR/run$v.log")"
+    eval "S7_CLEAR_BEFORE_$v=$(count_matches "$CLEAR_PAT" "$DIR/run$v.log")"
 done
 
 for n in 1 2 3 4; do
     set_cert "$n" expired
 done
 reload_proxy
-T6_EXPIRE_START=$(now_ms)
+T7_EXPIRE_START=$(now_ms)
 for n in 1 2 3 4; do
     wait_tls_state "$n" expired
 done
 for v in 1 2 3; do
-    eval "before=\$S6_ALERT_BEFORE_$v"
-    wait_matches_gt "$v" "$ALERT_PAT" "$before" 200
+    eval "base=\$S7_EXPIRE_LINE_$v"
+    wait_new_log "$v" "$base" "ALERT: new connections of this node reach only 0 of 3 other nodes\." 200
 done
-T6_ALERT_MS=$(elapsed_ms "$T6_EXPIRE_START")
+T7_ALERT_MS=$(elapsed_ms "$T7_EXPIRE_START")
+for n in 1 2 3 4; do
+    wait_node_suspects 1 "$n" 0 200
+done
 
-BOOT4_S6=$(node_field_plain 1 4 9)
+BOOT4_S7=$(node_field_plain 1 4 9)
 for n in 1 2 3; do
-    eval "S6_LINE_$n=$(count_lines "$DIR/run$n.log")"
+    eval "S7_LINE_$n=$(count_lines "$DIR/run$n.log")"
 done
 
 cp "$DIR/run4.log" "$DIR/run4.before-restart.log"
-T6_STOP_START=$(now_ms)
+T7_STOP_START=$(now_ms)
 stop 4
-T6_STOP_MS=$(elapsed_ms "$T6_STOP_START")
+T7_STOP_MS=$(elapsed_ms "$T7_STOP_START")
 : > "$DIR/run4.log"
 start 4 --ca "$DIR/ca.pem" -v
-T6_RESTART_START=$(now_ms)
+T7_RESTART_START=$(now_ms)
 
 # Node 4 must fail to link with certificate errors and stay unable to boot.
 says 4 "link to node .*: .*certificate\|expired" 200
-T6_ERR_MS=$(elapsed_ms "$T6_RESTART_START")
+T7_ERR_MS=$(elapsed_ms "$T7_RESTART_START")
 
 # Hold for at least three dial intervals (4000ms) while all certs remain expired.
-T6_HOLD_START=$(now_ms)
-S6_PUB_BEFORE=$(count_lines "$DIR/pub.acks")
-S6_READ_BEFORE=$(count_lines "$DIR/read.out")
-while [ "$(elapsed_ms "$T6_HOLD_START")" -lt 4000 ]; do
+T7_HOLD_START=$(now_ms)
+S7_PUB_BEFORE=$(count_lines "$DIR/pub.acks")
+S7_READ_BEFORE=$(count_lines "$DIR/read.out")
+while [ "$(elapsed_ms "$T7_HOLD_START")" -lt 4000 ]; do
     check_workers_alive
-    expect "$(node_field_plain 1 4 4)" "no" "step 6: restarted node 4 must stay down while expired"
-    expect "$(node_field_plain 1 4 9)" "$BOOT4_S6" "step 6: restarted node 4 must not advance boot slot"
-    expect "$(ready_code 4)" "503" "step 6: restarted node 4 must stay unready (503)"
+    expect "$(node_field_plain 1 4 4)" "no" "step 7: restarted node 4 must stay down while expired"
+    expect "$(node_field_plain 1 4 9)" "$BOOT4_S7" "step 7: restarted node 4 must not advance boot slot"
+    expect "$(ready_code 4)" "503" "step 7: restarted node 4 must stay unready (503)"
     for v in 1 2 3; do
-        expect "$(node_field_plain 1 "$v" 4)" "yes" "step 6: voter $v must stay up"
+        expect "$(node_field_plain 1 "$v" 4)" "yes" "step 7: voter $v must stay up"
+        expect "$(node_field_plain 1 "$v" 10)" "0" "step 7: voter $v must carry 0 stale suspicions"
     done
     sleep 0.25
 done
-T6_HOLD_MS=$(elapsed_ms "$T6_HOLD_START")
+T7_HOLD_MS=$(elapsed_ms "$T7_HOLD_START")
 wait_shards_off_node 1 4 200
-S6_PUB_DELTA=$(( $(count_lines "$DIR/pub.acks") - S6_PUB_BEFORE ))
-S6_READ_DELTA=$(( $(count_lines "$DIR/read.out") - S6_READ_BEFORE ))
-[ "$S6_PUB_DELTA" -ge 5 ] || fail "step 6: publisher stalled while node 4 restarted (delta=$S6_PUB_DELTA)"
-[ "$S6_READ_DELTA" -ge 5 ] || fail "step 6: reader stalled while node 4 restarted (delta=$S6_READ_DELTA)"
+S7_PUB_DELTA=$(( $(count_lines "$DIR/pub.acks") - S7_PUB_BEFORE ))
+S7_READ_DELTA=$(( $(count_lines "$DIR/read.out") - S7_READ_BEFORE ))
+[ "$S7_PUB_DELTA" -ge 5 ] || fail "step 7: publisher stalled while node 4 restarted (delta=$S7_PUB_DELTA)"
+[ "$S7_READ_DELTA" -ge 5 ] || fail "step 7: reader stalled while node 4 restarted (delta=$S7_READ_DELTA)"
 
-echo "step 6 (while expired): stopped in ${T6_STOP_MS}ms, alert in ${T6_ALERT_MS}ms, cert err in ${T6_ERR_MS}ms, held ${T6_HOLD_MS}ms (node 4 down/503, boot=$BOOT4_S6, pub +${S6_PUB_DELTA}, read +${S6_READ_DELTA})"
-echo "step 6: node list while node 4 cannot return:"
+echo "step 7 (while expired): stopped in ${T7_STOP_MS}ms, alert in ${T7_ALERT_MS}ms, cert err in ${T7_ERR_MS}ms, held ${T7_HOLD_MS}ms (node 4 down/503, boot=$BOOT4_S7, voters 1..3 suspects=0, pub +${S7_PUB_DELTA}, read +${S7_READ_DELTA})"
+echo "step 7: node list while node 4 cannot return:"
 plain_client 1 node list | sed 's/^/  /'
-echo "step 6: node 4 log lines while expired:"
+echo "step 7: node 4 log lines while expired:"
 sed 's/^/  node 4: /' "$DIR/run4.log"
-echo "step 6: voter log lines since restart:"
+echo "step 7: voter log lines since restart:"
 for v in 1 2 3; do
-    eval "base=\$S6_LINE_$v"
+    eval "base=\$S7_LINE_$v"
     tail -n "+$((base + 1))" "$DIR/run$v.log" | sed "s/^/  node $v: /"
 done
 
@@ -914,32 +1077,32 @@ for n in 1 2 3 4; do
     set_cert "$n" good
 done
 reload_proxy
-T6_RESTORE_START=$(now_ms)
+T7_RESTORE_START=$(now_ms)
 for n in 1 2 3 4; do
     wait_tls_state "$n" ok
 done
 
 wait_node_up_state 1 4 yes 200
-T6_BACK_MS=$(elapsed_ms "$T6_RESTORE_START")
+T7_BACK_MS=$(elapsed_ms "$T7_RESTORE_START")
 BOOT4_AFTER=$(node_field_plain 1 4 9)
-[ "$BOOT4_AFTER" != "$BOOT4_S6" ] && [ "$BOOT4_AFTER" != "-" ] \
-    || fail "step 6: node 4 boot slot did not advance after restart (was $BOOT4_S6, now $BOOT4_AFTER)"
+[ "$BOOT4_AFTER" != "$BOOT4_S7" ] && [ "$BOOT4_AFTER" != "-" ] \
+    || fail "step 7: node 4 boot slot did not advance after restart (was $BOOT4_S7, now $BOOT4_AFTER)"
 wait_ready 4 200 200
-T6_READY_MS=$(elapsed_ms "$T6_RESTORE_START")
+T7_READY_MS=$(elapsed_ms "$T7_RESTORE_START")
 
-S6_CLEAR_TIMES=""
+S7_CLEAR_TIMES=""
 for v in 1 2 3; do
-    eval "before=\$S6_CLEAR_BEFORE_$v"
+    eval "before=\$S7_CLEAR_BEFORE_$v"
     wait_matches_gt "$v" "$CLEAR_PAT" "$before" 200
-    t=$(elapsed_ms "$T6_RESTORE_START")
-    S6_CLEAR_TIMES="$S6_CLEAR_TIMES v$v=${t}ms"
+    t=$(elapsed_ms "$T7_RESTORE_START")
+    S7_CLEAR_TIMES="$S7_CLEAR_TIMES v$v=${t}ms"
 done
 
 wait_shards_open 1
 for n in 1 2 3 4; do
     OUT=$(client "$n" info)
 done
-echo "step 6 (restored): node 4 up in ${T6_BACK_MS}ms (boot $BOOT4_S6->$BOOT4_AFTER, ready 200 in ${T6_READY_MS}ms; cleared:$S6_CLEAR_TIMES)"
+echo "step 7 (restored): node 4 up in ${T7_BACK_MS}ms (boot $BOOT4_S7->$BOOT4_AFTER, ready 200 in ${T7_READY_MS}ms; cleared:$S7_CLEAR_TIMES)"
 
 echo "== stop traffic and verify zero loss across the whole run"
 touch "$DIR/pub.stop"

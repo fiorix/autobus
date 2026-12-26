@@ -3532,8 +3532,10 @@ async fn removed_node_receives_signed_refusal_and_rejects_forged_wrong_node_and_
         node_view(2, s2.node_key(), url2b, NodeState::Active, None),
     );
     // Node 3 is a real member of the cluster (key in view) but marked Blocked
-    // here so node 2 only dials node 1 (single Control worker, deterministic
-    // attempt order 1 -> 2 -> 3 -> 4).
+    // here so node 2 only dials node 1. The scripted listener below serves
+    // Control attempts 1 -> 2 -> 3 -> 4 sequentially (holding any concurrent
+    // Bulk dial open until shutdown) and drains each closed connection before
+    // dropping the socket so the dialer never loses a refusal to a TCP reset.
     nodes_b.insert(
         NodeId(3),
         node_view(
@@ -3550,15 +3552,22 @@ async fn removed_node_receives_signed_refusal_and_rejects_forged_wrong_node_and_
         boot: None,
     };
 
-    let current_attempt = Arc::new(AtomicU32::new(0));
-    let attempt_bg = Arc::clone(&current_attempt);
+    let forged_attempts = Arc::new(AtomicU32::new(0));
+    let forged_bg = Arc::clone(&forged_attempts);
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     let s1_bg = s1.clone();
     let s3_bg = s3.clone();
     let fake_server = tokio::spawn(async move {
         let mut first_nonce: Option<[u8; 32]> = None;
         let mut replayed_sig: Option<[u8; 64]> = None;
-        for attempt in 1u32..=4 {
-            let Ok((tcp, _)) = fake_l1.accept().await else {
+        let mut control_attempt: u32 = 0;
+        let mut parked_bulk = Vec::new();
+        loop {
+            let accepted = tokio::select! {
+                _ = stop_rx.changed() => break,
+                res = fake_l1.accept() => res,
+            };
+            let Ok((tcp, _)) = accepted else {
                 break;
             };
             let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
@@ -3571,6 +3580,17 @@ async fn removed_node_receives_signed_refusal_and_rejects_forged_wrong_node_and_
                 continue;
             };
             assert_eq!(hello.node, NodeId(2));
+            if hello.class != LinkClass::Control {
+                // Hold concurrent non-Control dials open until the test stops
+                // so Control runs attempts 1..=4 deterministically with no RST.
+                let mut bulk_stop = stop_rx.clone();
+                parked_bulk.push(tokio::spawn(async move {
+                    let _ = bulk_stop.changed().await;
+                    let _ = ws.close(None).await;
+                }));
+                continue;
+            }
+            control_attempt = control_attempt.saturating_add(1);
             let transcript = build_node_removed_transcript(&NodeRemovedTranscriptInput {
                 cluster_id: CLUSTER,
                 recovery_generation: GEN,
@@ -3579,7 +3599,7 @@ async fn removed_node_receives_signed_refusal_and_rejects_forged_wrong_node_and_
                 dialer_nonce: &hello.nonce,
                 removed_slot: Slot(412),
             });
-            let sig = match attempt {
+            let sig = match control_attempt {
                 1 => {
                     // Valid signature captured for replay on attempt 3, sent corrupted here.
                     let good = s1_bg.sign(&transcript).expect("sign attempt 1");
@@ -3587,10 +3607,12 @@ async fn removed_node_receives_signed_refusal_and_rejects_forged_wrong_node_and_
                     replayed_sig = Some(good);
                     let mut bad = good;
                     bad[0] ^= 0xff;
+                    forged_bg.store(1, Ordering::Release);
                     bad
                 }
                 2 => {
                     // Valid signature over the current nonce, but by another node (node 3).
+                    forged_bg.store(2, Ordering::Release);
                     s3_bg.sign(&transcript).expect("sign attempt 2 with node 3")
                 }
                 3 => {
@@ -3600,18 +3622,14 @@ async fn removed_node_receives_signed_refusal_and_rejects_forged_wrong_node_and_
                         first_nonce,
                         "dialer must pick a fresh nonce per handshake"
                     );
+                    forged_bg.store(3, Ordering::Release);
                     replayed_sig.expect("attempt 1 signature")
                 }
-                4 => {
-                    // Finally send a genuine, fresh node-1 signature for attempt 4.
-                    s1_bg.sign(&transcript).expect("sign attempt 4")
+                _ => {
+                    // Attempt 4+ sends a genuine, fresh node-1 signature.
+                    s1_bg.sign(&transcript).expect("sign genuine attempt")
                 }
-                _ => unreachable!(),
             };
-            // Publish attempt index BEFORE sending the reject frame so the
-            // dialer's HandshakeFailed event always sees the exact attempt
-            // that produced it with no channel race.
-            attempt_bg.store(attempt, Ordering::Release);
             let reject = ServerHandshakeMsg::Reject(HandshakeReject::NodeRemoved {
                 slot: Slot(412),
                 signature: sig,
@@ -3620,6 +3638,19 @@ async fn removed_node_receives_signed_refusal_and_rejects_forged_wrong_node_and_
                 .send(Message::Binary(Bytes::from(reject.to_bytes())))
                 .await;
             let _ = ws.close(None).await;
+            // Read until the dialer closes its side so dropping the socket
+            // never emits a TCP RST while the refusal frame is still unread.
+            let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                while let Some(res) = ws.next().await {
+                    if res.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
+        for handle in parked_bulk {
+            let _ = handle.await;
         }
     });
 
@@ -3639,9 +3670,9 @@ async fn removed_node_receives_signed_refusal_and_rejects_forged_wrong_node_and_
         while let Some(ev) = n2b.rx.control.recv().await {
             if let PeerEvent::HandshakeFailed {
                 node: Some(NodeId(1)),
+                class: Some(LinkClass::Control),
                 dialed: true,
                 error,
-                ..
             } = ev
             {
                 match error {
@@ -3649,10 +3680,10 @@ async fn removed_node_receives_signed_refusal_and_rejects_forged_wrong_node_and_
                         saw_bad_sig = true;
                     }
                     HandshakeError::Rejected(HandshakeReject::NodeRemoved { slot, .. }) => {
-                        let att = current_attempt.load(Ordering::Acquire);
+                        let forged = forged_attempts.load(Ordering::Acquire);
                         assert_eq!(
-                            att, 4,
-                            "NodeRemoved must not fire before attempt 4 (forged/wrong-node/replay accepted at attempt {att})"
+                            forged, 3,
+                            "NodeRemoved must not fire before all 3 forged/wrong-node/replayed attempts failed (saw {forged})"
                         );
                         return slot;
                     }
@@ -3666,11 +3697,109 @@ async fn removed_node_receives_signed_refusal_and_rejects_forged_wrong_node_and_
     .expect("timed out waiting for attempt 4 verified NodeRemoved");
 
     assert!(saw_bad_sig, "forged refusals must surface as BadSignature");
-    assert_eq!(current_attempt.load(Ordering::Acquire), 4);
+    assert_eq!(forged_attempts.load(Ordering::Acquire), 3);
     assert_eq!(verified_slot, Slot(412));
 
     n2b.stop().await;
+    let _ = stop_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), fake_server).await;
+
+    // Part C: real acceptor drains unread client bytes after sending signed
+    // NodeRemoved so a dialer that already has pipelined bytes in the
+    // acceptor's receive buffer still reads the refusal instead of hitting a
+    // TCP reset.
+    let l1c = TcpListener::bind("127.0.0.1:0").await.expect("bind l1c");
+    let url1c = format!("ws://{}", l1c.local_addr().expect("addr1c"));
+    let mut nodes_c = BTreeMap::new();
+    nodes_c.insert(
+        NodeId(1),
+        node_view(
+            1,
+            s1.node_key(),
+            url1c.clone(),
+            NodeState::Active,
+            Some(Slot(10)),
+        ),
+    );
+    let mut n2_removed = node_view(
+        2,
+        s3.node_key(),
+        "ws://127.0.0.1:1".into(),
+        NodeState::Removed,
+        Some(Slot(11)),
+    );
+    n2_removed.changed = Slot(412);
+    nodes_c.insert(NodeId(2), n2_removed);
+    let view_c = build_view(CLUSTER, GEN, Slot(412), nodes_c);
+    let n1c = spawn_peer_node(
+        l1c,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        PeerConfig::new(
+            s1.clone(),
+            view_c,
+            PeerId {
+                node: NodeId(1),
+                boot: Some(Slot(10)),
+            },
+        ),
+    )
+    .await;
+    let peer_url1c = format!("{url1c}/_autobus/peer");
+    let (mut ws_c, _) = connect_async(&peer_url1c).await.expect("connect n1c");
+    let nonce_c = [0x77u8; 32];
+    let hello_c = ClientHello {
+        min_version: WIRE_VERSION_MIN,
+        max_version: WIRE_VERSION_MAX,
+        capabilities: 0,
+        cluster_id: CLUSTER,
+        recovery_generation: GEN,
+        node: NodeId(2),
+        boot_slot: Some(Slot(11)),
+        nonce: nonce_c,
+        dialed_url: peer_url1c,
+        class: LinkClass::Control,
+        registry_slot: Slot(20),
+    };
+    ws_c.send(Message::Binary(Bytes::from(
+        ConnectHello::Link(hello_c).to_bytes(),
+    )))
+    .await
+    .expect("send hello_c");
+    // Pipeline an extra frame into the acceptor's receive buffer before
+    // reading the server's reply so a server that dropped the socket without
+    // draining would emit a TCP RST.
+    ws_c.send(Message::Binary(Bytes::from_static(
+        b"pipelined-after-hello",
+    )))
+    .await
+    .expect("send pipelined frame");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let frame_c = tokio::time::timeout(Duration::from_secs(5), ws_c.next())
+        .await
+        .expect("timed out waiting for NodeRemoved after pipelined bytes")
+        .expect("stream closed before NodeRemoved")
+        .expect("NodeRemoved must not be lost to TCP reset");
+    let Message::Binary(raw_c) = frame_c else {
+        panic!("expected binary NodeRemoved reply, got {frame_c:?}");
+    };
+    match ServerHandshakeMsg::from_slice(&raw_c).expect("decode ServerHandshakeMsg") {
+        ServerHandshakeMsg::Reject(HandshakeReject::NodeRemoved { slot, signature }) => {
+            assert_eq!(slot, Slot(412));
+            let transcript = build_node_removed_transcript(&NodeRemovedTranscriptInput {
+                cluster_id: CLUSTER,
+                recovery_generation: GEN,
+                dialer_node: NodeId(2),
+                acceptor_node: NodeId(1),
+                dialer_nonce: &nonce_c,
+                removed_slot: slot,
+            });
+            assert!(verify_node_signature(s1.node_key(), &transcript, &signature).is_ok());
+        }
+        other => panic!("expected signed NodeRemoved after pipelined frame, got {other:?}"),
+    }
+    let _ = ws_c.close(None).await;
+    n1c.stop().await;
 }
 
 #[tokio::test]

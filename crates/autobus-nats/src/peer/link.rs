@@ -43,6 +43,65 @@ use crate::peer::{DisconnectReason, PeerEvent, PeerSendError};
 /// before aborting it on teardown.
 const WRITER_FLUSH_GRACE: Duration = Duration::from_millis(250);
 
+/// Maximum incoming frames drained after sending a refusal or one-shot reply
+/// while waiting for the peer to close its side of the socket.
+const CLOSE_DRAIN_MAX_FRAMES: usize = 16;
+
+/// Sends a WebSocket Close frame, flushes/shuts down the write half, and
+/// briefly drains incoming frames until the peer closes (EOF) or
+/// `WRITER_FLUSH_GRACE` elapses. Draining keeps the kernel from sending a TCP
+/// RST if unread bytes from the peer are still in the receive buffer, which
+/// could otherwise discard an unread refusal (such as signed `NodeRemoved`) on
+/// the dialer.
+async fn close_after_reply<S>(
+    ws: &mut WebSocketStream<S>,
+    mut handshake_permit: Option<&mut HandshakePermit>,
+    mut shutdown_rx: Option<&mut watch::Receiver<bool>>,
+    mut server_shutdown_rx: Option<&mut watch::Receiver<bool>>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
+    let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
+    let drain = async {
+        let mut seen = 0usize;
+        while seen < CLOSE_DRAIN_MAX_FRAMES {
+            match ws.next().await {
+                Some(Ok(_)) => seen += 1,
+                Some(Err(_)) | None => break,
+            }
+        }
+    };
+    let evicted = async {
+        match handshake_permit.as_mut() {
+            Some(permit) => permit.wait_evicted().await,
+            None => std::future::pending().await,
+        }
+    };
+    let shutdown = async {
+        match shutdown_rx.as_mut() {
+            Some(rx) => wait_for_true(rx).await,
+            None => std::future::pending().await,
+        }
+    };
+    let server_shutdown = async {
+        match server_shutdown_rx.as_mut() {
+            Some(rx) => wait_for_true(rx).await,
+            None => std::future::pending().await,
+        }
+    };
+    let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, async {
+        tokio::select! {
+            biased;
+            _ = evicted => {}
+            _ = shutdown => {}
+            _ = server_shutdown => {}
+            _ = drain => {}
+        }
+    })
+    .await;
+}
+
 /// Why a peer handshake failed before the link reached `Up`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HandshakeError {
@@ -679,6 +738,8 @@ pub(crate) async fn run_probe_only_connection<S>(
         && probe.dialed_url.len() <= MAX_DIALED_URL_BYTES
     {
         let _ = answer_probe(&mut ws, &signer, None, &probe, deadline).await;
+        close_after_reply(&mut ws, Some(&mut handshake_permit), None, None).await;
+        return;
     }
     let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
     let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
@@ -1066,8 +1127,14 @@ async fn run_inbound_join<S>(
             handshake_deadline,
         )
         .await;
-        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
-        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
+        let mut shutdown_rx = state.subscribe_shutdown();
+        close_after_reply(
+            &mut ws,
+            Some(&mut handshake_permit),
+            Some(&mut shutdown_rx),
+            Some(&mut server_shutdown_rx),
+        )
+        .await;
         return;
     }
 
@@ -1087,8 +1154,14 @@ async fn run_inbound_join<S>(
             handshake_deadline,
         )
         .await;
-        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
-        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
+        let mut shutdown_rx = state.subscribe_shutdown();
+        close_after_reply(
+            &mut ws,
+            Some(&mut handshake_permit),
+            Some(&mut shutdown_rx),
+            Some(&mut server_shutdown_rx),
+        )
+        .await;
         return;
     };
 
@@ -1294,8 +1367,13 @@ async fn run_inbound_join<S>(
         }
         JoinAnswer::Refused(_) => {
             let _ = send_binary_frame(&mut ws, answer.to_bytes(), write_deadline).await;
-            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
-            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
+            close_after_reply(
+                &mut ws,
+                None,
+                Some(&mut shutdown_rx),
+                Some(&mut server_shutdown_rx),
+            )
+            .await;
         }
     }
 }
@@ -1338,8 +1416,13 @@ pub(crate) async fn run_inbound_connection<S>(
         Ok(ConnectHello::Probe(probe)) => {
             let (_, local) = state.snapshot();
             let _ = answer_probe(&mut ws, &state.signer, Some(local), &probe, deadline).await;
-            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
-            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
+            close_after_reply(
+                &mut ws,
+                Some(&mut handshake_permit),
+                Some(&mut shutdown_rx),
+                Some(&mut server_shutdown_rx),
+            )
+            .await;
             return;
         }
         Ok(ConnectHello::Join(join_hello)) => {
@@ -1364,8 +1447,13 @@ pub(crate) async fn run_inbound_connection<S>(
                 deadline,
             )
             .await;
-            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
-            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
+            close_after_reply(
+                &mut ws,
+                Some(&mut handshake_permit),
+                Some(&mut shutdown_rx),
+                Some(&mut server_shutdown_rx),
+            )
+            .await;
             return;
         }
     };
@@ -1382,13 +1470,24 @@ pub(crate) async fn run_inbound_connection<S>(
     .await
     {
         Ok(admitted) => admitted,
-        Err(_) => {
+        Err(err) => {
             // The peer never completed Ed25519 authentication, so count it as
             // an anonymous failure without touching any known node's record or
             // consuming control queue slots.
             state.record_anonymous_handshake_failure();
-            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
-            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
+            if matches!(err, HandshakeError::LocalReject(_)) {
+                close_after_reply(
+                    &mut ws,
+                    Some(&mut handshake_permit),
+                    Some(&mut shutdown_rx),
+                    Some(&mut server_shutdown_rx),
+                )
+                .await;
+            } else {
+                let _ =
+                    tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
+                let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
+            }
             return;
         }
     };
@@ -1432,13 +1531,21 @@ pub(crate) async fn run_inbound_connection<S>(
                 let _ =
                     send_binary_frame(&mut ws, ServerAuthAck::Reject(reject).to_bytes(), deadline)
                         .await;
+                close_after_reply(
+                    &mut ws,
+                    Some(&mut handshake_permit),
+                    Some(&mut shutdown_rx),
+                    Some(&mut server_shutdown_rx),
+                )
+                .await;
             }
             Err(err) => {
                 state.record_handshake_failure(origin.peer.node, origin.class, false, err);
+                let _ =
+                    tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
+                let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
             }
         }
-        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
-        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
         return;
     }
 
