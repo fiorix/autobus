@@ -285,13 +285,16 @@ fn one_queue_goes_before_the_rest_of_a_list() {
     store.keep_back = Some(|op| matches!(op, StoreOp::Count(_)));
     cluster.core(node).count(1, About::Names(None, 100));
     cluster.settle();
+    // The store takes no other one meanwhile.
+    cluster.core(node).store_mut().busy_with_counts = true;
     let about = About::Queue(queue("orders"), None);
     cluster.core(node).count(2, about);
     cluster.settle();
     assert_eq!(cluster.core(node).take_counts(), []);
     // The one question of the list that is under way ends, and no time
     // passes.
-    cluster.core(node).store_mut().keep_back = None;
+    let store = cluster.core(node).store_mut();
+    (store.keep_back, store.busy_with_counts) = (None, false);
     cluster.settle();
     let ended = cluster.core(node).take_counts();
     let ids: Vec<u64> = ended.iter().map(|(id, _)| *id).collect();
@@ -676,6 +679,46 @@ fn a_count_says_so_while_an_epoch_before_is_not_recovered() {
             assert!(info.records == 6 || info.uncounted > 0, "{node}: {info:?}");
         }
     }
+}
+
+#[test]
+fn a_shard_that_was_not_answered_for_is_missing_when_the_time_is_up() {
+    let (mut cluster, _, outsider) = with_orders(5);
+    cluster.commits_take = 1_000;
+    let about = About::Queue(queue("orders"), None);
+    cluster.core(outsider).count(5, about);
+    cluster.settle();
+    // The machine stands still before the sequencer has answered, and when it
+    // goes on the time is up.
+    let later = cluster.clock.0.0.get() + 31_000;
+    cluster.clock.0.0.set(later);
+    cluster.core(outsider).poll();
+    let (_, result) = cluster.core(outsider).take_counts().remove(0);
+    let Ok(Counted::Queue(info)) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(info.records, 0);
+    assert!(info.uncounted > 0, "{info:?}");
+}
+
+#[test]
+fn a_node_that_cannot_be_asked_for_a_moment_is_asked_again() {
+    let (mut cluster, members, outsider) = with_orders(5);
+    let links = members.iter().map(|to| (outsider, *to, LinkClass::Bulk));
+    cluster.full = links.collect();
+    let about = About::Queue(queue("orders"), None);
+    cluster.core(outsider).count(5, about);
+    for _ in 0..30 {
+        cluster.pass(10);
+    }
+    assert_eq!(cluster.core(outsider).take_counts(), []);
+    cluster.full.clear();
+    let (result, waited) = cluster.count_ends(outsider);
+    let Ok(Counted::Queue(info)) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!((info.records, info.uncounted), (5, 0));
+    assert!(waited <= 100, "{waited} ms more");
 }
 
 #[test]
