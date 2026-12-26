@@ -17,7 +17,7 @@ use autobus_core::position::Cursor;
 use autobus_core::range::{LossRange, OffsetRange, retained};
 use autobus_core::registry::{
     Applied, KeyAuthor, Mark, NodeState, Phase, Rebind, Rejected, Settings, StopEvidence,
-    TailReport, keeps_seat,
+    TailReport, keeps_seat, window_over_ms,
 };
 
 use crate::moves::counts_still;
@@ -1316,7 +1316,9 @@ impl Shard {
         // it, so the window counts from that tick and not from the hold.
         let stamped = hold.base_ms.is_none();
         let base_ms = *hold.base_ms.get_or_insert(now_ms);
-        let over = elapsed(base_ms) >= hold.window_ms;
+        // A sequencer that is there from before the end of the hold allows for
+        // a slower clock, and so must this: one that begins later sees no hold.
+        let over = elapsed(base_ms) >= window_over_ms(hold.window_ms);
         if over {
             self.hold = None;
         }
