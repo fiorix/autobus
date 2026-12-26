@@ -388,8 +388,7 @@ pub struct QueuePage {
     pub next_after: Option<QueueName>,
     /// How many offsets are not counted, over all shards, for the reasons
     /// that [`QueueInfo::uncounted`] gives. Unless this is zero, queues can
-    /// be missing and others can have more records than it says. What was
-    /// acknowledged a moment ago can be missing either way.
+    /// be missing and others can have more records than it says.
     pub uncounted: u64,
 }
 
