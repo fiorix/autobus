@@ -559,6 +559,66 @@ fn what_was_acknowledged_after_the_latest_state_that_is_left_is_told_to_be_lost(
 }
 
 #[test]
+fn an_epoch_that_was_whole_is_read_in_front_of_the_break_and_a_forgotten_one_is_told() {
+    let mut cluster = Cluster::mortal(6, Settings::default());
+    let mut seen = BTreeMap::new();
+    for _ in 0..3 {
+        cluster.publish(5, "orders", None).expect("acknowledged");
+    }
+    // The epoch ends in order, and everybody hears that it is whole.
+    let old = cluster.sequencer("orders").expect("a sequencer");
+    cluster.leave(old, &mut seen);
+    cluster.pass(1_000);
+    cluster.start(old);
+    let is_whole = |cluster: &Cluster| {
+        let view = cluster.view();
+        let shard = view.shard(shard_of(&queue("orders"), SHARDS));
+        let first = &shard.expect("known").epochs[0];
+        first.key.epoch.get() == 1 && first.phase == Phase::Recovered
+    };
+    for _ in 0..60 {
+        cluster.pass(1_000);
+    }
+    assert!(is_whole(&cluster));
+
+    // Epochs that those that are left never hear of.
+    let known = cluster.current("orders").expect("an epoch");
+    let doomed = set(&[1, 2, 4]);
+    cluster.part(&doomed);
+    for _ in 0..60 {
+        cluster.pass(1_000);
+    }
+    let hidden = cluster.publish(1, "orders", None);
+    let (forgotten, _, _) = hidden.expect("the majority goes on");
+    assert!(forgotten > known, "{forgotten} after {known}");
+    cluster.strike(&doomed, &[3, 5, 6], &set(&[]), false, &mut seen);
+    assert!(is_whole(&cluster));
+    cluster.mend(&mut seen);
+    assert_eq!(cluster.publish(3, "orders", None), Ok((1, 1, false)));
+    cluster.pass(100);
+
+    let after = |epoch, offset| {
+        ReadStart::After(Cursor::At {
+            generation: GENERATION,
+            epoch: Epoch::new(epoch).expect("an epoch"),
+            offset: Offset::new(offset).expect("an offset"),
+        })
+    };
+    for node in [3, 5, 6] {
+        let all = cluster.read_from(node, ReadStart::Oldest);
+        assert_eq!(all[..3], ["1:1", "1:2", "1:3"], "{all:?}");
+        assert_eq!(all[all.len() - 2..], ["gap>0:0", "1:1"], "{all:?}");
+        let breaks = all.iter().filter(|item| *item == "gap>0:0");
+        assert_eq!(breaks.count(), 1, "{all:?}");
+        let rest = cluster.read_from(node, after(1, 2));
+        assert_eq!(rest, all[2..]);
+        // Of the forgotten one there is nothing to read, and it says so.
+        let told = cluster.read_from(node, after(forgotten, 1));
+        assert_eq!(told, ["gap>0:0", "1:1"]);
+    }
+}
+
+#[test]
 fn a_position_and_an_id_from_before_a_disaster_are_not_taken_for_new_ones() {
     let mut cluster = Cluster::mortal(6, Settings::default());
     let mut seen = BTreeMap::new();
