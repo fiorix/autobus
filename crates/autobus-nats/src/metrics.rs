@@ -92,10 +92,9 @@ pub(crate) enum ConnRejectReason {
     Protocol,
 }
 
-/// Why a client command was turned away or stalled for lack of room.
+/// Why a client command was turned away for lack of room.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CommandRejectReason {
-    Inflight,
     Outbound,
     Sub,
 }
@@ -197,7 +196,7 @@ pub(crate) struct EdgeMetrics {
     conn_rejected_protocol: AtomicU64,
 
     commands_inflight: AtomicU64,
-    cmd_rejected_inflight_limit: AtomicU64,
+    commands_delayed: AtomicU64,
     cmd_rejected_outbound_limit: AtomicU64,
     cmd_rejected_sub_limit: AtomicU64,
 
@@ -255,9 +254,12 @@ impl EdgeMetrics {
         }
     }
 
+    pub(crate) fn command_delayed(&self) {
+        self.commands_delayed.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn command_rejected(&self, reason: CommandRejectReason) {
         let counter = match reason {
-            CommandRejectReason::Inflight => &self.cmd_rejected_inflight_limit,
             CommandRejectReason::Outbound => &self.cmd_rejected_outbound_limit,
             CommandRejectReason::Sub => &self.cmd_rejected_sub_limit,
         };
@@ -348,15 +350,16 @@ impl EdgeMetrics {
             "Client commands currently running in the backend.",
             self.commands_inflight.load(Ordering::Acquire),
         );
+        page.counter(
+            "autobus_edge_commands_delayed_total",
+            "Client commands delayed by the per-connection in-flight limit before running.",
+            self.commands_delayed.load(Ordering::Relaxed),
+        );
         page.counters(
             "autobus_edge_commands_rejected_total",
-            "Client commands turned away or stalled for lack of room, by reason.",
+            "Client commands turned away for lack of room, by reason.",
             "reason",
             [
-                (
-                    "inflight_limit",
-                    self.cmd_rejected_inflight_limit.load(Ordering::Relaxed),
-                ),
                 (
                     "outbound_limit",
                     self.cmd_rejected_outbound_limit.load(Ordering::Relaxed),
@@ -809,7 +812,8 @@ mod tests {
         edge.conn_accepted();
         edge.conn_rejected(ConnRejectReason::Auth);
         let inf = edge.enter_inflight();
-        edge.command_rejected(CommandRejectReason::Inflight);
+        edge.command_delayed();
+        edge.command_rejected(CommandRejectReason::Outbound);
         edge.publish_result(PublishResult::Ok);
         edge.observe_publish(Duration::from_millis(3));
         edge.read_result(ReadResult::Ok);
@@ -836,6 +840,11 @@ mod tests {
         assert!(text.contains("autobus_node_answers 1\n"));
         assert!(text.contains("autobus_edge_connections 1\n"));
         assert!(text.contains("autobus_edge_commands_inflight 1\n"));
+        assert!(text.contains("autobus_edge_commands_delayed_total 1\n"));
+        assert!(
+            text.contains("autobus_edge_commands_rejected_total{reason=\"outbound_limit\"} 1\n")
+        );
+        assert!(!text.contains("inflight_limit"));
         assert!(text.contains("autobus_edge_publish_seconds_count 1\n"));
         assert!(text.contains("autobus_peer_connections{class=\"control\"} 1\n"));
         assert!(text.contains("autobus_peer_queue_messages{class=\"bulk\"} 1\n"));

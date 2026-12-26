@@ -658,7 +658,7 @@ async fn edge_metrics_moved_by_each_counted_event() {
     let orders_q = QueueName::new("orders").expect("q");
     let bigq = QueueName::new("bigq").expect("q");
 
-    // 7. Publishes by result + publish latency + inflight gauge + inflight_limit.
+    // 7. Publishes by result + publish latency + inflight gauge + delayed commands.
     // Publish permission_denied via read-only c2.
     let _ = c2.publish(&client_pub("orders", b"nope")).await;
     c2.close().await;
@@ -702,7 +702,7 @@ async fn edge_metrics_moved_by_each_counted_event() {
     backend.script_publish(Err(PublishError::UnknownOutcome));
     let _ = c1.publish(&client_pub("orders", b"k")).await;
 
-    // Inflight gauge + inflight_limit backpressure (max_inflight_msgs_per_conn = 1).
+    // Inflight gauge + delayed commands backpressure (max_inflight_msgs_per_conn = 1).
     backend.set_publish_delay(Duration::from_millis(250));
     let slow1 = client_pub("orders", b"slow-1");
     let slow2 = client_pub("orders", b"slow-2");
@@ -717,11 +717,12 @@ async fn edge_metrics_moved_by_each_counted_event() {
     backend.set_publish_delay(Duration::ZERO);
     assert_eq!(metric_u64(&mid_page, "autobus_edge_commands_inflight"), 1);
     assert!(
-        metric_u64(
-            &mid_page,
-            r#"autobus_edge_commands_rejected_total{reason="inflight_limit"}"#
-        ) >= 1,
-        "expected inflight_limit >= 1:\n{mid_page}"
+        metric_u64(&mid_page, "autobus_edge_commands_delayed_total") >= 1,
+        "expected autobus_edge_commands_delayed_total >= 1:\n{mid_page}"
+    );
+    assert!(
+        !mid_page.contains("inflight_limit"),
+        "inflight_limit must not appear under commands_rejected_total:\n{mid_page}"
     );
 
     // 8. Reads by result: ok, invalid, unavailable, history_unavailable, too_large.
