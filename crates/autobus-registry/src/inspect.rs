@@ -16,7 +16,8 @@ use crate::consensus::Checkpoint;
 use crate::engine::{Engine, Seat, restore};
 use crate::files::{Discarding, Reads, Untouched};
 use crate::log::{Found, Log, Refusal, Tip, Torn};
-use crate::machine::{Registry, StateDigest};
+use crate::machine::Registry;
+use crate::state::SCHEMA_VERSION;
 use crate::transfer::Snapshot;
 
 /// What the directory of a registry holds, as far as it can be read.
@@ -137,7 +138,7 @@ pub(crate) fn look(
             }
             Err(error) => {
                 let alone = checkpoint.and_then(|checkpoint| {
-                    let registry = restore(&checkpoint.state).ok()?;
+                    let registry = restore(&checkpoint.state, SCHEMA_VERSION).ok()?;
                     Some((registry, checkpoint.core))
                 });
                 (alone, Err(error))
@@ -181,18 +182,15 @@ impl Inspection {
             state: held.registry.snapshot().into(),
             core: held.core.clone(),
         };
-        let sha256 = Sha256::digest(&snapshot.state).into();
-        let digest = StateDigest {
-            slot: through,
-            sha256,
-        };
-        let state = held.registry.to_tell(digest).ok_or(OpenError::Missing)?;
+        let digest = held.registry.digest_now();
+        let digest = digest.and_then(|digest| held.registry.to_tell(digest));
+        let state = digest.ok_or(OpenError::Missing)?;
         let bytes = snapshot.to_bytes();
         drop(snapshot);
 
         let read = Snapshot::from_bytes(through, &bytes);
         let read = read.ok_or(OpenError::Unfit("it does not decode"))?;
-        if receive(read, &held.genesis, held.replica)?.digest() != sha256 {
+        if receive(read, &held.genesis, held.replica)?.digest() != state.sha256 {
             return Err(OpenError::Unfit("it reads as something else"));
         }
         Ok(Export {

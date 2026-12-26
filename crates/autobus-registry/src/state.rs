@@ -25,9 +25,17 @@ use crate::record::Record;
 use crate::reports::Report;
 use crate::voters::Change;
 
-/// The version of the snapshot schema and of the newest command schema this
-/// binary understands.
-pub const SCHEMA_VERSION: u32 = 1;
+/// The latest cluster version that this binary can follow. It says how
+/// commands and the state are encoded and by which rules commands apply, and
+/// each of these goes by the version that the cluster is in, not by this one.
+///
+/// With `--cfg autobus_next_version` it is one more, and nothing else differs.
+/// No release is built like that: such a binary is there to try out how the
+/// nodes of a cluster are updated one by one. Only `RUSTFLAGS` can ask for it,
+/// so that no crate of a build turns it on for the others.
+pub const SCHEMA_VERSION: u32 = 1 + cfg!(autobus_next_version) as u32;
+/// The version that every cluster could begin in.
+pub(crate) const FIRST_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct State {

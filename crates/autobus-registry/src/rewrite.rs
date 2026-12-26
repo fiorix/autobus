@@ -21,7 +21,7 @@ use crate::OpenError;
 use crate::consensus::{Checkpoint, config, fits_links, genesis_of, timestamp};
 use crate::engine::TOO_LARGE;
 use crate::inspect::receive;
-use crate::machine::{Registry, SnapshotError, StateDigest};
+use crate::machine::{Registry, SnapshotError};
 use crate::record::Record;
 use crate::state::{EpochState, Generation, MemberState, Node, Shard, State};
 use crate::transfer::Snapshot;
@@ -252,10 +252,7 @@ pub(crate) fn read(snapshot: &Bytes, genesis: &Genesis) -> Result<(Registry, Sna
 const GARBLED: &str = "it does not decode";
 
 pub(crate) fn digest_of(registry: &Registry) -> Option<Digest> {
-    registry.to_tell(StateDigest {
-        slot: registry.applied()?,
-        sha256: registry.digest(),
-    })
+    registry.to_tell(registry.digest_now()?)
 }
 
 /// Whether consensus can go on in the group of `genesis`, which has decided

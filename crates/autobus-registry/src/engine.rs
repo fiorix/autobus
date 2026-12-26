@@ -28,12 +28,13 @@ use crate::consensus::{
 use crate::events::join_applied;
 use crate::files::Files;
 use crate::log::{Contents, Log, MAX_RECORD, OpenError};
-use crate::machine::{Registry, SnapshotError, decode_proposal, founding};
+use crate::machine::{Registry, SnapshotError, founding, read_proposal};
 use crate::metrics::{Counted, Numbers, Repeated};
 use crate::peer::Outbox;
 use crate::record::{Fate, Settled};
 use crate::relay::{Carried, Errands, Name};
 use crate::rewrite;
+use crate::state::SCHEMA_VERSION;
 #[cfg(test)]
 use crate::testing::Trail;
 use crate::transfer::{Offer, Snapshot, SnapshotPull};
@@ -105,6 +106,8 @@ pub(crate) struct Seat {
     pub seed: [u8; 32],
     pub outbox: Box<dyn Outbox>,
     pub pace: Pace,
+    /// The latest cluster version that this process can follow.
+    pub latest: u32,
     #[cfg(test)]
     pub trail: Trail,
 }
@@ -122,6 +125,7 @@ impl Seat {
             seed,
             outbox,
             pace: Pace::default(),
+            latest: SCHEMA_VERSION,
             #[cfg(test)]
             trail: Trail::default(),
         }
@@ -311,7 +315,7 @@ impl<F: Files> Engine<F> {
     /// has to begin with the voter that this makes.
     pub fn create(files: F, seat: Seat, bootstrap: Bootstrap) -> Result<Self, OpenError> {
         let proposal = founding(bootstrap.clone());
-        let mut trial = Registry::new();
+        let mut trial = Registry::up_to(seat.latest);
         let entry = trial
             .apply(Slot(0), &proposal)
             .map_err(|error| Failure::Halt(error.halts(Slot(0))).refuses())?;
@@ -329,7 +333,8 @@ impl<F: Files> Engine<F> {
         }
         let log = Log::create(files)?;
         let follow = bootstrap.settings.follow_interval_ms;
-        let mut engine = Self::start(seat, Registry::new(), log, follow).map_err(group)?;
+        let empty = Registry::up_to(seat.latest);
+        let mut engine = Self::start(seat, empty, log, follow).map_err(group)?;
         engine
             .found(proposal.to_bytes().into())
             .map_err(Failure::refuses)?;
@@ -418,7 +423,8 @@ impl<F: Files> Engine<F> {
         if !fits_links(&seat.genesis) {
             return Err(OpenError::Unfit(TOO_LARGE));
         }
-        let registry = Registry::from_snapshot(&snapshot.state).map_err(|error| match error {
+        let registry = Registry::read(&snapshot.state, seat.latest);
+        let registry = registry.map_err(|error| match error {
             SnapshotError::Unsupported { needed } => OpenError::Unsupported { needed },
             _ => OpenError::Unfit("the state does not decode"),
         })?;
@@ -516,7 +522,7 @@ impl<F: Files> Engine<F> {
         for batch in &contents.records {
             records.extend(Vec::<Bytes>::from_slice(batch).map_err(garbled)?);
         }
-        let registry = restore(&checkpoint.state)?;
+        let registry = restore(&checkpoint.state, seat.latest)?;
         let through = registry
             .applied()
             .ok_or(OpenError::Corrupt("the snapshot is empty"))?;
@@ -1008,7 +1014,7 @@ impl<F: Files> Engine<F> {
     /// Applies the slots that the replica read back from its records.
     fn replay(&mut self) -> Result<(), HaltReason> {
         let (actions, written) = (&mut self.actions, &mut self.written);
-        let elected = &mut self.elected;
+        let (elected, latest) = (&mut self.elected, self.registry.latest());
         #[cfg(test)]
         let trail = &self.trail;
         let commits = std::iter::from_fn(|| {
@@ -1024,7 +1030,8 @@ impl<F: Files> Engine<F> {
             let slot = Slot(slot.0);
             #[cfg(test)]
             trail.decided(slot, &entries);
-            let proposals = entries.iter().map(|e| decode_proposal(slot, &e.payload));
+            let read = |entry: &Entry| read_proposal(slot, &entry.payload, latest);
+            let proposals = entries.iter().map(read);
             let voters = elected.take();
             Some(
                 proposals
@@ -1207,7 +1214,9 @@ impl<F: Files> Engine<F> {
     ) -> Result<(), HaltReason> {
         #[cfg(test)]
         self.trail.decided(slot, entries);
-        let proposals = entries.iter().map(|e| decode_proposal(slot, &e.payload));
+        let latest = self.registry.latest();
+        let read = |entry: &Entry| read_proposal(slot, &entry.payload, latest);
+        let proposals = entries.iter().map(read);
         let proposals = proposals.collect::<Result<Vec<_>, _>>()?;
         let voters = self.elected.take();
         let applied = self
@@ -1418,8 +1427,8 @@ fn decided(from: quepaxa::Slot, members: &[quepaxa::NodeId]) -> Decided {
     }
 }
 
-pub(crate) fn restore(state: &[u8]) -> Result<Registry, OpenError> {
-    Registry::from_snapshot(state).map_err(|error| match error {
+pub(crate) fn restore(state: &[u8], latest: u32) -> Result<Registry, OpenError> {
+    Registry::read(state, latest).map_err(|error| match error {
         SnapshotError::Unsupported { needed } => OpenError::Unsupported { needed },
         _ => OpenError::Corrupt("the snapshot does not decode"),
     })

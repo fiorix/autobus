@@ -16,7 +16,7 @@ use bytes::Bytes;
 use super::{Engine, Failure, Open, Submission, refused};
 use crate::consensus::{member, mono_time};
 use crate::files::Files;
-use crate::machine::{Registry, SnapshotError, decode_proposal};
+use crate::machine::{Registry, SnapshotError, read_proposal};
 use crate::record::{Fate, Settled};
 use crate::relay::{Known, Name, Verdict, check_sender};
 use crate::transfer::{Snapshot, SnapshotPull, Wanted};
@@ -100,10 +100,7 @@ impl<F: Files> Engine<F> {
             return Err(RelayRefusal::NotVoter);
         }
         // Once decided, it would stop every voter that cannot decode it.
-        let (Ok(proposal), Some(view)) = (
-            decode_proposal(self.registry.next_slot(), &payload),
-            self.registry.view(),
-        ) else {
+        let (Ok(proposal), Some(view)) = (self.proposal_in(&payload), self.registry.view()) else {
             return Err(RelayRefusal::Unknown);
         };
         // What this node knows of a proposal is for its sender alone.
@@ -373,7 +370,7 @@ impl<F: Files> Engine<F> {
         if !is_newer {
             return Ok(());
         }
-        let registry = match Registry::from_snapshot(&snapshot.state) {
+        let registry = match Registry::read(&snapshot.state, self.registry.latest()) {
             Ok(registry) if self.can_follow(&registry, snapshot.through) => registry,
             Err(SnapshotError::Unsupported { needed }) => {
                 return Err(HaltReason::UnsupportedVersion { needed }.into());
@@ -424,10 +421,16 @@ impl<F: Files> Engine<F> {
             && view.active_generation() == own.active_generation()
     }
 
+    /// A proposal that may be decided in one of the next slots.
+    fn proposal_in(&self, payload: &Bytes) -> Result<Proposal, HaltReason> {
+        let (next, latest) = (self.registry.next_slot(), self.registry.latest());
+        read_proposal(next, payload, latest)
+    }
+
     /// What the state tells of a proposal whose slot this node did not see.
     pub(super) fn fate(&self, payload: &Bytes) -> Fate {
-        let proposal = decode_proposal(self.registry.next_slot(), payload);
-        proposal.map_or(Fate::Lost, |proposal| self.registry.fate(&proposal))
+        self.proposal_in(payload)
+            .map_or(Fate::Lost, |proposal| self.registry.fate(&proposal))
     }
 
     /// Ends a proposal of this node with what became of it, or with `None`

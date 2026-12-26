@@ -21,7 +21,6 @@ use crate::engine::{Engine, Pace, Seat};
 use crate::files::{Content, Reads};
 use crate::inspect::look;
 use crate::log::{FORMAT, Log};
-use crate::state::SCHEMA_VERSION;
 use crate::testing::disk::{Disk, Memory};
 use crate::transfer::Snapshot;
 use crate::{Inspection, OpenError, Place, Torn};
@@ -114,7 +113,7 @@ fn a_look_tells_what_a_stopped_registry_holds() {
     assert!(seen.refusal.is_none(), "{:?}", seen.refusal);
     assert_eq!(
         (seen.format, seen.schema),
-        (Some(FORMAT), Some(SCHEMA_VERSION))
+        (Some(FORMAT), Some(FIRST_VERSION))
     );
     assert_eq!(seen.checkpoint, Some(Slot(4)));
     assert_eq!(seen.torn, None);
@@ -127,7 +126,7 @@ fn a_look_tells_what_a_stopped_registry_holds() {
     let export = seen.export().expect("exported");
     assert_eq!(export.state.generation, GENERATION);
     assert_eq!(export.state.through, Slot(11));
-    assert_eq!(export.state.schema, SCHEMA_VERSION);
+    assert_eq!(export.state.schema, FIRST_VERSION);
     let sha256 = |bytes: &[u8]| <[u8; 32]>::from(Sha256::digest(bytes));
     assert_eq!(export.state.sha256, sha256(&states[11]));
     assert_eq!(export.sha256, sha256(&export.bytes));
@@ -352,7 +351,10 @@ fn a_format_of_another_binary_is_named() {
     let seen = look_at(disk.with_file("log", &log));
     assert_eq!((seen.format, seen.schema), (Some(9), Some(1)));
     assert_eq!(applied(&seen), Some(Slot(4)));
-    assert!(seen.refusal.is_some());
+    let refusal = seen.refusal.expect("a start fails");
+    assert!(matches!(refusal.error, OpenError::Format { found: 9, .. }));
+    let place = refusal.place.map(|place| (place.file, place.offset));
+    assert_eq!(place, Some(("log", 0)));
 }
 
 #[test]

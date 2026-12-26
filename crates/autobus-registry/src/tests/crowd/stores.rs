@@ -1160,7 +1160,11 @@ impl Drop for Seed {
 
 /// Runs `one` for each seed on a few threads, and prints what they saw.
 /// Of the schedules that always run, `all` has to be seen.
-fn each_seed(runs: u64, all: &[&str], one: fn(u64) -> BTreeMap<&'static str, u32>) {
+pub(in crate::tests) fn each_seed(
+    runs: u64,
+    all: &[&str],
+    one: fn(u64) -> BTreeMap<&'static str, u32>,
+) {
     let given = |name| {
         let given = std::env::var(name).ok();
         given.map(|given| given.parse::<u64>().expect("a number"))

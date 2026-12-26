@@ -32,6 +32,7 @@
 //! that went back to one its block held before, and a log that is cut or
 //! damaged right after that append.
 
+use std::ops::RangeInclusive;
 use std::{fmt, io};
 
 use autobus_core::codec::{Decode, Encode, Reader};
@@ -49,11 +50,16 @@ const SNAPSHOT_TMP: &str = "snapshot.tmp";
 const BOUNDARY: &str = "boundary";
 const BOUNDARY_TMP: &str = "boundary.tmp";
 
-/// Version of the files and of the state in them. A command that applies in
-/// another way is another version too, like the end that the words of its
-/// members give an epoch. A log goes on from a state, and read back by
-/// another rule it would lead to one that no other voter has.
-pub const FORMAT: u32 = 35;
+/// The layout of the files, and nothing else. How the state in them is encoded
+/// and what a command does goes by the version of the cluster, which the state
+/// tells.
+///
+/// Once there is another layout, a node must not write it before the cluster is
+/// in a version that comes with it. Until then the binary from before may have
+/// to go on with the files.
+pub const FORMAT: u32 = 36;
+/// Every layout that can be read.
+const READABLE: RangeInclusive<u32> = FORMAT..=FORMAT;
 const FRAME_HEADER: usize = 12;
 /// Largest record the log takes. More bytes than one such frame after the
 /// boundary cannot come from a single interrupted append.
@@ -83,7 +89,14 @@ pub enum OpenError {
     /// Nothing was written, so it can be asked for again, there or
     /// elsewhere.
     Unfit(&'static str),
-    /// The registry was written by a binary with a newer schema.
+    /// The files are laid out in a way that this binary does not read.
+    Format {
+        /// The number of their layout.
+        found: u32,
+        /// Those that the binary reads.
+        readable: RangeInclusive<u32>,
+    },
+    /// The cluster is in a later version than this binary can follow.
     Unsupported {
         /// The cluster version the binary would need.
         needed: u32,
@@ -100,6 +113,17 @@ impl fmt::Display for OpenError {
             Self::Rejected(reason) => write!(f, "bootstrap rejected: {reason:?}"),
             Self::Corrupt(what) => write!(f, "corrupt registry: {what}"),
             Self::Unfit(what) => write!(f, "unfit registry snapshot: {what}"),
+            Self::Format { found, readable } => {
+                let (first, last) = readable.clone().into_inner();
+                write!(
+                    f,
+                    "registry files are in format {found}, and this binary reads {first}"
+                )?;
+                if last > first {
+                    write!(f, " to {last}")?;
+                }
+                Ok(())
+            }
             Self::Unsupported { needed } => {
                 write!(f, "registry needs a binary that supports version {needed}")
             }
@@ -148,6 +172,23 @@ impl Refusal {
             place: Some(Place { file, offset }),
         }
     }
+
+    /// Refuses `file` unless its `header` begins with a layout that can be
+    /// read. Nothing behind that number can be relied on before.
+    fn unless_readable(header: &[u8], file: &'static str) -> Result<(), Self> {
+        let found = u32::decode(&mut Reader::new(header));
+        let found = found.map_err(|_| Self::corrupt("a header without a format", file, 0))?;
+        if READABLE.contains(&found) {
+            return Ok(());
+        }
+        Err(Self {
+            error: OpenError::Format {
+                found,
+                readable: READABLE,
+            },
+            place: Some(Place { file, offset: 0 }),
+        })
+    }
 }
 
 impl<E: Into<OpenError>> From<E> for Refusal {
@@ -172,7 +213,7 @@ pub struct Torn {
 /// Names one log and where it starts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Header {
-    /// Comes first, so that it can be read whatever follows it.
+    /// Comes first in both files, so that it can be read whatever follows it.
     format: u32,
     /// Counts the logs of this registry.
     log: u64,
@@ -310,7 +351,7 @@ impl Tip {
 pub(crate) struct Log<F> {
     files: F,
     tip: Tip,
-    /// The size of the snapshot that it continues.
+    /// The size of the snapshot that it continues, once one was written here.
     snapshot_bytes: u64,
 }
 
@@ -346,9 +387,7 @@ impl<F: Files> Log<F> {
         let mut found = Found::default();
         let tip = found.read(&mut files).map_err(|refusal| refusal.error)?;
         let contents = found.contents.expect("a log goes on from a snapshot");
-        let mut log = Self::at(files, tip);
-        log.snapshot_bytes = contents.snapshot.len() as u64;
-        Ok((log, contents))
+        Ok((Self::at(files, tip), contents))
     }
 
     /// Writes and syncs one record and moves the boundary behind it. After
@@ -433,7 +472,11 @@ impl Found {
         let boundary = files.read(BOUNDARY).map(|file| whole(BOUNDARY, file));
         let Some(log) = files.read(LOG) else {
             let of = match snapshot.transpose() {
-                Err(refusal) if matches!(refusal.error, OpenError::Io(_)) => return Err(refusal),
+                Err(refusal)
+                    if matches!(refusal.error, OpenError::Io(_) | OpenError::Format { .. }) =>
+                {
+                    return Err(refusal);
+                }
                 // Creation put it in place whole.
                 of => of.ok(),
             };
@@ -573,9 +616,7 @@ impl Found {
         let (header, _, mut body) =
             first_frame(log, 0).ok_or(corrupt("the log header does not verify"))?;
         self.format = u32::decode(&mut Reader::new(header)).ok();
-        if self.format != Some(FORMAT) {
-            return Err(corrupt("another version wrote the log"));
-        }
+        Refusal::unless_readable(header, LOG)?;
         let header =
             Header::from_slice(header).map_err(|_| corrupt("the log header does not decode"))?;
         let (_, mut at) = header.start()?;
@@ -687,6 +728,7 @@ fn read_snapshot(file: Content) -> Result<(Header, Bytes), Refusal> {
     let file = whole(SNAPSHOT, file)?;
     let corrupt = |offset| Refusal::corrupt("the snapshot does not verify", SNAPSHOT, offset);
     let (covering, _, content) = first_frame(&file, 0).ok_or(corrupt(0))?;
+    Refusal::unless_readable(covering, SNAPSHOT)?;
     let covering = SnapshotHeader::from_slice(covering).map_err(|_| corrupt(0))?;
     let start = file.len() - content.len();
     let verifies = content.len() as u64 == covering.len

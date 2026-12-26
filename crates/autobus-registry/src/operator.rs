@@ -354,6 +354,40 @@ impl State {
         Ok(Applied::AdmitClients)
     }
 
+    /// Has the cluster go on in the version `target`, if every node that takes
+    /// part said at its last boot that it can follow. One that is away counts
+    /// as well: it comes back with what it had.
+    ///
+    /// This binary may be one that cannot. That is for the caller to see, and
+    /// no reason to refuse what every other node does.
+    pub(crate) fn upgrade_finalize(
+        &mut self,
+        by: &ClientKey,
+        target: u32,
+        changes: &mut Changes,
+    ) -> Outcome {
+        self.require_admin(by)?;
+        let now = self.cluster.version;
+        if target < now {
+            return Err(Rejected::VersionOver { now });
+        }
+        let is_new = target > now;
+        if is_new {
+            let members = self.nodes.iter().filter(|(_, node)| node.is_member());
+            let latest = members.map(|(id, node)| {
+                let boot = node.boot.as_ref();
+                (*id, boot.map(|boot| boot.max_cluster_version))
+            });
+            let nodes: Vec<_> = latest.filter(|(_, can)| *can < Some(target)).collect();
+            if !nodes.is_empty() {
+                return Err(Rejected::NodesTooOld { nodes });
+            }
+            self.cluster.version = target;
+            changes.cluster = true;
+        }
+        Ok(Applied::UpgradeFinalize { is_new })
+    }
+
     /// Gives a node another administrative state, unless it has that one.
     /// Returns the slot of its last change.
     fn set_state(

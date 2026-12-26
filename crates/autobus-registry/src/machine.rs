@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::apply::{Changes, apply, settle};
 use crate::counts::Counts;
 use crate::record::{Fate, Settled};
-use crate::state::{SCHEMA_VERSION, State};
+use crate::state::{FIRST_VERSION, SCHEMA_VERSION, State};
 use crate::view::ViewCache;
 use crate::voters::Decided;
 
@@ -36,14 +36,22 @@ const DIGESTS_KEPT: usize = 4;
 ///
 /// Slots start at 0 and are applied in order without skipping any. A slot
 /// carries zero or more proposals.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Registry {
+    /// The latest cluster version that it can follow.
+    latest: u32,
     applied: Option<Slot>,
     state: Option<State>,
     view: Option<ViewCache>,
     digests: VecDeque<StateDigest>,
     /// Slots of which somebody wants the digest as well.
     asked: BTreeSet<Slot>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self::up_to(SCHEMA_VERSION)
+    }
 }
 
 /// What one proposal did.
@@ -69,11 +77,14 @@ pub struct SlotEntries {
 }
 
 /// The SHA-256 of the canonical snapshot at one slot. Two nodes that hold
-/// digests for the same slot must hold the same one.
+/// digests for the same slot must hold the same one, whichever binaries they
+/// run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StateDigest {
     /// The slot the snapshot runs through.
     pub slot: Slot,
+    /// The cluster version that the snapshot is written in.
+    pub version: u32,
     /// The digest.
     pub sha256: [u8; 32],
 }
@@ -86,8 +97,9 @@ pub enum ApplyError {
         /// The slot that has to come next.
         expected: Slot,
     },
-    /// A proposal uses a schema this binary does not know. Skipping it
-    /// would fork the state, so the caller has to stop.
+    /// The slot takes the cluster to a version that this binary does not
+    /// know, or has a proposal in one. Skipping it would fork the state, so
+    /// the caller has to stop.
     Unsupported {
         /// The cluster version the binary would need.
         needed: u32,
@@ -179,6 +191,31 @@ impl Registry {
     /// A registry that has applied nothing.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// One that has applied nothing and can follow a cluster up to the version
+    /// `latest`.
+    pub(crate) fn up_to(latest: u32) -> Self {
+        Self {
+            latest,
+            applied: None,
+            state: None,
+            view: None,
+            digests: VecDeque::new(),
+            asked: BTreeSet::new(),
+        }
+    }
+
+    /// The latest cluster version that it can follow.
+    pub(crate) fn latest(&self) -> u32 {
+        self.latest
+    }
+
+    /// The version that the cluster is in. All that this registry writes is in
+    /// that one, so that every other node can read it.
+    fn version(&self) -> u32 {
+        let state = self.state.as_ref();
+        state.map_or(FIRST_VERSION, |state| state.cluster.version)
     }
 
     /// The last slot applied.
@@ -280,8 +317,17 @@ impl Registry {
             return Err(ApplyError::Exhausted);
         }
         for proposal in proposals {
-            check_version(proposal.version)?;
+            check_version(proposal.version, self.latest)?;
         }
+        // Whether a switch to a later version is allowed shows once it has
+        // applied. Only then is it a reason to stop.
+        let latest = self.latest;
+        let is_beyond = |command: &Command| match command {
+            Command::UpgradeFinalize { target, .. } => *target > latest,
+            _ => false,
+        };
+        let mut commands = proposals.iter().flat_map(|proposal| &proposal.commands);
+        let before = commands.any(is_beyond).then(|| self.state.clone());
         let mut changes = Changes::default();
         match &mut self.state {
             Some(state) => state.enter(slot, voters, &mut changes)?,
@@ -292,12 +338,17 @@ impl Registry {
             .iter()
             .map(|proposal| settle(&mut self.state, slot, proposal, &mut changes))
             .collect();
+        let needed = self.version();
+        if let Some(before) = before.filter(|_| needed > self.latest) {
+            self.state = before;
+            return Err(ApplyError::Unsupported { needed });
+        }
         if let Some(state) = &mut self.state {
             state.look_again(&changes);
         }
         self.applied = Some(slot);
         if (slot.0 + 1).is_multiple_of(DIGEST_INTERVAL) || self.asked.contains(&slot) {
-            self.keep_digest(slot);
+            self.keep_digest();
         }
         Ok((settled, changes))
     }
@@ -305,19 +356,25 @@ impl Registry {
     /// Keeps the digests after `slots` as well, from the present one on.
     pub(crate) fn ask(&mut self, slots: BTreeSet<Slot>) {
         self.asked = slots;
-        if let Some(applied) = self.applied.filter(|slot| self.asked.contains(slot)) {
-            self.keep_digest(applied);
+        if self.applied.is_some_and(|slot| self.asked.contains(&slot)) {
+            self.keep_digest();
         }
     }
 
-    fn keep_digest(&mut self, slot: Slot) {
+    fn keep_digest(&mut self) {
         if self.digests.len() == DIGESTS_KEPT + self.asked.len() {
             self.digests.pop_front();
         }
-        self.digests.push_back(StateDigest {
-            slot,
+        self.digests.extend(self.digest_now());
+    }
+
+    /// The digest of the state as it is.
+    pub(crate) fn digest_now(&self) -> Option<StateDigest> {
+        Some(StateDigest {
+            slot: self.applied?,
+            version: self.version(),
             sha256: self.digest(),
-        });
+        })
     }
 
     /// What the only command of `proposal` would do in the next slot, with
@@ -346,10 +403,10 @@ impl Registry {
         self.state.as_ref().and_then(sender).unwrap_or(Fate::Lost)
     }
 
-    /// The canonical snapshot: the schema version, the last applied slot
-    /// and every replicated field in schema order.
+    /// The canonical snapshot: the version of the cluster, the last applied
+    /// slot and every replicated field in the order of that version.
     pub fn snapshot(&self) -> Vec<u8> {
-        let mut out = SCHEMA_VERSION.to_bytes();
+        let mut out = self.version().to_bytes();
         self.applied.encode(&mut out);
         self.state.encode(&mut out);
         out
@@ -358,33 +415,37 @@ impl Registry {
     /// Restores a registry from [`snapshot`](Self::snapshot) bytes. The kept
     /// digests are not part of a snapshot and start empty.
     pub fn from_snapshot(bytes: &[u8]) -> Result<Self, SnapshotError> {
+        Self::read(bytes, SCHEMA_VERSION)
+    }
+
+    /// Restores one that can follow a cluster up to the version `latest`.
+    pub(crate) fn read(bytes: &[u8], latest: u32) -> Result<Self, SnapshotError> {
         let mut reader = Reader::new(bytes);
-        check_version(u32::decode(&mut reader)?)?;
+        let version = u32::decode(&mut reader)?;
+        check_version(version, latest)?;
         let body = Body::decode(&mut reader)?;
         reader.finish()?;
         let view = match (body.applied, &body.state) {
             (Some(LAST_SLOT), _) => return Err(SnapshotError::Inconsistent("no slot is left")),
             (Some(applied), Some(state)) => {
-                // The cluster may have moved on to entries that this binary
-                // cannot apply, although it can read the snapshot.
-                if state.cluster.version > SCHEMA_VERSION {
-                    return Err(SnapshotError::Unsupported {
-                        needed: state.cluster.version,
-                    });
-                }
                 state.check(applied).map_err(SnapshotError::Inconsistent)?;
                 Some(ViewCache::build(applied, state))
             }
             (None, Some(_)) => return Err(SnapshotError::Inconsistent("state without a slot")),
             (_, None) => None,
         };
-        Ok(Self {
+        let registry = Self {
             applied: body.applied,
             state: body.state,
             view,
-            digests: VecDeque::new(),
-            asked: BTreeSet::new(),
-        })
+            ..Self::up_to(latest)
+        };
+        if registry.version() != version {
+            return Err(SnapshotError::Inconsistent(
+                "a snapshot in another version than its cluster",
+            ));
+        }
+        Ok(registry)
     }
 
     /// One that holds `state`, which is that after `applied`.
@@ -393,19 +454,26 @@ impl Registry {
             applied: Some(applied),
             view: Some(ViewCache::build(applied, &state)),
             state: Some(state),
-            digests: VecDeque::new(),
-            asked: BTreeSet::new(),
+            ..Self::new()
         }
     }
 
-    /// The version of the schema that `snapshot` is written in, and its slot
-    /// if this binary knows that schema.
+    /// The cluster version that `snapshot` is written in, and its slot if this
+    /// binary knows that version.
     pub(crate) fn heading(snapshot: &[u8]) -> (Option<u32>, Option<Slot>) {
         let mut reader = Reader::new(snapshot);
         let schema = u32::decode(&mut reader).ok();
-        let known = schema.is_some_and(|schema| check_version(schema).is_ok());
+        let known = schema.is_some_and(|schema| check_version(schema, SCHEMA_VERSION).is_ok());
         let slot = known.then(|| Decode::decode(&mut reader).ok().flatten());
         (schema, slot.flatten())
+    }
+
+    /// The same registry in a binary that can follow a cluster up to the version
+    /// `latest`.
+    #[cfg(test)]
+    pub(crate) fn in_binary(mut self, latest: u32) -> Self {
+        self.latest = latest;
+        self
     }
 
     /// Changes the state behind the back of the log, for states no command
@@ -452,7 +520,7 @@ impl Registry {
         Some(wire::Digest {
             generation: self.view.as_ref()?.view.active_generation()?,
             through: digest.slot,
-            schema: SCHEMA_VERSION,
+            schema: digest.version,
             sha256: digest.sha256,
         })
     }
@@ -470,12 +538,13 @@ enum VersionError {
     Newer(u32),
 }
 
-/// The one test of a schema version, for typed and for encoded input.
-fn check_version(version: u32) -> Result<(), VersionError> {
+/// The one test whether what is written in `version` can be read by a binary
+/// that knows all up to `latest`, for typed and for encoded input.
+fn check_version(version: u32, latest: u32) -> Result<(), VersionError> {
     match version {
         0 => Err(VersionError::Zero),
-        1..=SCHEMA_VERSION => Ok(()),
-        _ => Err(VersionError::Newer(version)),
+        _ if version > latest => Err(VersionError::Newer(version)),
+        _ => Ok(()),
     }
 }
 
@@ -516,8 +585,17 @@ pub(crate) fn founding(bootstrap: Bootstrap) -> Proposal {
 /// The version comes first in every payload, so an entry from a newer
 /// schema is reported as that and not as damage.
 pub fn decode_proposal(slot: Slot, payload: &[u8]) -> Result<Proposal, HaltReason> {
+    read_proposal(slot, payload, SCHEMA_VERSION)
+}
+
+/// [`decode_proposal`] for a binary that knows all versions up to `latest`.
+pub(crate) fn read_proposal(
+    slot: Slot,
+    payload: &[u8],
+    latest: u32,
+) -> Result<Proposal, HaltReason> {
     let corrupt = |_| HaltReason::Corrupt { slot };
     let version = u32::decode(&mut Reader::new(payload)).map_err(corrupt)?;
-    check_version(version).map_err(|error| ApplyError::from(error).halts(slot))?;
+    check_version(version, latest).map_err(|error| ApplyError::from(error).halts(slot))?;
     Proposal::from_slice(payload).map_err(corrupt)
 }

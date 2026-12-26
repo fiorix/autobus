@@ -31,6 +31,8 @@ use crate::machine::{Registry, founding};
 use crate::peer::Inbox;
 use crate::peer::Outbox;
 use crate::rewrite::is_left;
+#[cfg(test)]
+use crate::state::SCHEMA_VERSION;
 use crate::transfer::{PullError, Snapshot, SnapshotPull};
 
 /// What the network between the nodes does to a message.
@@ -86,6 +88,10 @@ pub struct Network {
     /// What arrived for the node that joins right now, and which of all
     /// processes that is.
     joining: Option<(NodeId, u64, Vec<RegistryMessage>)>,
+    /// The latest cluster version that the binary of a node can follow, where
+    /// that is not the one of this build.
+    #[cfg(test)]
+    binaries: BTreeMap<NodeId, u32>,
     #[cfg(test)]
     trail: Trail,
     #[cfg(test)]
@@ -225,6 +231,8 @@ impl Network {
             pace: Pace::default(),
             joining: None,
             #[cfg(test)]
+            binaries: BTreeMap::new(),
+            #[cfg(test)]
             trail: Trail::new(),
             #[cfg(test)]
             largest: 0,
@@ -338,9 +346,17 @@ impl Network {
         };
         host.stop();
         let (replica, disk, shown) = (host.replica, host.disk.clone(), host.shown);
-        let (seat, outbox) = self.seat(replica);
+        #[cfg_attr(not(test), expect(unused_mut, reason = "only tests change the binary"))]
+        let (mut seat, outbox) = self.seat(replica);
         #[cfg(test)]
-        let engine = crate::tests::inspect::open_as_seen(&disk, seat)?;
+        let engine = match self.binary(node) {
+            // A look is one of this build.
+            SCHEMA_VERSION => crate::tests::inspect::open_as_seen(&disk, seat)?,
+            latest => {
+                seat.latest = latest;
+                Engine::open(disk, seat)?
+            }
+        };
         #[cfg(not(test))]
         let engine = Engine::open(disk, seat)?;
         let applied = engine.registry().applied();
@@ -416,6 +432,19 @@ impl Network {
         };
         self.nodes.insert(node, host);
         self.restart(node)
+    }
+
+    /// Has the next process of `node` be one of a binary that can follow a
+    /// cluster up to the version `latest`.
+    #[cfg(test)]
+    pub(crate) fn set_binary(&mut self, node: NodeId, latest: u32) {
+        self.binaries.insert(node, latest);
+    }
+
+    /// The latest cluster version that the binary of `node` can follow.
+    #[cfg(test)]
+    pub(crate) fn binary(&self, node: NodeId) -> u32 {
+        self.binaries.get(&node).copied().unwrap_or(SCHEMA_VERSION)
     }
 
     /// Whether `node` runs and its registry has not halted.

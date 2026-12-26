@@ -256,10 +256,10 @@ fn a_registry_is_created_once_and_only_from_a_valid_bootstrap() {
         )));
     }
     let mut newer = bootstrap(1, 1);
-    newer.cluster_version = 2;
+    newer.cluster_version = SCHEMA_VERSION + 1;
     assert!(matches!(
         create(&memory, newer),
-        Err(OpenError::Unsupported { needed: 2 })
+        Err(OpenError::Unsupported { needed }) if needed == SCHEMA_VERSION + 1
     ));
     assert_eq!(memory.disk().operations, 0, "nothing was written");
     create(&memory, bootstrap(1, 1)).expect("created");
