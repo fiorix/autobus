@@ -74,7 +74,7 @@ struct RebindFile {
     generation: String,
     previous: u32,
     // The last boot of the node, if that is one its store does not know of.
-    // Whoever repeats the operation has to name the same.
+    // Whoever repeats the operation with that store has to name the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     late_boot: Option<LateBoot>,
 }
@@ -83,6 +83,9 @@ struct RebindFile {
 struct LateBoot {
     generation: String,
     slot: u64,
+    // The last boot that the store knew of. If it knows of another one now,
+    // the node ran since, or the store was set back.
+    after: Option<u64>,
 }
 
 struct Claim {
@@ -147,10 +150,13 @@ impl Claim {
         replace(&self.meta.join(REBIND_FILE_TMP), &path, &json)
     }
 
-    // The boot of `node` that the operation goes by in place of the last one
-    // that its store knows of.
-    fn late_boot(&self, node: NodeId) -> Option<Incarnation> {
+    // The boot of `node` that the operation goes by in place of `after`, the
+    // last one that its store knows of.
+    fn late_boot(&self, node: NodeId, after: Option<Slot>) -> Option<Incarnation> {
         let late = self.file.late_boot.as_ref()?;
+        if late.after.map(Slot) != after {
+            return None;
+        }
         Some(Incarnation {
             generation: late.generation.parse().ok()?,
             node,
@@ -158,10 +164,11 @@ impl Claim {
         })
     }
 
-    fn go_by(&mut self, late: Incarnation) -> Result<(), Error> {
+    fn go_by(&mut self, late: Incarnation, after: Option<Slot>) -> Result<(), Error> {
         self.file.late_boot = Some(LateBoot {
             generation: late.generation.to_string(),
             slot: late.boot_slot.0,
+            after: after.map(|slot| slot.0),
         });
         self.write()
     }
@@ -316,22 +323,23 @@ async fn rebind_with(
     let signer = read_signer(&meta)?;
     let store = lock.inspect(Config::default(), Look::Headers);
     let store = store.map_err(|error| failed("read the store in", data, error))?;
+    let after = store.last_boot.map(|boot| boot.boot_slot);
     let mut request = RebindRequest {
         cluster,
         generation,
         node: lock.node_id(),
         previous: ReplicaId(previous),
         operation: claim.operation,
-        last_boot: claim.late_boot(lock.node_id()).or(store.last_boot),
+        last_boot: claim.late_boot(lock.node_id(), after).or(store.last_boot),
     };
     let mut answer = ask(&signer, request.clone()).await;
     // A process of this node can have been cut off after its boot was applied
     // and before its store knew of it. That is no copy, and it left its nonce.
     if let Err(Denied::OtherBoot(late, nonce)) = answer
         && request.last_boot.map(|boot| boot.boot_slot) < Some(late.boot_slot)
-        && starts::read(&meta)?.contains(&nonce)
+        && starts::has(&meta, store.last_boot, nonce)?
     {
-        claim.go_by(late)?;
+        claim.go_by(late, after)?;
         request.last_boot = Some(late);
         answer = ask(&signer, request.clone()).await;
     }
@@ -405,6 +413,7 @@ mod tests {
     use autobus_core::id::{GenerationId, Roles};
 
     use super::*;
+    use crate::core::Start;
     use crate::daemon::{InitOptions, init};
 
     struct Scratch(PathBuf);
@@ -522,16 +531,33 @@ mod tests {
             (asked.into_inner(), why)
         };
         // Nobody here asked for it, so this is a copy.
-        starts::note(&place.data(), [6; 16]).expect("written");
+        let note = |after: Option<u64>, nonce| {
+            let after = after.map(Slot);
+            let nonce = [nonce; 16];
+            starts::note(&place.data(), Start { after, nonce }).expect("written");
+        };
+        note(None, 6);
         let (asked, why) = rebind().await;
         assert_eq!(asked, [None]);
         assert!(why.contains("an old copy"), "{why}");
         assert_eq!(place.claim(), None);
-        starts::note(&place.data(), [7; 16]).expect("written");
+        // Somebody did, with a store that had begun a boot. This one has not,
+        // so it is one from before that.
+        note(Some(12), 7);
+        let (asked, why) = rebind().await;
+        assert_eq!(asked, [None]);
+        assert!(why.contains("an old copy"), "{why}");
+        note(None, 7);
         assert_eq!(rebind().await.0, [None, Some(late)]);
         // The operation may be through by that name, so it keeps to it.
         starts::forget(&place.data()).expect("removed");
         assert_eq!(rebind().await.0, [Some(late)]);
+        // It does not if the store has begun a boot since, or is another one.
+        let mut claim = place.claim().expect("it is under way");
+        claim.late_boot.as_mut().expect("it has one").after = Some(12);
+        let text = serde_json::to_vec(&claim).expect("text");
+        fs::write(place.data().join(REBIND_FILE), text).expect("written");
+        assert_eq!(rebind().await.0, [None]);
     }
 
     #[tokio::test]

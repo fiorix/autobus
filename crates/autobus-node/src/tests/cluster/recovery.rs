@@ -601,6 +601,50 @@ fn a_position_and_an_id_from_before_a_disaster_are_not_taken_for_new_ones() {
     }
 }
 
+#[test]
+fn a_shard_that_moves_while_ids_wait_after_a_disaster_starts_no_new_wait() {
+    let mut cluster = Cluster::mortal(6, Settings::default());
+    let mut seen = BTreeMap::new();
+    let first = cluster.publish(1, "orders", Some("order-7"));
+    assert_eq!(first, Ok((1, 1, false)));
+    cluster.strike(&set(&[1, 2]), &[3, 4, 5], &set(&[]), false, &mut seen);
+    cluster.mend(&mut seen);
+    let hold = |cluster: &Cluster| {
+        let view = cluster.view();
+        let shard = view.shard(shard_of(&queue("orders"), SHARDS));
+        shard.expect("a shard").id_hold
+    };
+    let window_ms = cluster.view().cluster.max_dedup_window_ms;
+    cluster.pass(window_ms / 2);
+    // Its sequencer leaves halfway through.
+    let old = cluster.sequencer("orders").expect("an epoch");
+    let left = cluster.nodes().find(|node| ![1, 2, old].contains(node));
+    let other = left.expect("another node");
+    let drain = cluster.drain_of(old, false);
+    assert!(matches!(cluster.ask(other, drain, false), Ok(Ok(_))));
+    for _ in 0..50 {
+        cluster.pass(20);
+    }
+    let new = cluster.sequencer("orders").expect("an epoch");
+    assert_ne!(new, old);
+    assert!(hold(&cluster).is_some());
+    let taken = cluster.publish(new, "orders", Some("order-8"));
+    assert_eq!(taken, Err(PublishError::IdNotReady));
+    // It ends when that of the shard does, and not a window after the move.
+    let mut waited = 0;
+    while hold(&cluster).is_some() {
+        cluster.pass(1_000);
+        waited += 1_000;
+        assert!(waited <= window_ms, "the hold does not end");
+    }
+    assert!(waited < window_ms * 5 / 8, "{waited}");
+    cluster.pass(window_ms / 32);
+    let taken = cluster.publish(new, "orders", Some("order-8"));
+    assert!(matches!(taken, Ok((2.., 1, false))), "{taken:?}");
+    let again = cluster.publish(new, "orders", Some("order-8"));
+    assert!(matches!(again, Ok((2.., 1, true))), "{again:?}");
+}
+
 // What the schedules through a disaster went through, all together.
 #[derive(Debug, Default)]
 struct Struck {
@@ -621,10 +665,12 @@ struct Struck {
     unmended: u64,
     // Epochs of the last generation before that had no end and lost a member,
     // and those that keep what their members have, also where one of them had
-    // crashed. And what was acknowledged in these that nothing proved.
+    // crashed. And what was acknowledged in these that the state did not
+    // prove, and nothing else either where a member had crashed.
     bereft: u64,
     whole: u64,
     crashed: u64,
+    saved: u64,
     regained: u64,
     // Epochs with an end that lost something with the nodes that are gone.
     declared: u64,
@@ -783,6 +829,10 @@ impl Story {
         }
         let before = cluster.view();
         let power = dice.roll(4) == 0;
+        // What the disks have by then is more than is known as committed.
+        if power && dice.roll(2) == 0 {
+            cluster.pass(1_000);
+        }
         let off = late.into_iter().collect();
         let struck = cluster.strike(doomed, &voters, &off, power, &mut self.seen);
         total.behind += u64::from(struck.through < before.applied);
@@ -995,12 +1045,10 @@ fn check_ends(seed: u64, history: &History, left: &[u64], last: &Aftermath, tota
         let epoch = history.view.epoch(*key).expect("nothing is trimmed here");
         let decision = epoch.decision.as_ref().expect("it is recovered");
         let members = || epoch.replicas.iter().map(|member| member.node);
-        let is_clean = |node: &NodeId| {
-            let known = epoch.evidence_of(*node);
-            let tail = known.and_then(|known| known.tail.as_ref());
-            tail.is_some_and(|tail| tail.clean)
-        };
-        let clean = members().filter(is_clean).count();
+        let known = members().filter_map(|node| epoch.evidence_of(node));
+        let tails: Vec<_> = known.filter_map(|known| known.tail.as_ref()).collect();
+        let clean = tails.iter().filter(|tail| tail.clean).count();
+        let heard = tails.iter().map(|tail| tail.committed).max();
         let is_whole = members().all(|node| left.contains(&node.0));
         total.bereft += u64::from(!is_whole);
         let has_crashed = clean < members().count();
@@ -1026,7 +1074,10 @@ fn check_ends(seed: u64, history: &History, left: &[u64], last: &Aftermath, tota
                 at <= decision.end && !is_lost,
                 "seed {seed}: {at:?} of {key:?} was acknowledged and a member has it: {epoch:?}"
             );
-            total.regained += u64::from(at > *proved && !ack.duplicate);
+            if at > *proved && !ack.duplicate {
+                total.regained += 1;
+                total.saved += u64::from(has_crashed && Some(at) > heard);
+            }
         }
         assert!(
             !epoch.was_open() || clean == 0 || decision.losses.is_empty(),
@@ -1121,6 +1172,7 @@ fn random_schedules_through_a_disaster_lose_nothing_in_silence() {
     assert!(total.bereft >= runs / 4, "{total:?}");
     assert!(total.whole >= runs / 10, "{total:?}");
     assert!(total.crashed >= runs / 20, "{total:?}");
+    assert!(total.saved >= runs / 150, "{total:?}");
     assert!(total.regained >= runs / 20, "{total:?}");
     assert!(total.declared >= runs / 100, "{total:?}");
     assert!(total.reads >= 10 * runs, "{total:?}");

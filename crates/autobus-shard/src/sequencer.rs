@@ -19,7 +19,7 @@ use autobus_core::position::Position;
 use autobus_core::queue::QueueName;
 use autobus_core::record::{Record, RecordFields};
 use autobus_core::registry::{
-    Command, CommitReport, DurableReport, EpochView, Phase, RegistryView,
+    Command, CommitReport, DurableReport, EpochView, Phase, RegistryView, window_over_ms,
 };
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{Commit, Lag, Refusal, Reply, Request, Stop, Store, StoreAnswer};
@@ -114,6 +114,29 @@ pub enum IdReadiness {
     /// are loaded with [`Sequencer::load_ids`], publishes with a message ID
     /// wait a full window from the moment every earlier epoch is recovered.
     Incomplete,
+}
+
+// A hold of the registry on message IDs, as this sequencer honours it. Two
+// clocks measure it, and it is over when one of them proves that. The local
+// one knows nothing of the time before the hold was applied here. That is
+// most of it where a shard moves while the hold runs, and without the other
+// clock every move would start it anew.
+#[derive(Clone, Copy, Debug)]
+struct Held {
+    // The slot that started it.
+    since: Slot,
+    // When it began in registry time, once that is known.
+    base_ms: Option<u64>,
+    window_ms: u64,
+    // When it ends on the local clock.
+    until: MonoTime,
+}
+
+impl Held {
+    fn is_over(&self, now: MonoTime, time_ms: u64) -> bool {
+        let is_old = |base_ms| time_ms.saturating_sub(base_ms) >= window_over_ms(self.window_ms);
+        now >= self.until || self.base_ms.is_some_and(is_old)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -217,9 +240,8 @@ pub struct Sequencer {
     // that. It is not when the sequencer started: a record that recovery
     // accepts later would otherwise escape the wait.
     recovered_at: Option<MonoTime>,
-    // The registry hold currently honoured, by the slot that started it,
-    // and when it ends on the local clock.
-    id_hold: Option<(Slot, MonoTime)>,
+    // The last hold of the registry.
+    id_hold: Option<Held>,
     // The slot members must have applied before they store: the highest
     // registry state any admission so far relied on.
     required_slot: Slot,
@@ -397,13 +419,22 @@ impl Sequencer {
         if self.recovered_at.is_none() && shard.unresolved().next().is_none() {
             self.recovered_at = Some(now);
         }
-        // A hold is measured on the local clock from the moment it is
-        // applied here. A registry tick could carry time from before it.
-        if let Some(hold) = shard.id_hold
-            && self.id_hold.is_none_or(|(since, _)| since != hold.since)
+        let Some(hold) = shard.id_hold else {
+            return;
+        };
+        if let Some(held) = self
+            .id_hold
+            .as_mut()
+            .filter(|held| held.since == hold.since)
         {
-            let until = now + Duration::from_millis(hold.window_ms);
-            self.id_hold = Some((hold.since, until));
+            held.base_ms = hold.base_ms;
+        } else {
+            self.id_hold = Some(Held {
+                since: hold.since,
+                base_ms: hold.base_ms,
+                window_ms: hold.window_ms,
+                until: now + Duration::from_millis(hold.window_ms),
+            });
             // A loss was declared after recovery. What an incomplete table
             // does not know is uncertain again from here, for the longest
             // window of the shard and not only for the hold's own.
@@ -437,7 +468,8 @@ impl Sequencer {
         let Some(recovered_at) = self.recovered_at else {
             return false;
         };
-        if self.id_hold.is_some_and(|(_, until)| now < until) {
+        let time_ms = self.view.time_ms;
+        if self.id_hold.is_some_and(|held| !held.is_over(now, time_ms)) {
             return false;
         }
         if self.ids_complete {
@@ -3175,6 +3207,58 @@ mod tests {
             ms += 50;
         }
         assert_eq!(reseats(&out).first(), Some(&(vec![3], 0)));
+    }
+
+    #[test]
+    fn a_hold_that_is_older_than_the_sequencer_ends_by_registry_time() {
+        let seen = |time_ms: u64, slot: u64, base_ms: Option<Option<u64>>| {
+            let view = successor_view(Phase::Recovered, slot, |shard| {
+                shard.id_hold = base_ms.map(|base_ms| IdHold {
+                    since: Slot(13),
+                    base_ms,
+                    window_ms: 120_000,
+                });
+            });
+            let mut view = Arc::unwrap_or_clone(view);
+            view.time_ms = time_ms;
+            Arc::new(view)
+        };
+        // Whether the sequencer that begins at 50 s of its own clock with
+        // `first` takes an ID at `ms`, once it has seen `then`.
+        let takes = |first: &Arc<RegistryView>, then: &[&Arc<RegistryView>], ms: u64| {
+            let epoch = first.epoch(key(0, 2)).expect("epoch");
+            let limits = Limits::default();
+            let ids = IdReadiness::Incomplete;
+            let mut seq = Sequencer::new(epoch, me(), Arc::clone(first), limits, ids, at(50_000));
+            // It has all that history holds, so only the hold is left.
+            assert!(seq.load_ids(std::iter::empty(), at(50_000)));
+            let mut out = Vec::new();
+            for view in then {
+                seq.on_view(at(ms), Arc::clone(view), &mut out);
+            }
+            seq.ids_ready(at(ms))
+        };
+        // The hold began at 1 s of registry time, which is 90 s ago. The
+        // registry drops it after its window, and the sequencer allows for a
+        // clock that is a little slower.
+        let running = seen(91_000, 14, Some(Some(1_000)));
+        let over = 1_000 + window_over_ms(120_000);
+        assert!(!takes(
+            &running,
+            &[&seen(120_999, 15, Some(Some(1_000)))],
+            80_000
+        ));
+        assert!(!takes(&running, &[&seen(over - 1, 15, None)], 81_000));
+        assert!(takes(&running, &[&seen(over, 15, None)], 82_000));
+        // Its beginning can become known only later.
+        let new = seen(900, 14, Some(None));
+        let based = seen(1_000, 15, Some(Some(1_000)));
+        assert!(!takes(&new, &[&based, &seen(over - 1, 16, None)], 80_000));
+        assert!(takes(&new, &[&based, &seen(over, 16, None)], 80_000));
+        // If it never does, the time since it was applied here decides.
+        let late = seen(9_000_000, 16, None);
+        assert!(!takes(&new, &[&late], 169_999));
+        assert!(takes(&new, &[&late], 170_000));
     }
 
     #[test]

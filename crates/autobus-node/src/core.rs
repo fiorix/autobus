@@ -64,6 +64,16 @@ pub trait Clock {
     fn wall_ms(&self) -> u64;
 }
 
+/// One start of a node, as it goes on record beside the store.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Start {
+    /// The last boot that the store knew of. A store that knows of another
+    /// one as the last is not the one that was started.
+    pub after: Option<Slot>,
+    /// What the start named itself in its request for a boot.
+    pub nonce: [u8; 16],
+}
+
 /// What a node needs to know about itself.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -72,9 +82,9 @@ pub struct Config {
     /// A value fresh for this process start. A retry of the same start
     /// repeats it.
     pub nonce: [u8; 16],
-    /// Those of earlier process starts whose boot can be on record without
-    /// the store knowing of it, because they were cut off in between.
-    pub unsettled: Vec<[u8; 16]>,
+    /// The earlier process starts whose boot can be on record without the
+    /// store knowing of it, because they were cut off in between.
+    pub unsettled: Vec<Start>,
     /// The version of this binary.
     pub binary_version: String,
     /// The highest cluster version this binary supports.
@@ -249,8 +259,8 @@ const MAX_ASKS: usize = 1_024;
 /// [`Core::recorded`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Errand {
-    /// Add the start with this nonce. Its boot is asked for after that.
-    Note([u8; 16]),
+    /// Add this start. Its boot is asked for after that.
+    Note(Start),
     /// Forget them all, as the store has begun a boot. The node takes part
     /// after that.
     Forget,
@@ -270,8 +280,8 @@ pub enum Alert {
         /// What the other one reported.
         theirs: Digest,
     },
-    /// New connections of this node reach fewer than half of the others, or,
-    /// with `None`, no longer so few.
+    /// New connections of this node reach too few of the others, or, with
+    /// `None`, enough again.
     DialsFew(Option<Reached>),
 }
 
@@ -464,8 +474,11 @@ pub struct Core<S, R, C> {
     errand: Option<Errand>,
     // Whether this start is on record.
     is_noted: bool,
-    // The boot that the one of this process succeeds.
+    // The boot that the one of this process succeeds. It is the last one that
+    // the store knows of, or that of a start that was cut off after it.
     last_boot: Option<Slot>,
+    // The last boot that the store knew of when this process opened it.
+    stored_boot: Option<Slot>,
     // The boot as it was first requested. A retry repeats it exactly, so
     // the registry answers one that already applied with the same result.
     boot_command: Option<Command>,
@@ -701,6 +714,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             status: Status::Booting,
             boot_barrier: None,
             last_boot,
+            stored_boot: last_boot,
             boot_command: None,
             boot_request: None,
             // Due at once: the first call asks for the barrier.
@@ -2404,12 +2418,14 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                         self.boot_retry_at = Some(self.now + BOOT_RETRY);
                     }
                     // An earlier process of this node was cut off before
-                    // its store knew of its boot. This one goes on from it.
+                    // its store knew of its boot. This one goes on from it,
+                    // if it has that store and not one that was put in its
+                    // place.
                     Some(Err(Rejected::StaleBoot {
                         current: Some(current),
                         nonce: Some(nonce),
                     })) if self.last_boot < Some(*current)
-                        && self.config.unsettled.contains(nonce) =>
+                        && self.config.unsettled.contains(&self.start_with(*nonce)) =>
                     {
                         self.last_boot = Some(*current);
                         if self.stop_requested {
@@ -2636,7 +2652,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             // If this process ends after its boot was applied and before its
             // store has begun it, the next one can tell only by this that
             // nobody else has run as this node.
-            self.errand = Some(Errand::Note(self.config.nonce));
+            self.errand = Some(Errand::Note(self.start_with(self.config.nonce)));
             return;
         }
         let command = Command::Boot {
@@ -2649,6 +2665,14 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         };
         self.boot_request = Some(self.registry.submit(vec![command.clone()]));
         self.boot_command = Some(command);
+    }
+
+    // The start of this very store with `nonce`.
+    fn start_with(&self, nonce: [u8; 16]) -> Start {
+        Start {
+            after: self.stored_boot,
+            nonce,
+        }
     }
 
     // A peer named a registry slot this node has not applied. It asks the

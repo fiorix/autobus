@@ -1268,7 +1268,7 @@ pub async fn run(
         let (meta, unrecorded) = (meta.clone(), Arc::clone(&unrecorded));
         Arc::new(move |errand| {
             let done = match errand {
-                Errand::Note(nonce) => starts::note(&meta, nonce),
+                Errand::Note(start) => starts::note(&meta, start),
                 Errand::Forget => starts::forget(&meta),
             };
             let failed = done.err();

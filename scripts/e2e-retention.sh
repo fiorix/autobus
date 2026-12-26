@@ -320,15 +320,40 @@ echo "   drained, trimmed ($(held 4) KiB left), removed and exited (code $code4)
 sleep "$WITH_THREE"
 
 echo "== 3. every node has the same, and nothing went too early or too late"
+# Formats UTC RFC 3339 timestamp $1 seconds ago to milliseconds by trimming %N
+# (avoiding %3N, which drops leading zeros in some date implementations).
+# Falls back to $2 (.000Z or .999Z on the safe side) if %N is unavailable.
+utc_ts_ago() {
+    secs=$1
+    fallback_frac=$2
+    raw=$(date -u -d "$secs seconds ago" +%Y-%m-%dT%H:%M:%S.%N 2> /dev/null || true)
+    case "$raw" in
+        *.*[!0-9]* | "")
+            echo "$(date -u -d "$secs seconds ago" +%Y-%m-%dT%H:%M:%S)${fallback_frac}"
+            ;;
+        *.*)
+            frac=${raw#*.}
+            if [ "${#frac}" -eq 9 ]; then
+                echo "${raw%??????}Z"
+            else
+                echo "$(date -u -d "$secs seconds ago" +%Y-%m-%dT%H:%M:%S)${fallback_frac}"
+            fi
+            ;;
+        *)
+            echo "$(date -u -d "$secs seconds ago" +%Y-%m-%dT%H:%M:%S)${fallback_frac}"
+            ;;
+    esac
+}
+
 # Capture the late-trim cutoff BEFORE raising retention: anything older than
 # MAX_AGE s before config set was already past retention + 1/16 + cadence +
 # ticks + script slack, so it must already be gone. Capture the early-trim
 # cutoff AFTER config set returns: anything younger than RETENTION s then was
 # strictly younger than retention when config set applied, so it must remain.
-oldest_due=$(date -u -d "$MAX_AGE seconds ago" +%Y-%m-%dT%H:%M:%S.%3NZ)
+oldest_due=$(utc_ts_ago "$MAX_AGE" ".000Z")
 # No more is trimmed while it is read.
 client 1 config set --retention 1h > /dev/null
-due=$(date -u -d "$RETENTION seconds ago" +%Y-%m-%dT%H:%M:%S.%3NZ)
+due=$(utc_ts_ago "$RETENTION" ".999Z")
 : > "$DIR/stop"
 for n in 1 2 3 4; do
     eval "pid=\$PUB$n"

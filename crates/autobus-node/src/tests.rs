@@ -37,7 +37,7 @@ use autobus_shard::sequencer::Limits;
 use autobus_storage::{Memory, Store, Worker};
 use bytes::Bytes;
 
-use crate::core::Errand;
+use crate::core::{Errand, Start};
 use crate::host::admitted;
 use crate::{Alert, Clock, Config, Core, ReadId, Status};
 
@@ -509,12 +509,12 @@ fn brief(result: &Result<PublishAck, PublishError>) -> Acked {
 // What a node keeps beside its store of the starts that the store may not
 // know of.
 #[derive(Default)]
-struct Unsettled(Vec<[u8; 16]>);
+struct Unsettled(Vec<Start>);
 
 impl Unsettled {
     fn carry_out(&mut self, errand: Errand) {
         match errand {
-            Errand::Note(nonce) => self.0.push(nonce),
+            Errand::Note(start) => self.0.push(start),
             Errand::Forget => self.0.clear(),
         }
     }
@@ -2105,13 +2105,60 @@ fn a_binary_that_is_too_old_for_the_cluster_says_so_and_ends() {
 #[test]
 fn a_node_that_was_cut_off_before_its_store_knew_of_its_boot_starts_again() {
     let (mut machine, by) = left_behind();
-    machine.unsettled = Unsettled(vec![[0xee; 16]]);
+    let store = machine.disk.open(storage_config()).expect("opens");
+    let after = store.startup().last_boot.map(|boot| boot.boot_slot);
+    assert!(after.is_some());
+    drop(store);
+    let nonce = [0xee; 16];
+    machine.unsettled = Unsettled(vec![Start { after, nonce }]);
     machine.start();
     assert_eq!(machine.core().status(), Status::Running);
     assert!(machine.core().boot().expect("booted").boot_slot > by);
     let acked = machine.publish(2, "orders", None);
     assert!(matches!(acked, Ok((_, _, false))), "{acked:?}");
     // The store knows of a later boot now, so none of them counts any more.
+    assert!(machine.unsettled.0.is_empty());
+}
+
+#[test]
+fn a_start_on_record_excuses_no_older_store_that_is_put_in_the_place_of_its_own() {
+    let stopped = || {
+        let mut machine = Machine::init();
+        assert_eq!(machine.publish(1, "orders", None), Ok((1, 1, false)));
+        machine.stop();
+        machine
+    };
+    // The same steps leave the same disk: that is the backup.
+    let backup = stopped().disk;
+    let mut machine = stopped();
+    machine.start();
+    let (epoch, offset, _) = machine.publish(2, "orders", None).expect("acknowledged");
+    machine.stop();
+    // Twice the boot is applied and the disk does nothing more.
+    for left in 1..=2 {
+        machine.make();
+        machine.store().hold = true;
+        machine.poll();
+        assert_eq!(machine.core().status(), Status::Booting);
+        machine.crash();
+        assert_eq!(machine.unsettled.0.len(), left);
+    }
+    // The backup lacks a record that was acknowledged. What the starts left
+    // is still beside it, as a backup has nothing in its place.
+    let disk = std::mem::replace(&mut machine.disk, backup);
+    machine.start();
+    let status = machine.core().status();
+    let is_known = matches!(status, Status::Halted(HaltReason::Superseded { .. }));
+    assert!(is_known, "{status:?}");
+    machine.crash();
+    // That took nothing from the store which they are of.
+    machine.disk = disk;
+    machine.start();
+    assert_eq!(machine.core().status(), Status::Running);
+    let batch = machine.read("orders", 1_000).expect("a batch");
+    let served = delivered(&batch);
+    assert!(served.contains(&"1:1".to_owned()), "{served:?}");
+    assert!(served.contains(&format!("{epoch}:{offset}")), "{served:?}");
     assert!(machine.unsettled.0.is_empty());
 }
 
@@ -2126,9 +2173,12 @@ fn a_start_is_on_record_from_before_its_boot_until_its_store_has_begun_it() {
             .filter(|(command, _)| matches!(command, Command::Boot { .. }))
             .count()
     };
-    let nonce = [machine.starts; 16];
+    let start = Start {
+        after: None,
+        nonce: [machine.starts; 16],
+    };
     machine.core().poll();
-    assert_eq!(machine.core().take_errand(), Some(Errand::Note(nonce)));
+    assert_eq!(machine.core().take_errand(), Some(Errand::Note(start)));
     // It asks for nothing until that is done, however long it takes.
     machine.set_ms(60_000);
     machine.core().poll();

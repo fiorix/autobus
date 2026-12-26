@@ -29,8 +29,8 @@ use autobus_nats::{
     ShardAbandonEpochRequest, ShardAbandonEpochResponse, ShardConfirmStopRequest,
     ShardConfirmStopResponse, ShardForceEndPlanRequest, ShardForceEndRequest,
     ShardForceEndResponse, ShardInfoResponse, ShardListRequest, ShardListResponse,
-    ShardRebalanceRequest, ShardRebalanceResponse, ShardSummary, TokenCreateRequest, TokenInfo,
-    TokenListRequest, TokenListResponse, TokenRevokeRequest, TokenRevokeResponse,
+    ShardRebalanceRequest, ShardRebalanceResponse, ShardSummary, SuspicionInfo, TokenCreateRequest,
+    TokenInfo, TokenListRequest, TokenListResponse, TokenRevokeRequest, TokenRevokeResponse,
     decode_user_public_key, encode_lower_hex, explain_invalid_settings,
     format_unheld_down_nodes_warning, parse_canonical_u32, parse_canonical_u64, parse_lower_hex,
     parse_roles, roles_to_strings,
@@ -5503,6 +5503,23 @@ fn write_cluster_info_text(out: &mut impl Write, info: &ClusterInfoResponse) -> 
     Ok(())
 }
 
+fn format_suspects_cell(suspected_by: &[SuspicionInfo]) -> String {
+    if suspected_by.is_empty() {
+        return "0".to_owned();
+    }
+    let paths: BTreeSet<&str> = suspected_by
+        .iter()
+        .flat_map(|s| s.failed_paths.iter().map(String::as_str))
+        .filter(|path| !path.is_empty())
+        .collect();
+    if paths.is_empty() {
+        suspected_by.len().to_string()
+    } else {
+        let joined: Vec<&str> = paths.into_iter().collect();
+        format!("{} {}", suspected_by.len(), joined.join(","))
+    }
+}
+
 fn write_node_list_text(out: &mut impl Write, resp: &NodeListResponse) -> io::Result<()> {
     writeln!(
         out,
@@ -5514,6 +5531,7 @@ fn write_node_list_text(out: &mut impl Write, resp: &NodeListResponse) -> io::Re
         } else {
             n.state.clone()
         };
+        let suspects_cell = format_suspects_cell(&n.suspected_by);
         writeln!(
             out,
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -5531,7 +5549,7 @@ fn write_node_list_text(out: &mut impl Write, resp: &NodeListResponse) -> io::Re
             n.zone.as_deref().unwrap_or("-"),
             n.boot_slot
                 .map_or_else(|| "-".to_owned(), |s| s.to_string()),
-            n.suspected_by.len(),
+            suspects_cell,
             n.banned.len(),
             n.url,
             if n.full { "yes" } else { "no" },
@@ -8817,5 +8835,54 @@ mod tests {
                 )),
             "review={rtext}"
         );
+    }
+
+    #[test]
+    fn write_node_list_text_names_failed_suspect_paths() {
+        let mk_susp = |reporter: u64, paths: &[&str]| SuspicionInfo {
+            reporter_node_id: reporter,
+            reporter: format!("{}:{reporter}:1", "01".repeat(16)),
+            seq: 1,
+            failed_paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+        };
+
+        let n1 = mk_node(1, true, Some(1), true);
+        let mut n2 = mk_node(2, false, Some(4), false);
+        n2.suspected_by = vec![
+            mk_susp(1, &["fresh_dial"]),
+            mk_susp(3, &["fresh_dial"]),
+            mk_susp(4, &["fresh_dial"]),
+        ];
+        let mut n3 = mk_node(3, false, Some(7), false);
+        n3.suspected_by = vec![
+            mk_susp(1, &["fresh_dial", "probe"]),
+            mk_susp(2, &["heartbeat", "custom"]),
+        ];
+        let mut n4 = mk_node(4, false, Some(9), false);
+        n4.suspected_by = vec![mk_susp(1, &[])];
+
+        let mut buf = Vec::new();
+        write_node_list_text(
+            &mut buf,
+            &NodeListResponse {
+                applied_slot: 50,
+                nodes: vec![n1, n2, n3, n4],
+                next_cursor: None,
+            },
+        )
+        .expect("node list text");
+        let text = String::from_utf8(buf).expect("utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 5);
+        for line in &lines[1..] {
+            assert_eq!(line.split('\t').count(), 14, "line={line}");
+        }
+        assert_eq!(lines[1].split('\t').nth(9), Some("0"));
+        assert_eq!(lines[2].split('\t').nth(9), Some("3 fresh_dial"));
+        assert_eq!(
+            lines[3].split('\t').nth(9),
+            Some("2 custom,fresh_dial,heartbeat,probe")
+        );
+        assert_eq!(lines[4].split('\t').nth(9), Some("1"));
     }
 }
