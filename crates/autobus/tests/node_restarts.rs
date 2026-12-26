@@ -626,7 +626,7 @@ fn an_admin_key_left_with_a_voter_counts_from_its_next_start_and_once() {
         seed.to_str().expect("a path"),
     ]);
     assert!(made.status.success(), "{made:?}");
-    let pubkey = field(&String::from_utf8_lossy(&made.stdout), "pubkey").map(str::to_owned);
+    let pubkey = field(&String::from_utf8_lossy(&made.stdout), "public_key").map(str::to_owned);
     let pubkey = pubkey.expect("a public key");
     let second = Client {
         server: client.server.clone(),
