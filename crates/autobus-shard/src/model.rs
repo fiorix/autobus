@@ -580,6 +580,8 @@ impl LocalStore for ModelStore {
             StoreOp::Read(op) => self.read(&op),
             // The model holds originals only.
             StoreOp::Install(_) => Err(StoreError::Invalid),
+            // No sequencer asks for one.
+            StoreOp::Count(_) => Err(StoreError::Invalid),
             // The model has no files to keep, to grow or to delete.
             StoreOp::SetPins { .. } | StoreOp::SetFloors { .. } => {
                 Ok(Started::Ready(StoreReply::Done))
