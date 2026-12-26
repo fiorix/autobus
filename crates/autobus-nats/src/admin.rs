@@ -1513,6 +1513,140 @@ pub struct ClusterAdmitClientsResponse {
     pub generation: String,
 }
 
+/// JSON request payload for `$AB.API.CLUSTER.UPGRADE_FINALIZE`.
+///
+/// The operator supplies no target version; the answering node chooses the
+/// highest cluster version every counting (`active` or `draining`, up or down)
+/// node can follow.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterUpgradeFinalizeRequest {
+    /// When `true`, rehearse the command via `Backend::rehearse` without
+    /// proposing any change.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Per-node upgrade readiness reported by `$AB.API.CLUSTER.UPGRADE_FINALIZE`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct UpgradeNodeInfo {
+    /// Permanent node ID.
+    pub node_id: u64,
+    /// Administrative state (`"active"`, `"draining"`, `"blocked"`, `"removed"`).
+    pub state: String,
+    /// Whether the registry currently considers this node up.
+    pub up: bool,
+    /// Binary version string reported by the node's current boot, or `None` if
+    /// the node has not booted yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_version: Option<String>,
+    /// Latest cluster version the node's current boot can follow, or `None` if
+    /// the node has not booted yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cluster_version: Option<u32>,
+    /// Whether this node counts toward the upgrade check (`active` or
+    /// `draining`; `blocked` and `removed` nodes are excluded).
+    pub counts: bool,
+    /// Whether this node is in the way of advancing the cluster version.
+    pub blocking: bool,
+}
+
+/// JSON reply payload for `$AB.API.CLUSTER.UPGRADE_FINALIZE`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClusterUpgradeFinalizeResponse {
+    /// `true` when this reply came from `dry_run` (nothing was proposed or changed).
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Cluster version before this command (`target_version` when already at
+    /// that version or when nothing changed).
+    pub current_version: u32,
+    /// Highest cluster version every counting node can follow (`current_version`
+    /// when the cluster cannot advance).
+    pub target_version: u32,
+    /// `true` when this command actually advanced `cluster_version` (never
+    /// `true` on `dry_run`, no-op, or idempotent repeat).
+    #[serde(default)]
+    pub changed: bool,
+    /// Per-node binary versions, supported cluster versions, and blocking
+    /// status in ascending `node_id` order.
+    pub nodes: Vec<UpgradeNodeInfo>,
+}
+
+/// Derived upgrade plan computed from a fresh [`RegistryView`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradePlan {
+    /// Active cluster version in the view.
+    pub current_version: u32,
+    /// Highest cluster version every counting node can follow, or
+    /// `current_version` when the cluster cannot advance.
+    pub target_version: u32,
+    /// Per-node readiness across all nodes in ascending `node_id` order.
+    pub nodes: Vec<UpgradeNodeInfo>,
+}
+
+/// Computes the highest cluster version all counting (`active` or `draining`,
+/// up or down) nodes can follow, marking each counting node that holds the
+/// cluster back (`binary: None` or unable to advance past `current_version`
+/// while another counting node can follow a newer version).
+pub fn plan_upgrade_finalize(view: &RegistryView) -> UpgradePlan {
+    let current_version = view.cluster.cluster_version;
+    let mut any_counting = false;
+    let mut any_unbooted = false;
+    let mut min_max = u32::MAX;
+    let mut highest_seen = current_version;
+
+    for node in view.nodes.values() {
+        if !node.state.is_member() {
+            continue;
+        }
+        any_counting = true;
+        match &node.binary {
+            Some(bin) => {
+                min_max = min_max.min(bin.max_cluster);
+                highest_seen = highest_seen.max(bin.max_cluster);
+            }
+            None => {
+                any_unbooted = true;
+            }
+        }
+    }
+
+    let target_version = if !any_counting || any_unbooted || min_max <= current_version {
+        current_version
+    } else {
+        min_max
+    };
+
+    let held_back = target_version == current_version && highest_seen > current_version;
+    let nodes = view
+        .nodes
+        .iter()
+        .map(|(node_id, node)| {
+            let counts = node.state.is_member();
+            let blocking = counts
+                && match &node.binary {
+                    None => true,
+                    Some(bin) => held_back && bin.max_cluster <= current_version,
+                };
+            UpgradeNodeInfo {
+                node_id: node_id.0,
+                state: node_state_str(node.state).to_owned(),
+                up: node.up,
+                binary_version: node.binary.as_ref().map(|b| b.name.clone()),
+                max_cluster_version: node.binary.as_ref().map(|b| b.max_cluster),
+                counts,
+                blocking,
+            }
+        })
+        .collect();
+
+    UpgradePlan {
+        current_version,
+        target_version,
+        nodes,
+    }
+}
+
 /// JSON request payload for `$AB.API.NODE.LIST`.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1577,6 +1711,14 @@ pub struct NodeInfo {
     /// Slot of the node's current boot, or `null` before first boot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_slot: Option<u64>,
+    /// Binary version string reported by the node's current boot, or omitted
+    /// before first boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_version: Option<String>,
+    /// Latest cluster version the node's current boot can follow, or omitted
+    /// before first boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cluster_version: Option<u32>,
     /// Whether the current boot recorded graceful shutdown.
     pub stopped: bool,
     /// Whether this node's consensus replica is currently a voter.
@@ -1743,6 +1885,8 @@ fn build_node_info(view: &RegistryView, node_id: NodeId, node: &NodeView) -> Nod
         shards_to_give_up: shards_to_give_up_for_node(view, node_id, node),
         up: node.up,
         boot_slot: node.boot.map(|s| s.0),
+        binary_version: node.binary.as_ref().map(|b| b.name.clone()),
+        max_cluster_version: node.binary.as_ref().map(|b| b.max_cluster),
         stopped: node.stopped,
         voter: view.cluster.voters.contains(&node.replica),
         suspected_by,
@@ -5570,6 +5714,7 @@ mod tests {
                     full: id == 2,
                     up: id != 3,
                     boot: if id == 5 { None } else { Some(Slot(5 + id)) },
+                    binary: None,
                     stopped: false,
                     suspected_by,
                     banned: Vec::new(),
@@ -7498,6 +7643,7 @@ mod tests {
                     full: false,
                     up: id != 3,
                     boot: Some(Slot(10 + id)),
+                    binary: None,
                     stopped: false,
                     suspected_by: BTreeMap::new(),
                     banned: Vec::new(),
@@ -8120,6 +8266,7 @@ mod tests {
                 full: false,
                 up: true,
                 boot: Some(Slot(11)),
+                binary: None,
                 stopped: false,
                 suspected_by: BTreeMap::new(),
                 banned: Vec::new(),
@@ -8140,6 +8287,7 @@ mod tests {
                 full: false,
                 up: false,
                 boot: Some(Slot(12)),
+                binary: None,
                 stopped: false,
                 suspected_by: BTreeMap::new(),
                 banned: Vec::new(),
@@ -8160,6 +8308,7 @@ mod tests {
                 full: false,
                 up: false,
                 boot: Some(Slot(13)),
+                binary: None,
                 stopped: false,
                 suspected_by: BTreeMap::new(),
                 banned: Vec::new(),
@@ -8180,6 +8329,7 @@ mod tests {
                 full: false,
                 up: false,
                 boot: Some(Slot(14)),
+                binary: None,
                 stopped: false,
                 suspected_by: BTreeMap::new(),
                 banned: Vec::new(),
@@ -8524,6 +8674,7 @@ mod tests {
                     full: false,
                     up: id != 3,
                     boot: Some(Slot(10 + id)),
+                    binary: None,
                     stopped: false,
                     suspected_by: BTreeMap::new(),
                     banned: Vec::new(),
@@ -8843,6 +8994,7 @@ mod tests {
             full: false,
             up,
             boot,
+            binary: None,
             stopped: false,
             suspected_by: BTreeMap::new(),
             banned,
@@ -10841,6 +10993,7 @@ mod tests {
                     full: false,
                     up,
                     boot: Some(Slot(boot_slot)),
+                    binary: None,
                     stopped: !up,
                     suspected_by: BTreeMap::new(),
                     banned: Vec::new(),
@@ -11147,6 +11300,7 @@ mod tests {
                     full: false,
                     up,
                     boot: Some(Slot(boot_slot)),
+                    binary: None,
                     stopped: !up,
                     suspected_by: BTreeMap::new(),
                     banned: Vec::new(),
@@ -11482,6 +11636,7 @@ mod tests {
                     full: false,
                     up,
                     boot: Some(Slot(boot_slot)),
+                    binary: None,
                     stopped: !up,
                     suspected_by: BTreeMap::new(),
                     banned: Vec::new(),
@@ -11841,6 +11996,7 @@ mod tests {
             full: false,
             up,
             boot: Some(Slot(boot_slot)),
+            binary: None,
             stopped: !up,
             suspected_by: BTreeMap::new(),
             banned: Vec::new(),
@@ -12400,6 +12556,7 @@ mod tests {
             full: false,
             up,
             boot: Some(Slot(slot)),
+            binary: None,
             stopped: !up,
             suspected_by: BTreeMap::new(),
             banned: Vec::new(),
@@ -12779,6 +12936,7 @@ mod tests {
             full: false,
             up,
             boot: Some(Slot(boot_slot)),
+            binary: None,
             stopped: !up,
             suspected_by: BTreeMap::new(),
             banned: Vec::new(),
@@ -13260,6 +13418,7 @@ mod tests {
             full: false,
             up,
             boot: Some(Slot(boot)),
+            binary: None,
             stopped: false,
             suspected_by: BTreeMap::new(),
             banned: Vec::new(),
@@ -13537,5 +13696,165 @@ mod tests {
             "detail={}",
             plan.excluded[0].detail
         );
+    }
+
+    #[test]
+    fn plan_upgrade_finalize_and_node_list_binary_versions() {
+        use autobus_core::registry::BinaryVersion;
+
+        type NodeSpec<'a> = (u64, NodeState, bool, Option<(&'a str, u32)>);
+
+        let mk_view = |cluster_version: u32, specs: &[NodeSpec<'_>]| -> RegistryView {
+            let mut nodes = BTreeMap::new();
+            for &(id, state, up, bin) in specs {
+                nodes.insert(
+                    NodeId(id),
+                    NodeView {
+                        replica: ReplicaId(id as u32),
+                        rebind: None,
+                        key: NodeKey([id as u8; 32]),
+                        url: format!("ws://127.0.0.1:{}", 17_400 + id),
+                        zone: None,
+                        roles: Roles::ALL,
+                        weight: 10,
+                        state,
+                        changed: Slot(1),
+                        full: false,
+                        up,
+                        boot: bin.map(|_| Slot(10 + id)),
+                        binary: bin.map(|(name, max_cluster)| BinaryVersion {
+                            name: name.to_owned(),
+                            max_cluster,
+                        }),
+                        stopped: false,
+                        suspected_by: BTreeMap::new(),
+                        banned: Vec::new(),
+                    },
+                );
+            }
+            RegistryView {
+                applied: Slot(20),
+                time_ms: 5_000,
+                tick_seq: 1,
+                cluster: Arc::new(ClusterView {
+                    cluster_id: ClusterId([0x77; 16]),
+                    cluster_version,
+                    generations: vec![GenerationId([0x88; 16])],
+                    begins: vec![Slot(1)],
+                    destroyed: BTreeSet::new(),
+                    admins_only: false,
+                    shard_count: 1,
+                    max_payload: 1 << 20,
+                    max_dedup_window_ms: 120_000,
+                    settings: Settings::default(),
+                    configured: Slot(1),
+                    voters: vec![ReplicaId(1)],
+                    elected: Slot(1),
+                    change: None,
+                    rebalance: None,
+                }),
+                nodes: Arc::new(nodes),
+                keys: Arc::default(),
+                tokens: Arc::default(),
+                shards: Vec::new(),
+            }
+        };
+
+        // 1. All counting nodes can follow 2 (highest common across 2 and 3 is 2).
+        let v_ready = mk_view(
+            1,
+            &[
+                (1, NodeState::Active, true, Some(("0.2.0", 2))),
+                (2, NodeState::Draining, false, Some(("0.3.0", 3))),
+            ],
+        );
+        let p_ready = plan_upgrade_finalize(&v_ready);
+        assert_eq!(p_ready.current_version, 1);
+        assert_eq!(p_ready.target_version, 2);
+        assert!(p_ready.nodes.iter().all(|n| n.counts && !n.blocking));
+
+        // 2. One active node cannot follow 2.
+        let v_one_old = mk_view(
+            1,
+            &[
+                (1, NodeState::Active, true, Some(("0.2.0", 2))),
+                (2, NodeState::Active, true, Some(("0.1.0", 1))),
+            ],
+        );
+        let p_one_old = plan_upgrade_finalize(&v_one_old);
+        assert_eq!(p_one_old.target_version, 1);
+        assert!(!p_one_old.nodes[0].blocking);
+        assert!(p_one_old.nodes[1].counts && p_one_old.nodes[1].blocking);
+
+        // 3. Blocked and removed old/unbooted nodes do not count and do not block.
+        let v_excluded = mk_view(
+            1,
+            &[
+                (1, NodeState::Active, true, Some(("0.2.0", 2))),
+                (2, NodeState::Blocked, false, Some(("0.1.0", 1))),
+                (3, NodeState::Removed, false, None),
+            ],
+        );
+        let p_excluded = plan_upgrade_finalize(&v_excluded);
+        assert_eq!(p_excluded.target_version, 2);
+        assert!(p_excluded.nodes[0].counts && !p_excluded.nodes[0].blocking);
+        assert!(!p_excluded.nodes[1].counts && !p_excluded.nodes[1].blocking);
+        assert!(!p_excluded.nodes[2].counts && !p_excluded.nodes[2].blocking);
+
+        // 4. Down active or draining old node still counts and blocks.
+        let v_down = mk_view(
+            1,
+            &[
+                (1, NodeState::Active, true, Some(("0.2.0", 2))),
+                (2, NodeState::Active, false, Some(("0.1.0", 1))),
+                (3, NodeState::Draining, false, Some(("0.1.0", 1))),
+            ],
+        );
+        let p_down = plan_upgrade_finalize(&v_down);
+        assert_eq!(p_down.target_version, 1);
+        assert!(!p_down.nodes[0].blocking);
+        assert!(p_down.nodes[1].counts && p_down.nodes[1].blocking);
+        assert!(p_down.nodes[2].counts && p_down.nodes[2].blocking);
+
+        // 5. Never-booted counting node is always in the way.
+        let v_unbooted = mk_view(
+            1,
+            &[
+                (1, NodeState::Active, true, Some(("0.1.0", 1))),
+                (2, NodeState::Active, false, None),
+            ],
+        );
+        let p_unbooted = plan_upgrade_finalize(&v_unbooted);
+        assert_eq!(p_unbooted.target_version, 1);
+        assert!(!p_unbooted.nodes[0].blocking);
+        assert!(p_unbooted.nodes[1].counts && p_unbooted.nodes[1].blocking);
+        assert_eq!(p_unbooted.nodes[1].binary_version, None);
+        assert_eq!(p_unbooted.nodes[1].max_cluster_version, None);
+
+        // 6. Nothing to do: all booted and only support current version.
+        let v_noop = mk_view(
+            1,
+            &[
+                (1, NodeState::Active, true, Some(("0.1.0", 1))),
+                (2, NodeState::Active, true, Some(("0.1.0", 1))),
+            ],
+        );
+        let p_noop = plan_upgrade_finalize(&v_noop);
+        assert_eq!(p_noop.target_version, 1);
+        assert!(p_noop.nodes.iter().all(|n| !n.blocking));
+
+        // 7. NODE.LIST surfaces binary_version and max_cluster_version (omitting when None).
+        let list =
+            build_node_list(&v_unbooted, &NodeListRequest::default(), 1 << 20).expect("node list");
+        assert_eq!(list.nodes[0].binary_version.as_deref(), Some("0.1.0"));
+        assert_eq!(list.nodes[0].max_cluster_version, Some(1));
+        assert_eq!(list.nodes[1].binary_version, None);
+        assert_eq!(list.nodes[1].max_cluster_version, None);
+        let n1_json = serde_json::to_string(&list.nodes[0]).expect("n1 json");
+        let n2_json = serde_json::to_string(&list.nodes[1]).expect("n2 json");
+        assert!(n1_json.contains("\"binary_version\":\"0.1.0\""));
+        assert!(n1_json.contains("\"max_cluster_version\":1"));
+        assert!(!n2_json.contains("binary_version"));
+        assert!(!n2_json.contains("max_cluster_version"));
     }
 }

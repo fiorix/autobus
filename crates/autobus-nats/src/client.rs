@@ -26,20 +26,20 @@ use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 
 use crate::admin::{
     ClusterAdmitClientsRequest, ClusterAdmitClientsResponse, ClusterCancelVotersRequest,
-    ClusterCancelVotersResponse, ClusterInfoResponse, ConfigSetRequest, ConfigSetResponse,
-    KeyAddRequest, KeyAddResponse, KeyListRequest, KeyListResponse, KeyRevokeRequest,
-    KeyRevokeResponse, NodeBlockRequest, NodeBlockResponse, NodeDemoteRequest, NodeDemoteResponse,
-    NodeDrainRequest, NodeDrainResponse, NodeListRequest, NodeListResponse, NodePromoteRequest,
-    NodePromoteResponse, NodeRemoveRequest, NodeRemoveResponse, NodeRolesRequest,
-    NodeRolesResponse, NodeUnblockRequest, NodeUnblockResponse, NodeUndrainRequest,
-    NodeUndrainResponse, NodeUpdateRequest, NodeUpdateResponse, QueueInfoRequest,
-    QueueInfoResponse, QueueListRequest, QueueListResponse, ShardAbandonEpochRequest,
-    ShardAbandonEpochResponse, ShardConfirmStopRequest, ShardConfirmStopResponse,
-    ShardForceEndPlanRequest, ShardForceEndPlanResponse, ShardForceEndRequest,
-    ShardForceEndResponse, ShardInfoRequest, ShardInfoResponse, ShardListRequest,
-    ShardListResponse, ShardRebalanceRequest, ShardRebalanceResponse, TokenCreateRequest,
-    TokenCreateResponse, TokenListRequest, TokenListResponse, TokenRevokeRequest,
-    TokenRevokeResponse,
+    ClusterCancelVotersResponse, ClusterInfoResponse, ClusterUpgradeFinalizeRequest,
+    ClusterUpgradeFinalizeResponse, ConfigSetRequest, ConfigSetResponse, KeyAddRequest,
+    KeyAddResponse, KeyListRequest, KeyListResponse, KeyRevokeRequest, KeyRevokeResponse,
+    NodeBlockRequest, NodeBlockResponse, NodeDemoteRequest, NodeDemoteResponse, NodeDrainRequest,
+    NodeDrainResponse, NodeListRequest, NodeListResponse, NodePromoteRequest, NodePromoteResponse,
+    NodeRemoveRequest, NodeRemoveResponse, NodeRolesRequest, NodeRolesResponse, NodeUnblockRequest,
+    NodeUnblockResponse, NodeUndrainRequest, NodeUndrainResponse, NodeUpdateRequest,
+    NodeUpdateResponse, QueueInfoRequest, QueueInfoResponse, QueueListRequest, QueueListResponse,
+    ShardAbandonEpochRequest, ShardAbandonEpochResponse, ShardConfirmStopRequest,
+    ShardConfirmStopResponse, ShardForceEndPlanRequest, ShardForceEndPlanResponse,
+    ShardForceEndRequest, ShardForceEndResponse, ShardInfoRequest, ShardInfoResponse,
+    ShardListRequest, ShardListResponse, ShardRebalanceRequest, ShardRebalanceResponse,
+    TokenCreateRequest, TokenCreateResponse, TokenListRequest, TokenListResponse,
+    TokenRevokeRequest, TokenRevokeResponse,
 };
 use crate::batch::{BatchVerifier, BatchVerifyError, VerifiedBatch};
 use crate::envelope::{ErrorEnvelope, PublishInfoResponse, PublishReply, ReadRequestPayload};
@@ -589,6 +589,24 @@ impl Client {
             )
             .await?;
         parse_json_or_error::<ClusterAdmitClientsResponse>(&payload)
+    }
+
+    /// Advances `cluster_version` to the highest version every counting node
+    /// can follow via `$AB.API.CLUSTER.UPGRADE_FINALIZE` (admin permission).
+    pub async fn upgrade_finalize(
+        &self,
+        req: &ClusterUpgradeFinalizeRequest,
+    ) -> Result<ClusterUpgradeFinalizeResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("ClusterUpgradeFinalizeRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.CLUSTER.UPGRADE_FINALIZE",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<ClusterUpgradeFinalizeResponse>(&payload)
     }
 
     /// Begins draining a node so it gives up its seats via `$AB.API.NODE.DRAIN`

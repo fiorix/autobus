@@ -64,6 +64,7 @@ fn node_view(id: u64, key: NodeKey, url: String, state: NodeState, boot: Option<
         full: false,
         up: true,
         boot,
+        binary: None,
         stopped: false,
         suspected_by: BTreeMap::new(),
         banned: Vec::new(),
