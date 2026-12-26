@@ -7,6 +7,7 @@ mod client;
 mod cluster;
 mod commands;
 mod crowd;
+mod descent;
 mod dials;
 mod digests;
 mod durable;
@@ -135,7 +136,13 @@ pub(crate) struct Rig {
     /// Restored from a snapshot after every slot, so each test also proves
     /// that a snapshot carries everything later slots depend on.
     restored: Registry,
+    /// Some of the states that it was in, the first one and the present one
+    /// among them.
+    past: Vec<Registry>,
 }
+
+/// Every one of so many states is compared with all that follow.
+const PAST_INTERVAL: u64 = 50;
 
 impl Rig {
     /// `nodes` identical nodes, all booted, so every shard is placed.
@@ -158,7 +165,40 @@ impl Rig {
     pub fn of(registry: Registry) -> Self {
         Self {
             restored: registry.clone(),
+            past: Vec::new(),
             registry,
+        }
+    }
+
+    /// Goes on with `registry`, which a recovery made out of this one.
+    pub fn followed_by(&self, registry: Registry) -> Self {
+        let mut next = Self::of(registry);
+        next.past.clone_from(&self.past);
+        next.past.push(self.registry.clone());
+        next.compare_past();
+        next.past.push(next.registry.clone());
+        next
+    }
+
+    /// Leaves out what came before a test has changed the state behind the
+    /// back of the log.
+    fn look_back(&mut self) {
+        let (now, slot) = (self.registry.state(), self.registry.applied());
+        let is_edited = |last: &Registry| last.applied() == slot && last.state() != now;
+        if self.past.last().is_some_and(is_edited) {
+            self.past.clear();
+        }
+        if self.past.is_empty() {
+            self.past.extend(now.map(|_| self.registry.clone()));
+        }
+    }
+
+    /// Every state is known to come from those before it.
+    fn compare_past(&self) {
+        for past in &self.past {
+            if let Err(departure) = self.registry.comes_from(past) {
+                panic!("{:?} and {:?}: {departure}", past.applied(), self.applied());
+            }
         }
     }
 
@@ -169,6 +209,7 @@ impl Rig {
     pub fn entry(&mut self, from: Option<Incarnation>, commands: Vec<Command>) -> Entry {
         let before = self.state_bytes();
         let slot = self.registry.next_slot();
+        self.look_back();
         let payload = Proposal {
             version: 1,
             id: ProposalId { seq: slot.0, ..ID },
@@ -184,6 +225,11 @@ impl Rig {
         if let Some(state) = self.registry.state() {
             state.check(slot).expect("invariants hold");
             self.compare_moves(state);
+            self.compare_past();
+            if self.past.len() > 1 && !slot.0.is_multiple_of(PAST_INTERVAL) {
+                self.past.pop();
+            }
+            self.past.push(self.registry.clone());
         }
 
         let again = self.restored.apply(slot, &proposal).expect("next slot");
@@ -460,8 +506,8 @@ impl Rig {
         };
         let mut registry = self.registry.clone();
         if !answers.is_empty() {
-            let nodes = self.view().nodes.clone();
-            let mut booted = nodes.keys().filter(|id| nodes[id].boot.is_some());
+            let view = self.view();
+            let mut members = view.nodes.iter().filter(|(_, node)| node.state.is_member());
             let slot = registry.next_slot();
             let fenced = Command::Fenced {
                 key: *key,
@@ -470,9 +516,9 @@ impl Rig {
             let proposal = Proposal {
                 version: 1,
                 id: ProposalId { seq: slot.0, ..ID },
-                from: booted.find_map(|node| {
-                    let by = self.incarnation(node.0);
-                    (!self.view().is_banned(by)).then_some(by)
+                from: members.find_map(|(id, _)| {
+                    let by = view.incarnation(*id)?;
+                    (!view.is_banned(by)).then_some(by)
                 }),
                 commands: vec![fenced],
             };
