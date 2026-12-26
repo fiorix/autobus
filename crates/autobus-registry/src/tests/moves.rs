@@ -148,7 +148,6 @@ impl Rig {
         }
     }
 
-    /// The end of `key` if nobody is there to close it.
     /// The word of an admin that `key` has to end without the nodes `gone`,
     /// with what the others have on record and in `answers`.
     pub(super) fn without(&self, key: EpochKey, gone: &[u64], answers: Vec<SealAnswer>) -> Command {
@@ -177,6 +176,7 @@ impl Rig {
         request_id
     }
 
+    /// The end of `key` if nobody is there to close it.
     fn given_up(&self, key: EpochKey) -> Command {
         let request_id = self.request_id();
         let epoch = self.epoch(key);

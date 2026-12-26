@@ -427,7 +427,7 @@ fn a_second_recovery_leaves_the_first_one_as_it_is() {
         let tails = [2, 3].map(|node| (node, tail(true, 4, 4)));
         let answers = rig.answers(key, &tails);
         let missing = vec![NodeId(1)];
-        let command = rig.seal_clean(key, &tails);
+        let command = rig.decided(key, &tails);
         let refused = Err(Rejected::IncompleteEvidence { missing });
         assert_eq!(rig.by(2, command), refused);
         rig.by(2, Command::Fenced { key, answers }).expect("fenced");

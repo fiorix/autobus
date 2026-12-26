@@ -246,7 +246,6 @@ fn a_cluster_goes_on_after_two_of_three_voters_are_gone() {
     cluster.mend(&left, &mut seen);
     let view = cluster.view();
     assert_eq!(view.cluster.generations, [GENERATION, NEXT]);
-    // Every epoch had a member that is left, and that has all of them.
     assert_eq!(cluster.publish(3, "orders", None), Ok((1, 1, false)));
     cluster.pass(100);
     let served: Vec<_> = left.map(|node| cluster.read_whole(node, "orders")).into();
@@ -254,7 +253,14 @@ fn a_cluster_goes_on_after_two_of_three_voters_are_gone() {
         let items = batch.items.iter();
         items.filter(|item| matches!(item, ReadItem::Record(_))).count()
     };
-    assert_eq!(records(&served[0]), 5, "{:?}", delivered(&served[0]));
+    // Those that are left have all of the four. But a member hears with the
+    // next record that one is committed, so of the last one nobody knows, and
+    // the voters that are gone may have ended the epoch before it.
+    let told = delivered(&served[0]);
+    let first = ["1:1", "1:2", "1:3", "gap>1:end"];
+    assert_eq!(told[..4], first, "{told:?}");
+    assert_eq!(told[told.len() - 2..], ["gap>0:0", "1:1"], "{told:?}");
+    assert_eq!(records(&served[0]), 4, "{told:?}");
     assert!(served.iter().all(|batch| *batch == served[0]));
 }
 

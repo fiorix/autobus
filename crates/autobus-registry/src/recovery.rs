@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use autobus_core::codec::Encode;
-use autobus_core::evidence::end_of;
+use autobus_core::evidence::{end_of, proved_end_of};
 use autobus_core::id::{
     ClientKey, EpochKey, GenerationId, Incarnation, Member, NodeId, Offset, Slot,
 };
@@ -189,6 +189,11 @@ impl State {
         changes: &mut Changes,
     ) -> Outcome {
         let (at, mut epoch) = self.draft(key, &[Phase::Closing, Phase::Fenced])?;
+        // The voters that were lost can have ended it elsewhere. So it never
+        // ends without a loss, whatever its members say.
+        if key.generation != self.generation() {
+            return Err(Rejected::Invalid);
+        }
         self.merge_answers(&mut epoch, slot, answers)?;
         self.merge_progress(&mut epoch, commits, &[])?;
         // Recovery in one step skips the repair that would verify the
@@ -222,7 +227,7 @@ impl State {
         let end = found.end;
         epoch.decide(slot, found, &BTreeSet::new());
         epoch.locations = epoch.history_copies(end);
-        self.release(slot, at, epoch, changes)?;
+        self.transition(at, epoch, Phase::Recovered, slot, changes);
         Ok(Applied::SealClean {
             decided_at: slot,
             end,
@@ -396,35 +401,27 @@ impl State {
                 return Err(Rejected::InsufficientCopies { range, have, need });
             }
         }
+        // The old sequencer could still commit a lost message, and its ID
+        // would then be reused before the wait it is owed.
+        let lossy = !decision.losses.is_empty();
+        if lossy && epoch.stop.is_none() {
+            return Err(Rejected::StopRequired);
+        }
+
         // What was put on record before stays. It can lie where no copy is
         // asked for any more, because more was proven since.
         let history = epoch.history_copies(epoch.repair_from());
         epoch.locations.extend(history);
         epoch.add_copies(receipts);
-        self.release(slot, at, epoch, changes)?;
+        let window_ms = epoch.dedup_window_ms;
+        let shard = &mut self.shards[at.shard];
+        if lossy {
+            shard.owe_id_hold(window_ms);
+        }
+        self.transition(at, epoch, Phase::Recovered, slot, changes);
         Ok(Applied::Recovered {
             all_recovered: !self.shards[at.shard].has_unresolved(),
         })
-    }
-
-    /// Lets readers and the next epoch have what is left of `epoch`.
-    fn release(
-        &mut self,
-        slot: Slot,
-        at: Place,
-        epoch: EpochState,
-        changes: &mut Changes,
-    ) -> Result<(), Rejected> {
-        if !epoch.losses().is_empty() {
-            // The old sequencer could still commit a lost message, and its ID
-            // would then be reused before the wait it is owed.
-            if epoch.stop.is_none() {
-                return Err(Rejected::StopRequired);
-            }
-            self.shards[at.shard].owe_id_hold(epoch.dedup_window_ms);
-        }
-        self.transition(at, epoch, Phase::Recovered, slot, changes);
-        Ok(())
     }
 
     /// What `receipts` prove, one entry per holder. All holders are current,
@@ -865,15 +862,17 @@ impl EpochState {
         gone: &BTreeSet<NodeId>,
         active: GenerationId,
     ) -> Result<ReviewedEnd, Rejected> {
-        let is_cut_off = self.decision.is_none() && self.key.generation != active;
-        let proven = is_cut_off.then_some(self.committed);
         let counted = self
             .members
             .iter()
             .filter(|m| !gone.contains(&m.replica.node));
         let tails: Vec<_> = counted.map(|m| (m.replica.node, m.tail.as_ref())).collect();
-        end_of(self.floor, proven, &tails)
-            .map_err(|missing| Rejected::IncompleteEvidence { missing })
+        let end = if self.decision.is_none() && self.key.generation != active {
+            proved_end_of(self.floor, self.committed, &tails)
+        } else {
+            end_of(self.floor, &tails)
+        };
+        end.map_err(|missing| Rejected::IncompleteEvidence { missing })
     }
 
     /// Fixes the end. Returns the stretches that need verified copies.

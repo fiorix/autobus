@@ -34,6 +34,16 @@ fn without_open(mut rig: Rig) -> Rig {
     rig
 }
 
+/// Ends `key`, of an earlier generation. Its members 1 to 3 have everything
+/// through `end`, and know that it is committed.
+fn recover(rig: &mut Rig, key: EpochKey, end: u64) {
+    let tails = [1, 2, 3].map(|node| (node, tail(true, end, end)));
+    let command = rig.decided(key, &tails);
+    rig.run(command).expect("decided");
+    let command = rig.recovered(key, &[]);
+    rig.run(command).expect("recovered");
+}
+
 #[test]
 fn a_new_generation_counts_its_epochs_from_the_start() {
     let mut rig = Rig::new(3, 2, 3);
@@ -71,17 +81,20 @@ fn an_epoch_without_a_decision_keeps_what_was_committed() {
     let old = rig.current();
     let mut rig = begun(rig, 0x22);
     let tails = [1, 2, 3].map(|node| (node, tail(true, 9, 7)));
-    let command = rig.seal_clean(old, &tails);
-    let end = offset(7);
-    let sealed = rig.run(command);
+    let clean = rig.seal_clean(old, &tails);
+    assert_eq!(rig.run(clean), Err(Rejected::Invalid));
+    let command = rig.decided(old, &tails);
+    rig.run(command).expect("decided");
     let decided_at = rig.applied();
-    assert_eq!(sealed, Ok(Applied::SealClean { decided_at, end }));
-    let epoch = rig.epoch(old);
-    assert_eq!(epoch.phase, Phase::Recovered);
-    let losses = epoch.decision.expect("decided").losses;
-    assert_eq!(losses, [LossRange::unknown_tail(offset(8)).expect("tail")]);
+    assert_eq!(rig.shard().store_gate, Some(decided_at));
+    let decision = rig.epoch(old).decision.expect("decided");
+    assert_eq!((decision.decided_at, decision.end), (decided_at, offset(7)));
+    let lost = LossRange::unknown_tail(offset(8)).expect("tail");
+    assert_eq!(decision.losses, [lost]);
+    let command = rig.recovered(old, &[]);
+    let all_recovered = true;
+    assert_eq!(rig.run(command), Ok(Applied::Recovered { all_recovered }));
     let shard = rig.shard();
-    assert_eq!(shard.store_gate, Some(decided_at));
     // Everything that was accepted may have been lost with the snapshot.
     let window_ms = rig.view().cluster.max_dedup_window_ms;
     assert_eq!(shard.id_hold.map(|hold| hold.window_ms), Some(window_ms));
@@ -203,12 +216,10 @@ fn a_boot_of_the_generation_before_is_over() {
         target: sequencer,
         seq: 1,
     };
-    let clean = rig.seal_clean(old, &[(away, tail(true, 5, 0))]);
     assert_eq!(rig.incarnation(away), sequencer);
     assert_eq!(rig.apply(Some(sequencer), tick), stale);
     assert_eq!(rig.apply(Some(sequencer), down), stale);
     assert_eq!(rig.by(by, unsuspect), stale);
-    assert_eq!(rig.by(by, clean), stale);
 
     let last_boot = Some(rig.incarnation(5));
     assert_eq!(last_boot.map(|boot| boot.generation), Some(GENERATION));
@@ -326,8 +337,7 @@ fn it_is_known_where_the_trimming_of_a_generation_ended() {
     let rig = begun(without_open(rig), 0x33);
     let third = rig.current();
     let mut rig = begun(rig, 0x44);
-    let command = rig.seal_clean(third, &[1, 2, 3].map(|node| (node, tail(true, 1, 1))));
-    rig.run(command).expect("sealed");
+    recover(&mut rig, third, 1);
     let fourth = rig.current();
     let end = Some(Cursor::EpochEnd {
         generation: third.generation,
@@ -407,8 +417,8 @@ fn a_cluster_can_be_recovered_again_before_anybody_has_booted() {
     for node in 1..=3 {
         assert_eq!(rig.boot(node).generation, id);
     }
-    let command = rig.seal_clean(old, &[1, 2, 3].map(|node| (node, tail(true, 5, 0))));
-    rig.run(command).expect("sealed");
+    recover(&mut rig, old, 5);
+    assert_eq!(rig.epoch(old).phase, Phase::Recovered);
 }
 
 #[test]

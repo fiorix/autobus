@@ -27,41 +27,70 @@ use crate::registry::{
 /// What is trimmed, through `floor`, is neither held nor lost: the end is
 /// never below it, and a loss begins after it.
 ///
-/// `proven` is the highest commit that anything proves of an epoch that is
-/// [cut off](EpochView::is_cut_off), and `None` for any other. The end that
-/// was decided for such an epoch can be lost, and can have been lower than
-/// what the members hold. Everything after `proven` counts as lost then,
-/// whoever has it. Any member can know of a later commit than the others, so
-/// a clean tail does not stand for those that have not reported.
-///
 /// # Errors
 ///
-/// The members without a report, in the order given, if no tail is clean or
-/// if the epoch is cut off.
+/// The members without a report, in the order given, if no tail is clean.
 pub fn end_of(
     floor: Offset,
-    proven: Option<Offset>,
     tails: &[(NodeId, Option<&TailReport>)],
 ) -> Result<ReviewedEnd, Vec<NodeId>> {
     let reports = || tails.iter().filter_map(|(_, tail)| *tail);
     let clean = reports().filter(|tail| tail.clean).map(|tail| tail.tail);
-    if let (Some(end), None) = (clean.min(), proven) {
+    if let Some(end) = clean.min() {
         return Ok(ReviewedEnd {
             end: end.max(floor),
             losses: Vec::new(),
         });
     }
-    let missing: Vec<NodeId> = tails
-        .iter()
-        .filter(|(_, tail)| tail.is_none())
-        .map(|(node, _)| *node)
-        .collect();
+    end_within(floor, Offset::MAX, tails)
+}
+
+/// The end that the same tails give an epoch whose generation is over, and
+/// which had none by the state that the next one began with.
+///
+/// The nodes that were lost with the generation may have fixed one, and
+/// nobody is left to say so. What some member knew as committed was in the
+/// epoch wherever that end was, so it stays: `committed` is the highest such
+/// offset on record, and the tails are looked through as well. What a member
+/// has behind it may have been discarded, and comes back for nobody. It may
+/// as well have been kept and read, so all of it is lost, however far it
+/// went.
+///
+/// A member that is silent could prove more. So every one has to report,
+/// also beside a clean tail.
+///
+/// # Errors
+///
+/// The members without a report, in the order given.
+pub fn proved_end_of(
+    floor: Offset,
+    committed: Offset,
+    tails: &[(NodeId, Option<&TailReport>)],
+) -> Result<ReviewedEnd, Vec<NodeId>> {
+    let reports = tails.iter().filter_map(|(_, tail)| *tail);
+    let known = reports.map(|tail| tail.committed).max();
+    end_within(
+        floor,
+        known.map_or(committed, |known| known.max(committed)),
+        tails,
+    )
+}
+
+// The end by what all members hold together, up to `limit`.
+fn end_within(
+    floor: Offset,
+    limit: Offset,
+    tails: &[(NodeId, Option<&TailReport>)],
+) -> Result<ReviewedEnd, Vec<NodeId>> {
+    let silent = tails.iter().filter(|(_, tail)| tail.is_none());
+    let missing: Vec<NodeId> = silent.map(|(node, _)| *node).collect();
     if !missing.is_empty() {
         return Err(missing);
     }
-    let kept = OffsetRange::after(floor, proven.unwrap_or(Offset::MAX));
-    let held = reports().flat_map(TailReport::held);
-    let held = union(held.filter_map(|held| intersect(held, kept?)).collect());
+    let counts = OffsetRange::after(floor, limit);
+    let reports = tails.iter().filter_map(|(_, tail)| *tail);
+    let held = reports.flat_map(TailReport::held);
+    let held = union(held.filter_map(|held| intersect(held, counts?)).collect());
     let end = held.last().map_or(floor, OffsetRange::last);
     let all: Vec<OffsetRange> = OffsetRange::after(floor, end).into_iter().collect();
     let holes = without(&all, &held).into_iter().map(LossRange::bounded);
@@ -192,7 +221,8 @@ impl EpochView {
 
     /// The end that a forced end would fix from the evidence on record in the
     /// generation `active`, with the members in `gone` given up. No losses
-    /// means that a member that is left holds everything.
+    /// means that a member that is left holds everything. An epoch that is
+    /// [cut off](Self::is_cut_off) ends by [`proved_end_of`].
     ///
     /// An operator who names the lost members vouches for the rest, so
     /// even beside a clean tail each of those has to have reported.
@@ -230,9 +260,12 @@ impl EpochView {
         if !missing.is_empty() {
             return Err(Rejected::IncompleteEvidence { missing });
         }
-        let proven = self.is_cut_off(active).then_some(self.committed_prefix);
-        end_of(self.floor, proven, &tails)
-            .map_err(|missing| Rejected::IncompleteEvidence { missing })
+        let end = if self.is_cut_off(active) {
+            proved_end_of(self.floor, self.committed_prefix, &tails)
+        } else {
+            end_of(self.floor, &tails)
+        };
+        end.map_err(|missing| Rejected::IncompleteEvidence { missing })
     }
 
     /// The copies that are on record of an epoch whose end is fixed. Any
@@ -437,7 +470,7 @@ mod tests {
         let (dirty4, dirty9) = (report(false, 4), report(false, 9));
         let nodes = |tails: [Option<&TailReport>; 3]| {
             let numbered = (1..).map(NodeId).zip(tails);
-            end_of(Offset::ZERO, None, &numbered.collect::<Vec<_>>())
+            end_of(Offset::ZERO, &numbered.collect::<Vec<_>>())
         };
         // A clean tail holds everything that was accepted, so nothing is
         // lost, whatever the others hold or do not say.
@@ -454,7 +487,47 @@ mod tests {
             nodes([None, Some(&dirty9), None]),
             Err(vec![NodeId(1), NodeId(3)])
         );
-        assert_eq!(end_of(Offset::ZERO, None, &[]), Ok(lost_after(0)));
+        assert_eq!(end_of(Offset::ZERO, &[]), Ok(lost_after(0)));
+    }
+
+    #[test]
+    fn after_its_generation_an_epoch_ends_with_what_is_known_as_committed() {
+        let knows = |clean, tail, committed| TailReport {
+            committed: offset(committed),
+            ..report(clean, tail)
+        };
+        let nodes = |floor, committed, tails: [Option<&TailReport>; 3]| {
+            let numbered = (1..).map(NodeId).zip(tails);
+            let numbered = numbered.collect::<Vec<_>>();
+            proved_end_of(offset(floor), offset(committed), &numbered)
+        };
+        // All of them have five, clean, and one heard that three were
+        // committed. The end can have been anywhere from there on.
+        let (clean, heard) = (knows(true, 5, 2), knows(true, 5, 3));
+        let all = [Some(&clean), Some(&heard), Some(&clean)];
+        assert_eq!(nodes(0, 0, all), Ok(lost_after(3)));
+        // The registry can have heard more than any of them.
+        assert_eq!(nodes(0, 4, all), Ok(lost_after(4)));
+        // One that is silent may have heard more as well.
+        let one = [None, Some(&heard), Some(&clean)];
+        assert_eq!(nodes(0, 0, one), Err(vec![NodeId(1)]));
+        // What was committed and is on no disk any more is lost with the
+        // rest, in the middle or at the end.
+        let mut holed = knows(false, 1, 4);
+        holed.beyond = vec![range(3, 5)];
+        let short = knows(false, 1, 1);
+        let found = nodes(0, 0, [Some(&holed), Some(&short), Some(&short)]);
+        let rest = LossRange::unknown_tail(offset(5)).expect("tail");
+        let hole = LossRange::bounded(range(2, 2));
+        let losses = vec![hole, rest];
+        let end = offset(4);
+        assert_eq!(found, Ok(ReviewedEnd { end, losses }));
+        let found = nodes(0, 4, [Some(&short); 3]);
+        assert_eq!(found, Ok(lost_after(1)));
+        // What is trimmed is not lost, and nobody has to hold it.
+        assert_eq!(nodes(3, 3, all), Ok(lost_after(3)));
+        assert_eq!(nodes(4, 3, all), Ok(lost_after(4)));
+        assert_eq!(proved_end_of(offset(2), offset(9), &[]), Ok(lost_after(2)));
     }
 
     #[test]
@@ -468,7 +541,7 @@ mod tests {
         };
         let end = |reports: [TailReport; 3]| {
             let numbered = (1..).map(NodeId).zip(reports.iter().map(Some));
-            end_of(Offset::ZERO, None, &numbered.collect::<Vec<_>>()).expect("all have reported")
+            end_of(Offset::ZERO, &numbered.collect::<Vec<_>>()).expect("all have reported")
         };
         let without = |lost: &[(u64, u64)], last: u64| {
             let rest = LossRange::unknown_tail(offset(last + 1)).expect("tail");
@@ -655,7 +728,7 @@ mod tests {
         };
         let end = |reports: &[TailReport]| {
             let numbered = (1..).map(NodeId).zip(reports.iter().map(Some));
-            end_of(floor, None, &numbered.collect::<Vec<_>>()).expect("all have reported")
+            end_of(floor, &numbered.collect::<Vec<_>>()).expect("all have reported")
         };
         // Damage below the floor, seen by a member that did not know of the
         // floor, is no hole. Neither is what the one that knew does not tell.
@@ -824,47 +897,6 @@ mod tests {
             version: None,
         });
         assert_eq!(epoch.review(&gone(&[2, 3]), active), refused);
-    }
-
-    /// The end that it had can be lost, so nobody can tell whether what comes
-    /// after the last proven commit was kept.
-    #[test]
-    fn an_epoch_that_was_cut_off_ends_at_its_last_proven_commit() {
-        let clean = [report(true, 9), report(true, 7), report(true, 8)];
-        let mut dirty = [report(false, 5), report(false, 3), report(false, 4)];
-        dirty[1].beyond = vec![range(6, 9)];
-        let end = |floor, proven, reports: &[TailReport]| {
-            let numbered = (1..).map(NodeId).zip(reports.iter().map(Some));
-            let numbered: Vec<_> = numbered.collect();
-            end_of(offset(floor), Some(offset(proven)), &numbered).expect("all have reported")
-        };
-        for reports in [&clean, &dirty] {
-            assert_eq!(end(0, 4, reports), lost_after(4));
-            assert_eq!(end(3, 4, reports), lost_after(4));
-            // Nothing was ever proven, or all of it is trimmed.
-            assert_eq!(end(0, 0, reports), lost_after(0));
-            assert_eq!(end(4, 2, reports), lost_after(4));
-        }
-        // What is lost below that is lost, and so is what nobody holds at the
-        // end of it.
-        assert_eq!(end(0, 7, &dirty[..1]), lost_after(5));
-        let hole = LossRange::bounded(range(5, 5));
-        let rest = LossRange::unknown_tail(offset(9)).expect("tail");
-        let expected = ReviewedEnd {
-            end: offset(8),
-            losses: vec![hole, rest],
-        };
-        assert_eq!(end(0, 8, &dirty[1..]), expected);
-        // Whoever has not reported can know of a later commit.
-        let tails = [(NodeId(1), Some(&clean[0])), (NodeId(2), None)];
-        assert_eq!(
-            end_of(Offset::ZERO, Some(offset(4)), &tails),
-            Err(vec![NodeId(2)])
-        );
-        assert_eq!(
-            end_of(Offset::ZERO, Some(offset(4)), &[]),
-            Ok(lost_after(0))
-        );
     }
 
     #[test]

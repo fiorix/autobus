@@ -217,6 +217,7 @@ fn what_was_committed_outlives_the_cluster() {
     println!("{applied:?}");
     // Without these the schedules would prove nothing.
     for name in [
+        "a clean end that is refused",
         "abandoned",
         "after an epoch that is not recovered",
         "after an epoch that was given up",

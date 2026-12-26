@@ -1310,7 +1310,11 @@ impl Coordinator {
                     && !node.is_some_and(is_shut_out)
             })
             .count();
-        let command = if clean_here == epoch.replicas.len() {
+        // The nodes that were lost with an earlier generation may have ended
+        // the epoch elsewhere. Then no clean tail says where, and the end
+        // takes the word of every member.
+        let is_over = self.view.active_generation() != Some(epoch.key.generation);
+        let command = if clean_here == epoch.replicas.len() && !is_over {
             // Every member is clean: the handoff completes in one step, and
             // there is nobody left to wait for.
             recovery.waited = true;
@@ -1343,7 +1347,7 @@ impl Coordinator {
                 }
             }
             recovery.waited = true;
-            if any_clean || all_answered {
+            if (any_clean && !is_over) || all_answered {
                 // One clean tail supplies the end. So do R dirty ones: the
                 // longest verified prefix, with the rest declared lost.
                 Command::Decided {
@@ -2263,6 +2267,50 @@ mod tests {
         // The silent members were asked again meanwhile, the clean one was
         // not.
         assert_eq!(seals(&out), [(2, 9), (3, 9)]);
+    }
+
+    // `view` with a generation after that of all its epochs.
+    fn recovered_since(view: &RegistryView) -> Arc<RegistryView> {
+        let mut edited = view.clone();
+        let cluster = Arc::make_mut(&mut edited.cluster);
+        cluster.generations.push(GenerationId([0x05; 16]));
+        cluster.begins.push(Slot(21));
+        Arc::new(edited)
+    }
+
+    #[test]
+    fn an_epoch_whose_generation_is_over_ends_with_the_word_of_every_member() {
+        let view = recovered_since(&handoff(3, Phase::Closing, 22, |_| {}));
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), Arc::clone(&view), &mut out);
+        out.clear();
+        // A clean tail is no end here: the lost voters may have ended the
+        // epoch before it. The fence is worth a proposal all the same.
+        coordinator.on_reply(at(10), Reply::Sealed(answer(1, true, 101)), &mut out);
+        assert!(proposals(&out).is_empty());
+        coordinator.on_timeout(at(510), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(
+            matches!(&commands[..], [Command::Fenced { .. }]),
+            "{commands:?}"
+        );
+
+        // And with every member clean there is something to be declared lost,
+        // so it does not end in one step.
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        out.clear();
+        coordinator.on_view(at(0), view, &mut out);
+        for node in 1..=3 {
+            assert!(proposals(&out).is_empty());
+            let clean = Reply::Sealed(answer(node, true, 100));
+            coordinator.on_reply(at(10 + node), clean, &mut out);
+        }
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(
+            matches!(&commands[..], [Command::Decided { answers, .. }] if answers.len() == 3),
+            "{commands:?}"
+        );
     }
 
     fn node_view(up: bool, boot: u64) -> NodeView {

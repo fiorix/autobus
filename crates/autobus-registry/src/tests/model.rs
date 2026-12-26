@@ -486,7 +486,7 @@ impl World {
                 let answers = self.collect(e, percent);
                 let commits = self.commits(e);
                 self.hand_over_on_old_answers(e);
-                let command = if self.chance(50) {
+                let command = if self.chance(50) && !self.is_cut_off(e) {
                     Command::SealClean {
                         key,
                         answers,
@@ -907,6 +907,7 @@ impl World {
             // Dirt that is on record by now, or a ban.
             Err(Rejected::Contradiction { .. }) => return,
             Err(Rejected::NotPermitted) if banned => return,
+            Err(Rejected::Invalid) if self.is_cut_off(e) => "a clean end that is refused",
             other => panic!("{other:?} for {command:?}"),
         };
         *self.applied.entry(name).or_default() += 1;
