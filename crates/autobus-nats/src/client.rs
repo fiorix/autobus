@@ -32,6 +32,7 @@ use crate::admin::{
     NodePromoteRequest, NodePromoteResponse, NodeRemoveRequest, NodeRemoveResponse,
     NodeRolesRequest, NodeRolesResponse, NodeUnblockRequest, NodeUnblockResponse,
     NodeUndrainRequest, NodeUndrainResponse, NodeUpdateRequest, NodeUpdateResponse,
+    QueueInfoRequest, QueueInfoResponse, QueueListRequest, QueueListResponse,
     ShardAbandonEpochRequest, ShardAbandonEpochResponse, ShardConfirmStopRequest,
     ShardConfirmStopResponse, ShardForceEndPlanRequest, ShardForceEndPlanResponse,
     ShardForceEndRequest, ShardForceEndResponse, ShardInfoRequest, ShardInfoResponse,
@@ -171,6 +172,10 @@ impl Drop for PendingGuard {
         }
     }
 }
+
+/// Default per-page timeout for `$AB.API.QUEUE.LIST` (a full log scan across
+/// every shard can take tens of seconds).
+pub const DEFAULT_QUEUE_LIST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Authenticated NATS-over-WebSocket client with discovery and failover.
 pub struct Client {
@@ -705,6 +710,54 @@ impl Client {
             )
             .await?;
         parse_json_or_error::<ShardInfoResponse>(&payload)
+    }
+
+    /// Fetches queue statistics for `queue` via `$AB.API.QUEUE.INFO.<queue>`
+    /// (read permission).
+    pub async fn queue_info(
+        &self,
+        queue: &QueueName,
+        req: &QueueInfoRequest,
+    ) -> Result<QueueInfoResponse, ClientError> {
+        let subject = format!("$AB.API.QUEUE.INFO.{queue}");
+        let body = if req.after.is_some() {
+            Bytes::from(serde_json::to_vec(req).expect("QueueInfoRequest serialization"))
+        } else {
+            Bytes::new()
+        };
+        let payload = self
+            .request_single(&subject, Bytes::new(), body, self.config.request_timeout)
+            .await?;
+        parse_json_or_error::<QueueInfoResponse>(&payload)
+    }
+
+    /// Fetches one page of queues via `$AB.API.QUEUE.LIST` (read permission)
+    /// using the client's configured `request_timeout`.
+    pub async fn queue_list(
+        &self,
+        req: &QueueListRequest,
+    ) -> Result<QueueListResponse, ClientError> {
+        self.queue_list_with_timeout(req, self.config.request_timeout)
+            .await
+    }
+
+    /// Fetches one page of queues via `$AB.API.QUEUE.LIST` (read permission)
+    /// with an explicit per-request timeout.
+    pub async fn queue_list_with_timeout(
+        &self,
+        req: &QueueListRequest,
+        timeout: Duration,
+    ) -> Result<QueueListResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("QueueListRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.QUEUE.LIST",
+                Bytes::new(),
+                Bytes::from(body),
+                timeout,
+            )
+            .await?;
+        parse_json_or_error::<QueueListResponse>(&payload)
     }
 
     /// Confirms externally that a superseded epoch's sequencer has stopped via

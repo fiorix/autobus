@@ -9,33 +9,37 @@ use std::time::{Duration, Instant};
 use autobus_core::id::{
     ClusterId, Epoch, GenerationId, Incarnation, JoinToken, NodeId, Offset, ShardId, TokenId,
 };
+use autobus_core::position::Cursor;
+use autobus_core::queue::QueueName;
 use autobus_core::range::{LossRange, OffsetRange, intersect, retained};
 use autobus_core::registry::{ReviewedEnd, SettingsChange};
 use autobus_nats::{
     Client, ClientError, ClusterCancelVotersRequest, ClusterCancelVotersResponse,
     ClusterInfoResponse, ClusterSettingsInfo, ConcernInfo, ConfigSetRequest, ConfigSetResponse,
-    ErrorEnvelope, ForceEndPlanEntry, ForceEndPlanExcluded, KeyAddRequest, KeyAddResponse, KeyInfo,
-    KeyListRequest, KeyListResponse, KeyRevokeRequest, KeyRevokeResponse, LossRangeInfo,
-    MAX_OPERATOR_REASON_BYTES, NKeySeed, NodeBlockRequest, NodeBlockResponse, NodeDemoteRequest,
-    NodeDemoteResponse, NodeDrainRequest, NodeDrainResponse, NodeInfo, NodeListRequest,
-    NodeListResponse, NodePromoteRequest, NodePromoteResponse, NodeRemoveRequest,
-    NodeRemoveResponse, NodeRolesRequest, NodeRolesResponse, NodeUnblockRequest,
-    NodeUnblockResponse, NodeUndrainRequest, NodeUndrainResponse, NodeUpdateRequest,
-    NodeUpdateResponse, OffsetRangeInfo, ReviewedEndInfo, ShardAbandonEpochRequest,
-    ShardAbandonEpochResponse, ShardConfirmStopRequest, ShardConfirmStopResponse,
-    ShardForceEndPlanRequest, ShardForceEndRequest, ShardForceEndResponse, ShardInfoResponse,
-    ShardListRequest, ShardListResponse, ShardRebalanceRequest, ShardRebalanceResponse,
-    ShardSummary, TokenCreateRequest, TokenInfo, TokenListRequest, TokenListResponse,
-    TokenRevokeRequest, TokenRevokeResponse, decode_user_public_key, encode_lower_hex,
-    format_unheld_down_nodes_warning, parse_canonical_u32, parse_canonical_u64, parse_lower_hex,
-    parse_roles, roles_to_strings,
+    DEFAULT_QUEUE_LIST_TIMEOUT, ErrorEnvelope, ForceEndPlanEntry, ForceEndPlanExcluded,
+    KeyAddRequest, KeyAddResponse, KeyInfo, KeyListRequest, KeyListResponse, KeyRevokeRequest,
+    KeyRevokeResponse, LossRangeInfo, MAX_OPERATOR_REASON_BYTES, MAX_QUEUE_LIST_LIMIT, NKeySeed,
+    NodeBlockRequest, NodeBlockResponse, NodeDemoteRequest, NodeDemoteResponse, NodeDrainRequest,
+    NodeDrainResponse, NodeInfo, NodeListRequest, NodeListResponse, NodePromoteRequest,
+    NodePromoteResponse, NodeRemoveRequest, NodeRemoveResponse, NodeRolesRequest,
+    NodeRolesResponse, NodeUnblockRequest, NodeUnblockResponse, NodeUndrainRequest,
+    NodeUndrainResponse, NodeUpdateRequest, NodeUpdateResponse, OffsetRangeInfo, QueueEntryInfo,
+    QueueInfoRequest, QueueInfoResponse, QueueListRequest, QueueListResponse, ReviewedEndInfo,
+    ShardAbandonEpochRequest, ShardAbandonEpochResponse, ShardConfirmStopRequest,
+    ShardConfirmStopResponse, ShardForceEndPlanRequest, ShardForceEndRequest,
+    ShardForceEndResponse, ShardInfoResponse, ShardListRequest, ShardListResponse,
+    ShardRebalanceRequest, ShardRebalanceResponse, ShardSummary, TokenCreateRequest, TokenInfo,
+    TokenListRequest, TokenListResponse, TokenRevokeRequest, TokenRevokeResponse,
+    decode_user_public_key, encode_lower_hex, format_unheld_down_nodes_warning,
+    parse_canonical_u32, parse_canonical_u64, parse_lower_hex, parse_roles, roles_to_strings,
 };
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 
 use crate::duration::{parse_byte_size, parse_duration};
 use crate::{
-    EXIT_AUTH, EXIT_ERR, EXIT_INVALID_ARG, EXIT_OK, EXIT_RETRYABLE, GlobalOpts, build_client_config,
+    EXIT_AUTH, EXIT_ERR, EXIT_INVALID_ARG, EXIT_OK, EXIT_RETRYABLE, GlobalOpts,
+    build_client_config, resolve_timeout,
 };
 
 /// Arguments for `autobus info`.
@@ -644,6 +648,37 @@ pub struct KeyRevokeArgs {
     /// Rehearse the key revocation against the registry without proposing anything.
     #[arg(long)]
     pub dry_run: bool,
+}
+
+/// Arguments for `autobus queue`.
+#[derive(Args, Debug)]
+pub struct QueueArgs {
+    #[command(subcommand)]
+    command: QueueCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum QueueCommand {
+    /// List queues that have released records across all shards.
+    List(QueueListArgs),
+    /// Show first and last released positions and record count for one queue.
+    Info(QueueInfoArgs),
+}
+
+/// Arguments for `autobus queue list`.
+#[derive(Args, Debug)]
+pub struct QueueListArgs {}
+
+/// Arguments for `autobus queue info`.
+#[derive(Args, Debug)]
+pub struct QueueInfoArgs {
+    /// Queue name to inspect.
+    #[arg(value_name = "QUEUE")]
+    pub queue: String,
+
+    /// Count only released records strictly after this cursor.
+    #[arg(long, value_name = "CURSOR")]
+    pub after: Option<String>,
 }
 
 /// Arguments for `autobus key list`.
@@ -3640,6 +3675,150 @@ fn evaluate_abandon_risk(
     })
 }
 
+/// Runs `autobus queue ...` and returns the process exit code.
+pub async fn run_queue(global: &GlobalOpts, args: QueueArgs) -> u8 {
+    match args.command {
+        QueueCommand::List(list) => run_queue_list(global, list).await,
+        QueueCommand::Info(info) => run_queue_info(global, info).await,
+    }
+}
+
+async fn run_queue_list(global: &GlobalOpts, _args: QueueListArgs) -> u8 {
+    let page_timeout = match resolve_timeout(global, DEFAULT_QUEUE_LIST_TIMEOUT) {
+        Ok(t) => t,
+        Err((code, msg)) => {
+            eprintln!("autobus queue list: {msg}");
+            return code;
+        }
+    };
+
+    let (mut client, _) = match connect_admin_client(global, "queue list").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    let mut after: Option<String> = None;
+    let mut all_queues: Vec<QueueEntryInfo> = Vec::new();
+    let mut max_uncounted: u64 = 0;
+
+    loop {
+        let req = QueueListRequest {
+            after: after.clone(),
+            limit: Some(MAX_QUEUE_LIST_LIMIT),
+        };
+        let page = match retry_admin(
+            &mut client,
+            global,
+            "queue list",
+            page_timeout,
+            RetryPolicy::Standard,
+            async |c| c.queue_list_with_timeout(&req, page_timeout).await,
+        )
+        .await
+        {
+            Ok(page) => page,
+            Err(code) => {
+                client.close().await;
+                return code;
+            }
+        };
+
+        max_uncounted = max_uncounted.max(page.uncounted);
+        all_queues.extend(page.queues);
+        let Some(next) = page.next_after else {
+            break;
+        };
+        if QueueName::new(&next).is_err()
+            || after.as_deref().is_some_and(|prev| next.as_str() <= prev)
+        {
+            eprintln!(
+                "autobus queue list: server returned non-advancing cursor {next:?} after {}",
+                after.as_deref().unwrap_or("<start>")
+            );
+            client.close().await;
+            return EXIT_ERR;
+        }
+        after = Some(next);
+    }
+
+    client.close().await;
+
+    let combined = QueueListResponse {
+        queues: all_queues,
+        next_after: None,
+        uncounted: max_uncounted,
+    };
+    let code = write_stdout("queue list", |out| {
+        if global.json {
+            write_json_line(out, &combined)
+        } else {
+            write_queue_list_text(out, &combined)
+        }
+    });
+    if code == EXIT_OK && combined.uncounted > 0 {
+        eprintln!(
+            "warning: {} offset(s) across shards could not be counted because no holder answered; some queues may be missing and record counts may be too low",
+            combined.uncounted
+        );
+    }
+    code
+}
+
+async fn run_queue_info(global: &GlobalOpts, args: QueueInfoArgs) -> u8 {
+    let queue = match QueueName::new(&args.queue) {
+        Ok(q) => q,
+        Err(_) => {
+            eprintln!("autobus queue info: invalid queue name {:?}", args.queue);
+            return EXIT_INVALID_ARG;
+        }
+    };
+    if let Some(ref raw) = args.after
+        && raw.parse::<Cursor>().is_err()
+    {
+        eprintln!("autobus queue info: invalid --after cursor {raw:?}");
+        return EXIT_INVALID_ARG;
+    }
+
+    let (mut client, op_timeout) = match connect_admin_client(global, "queue info").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    let req = QueueInfoRequest { after: args.after };
+    let resp = match retry_admin(
+        &mut client,
+        global,
+        "queue info",
+        op_timeout,
+        RetryPolicy::Standard,
+        async |c| c.queue_info(&queue, &req).await,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    client.close().await;
+
+    let code = write_stdout("queue info", |out| {
+        if global.json {
+            write_json_line(out, &resp)
+        } else {
+            write_queue_info_text(out, &resp)
+        }
+    });
+    if code == EXIT_OK && resp.uncounted > 0 {
+        eprintln!(
+            "warning: {} shard offset(s) could not be counted because no holder answered; the record count may be too low and records may exist before first or after last",
+            resp.uncounted
+        );
+    }
+    code
+}
+
 /// Runs `autobus token ...` and returns the process exit code.
 pub async fn run_token(global: &GlobalOpts, args: TokenArgs) -> u8 {
     match args.command {
@@ -4320,8 +4499,17 @@ where
         .map_err(|err| report_client_error(cmd, err))
 }
 
-fn with_timeout_last_error(mut env: ErrorEnvelope) -> ClientError {
-    env.error.description = format!("timed out; last response: {}", env.error.description);
+fn finish_timeout_error(mut env: ErrorEnvelope, had_uncertain_try: bool) -> ClientError {
+    if had_uncertain_try {
+        env.error.reason = "unknown_outcome".to_owned();
+        env.error.retryable = false;
+        env.error.description = format!(
+            "timed out; last response: {}; a try got no clear answer, so the change may have been made: look before you try again",
+            env.error.description
+        );
+    } else {
+        env.error.description = format!("timed out; last response: {}", env.error.description);
+    }
     ClientError::Server(env)
 }
 
@@ -4365,6 +4553,7 @@ where
     let mut attempt: u32 = 0;
     let mut needs_reconnect = false;
     let mut last_server_err: Option<ErrorEnvelope> = None;
+    let mut had_uncertain_try = false;
     loop {
         let res = attempt_call(needs_reconnect).await;
         needs_reconnect = false;
@@ -4375,8 +4564,15 @@ where
                     || (policy == RetryPolicy::PinnedSlot
                         && env.error.reason == "unknown_outcome") =>
             {
+                if policy == RetryPolicy::PinnedSlot && env.error.reason == "unknown_outcome" {
+                    had_uncertain_try = true;
+                }
                 if start.elapsed() >= op_timeout {
-                    return Err(ClientError::Server(env));
+                    return Err(if had_uncertain_try {
+                        finish_timeout_error(env, true)
+                    } else {
+                        ClientError::Server(env)
+                    });
                 }
                 last_server_err = Some(env.clone());
                 attempt = attempt.saturating_add(1);
@@ -4398,22 +4594,27 @@ where
                 }
                 let rem = op_timeout.saturating_sub(start.elapsed());
                 if rem.is_zero() {
-                    return Err(with_timeout_last_error(
+                    return Err(finish_timeout_error(
                         last_server_err.expect("last_server_err stored"),
+                        had_uncertain_try,
                     ));
                 }
                 let delay = Duration::from_millis((50u64 << attempt.min(5)).min(1_000));
                 tokio::time::sleep(delay.min(rem)).await;
                 if start.elapsed() >= op_timeout {
-                    return Err(with_timeout_last_error(
+                    return Err(finish_timeout_error(
                         last_server_err.expect("last_server_err stored"),
+                        had_uncertain_try,
                     ));
                 }
             }
             Err(err @ (ClientError::Disconnected(_) | ClientError::Timeout)) => {
+                if policy == RetryPolicy::PinnedSlot {
+                    had_uncertain_try = true;
+                }
                 if start.elapsed() >= op_timeout {
                     return Err(match last_server_err {
-                        Some(env) => with_timeout_last_error(env),
+                        Some(env) => finish_timeout_error(env, had_uncertain_try),
                         None => err,
                     });
                 }
@@ -4422,7 +4623,7 @@ where
                 let rem = op_timeout.saturating_sub(start.elapsed());
                 if rem.is_zero() {
                     return Err(match last_server_err {
-                        Some(env) => with_timeout_last_error(env),
+                        Some(env) => finish_timeout_error(env, had_uncertain_try),
                         None => err,
                     });
                 }
@@ -4430,7 +4631,7 @@ where
                 tokio::time::sleep(delay.min(rem)).await;
                 if start.elapsed() >= op_timeout {
                     return Err(match last_server_err {
-                        Some(env) => with_timeout_last_error(env),
+                        Some(env) => finish_timeout_error(env, had_uncertain_try),
                         None => err,
                     });
                 }
@@ -5131,6 +5332,26 @@ fn write_shard_list_text(out: &mut impl Write, resp: &ShardListResponse) -> io::
     if let Some(cursor) = &resp.next_cursor {
         writeln!(out, "next_cursor: {cursor}")?;
     }
+    Ok(())
+}
+
+fn write_queue_list_text(out: &mut impl Write, resp: &QueueListResponse) -> io::Result<()> {
+    writeln!(out, "QUEUE\tFIRST\tLAST\tRECORDS")?;
+    for q in &resp.queues {
+        writeln!(out, "{}\t{}\t{}\t{}", q.queue, q.first, q.last, q.records)?;
+    }
+    Ok(())
+}
+
+fn write_queue_info_text(out: &mut impl Write, info: &QueueInfoResponse) -> io::Result<()> {
+    writeln!(out, "queue: {}", info.queue)?;
+    writeln!(out, "first: {}", info.first.as_deref().unwrap_or("-"))?;
+    writeln!(out, "last: {}", info.last.as_deref().unwrap_or("-"))?;
+    writeln!(out, "records: {}", info.records)?;
+    if let Some(after) = &info.after {
+        writeln!(out, "after: {after}")?;
+    }
+    writeln!(out, "uncounted: {}", info.uncounted)?;
     Ok(())
 }
 
@@ -7260,41 +7481,41 @@ mod tests {
         use autobus_core::ingress::AdminError;
         use std::collections::VecDeque;
 
-        // 1. First try returns NotReady (voters explanation), second try times
-        //    out after the deadline: must report the last server refusal rather
-        //    than bare "request timed out".
+        // 1. Read-only (Standard): first try returns NotReady, second try times
+        //    out after the deadline: reports the last server refusal without
+        //    the changing-command warning.
         let mut outcomes: VecDeque<Result<(), ClientError>> = VecDeque::from([
             Err(ClientError::Server(ErrorEnvelope::from_admin_error(
                 AdminError::NotReady,
             ))),
             Err(ClientError::Timeout),
         ]);
+        let mut calls = 0usize;
         let err = retry_with_policy(
-            Duration::from_millis(120),
+            Duration::from_millis(250),
             RetryPolicy::Standard,
             false,
-            "node remove",
+            "node list",
             async |_| {
+                calls += 1;
                 let next = outcomes.pop_front().unwrap_or(Err(ClientError::Timeout));
                 if matches!(next, Err(ClientError::Timeout)) {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
                 }
                 next
             },
         )
         .await
         .expect_err("should fail with last server refusal");
+        assert!(calls >= 2, "expected at least 2 tries, got {calls}");
         match err {
             ClientError::Server(env) => {
                 assert!(env.error.retryable);
                 assert_eq!(env.error.reason, "not_ready");
                 assert!(
-                    env.error.description.contains("timed out"),
-                    "desc={}",
-                    env.error.description
-                );
-                assert!(
-                    env.error.description.contains("node is not ready"),
+                    env.error.description.contains("timed out")
+                        && env.error.description.contains("node is not ready")
+                        && !env.error.description.contains("may have been made"),
                     "desc={}",
                     env.error.description
                 );
@@ -7302,35 +7523,39 @@ mod tests {
             other => panic!("expected Server(NotReady), got {other:?}"),
         }
 
-        // 2. First try returns NotReached, second disconnects past deadline:
-        //    preserves node ID and explanation.
+        // 2. Read-only (Standard): first try returns NotReached, second
+        //    disconnects past deadline: preserves node ID and explanation.
         let mut outcomes2: VecDeque<Result<(), ClientError>> = VecDeque::from([
             Err(ClientError::Server(ErrorEnvelope::from_admin_error(
                 AdminError::NotReached { node: NodeId(3) },
             ))),
             Err(ClientError::Disconnected("eof".into())),
         ]);
+        let mut calls2 = 0usize;
         let err2 = retry_with_policy(
-            Duration::from_millis(120),
+            Duration::from_millis(250),
             RetryPolicy::Standard,
             false,
-            "node remove",
+            "node list",
             async |_| {
+                calls2 += 1;
                 let next = outcomes2
                     .pop_front()
                     .unwrap_or(Err(ClientError::Disconnected("eof".into())));
                 if matches!(next, Err(ClientError::Disconnected(_))) {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
                 }
                 next
             },
         )
         .await
         .expect_err("should preserve NotReached");
+        assert!(calls2 >= 2, "expected at least 2 tries, got {calls2}");
         match err2 {
             ClientError::Server(env) => {
                 assert!(env.error.description.contains("node 3"));
                 assert!(env.error.description.contains("nothing was proposed"));
+                assert!(!env.error.description.contains("may have been made"));
             }
             other => panic!("expected Server(NotReached), got {other:?}"),
         }
@@ -7340,14 +7565,227 @@ mod tests {
             Duration::from_millis(40),
             RetryPolicy::Standard,
             false,
-            "node remove",
+            "node list",
             async |_| -> Result<(), ClientError> {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(Duration::from_millis(60)).await;
                 Err(ClientError::Timeout)
             },
         )
         .await
         .expect_err("should time out");
         assert!(matches!(err3, ClientError::Timeout));
+
+        // 4. Changing command (PinnedSlot): UnknownOutcome first, then NotReady
+        //    until time runs out. Must report the last response AND warn that a
+        //    try got no clear answer so the change may have been made (and must
+        //    not keep reason="not_ready" or retryable=true).
+        let mut outcomes4: VecDeque<Result<(), ClientError>> = VecDeque::from([
+            Err(ClientError::Server(ErrorEnvelope::from_admin_error(
+                AdminError::UnknownOutcome,
+            ))),
+            Err(ClientError::Server(ErrorEnvelope::from_admin_error(
+                AdminError::NotReady,
+            ))),
+        ]);
+        let mut calls4 = 0usize;
+        let err4 = retry_with_policy(
+            Duration::from_millis(250),
+            RetryPolicy::PinnedSlot,
+            false,
+            "node remove",
+            async |_| {
+                calls4 += 1;
+                let next = outcomes4.pop_front().unwrap_or_else(|| {
+                    Err(ClientError::Server(ErrorEnvelope::from_admin_error(
+                        AdminError::NotReady,
+                    )))
+                });
+                if calls4 >= 2 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                next
+            },
+        )
+        .await
+        .expect_err("should warn about possible change");
+        assert!(calls4 >= 2, "expected at least 2 tries, got {calls4}");
+        match err4 {
+            ClientError::Server(env) => {
+                assert_eq!(env.error.reason, "unknown_outcome");
+                assert!(!env.error.retryable);
+                assert!(
+                    env.error.description.contains("timed out")
+                        && env.error.description.contains("node is not ready")
+                        && env.error.description.contains("may have been made")
+                        && env.error.description.contains("look before you try again"),
+                    "desc={}",
+                    env.error.description
+                );
+            }
+            other => panic!("expected Server(unknown_outcome), got {other:?}"),
+        }
+
+        // 5. Changing command (PinnedSlot): NotReady first, then Timeout until
+        //    time runs out. The later Timeout had no clear answer, so the
+        //    warning must appear here too.
+        let mut outcomes5: VecDeque<Result<(), ClientError>> = VecDeque::from([
+            Err(ClientError::Server(ErrorEnvelope::from_admin_error(
+                AdminError::NotReady,
+            ))),
+            Err(ClientError::Timeout),
+        ]);
+        let mut calls5 = 0usize;
+        let err5 = retry_with_policy(
+            Duration::from_millis(250),
+            RetryPolicy::PinnedSlot,
+            false,
+            "node remove",
+            async |_| {
+                calls5 += 1;
+                let next = outcomes5.pop_front().unwrap_or(Err(ClientError::Timeout));
+                if matches!(next, Err(ClientError::Timeout)) {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                next
+            },
+        )
+        .await
+        .expect_err("should warn about possible change after timeout");
+        assert!(calls5 >= 2, "expected at least 2 tries, got {calls5}");
+        match err5 {
+            ClientError::Server(env) => {
+                assert_eq!(env.error.reason, "unknown_outcome");
+                assert!(!env.error.retryable);
+                assert!(
+                    env.error.description.contains("timed out")
+                        && env.error.description.contains("node is not ready")
+                        && env.error.description.contains("may have been made")
+                        && env.error.description.contains("look before you try again"),
+                    "desc={}",
+                    env.error.description
+                );
+            }
+            other => panic!("expected Server(unknown_outcome), got {other:?}"),
+        }
+
+        // 6. Changing command (PinnedSlot) where every try returned clear
+        //    NotReady (no uncertain try): keeps reason="not_ready" and
+        //    retryable=true with no spurious "may have been made" warning.
+        let err6: ClientError = retry_with_policy(
+            Duration::from_millis(120),
+            RetryPolicy::PinnedSlot,
+            false,
+            "node remove",
+            async |_| -> Result<(), ClientError> {
+                Err(ClientError::Server(ErrorEnvelope::from_admin_error(
+                    AdminError::NotReady,
+                )))
+            },
+        )
+        .await
+        .expect_err("should fail with NotReady");
+        match err6 {
+            ClientError::Server(env) => {
+                assert_eq!(env.error.reason, "not_ready");
+                assert!(env.error.retryable);
+                assert!(!env.error.description.contains("may have been made"));
+            }
+            other => panic!("expected Server(not_ready), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn queue_text_formatters_and_default_timeout_resolution() {
+        let mut buf = Vec::new();
+        write_queue_info_text(
+            &mut buf,
+            &QueueInfoResponse {
+                queue: "orders.empty".into(),
+                first: None,
+                last: None,
+                records: 0,
+                uncounted: 0,
+                after: None,
+            },
+        )
+        .expect("render empty queue info");
+        let empty_text = String::from_utf8(buf).expect("utf8");
+        assert_eq!(
+            empty_text,
+            "queue: orders.empty\nfirst: -\nlast: -\nrecords: 0\nuncounted: 0\n"
+        );
+
+        let mut buf = Vec::new();
+        write_queue_info_text(
+            &mut buf,
+            &QueueInfoResponse {
+                queue: "orders.live".into(),
+                first: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1:1".into()),
+                last: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1:12".into()),
+                records: 7,
+                uncounted: 4,
+                after: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1:5".into()),
+            },
+        )
+        .expect("render populated queue info");
+        let pop_text = String::from_utf8(buf).expect("utf8");
+        assert_eq!(
+            pop_text,
+            "queue: orders.live\nfirst: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1:1\nlast: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1:12\nrecords: 7\nafter: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1:5\nuncounted: 4\n"
+        );
+
+        let mut buf = Vec::new();
+        write_queue_list_text(
+            &mut buf,
+            &QueueListResponse {
+                queues: vec![QueueEntryInfo {
+                    queue: "orders.a".into(),
+                    first: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1:1".into(),
+                    last: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1:9".into(),
+                    records: 9,
+                }],
+                next_after: None,
+                uncounted: 0,
+            },
+        )
+        .expect("render queue list");
+        let list_text = String::from_utf8(buf).expect("utf8");
+        assert_eq!(
+            list_text,
+            "QUEUE\tFIRST\tLAST\tRECORDS\norders.a\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1:1\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1:9\t9\n"
+        );
+
+        let default_global = GlobalOpts {
+            server: Vec::new(),
+            key: None,
+            ca: None,
+            timeout: None,
+            json: false,
+            verbose: false,
+        };
+        assert_eq!(
+            resolve_timeout(&default_global, crate::DEFAULT_REQUEST_TIMEOUT),
+            Ok(Duration::from_secs(10))
+        );
+        assert_eq!(
+            resolve_timeout(&default_global, DEFAULT_QUEUE_LIST_TIMEOUT),
+            Ok(Duration::from_secs(60))
+        );
+        let custom_global = GlobalOpts {
+            timeout: Some("25s".into()),
+            ..default_global.clone()
+        };
+        assert_eq!(
+            resolve_timeout(&custom_global, DEFAULT_QUEUE_LIST_TIMEOUT),
+            Ok(Duration::from_secs(25))
+        );
+        let bad_global = GlobalOpts {
+            timeout: Some("bogus".into()),
+            ..default_global
+        };
+        assert!(matches!(
+            resolve_timeout(&bad_global, DEFAULT_QUEUE_LIST_TIMEOUT),
+            Err((EXIT_INVALID_ARG, _))
+        ));
     }
 }

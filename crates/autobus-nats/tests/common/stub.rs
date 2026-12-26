@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -15,7 +15,8 @@ use autobus_core::id::{
 };
 use autobus_core::ingress::{
     AdminError, Backend, Gap, GapKind, GapReason, NotReady, Publish, PublishAck, PublishError,
-    PublishInfo, ReadBatch, ReadError, ReadItem, ReadRequest, ReadStart, ServerInfo,
+    PublishInfo, QueueEntry, QueueInfo, QueuePage, ReadBatch, ReadError, ReadItem, ReadRequest,
+    ReadStart, ServerInfo,
 };
 use autobus_core::position::{Cursor, Position};
 use autobus_core::queue::QueueName;
@@ -71,8 +72,30 @@ struct StubState {
     rehearse_log: Vec<(ClientKey, Command)>,
     admin_results: HashMap<(ClientKey, [u8; 16]), (Command, Applied)>,
     read_log: Vec<ReadRequest>,
+    queue_info_scripts: VecDeque<Result<QueueInfo, ReadError>>,
+    queues_scripts: VecDeque<Result<QueuePage, ReadError>>,
+    queue_info_log: Vec<(QueueName, Option<Cursor>)>,
+    queues_log: Vec<(Option<QueueName>, u32)>,
     release_cap: Option<Cursor>,
     next_timestamp_ms: u64,
+}
+
+struct QueuesCancelHook {
+    entered: Arc<Notify>,
+    dropped: Arc<AtomicBool>,
+    drop_notify: Arc<Notify>,
+}
+
+struct DropFlag {
+    dropped: Arc<AtomicBool>,
+    drop_notify: Arc<Notify>,
+}
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.dropped.store(true, AtomicOrdering::Release);
+        self.drop_notify.notify_waiters();
+    }
 }
 
 /// Configurable in-memory backend for testing `autobus-nats` and the `autobus`
@@ -96,6 +119,7 @@ pub struct StubBackend {
     admin_apply_then_err: Mutex<VecDeque<AdminError>>,
     admin_apply_then_close: Mutex<VecDeque<IngressHandle>>,
     admin_apply_then_revoke: Mutex<VecDeque<IngressHandle>>,
+    queues_cancel_hook: Mutex<Option<QueuesCancelHook>>,
 }
 
 impl StubBackend {
@@ -145,6 +169,10 @@ impl StubBackend {
                 rehearse_log: Vec::new(),
                 admin_results: HashMap::new(),
                 read_log: Vec::new(),
+                queue_info_scripts: VecDeque::new(),
+                queues_scripts: VecDeque::new(),
+                queue_info_log: Vec::new(),
+                queues_log: Vec::new(),
                 release_cap: None,
                 next_timestamp_ms: now_ms,
             }),
@@ -158,6 +186,7 @@ impl StubBackend {
             admin_apply_then_err: Mutex::new(VecDeque::new()),
             admin_apply_then_close: Mutex::new(VecDeque::new()),
             admin_apply_then_revoke: Mutex::new(VecDeque::new()),
+            queues_cancel_hook: Mutex::new(None),
         })
     }
 
@@ -401,6 +430,44 @@ impl StubBackend {
             .expect("stub lock")
             .read_scripts
             .push_back(result);
+    }
+
+    pub fn script_queue_info(&self, result: Result<QueueInfo, ReadError>) {
+        self.state
+            .lock()
+            .expect("stub lock")
+            .queue_info_scripts
+            .push_back(result);
+    }
+
+    pub fn script_queues(&self, result: Result<QueuePage, ReadError>) {
+        self.state
+            .lock()
+            .expect("stub lock")
+            .queues_scripts
+            .push_back(result);
+    }
+
+    pub fn queue_info_log(&self) -> Vec<(QueueName, Option<Cursor>)> {
+        self.state.lock().expect("stub lock").queue_info_log.clone()
+    }
+
+    pub fn queues_log(&self) -> Vec<(Option<QueueName>, u32)> {
+        self.state.lock().expect("stub lock").queues_log.clone()
+    }
+
+    /// Parks the next `Backend::queues` call forever with a drop guard so tests
+    /// can prove that client disconnect drops the in-flight backend future.
+    pub fn arm_queues_cancel_hook(&self) -> (Arc<Notify>, Arc<AtomicBool>, Arc<Notify>) {
+        let entered = Arc::new(Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let drop_notify = Arc::new(Notify::new());
+        *self.queues_cancel_hook.lock().expect("cancel hook lock") = Some(QueuesCancelHook {
+            entered: Arc::clone(&entered),
+            dropped: Arc::clone(&dropped),
+            drop_notify: Arc::clone(&drop_notify),
+        });
+        (entered, dropped, drop_notify)
     }
 
     pub fn set_sticky_publish_error(&self, err: Option<PublishError>) {
@@ -935,6 +1002,141 @@ impl Backend for StubBackend {
             }
             let _ = tokio::time::timeout(remaining, notified).await;
         }
+    }
+
+    async fn queue_info(
+        &self,
+        queue: QueueName,
+        after: Option<Cursor>,
+    ) -> Result<QueueInfo, ReadError> {
+        let mut s = self.state.lock().expect("stub lock");
+        s.queue_info_log.push((queue.clone(), after));
+        if let Some(scripted) = s.queue_info_scripts.pop_front() {
+            return scripted;
+        }
+        if !self.is_ready() {
+            return Err(ReadError::Unavailable);
+        }
+        if let Some(cursor) = after
+            && !s.generation_order.contains(&cursor.generation())
+        {
+            return Err(ReadError::HistoryUnavailable);
+        }
+        let gen_index = |g: GenerationId, order: &[GenerationId]| -> Option<usize> {
+            order.iter().position(|x| *x == g)
+        };
+        let mut first: Option<Position> = None;
+        let mut last: Option<Position> = None;
+        let mut records: u64 = 0;
+        for entry in &s.entries {
+            let ReadItem::Record(rec) = &entry.item else {
+                continue;
+            };
+            if rec.queue() != &queue {
+                continue;
+            }
+            let pos = rec.position();
+            if first.is_none() {
+                first = Some(pos);
+            }
+            last = Some(pos);
+            let include = match after {
+                None => true,
+                Some(cursor) => {
+                    let cur_g = gen_index(cursor.generation(), &s.generation_order);
+                    let pos_g = gen_index(pos.generation(), &s.generation_order);
+                    match (cur_g, pos_g) {
+                        (Some(cg), Some(pg)) if pg > cg => true,
+                        (Some(cg), Some(pg)) if pg < cg => false,
+                        (Some(_), Some(_)) => {
+                            let pos_cursor = Cursor::At {
+                                generation: pos.generation(),
+                                epoch: pos.epoch(),
+                                offset: pos.offset(),
+                            };
+                            compare_within_generation(pos_cursor, cursor) == Some(Ordering::Greater)
+                        }
+                        _ => false,
+                    }
+                }
+            };
+            if include {
+                records = records.saturating_add(1);
+            }
+        }
+        Ok(QueueInfo {
+            first,
+            last,
+            records,
+            uncounted: 0,
+        })
+    }
+
+    async fn queues(
+        &self,
+        after: Option<QueueName>,
+        max_items: u32,
+    ) -> Result<QueuePage, ReadError> {
+        {
+            let mut s = self.state.lock().expect("stub lock");
+            s.queues_log.push((after.clone(), max_items));
+        }
+        let hook = self
+            .queues_cancel_hook
+            .lock()
+            .expect("cancel hook lock")
+            .take();
+        if let Some(hook) = hook {
+            let _guard = DropFlag {
+                dropped: hook.dropped,
+                drop_notify: hook.drop_notify,
+            };
+            hook.entered.notify_waiters();
+            std::future::pending::<()>().await;
+        }
+        let mut s = self.state.lock().expect("stub lock");
+        if let Some(scripted) = s.queues_scripts.pop_front() {
+            return scripted;
+        }
+        if !self.is_ready() {
+            return Err(ReadError::Unavailable);
+        }
+        let mut by_queue: BTreeMap<QueueName, QueueEntry> = BTreeMap::new();
+        for entry in &s.entries {
+            let ReadItem::Record(rec) = &entry.item else {
+                continue;
+            };
+            let pos = rec.position();
+            by_queue
+                .entry(rec.queue().clone())
+                .and_modify(|qe| {
+                    qe.last = pos;
+                    qe.records = qe.records.saturating_add(1);
+                })
+                .or_insert_with(|| QueueEntry {
+                    queue: rec.queue().clone(),
+                    first: pos,
+                    last: pos,
+                    records: 1,
+                });
+        }
+        let filtered: Vec<QueueEntry> = by_queue
+            .into_values()
+            .filter(|qe| after.as_ref().is_none_or(|a| &qe.queue > a))
+            .collect();
+        let limit = max_items as usize;
+        let has_more = filtered.len() > limit;
+        let page_entries: Vec<QueueEntry> = filtered.into_iter().take(limit).collect();
+        let next_after = if has_more {
+            page_entries.last().map(|qe| qe.queue.clone())
+        } else {
+            None
+        };
+        Ok(QueuePage {
+            queues: page_entries,
+            next_after,
+            uncounted: 0,
+        })
     }
 
     async fn registry(&self) -> Result<Arc<RegistryView>, NotReady> {

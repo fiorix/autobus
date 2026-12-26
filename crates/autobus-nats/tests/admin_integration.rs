@@ -14,8 +14,9 @@ use autobus_core::id::{
     ClientKey, ClusterId, Epoch, EpochKey, GenerationId, Incarnation, NodeId, NodeKey, Offset,
     Paths, Permissions, ReplicaId, Roles, ShardId, Slot, TokenId,
 };
-use autobus_core::ingress::{AdminError, Backend};
-use autobus_core::position::{Cursor, LogPoint};
+use autobus_core::ingress::{AdminError, Backend, QueueEntry, QueueInfo, QueuePage, ReadError};
+use autobus_core::position::{Cursor, LogPoint, Position};
+use autobus_core::queue::QueueName;
 use autobus_core::range::{LossRange, OffsetRange};
 use autobus_core::registry::{
     Abandoned, Applied, ClusterView, Command, Concern, Decision, EpochEvidence, EpochView,
@@ -24,22 +25,23 @@ use autobus_core::registry::{
     Suspicion, TailReport, TokenView, VoterChange, WriteCap,
 };
 use autobus_nats::envelope::{
-    ERR_CODE_CONFLICT, ERR_CODE_HISTORY_UNAVAILABLE, ERR_CODE_INVALID_REQUEST,
-    ERR_CODE_PERMISSION_DENIED, ERR_CODE_TEMPORARY_UNAVAILABLE, ERR_CODE_TOO_LARGE,
-    ERR_CODE_UNKNOWN_OUTCOME, ERR_CODE_UNSUPPORTED,
+    ERR_CODE_CONFLICT, ERR_CODE_HISTORY_UNAVAILABLE, ERR_CODE_INVALID_CURSOR,
+    ERR_CODE_INVALID_REQUEST, ERR_CODE_PERMISSION_DENIED, ERR_CODE_TEMPORARY_UNAVAILABLE,
+    ERR_CODE_TOO_LARGE, ERR_CODE_UNKNOWN_OUTCOME, ERR_CODE_UNSUPPORTED,
 };
 use autobus_nats::proto::{
     ConnectInfo, ServerOp, ServerParser, encode_connect, encode_pub, encode_sub,
 };
 use autobus_nats::{
-    Client, ClientConfig, ClientError, ClusterCancelVotersRequest, ConfigSetRequest, ErrorEnvelope,
-    KeyAddRequest, KeyListRequest, KeyRevokeRequest, LossRangeInfo, MAX_OPERATOR_REASON_BYTES,
-    NKeySeed, NodeBlockRequest, NodeDemoteRequest, NodeDrainRequest, NodeListRequest,
-    NodePromoteRequest, NodeRemoveRequest, NodeRolesRequest, NodeUnblockRequest,
-    NodeUndrainRequest, NodeUpdateRequest, OffsetRangeInfo, RebalanceInfo, ReviewedEndInfo, Server,
-    ServerConfig, ShardAbandonEpochRequest, ShardConfirmStopRequest, ShardForceEndRequest,
-    ShardInfoResponse, ShardListRequest, ShardRebalanceRequest, TokenCreateRequest,
-    TokenListRequest, TokenRevokeRequest, encode_lower_hex, encode_user_public_key,
+    Client, ClientConfig, ClientError, ClusterCancelVotersRequest, ConfigSetRequest,
+    DEFAULT_QUEUE_LIST_LIMIT, ErrorEnvelope, KeyAddRequest, KeyListRequest, KeyRevokeRequest,
+    LossRangeInfo, MAX_OPERATOR_REASON_BYTES, NKeySeed, NodeBlockRequest, NodeDemoteRequest,
+    NodeDrainRequest, NodeListRequest, NodePromoteRequest, NodeRemoveRequest, NodeRolesRequest,
+    NodeUnblockRequest, NodeUndrainRequest, NodeUpdateRequest, OffsetRangeInfo, QueueInfoRequest,
+    QueueListRequest, RebalanceInfo, ReviewedEndInfo, Server, ServerConfig,
+    ShardAbandonEpochRequest, ShardConfirmStopRequest, ShardForceEndRequest, ShardInfoResponse,
+    ShardListRequest, ShardRebalanceRequest, TokenCreateRequest, TokenListRequest,
+    TokenRevokeRequest, encode_lower_hex, encode_user_public_key,
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -6642,6 +6644,20 @@ async fn fresh_view_permissions_govern_every_view_backed_api_subject() {
     );
     assert_eq!(revoked_suffix_err.error.reason, "permission_denied");
 
+    let probe_queue = QueueName::new("orders.probe").expect("probe queue");
+    assert_403(
+        revoked_client
+            .queue_info(&probe_queue, &QueueInfoRequest::default())
+            .await,
+        "revoked QUEUE.INFO",
+    );
+    assert_403(
+        revoked_client
+            .queue_list(&QueueListRequest::default())
+            .await,
+        "revoked QUEUE.LIST",
+    );
+
     // 3. Key that lost ONLY ADMIN (READ in fresh view):
     //    - Read views succeed.
     //    - SHARD.INFO (both payload and suffix forms) matches the reader baseline
@@ -6658,6 +6674,14 @@ async fn fresh_view_permissions_govern_every_view_backed_api_subject() {
         .shard_list(&ShardListRequest::default())
         .await
         .expect("demoted SHARD.LIST");
+    demoted_read_client
+        .queue_info(&probe_queue, &QueueInfoRequest::default())
+        .await
+        .expect("demoted QUEUE.INFO");
+    demoted_read_client
+        .queue_list(&QueueListRequest::default())
+        .await
+        .expect("demoted QUEUE.LIST");
     let demoted_info = demoted_read_client
         .shard_info(ShardId(0))
         .await
@@ -6860,6 +6884,18 @@ async fn fresh_view_permissions_govern_every_view_backed_api_subject() {
         lost_read_client.shard_info(ShardId(0)).await,
         "lost_read SHARD.INFO",
     );
+    assert_403(
+        lost_read_client
+            .queue_info(&probe_queue, &QueueInfoRequest::default())
+            .await,
+        "lost_read QUEUE.INFO",
+    );
+    assert_403(
+        lost_read_client
+            .queue_list(&QueueListRequest::default())
+            .await,
+        "lost_read QUEUE.LIST",
+    );
     let lost_read_suffix_err: ErrorEnvelope = serde_json::from_slice(
         &query_shard_info_suffix(&mut lost_read_ws, &mut lost_read_parser, "_INBOX.fv.lr").await,
     )
@@ -6900,6 +6936,514 @@ async fn fresh_view_permissions_govern_every_view_backed_api_subject() {
     revoked_client.close().await;
     demoted_read_client.close().await;
     lost_read_client.close().await;
+    handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+#[tokio::test]
+async fn queue_info_and_list_edge_covers_pages_empty_middle_cutting_permissions_cursors_uncounted_and_cancel()
+ {
+    use std::sync::atomic::Ordering;
+
+    let backend = StubBackend::new(CLUSTER, GEN2);
+    backend.set_registry_view(Some(build_rich_view()));
+
+    let read_seed = NKeySeed::generate_user();
+    let pub_seed = NKeySeed::generate_user();
+    grant_in_view(&backend, read_seed.client_key(), Permissions::READ);
+    grant_in_view(&backend, pub_seed.client_key(), Permissions::PUBLISH);
+
+    let pos =
+        |off: u64| Position::new(GEN2, Epoch::FIRST, Offset::new(off).expect("off")).expect("pos");
+    let q_orders = QueueName::new("orders.a").expect("q");
+    let q_empty = QueueName::new("orders.empty").expect("q");
+    for (i, off) in [1u64, 2, 3].into_iter().enumerate() {
+        backend.push_record_explicit(
+            q_orders.clone(),
+            pos(off),
+            1_700_000_000_000 + i as u64,
+            None,
+            Bytes::new(),
+            Bytes::from_static(b"payload"),
+        );
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    drop(listener);
+
+    let (server, handle) = Server::bind(addr, Arc::clone(&backend), ServerConfig::default())
+        .await
+        .expect("server bind");
+    let bound = handle.local_addr();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    let url = format!("ws://{bound}");
+
+    let read_client = Client::connect(ClientConfig {
+        servers: vec![url.clone()],
+        seed: read_seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(5),
+        verbose: false,
+    })
+    .await
+    .expect("read client");
+
+    let pub_client = Client::connect(ClientConfig {
+        servers: vec![url.clone()],
+        seed: pub_seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(5),
+        verbose: false,
+    })
+    .await
+    .expect("pub client");
+
+    // 1. PUBLISH-only key is refused with 403 permission_denied on both endpoints
+    //    and never reaches Backend::queue_info or Backend::queues.
+    let err_info = pub_client
+        .queue_info(&q_orders, &QueueInfoRequest::default())
+        .await
+        .expect_err("pub-only QUEUE.INFO");
+    assert!(
+        matches!(
+            err_info,
+            ClientError::Server(ref env)
+                if env.error.code == 403
+                    && env.error.err_code == ERR_CODE_PERMISSION_DENIED
+                    && env.error.reason == "permission_denied"
+        ),
+        "got {err_info:?}"
+    );
+    let err_list = pub_client
+        .queue_list(&QueueListRequest::default())
+        .await
+        .expect_err("pub-only QUEUE.LIST");
+    assert!(
+        matches!(
+            err_list,
+            ClientError::Server(ref env)
+                if env.error.code == 403
+                    && env.error.err_code == ERR_CODE_PERMISSION_DENIED
+                    && env.error.reason == "permission_denied"
+        ),
+        "got {err_list:?}"
+    );
+    assert!(backend.queue_info_log().is_empty());
+    assert!(backend.queues_log().is_empty());
+
+    // 2. QUEUE.INFO: empty queue, populated queue, after cursor echo, uncounted.
+    let empty = read_client
+        .queue_info(&q_empty, &QueueInfoRequest::default())
+        .await
+        .expect("empty queue info");
+    assert_eq!(empty.queue, "orders.empty");
+    assert_eq!(empty.first, None);
+    assert_eq!(empty.last, None);
+    assert_eq!(empty.records, 0);
+    assert_eq!(empty.uncounted, 0);
+    assert_eq!(empty.after, None);
+
+    let full = read_client
+        .queue_info(&q_orders, &QueueInfoRequest::default())
+        .await
+        .expect("populated queue info");
+    assert_eq!(full.queue, "orders.a");
+    assert_eq!(full.first.as_deref(), Some(pos(1).to_string().as_str()));
+    assert_eq!(full.last.as_deref(), Some(pos(3).to_string().as_str()));
+    assert_eq!(full.records, 3);
+    assert_eq!(full.uncounted, 0);
+    assert_eq!(full.after, None);
+
+    let after_first = pos(1).to_string();
+    let after_resp = read_client
+        .queue_info(
+            &q_orders,
+            &QueueInfoRequest {
+                after: Some(after_first.clone()),
+            },
+        )
+        .await
+        .expect("after cursor queue info");
+    assert_eq!(
+        after_resp.first.as_deref(),
+        Some(pos(1).to_string().as_str())
+    );
+    assert_eq!(
+        after_resp.last.as_deref(),
+        Some(pos(3).to_string().as_str())
+    );
+    assert_eq!(after_resp.records, 2);
+    assert_eq!(after_resp.after.as_deref(), Some(after_first.as_str()));
+
+    let gen_start = Cursor::GenerationStart(GEN2).to_string();
+    let gen_start_resp = read_client
+        .queue_info(
+            &q_orders,
+            &QueueInfoRequest {
+                after: Some(gen_start.clone()),
+            },
+        )
+        .await
+        .expect("gen start queue info");
+    assert_eq!(gen_start_resp.records, 3);
+    assert_eq!(gen_start_resp.after.as_deref(), Some(gen_start.as_str()));
+
+    backend.script_queue_info(Ok(QueueInfo {
+        first: Some(pos(1)),
+        last: Some(pos(3)),
+        records: 3,
+        uncounted: 9,
+    }));
+    let uncounted_info = read_client
+        .queue_info(&q_orders, &QueueInfoRequest::default())
+        .await
+        .expect("uncounted queue info");
+    assert_eq!(uncounted_info.uncounted, 9);
+
+    // 3. QUEUE.INFO error mapping: malformed cursor, backend InvalidCursor,
+    //    HistoryUnavailable, Unavailable, unknown JSON field, invalid queue name.
+    let bad_cursor = read_client
+        .queue_info(
+            &q_orders,
+            &QueueInfoRequest {
+                after: Some("not-a-cursor".into()),
+            },
+        )
+        .await
+        .expect_err("malformed cursor");
+    assert!(
+        matches!(
+            bad_cursor,
+            ClientError::Server(ref env)
+                if env.error.code == 400
+                    && env.error.err_code == ERR_CODE_INVALID_CURSOR
+                    && env.error.reason == "invalid_cursor"
+                    && !env.error.retryable
+        ),
+        "got {bad_cursor:?}"
+    );
+
+    backend.script_queue_info(Err(ReadError::InvalidCursor));
+    let backend_bad_cursor = read_client
+        .queue_info(&q_orders, &QueueInfoRequest::default())
+        .await
+        .expect_err("backend invalid cursor");
+    assert!(matches!(
+        backend_bad_cursor,
+        ClientError::Server(ref env)
+            if env.error.code == 400
+                && env.error.err_code == ERR_CODE_INVALID_CURSOR
+                && env.error.reason == "invalid_cursor"
+                && !env.error.retryable
+    ));
+
+    let unknown_gen = Cursor::GenerationStart(GenerationId([0xee; 16])).to_string();
+    let hist_err = read_client
+        .queue_info(
+            &q_orders,
+            &QueueInfoRequest {
+                after: Some(unknown_gen),
+            },
+        )
+        .await
+        .expect_err("history unavailable");
+    assert!(matches!(
+        hist_err,
+        ClientError::Server(ref env)
+            if env.error.code == 410
+                && env.error.err_code == ERR_CODE_HISTORY_UNAVAILABLE
+                && env.error.reason == "history_unavailable"
+                && !env.error.retryable
+    ));
+
+    backend.script_queue_info(Err(ReadError::Unavailable));
+    let unavail = read_client
+        .queue_info(&q_orders, &QueueInfoRequest::default())
+        .await
+        .expect_err("unavailable");
+    assert!(matches!(
+        unavail,
+        ClientError::Server(ref env)
+            if env.error.code == 503
+                && env.error.err_code == ERR_CODE_TEMPORARY_UNAVAILABLE
+                && env.error.reason == "unavailable"
+                && env.error.retryable
+    ));
+
+    // Raw WS check for invalid queue name and unknown JSON field.
+    let (mut ws, _) = connect_async(&url).await.expect("raw ws");
+    let mut parser = ServerParser::new(64 * 1024, 1 << 20);
+    let ServerOp::Info(wire_info) = next_op(&mut ws, &mut parser).await else {
+        panic!("expected INFO");
+    };
+    let nonce = wire_info.nonce.expect("nonce");
+    let connect = ConnectInfo {
+        verbose: false,
+        pedantic: false,
+        nkey: Some(read_seed.public_key()),
+        sig: Some(read_seed.sign_nonce(&nonce).expect("sig")),
+        protocol: Some(1),
+        headers: true,
+        ..ConnectInfo::default()
+    };
+    ws.send(Message::Binary(encode_connect(&connect)))
+        .await
+        .expect("connect");
+    ws.send(Message::Binary(encode_sub("_INBOX.qtest.*", "s1")))
+        .await
+        .expect("sub");
+
+    ws.send(Message::Binary(encode_pub(
+        "$AB.API.QUEUE.INFO.bad.*",
+        Some("_INBOX.qtest.1"),
+        b"",
+    )))
+    .await
+    .expect("bad queue pub");
+    let ServerOp::Msg { payload, .. } = next_op(&mut ws, &mut parser).await else {
+        panic!("expected MSG");
+    };
+    let bad_q_env: ErrorEnvelope = serde_json::from_slice(&payload).expect("bad q env");
+    assert_eq!(bad_q_env.error.code, 400);
+    assert_eq!(bad_q_env.error.err_code, ERR_CODE_INVALID_REQUEST);
+    assert_eq!(bad_q_env.error.reason, "invalid_request");
+
+    ws.send(Message::Binary(encode_pub(
+        "$AB.API.QUEUE.INFO.orders.a",
+        Some("_INBOX.qtest.2"),
+        br#"{"bogus":true}"#,
+    )))
+    .await
+    .expect("unknown field pub");
+    let ServerOp::Msg { payload, .. } = next_op(&mut ws, &mut parser).await else {
+        panic!("expected MSG");
+    };
+    let bogus_env: ErrorEnvelope = serde_json::from_slice(&payload).expect("bogus env");
+    assert_eq!(bogus_env.error.code, 400);
+    assert_eq!(bogus_env.error.reason, "invalid_request");
+
+    // 4. QUEUE.LIST validation, multi-page with empty middle page, partial page,
+    //    and uncounted propagation.
+    let bad_limit = read_client
+        .queue_list(&QueueListRequest {
+            after: None,
+            limit: Some(0),
+        })
+        .await
+        .expect_err("limit 0");
+    assert!(matches!(
+        bad_limit,
+        ClientError::Server(ref env)
+            if env.error.code == 400 && env.error.reason == "invalid_request"
+    ));
+    let bad_after = read_client
+        .queue_list(&QueueListRequest {
+            after: Some("bad.*".into()),
+            limit: Some(10),
+        })
+        .await
+        .expect_err("bad after");
+    assert!(matches!(
+        bad_after,
+        ClientError::Server(ref env)
+            if env.error.code == 400 && env.error.reason == "invalid_request"
+    ));
+
+    backend.script_queues(Ok(QueuePage {
+        queues: vec![
+            QueueEntry {
+                queue: QueueName::new("a.one").expect("q"),
+                first: pos(1),
+                last: pos(2),
+                records: 2,
+            },
+            QueueEntry {
+                queue: QueueName::new("b.two").expect("q"),
+                first: pos(1),
+                last: pos(5),
+                records: 5,
+            },
+        ],
+        next_after: Some(QueueName::new("b.two").expect("q")),
+        uncounted: 1,
+    }));
+    backend.script_queues(Ok(QueuePage {
+        queues: Vec::new(),
+        next_after: Some(QueueName::new("m.empty-middle").expect("q")),
+        uncounted: 3,
+    }));
+    backend.script_queues(Ok(QueuePage {
+        queues: vec![QueueEntry {
+            queue: QueueName::new("z.last").expect("q"),
+            first: pos(2),
+            last: pos(9),
+            records: 8,
+        }],
+        next_after: None,
+        uncounted: 4,
+    }));
+
+    let p1 = read_client
+        .queue_list(&QueueListRequest::default())
+        .await
+        .expect("page 1");
+    assert_eq!(p1.queues.len(), 2);
+    assert_eq!(p1.next_after.as_deref(), Some("b.two"));
+    assert_eq!(p1.uncounted, 1);
+
+    let p2 = read_client
+        .queue_list(&QueueListRequest {
+            after: p1.next_after.clone(),
+            limit: Some(10),
+        })
+        .await
+        .expect("page 2 empty middle");
+    assert!(p2.queues.is_empty());
+    assert_eq!(p2.next_after.as_deref(), Some("m.empty-middle"));
+    assert_eq!(p2.uncounted, 3);
+
+    let p3 = read_client
+        .queue_list(&QueueListRequest {
+            after: p2.next_after.clone(),
+            limit: Some(10),
+        })
+        .await
+        .expect("page 3 final");
+    assert_eq!(p3.queues.len(), 1);
+    assert_eq!(p3.queues[0].queue, "z.last");
+    assert_eq!(p3.next_after, None);
+    assert_eq!(p3.uncounted, 4);
+
+    let log = backend.queues_log();
+    assert_eq!(log[0], (None, DEFAULT_QUEUE_LIST_LIMIT));
+    assert_eq!(log[1], (Some(QueueName::new("b.two").expect("q")), 10));
+    assert_eq!(
+        log[2],
+        (Some(QueueName::new("m.empty-middle").expect("q")), 10)
+    );
+
+    // 5. Tight max_payload page cutting sets next_after to last kept queue and
+    //    resumes cleanly without gaps or duplicates.
+    for i in 0..6u64 {
+        let q = QueueName::new(&format!("cut-{i:02}.{}", "q".repeat(45))).expect("q");
+        backend.push_record_explicit(
+            q,
+            pos(10 + i),
+            1_700_000_000_100 + i,
+            None,
+            Bytes::new(),
+            Bytes::from_static(b"x"),
+        );
+    }
+    backend.set_max_payload(600);
+    let mut seen: Vec<String> = Vec::new();
+    let mut after: Option<String> = None;
+    let mut page_count = 0usize;
+    loop {
+        let page = read_client
+            .queue_list(&QueueListRequest {
+                after: after.clone(),
+                limit: Some(100),
+            })
+            .await
+            .expect("cut page");
+        page_count += 1;
+        assert!(!page.queues.is_empty());
+        if let Some(ref next) = page.next_after {
+            assert_eq!(
+                next,
+                &page.queues.last().expect("last").queue,
+                "cut page must set next_after to last kept queue"
+            );
+        }
+        seen.extend(page.queues.into_iter().map(|e| e.queue));
+        after = page.next_after;
+        if after.is_none() {
+            break;
+        }
+    }
+    assert!(page_count >= 3, "expected cut pages, got {page_count}");
+    let expected_names: Vec<String> = (0..6u64)
+        .map(|i| format!("cut-{i:02}.{}", "q".repeat(45)))
+        .chain(std::iter::once("orders.a".to_owned()))
+        .collect();
+    assert_eq!(seen, expected_names);
+
+    // Single entry exceeding max_payload returns 413 too_large with required_bytes.
+    backend.set_max_payload(100);
+    let too_large = read_client
+        .queue_list(&QueueListRequest::default())
+        .await
+        .expect_err("too large");
+    assert!(matches!(
+        too_large,
+        ClientError::Server(ref env)
+            if env.error.code == 413
+                && env.error.err_code == ERR_CODE_TOO_LARGE
+                && env.error.reason == "too_large"
+                && env.error.required_bytes.is_some_and(|r| r > 100)
+    ));
+    backend.set_max_payload(1 << 20);
+
+    // 6. When fresh registry read fails with NotReady while ingress is ready,
+    //    fresh_authorized_view_or maps it to retryable ReadError::Unavailable.
+    let saved_view = backend.registry_view_snapshot();
+    backend.set_registry_view(None);
+    let not_ready_err = read_client
+        .queue_list(&QueueListRequest::default())
+        .await
+        .expect_err("not ready");
+    assert!(
+        matches!(
+            not_ready_err,
+            ClientError::Server(ref env)
+                if env.error.code == 503
+                    && env.error.err_code == ERR_CODE_TEMPORARY_UNAVAILABLE
+                    && env.error.reason == "unavailable"
+                    && env.error.retryable
+        ),
+        "got {not_ready_err:?}"
+    );
+    backend.set_registry_view(saved_view);
+
+    // 7. Client disconnect drops the in-flight Backend::queues future promptly.
+    let (entered, dropped, drop_notify) = backend.arm_queues_cancel_hook();
+    let cancel_client = Client::connect(ClientConfig {
+        servers: vec![url.clone()],
+        seed: read_seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(30),
+        verbose: false,
+    })
+    .await
+    .expect("cancel client");
+    let req_task = tokio::spawn(async move {
+        let _ = cancel_client.queue_list(&QueueListRequest::default()).await;
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("backend.queues entered");
+    assert!(
+        !dropped.load(Ordering::Acquire),
+        "future must still be alive while client is connected"
+    );
+    // Aborting req_task drops `cancel_client`, closing the WS connection.
+    req_task.abort();
+    let _ = req_task.await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !dropped.load(Ordering::Acquire) {
+            drop_notify.notified().await;
+        }
+    })
+    .await
+    .expect("disconnect must drop in-flight Backend::queues future");
+
+    let _ = ws.close(None).await;
+    read_client.close().await;
+    pub_client.close().await;
     handle.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
 }
