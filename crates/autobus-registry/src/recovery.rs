@@ -211,8 +211,8 @@ impl State {
             .filter(|a| a.tail.as_ref().is_some_and(|tail| tail.clean))
             .map(|a| a.fence.member.node)
             .collect();
-        // A boot has one report, and the first one it gave is on record.
-        // Another in its name does not count, here as little as there.
+        // One that has found damage stays on record with that, whatever else
+        // comes in its name.
         let not_clean =
             |m: &&MemberState| !clean.contains(&m.replica.node) || m.clean_tail().is_none();
         let missing: Vec<NodeId> = epoch

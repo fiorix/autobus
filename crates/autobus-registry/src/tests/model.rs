@@ -140,7 +140,8 @@ pub(super) struct Clean {
 
 /// The end that clean words give an epoch of so many members by themselves.
 /// One of the later processes can run on a copy of its disk that lacks the
-/// last records. If it is not known which, that is taken to be the lowest.
+/// last records, and that is taken to be the lowest. One that is known to do
+/// so says nothing, about the others as little as about the end.
 pub(super) fn clean_end(clean: &[Clean], members: usize) -> Option<u64> {
     let own = clean.iter().filter(|word| word.is_own);
     if let Some(lowest) = own.map(|word| word.tail).min() {
@@ -149,11 +150,7 @@ pub(super) fn clean_end(clean: &[Clean], members: usize) -> Option<u64> {
     let whole = clean.iter().filter(|word| !word.is_copy);
     let mut whole: Vec<u64> = whole.map(|word| word.tail).collect();
     whole.sort_unstable();
-    let is_told_apart = members == 1 || clean.iter().any(|word| word.is_copy);
-    if !is_told_apart && !whole.is_empty() {
-        whole.remove(0);
-    }
-    whole.first().copied()
+    whole.get(usize::from(members > 1)).copied()
 }
 
 /// What readers of an epoch had learned when a disaster cut the history off.

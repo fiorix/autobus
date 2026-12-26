@@ -101,6 +101,34 @@ fn a_cluster_goes_on_in_a_later_version_once_every_node_can_follow() {
     assert_eq!(rig.run(upgrade(3)), too_old(&next));
 }
 
+/// A node that was blocked is in the way of no switch, and may be back later
+/// with the process that it had. That one stops when it hears of the switch,
+/// so nothing is given to it, however few are left.
+#[test]
+fn a_node_that_missed_the_switch_is_not_up_until_it_can_follow() {
+    let mut rig = rig(4, 2);
+    rig.hand_votes(&[1]);
+    let old = boot_of(&rig, 4, 1);
+    rig.apply(None, old).expect("booted");
+    assert!(rig.view().nodes[&NodeId(4)].up, "it can follow until then");
+    rig.block(4, true).expect("blocked");
+    rig.finish_all();
+    rig.run(upgrade(2)).expect("switched");
+    rig.unblock(4).expect("it cannot boot before that");
+    let is_up = |rig: &Rig| rig.view().nodes[&NodeId(4)].up;
+    for node in [2, 3] {
+        rig.down(node).expect("down");
+    }
+    rig.finish_all();
+    assert!(!is_up(&rig) && rig.held_by(4).is_empty());
+
+    let new = boot_of(&rig, 4, 2);
+    rig.apply(None, new).expect("booted");
+    assert!(is_up(&rig));
+    rig.down(1).expect("down");
+    assert_eq!(rig.held_by(4), [ShardId(0), ShardId(1)]);
+}
+
 #[test]
 fn the_view_shows_the_binary_of_the_last_boot() {
     let others = vec![plain_node()];
