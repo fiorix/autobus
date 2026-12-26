@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::damage::Dice;
@@ -119,6 +120,13 @@ fn look(plain: &Plain, blocks: &Blocks, dice: &mut Dice) {
         found.retain(|at, _| *at > floor);
         assert_eq!(found, wanted.filter(above).collect());
     }
+    // Only the blocks that count for something are kept.
+    let mut kept = BTreeSet::new();
+    for (shard, epoch) in [(0, 1), (0, 2), (1, 1), (1, 2)] {
+        let parts = blocks.parts(key_of(shard, epoch), all());
+        kept.extend(parts.map(|(block, _)| of(&block)));
+    }
+    assert_eq!(blocks.room().0, kept.len());
     let n = dice.roll(plain.blocks.len() as u64) as usize;
     let mut found = Vec::new();
     for (key, parts) in blocks.held_by(&plain.blocks[n]) {
@@ -133,6 +141,108 @@ fn look(plain: &Plain, blocks: &Blocks, dice: &mut Dice) {
     let owned = owners.map(|(place, _)| *place);
     let owned: Vec<_> = owned.filter(|(key, at)| *at > plain.floor(*key)).collect();
     assert_eq!(found, owned);
+}
+
+fn all() -> OffsetRange {
+    OffsetRange::new(off(1), Offset::MAX).unwrap()
+}
+
+#[test]
+fn parts_of_any_size_come_out_as_they_went_in() {
+    for seed in 0..200 {
+        let mut dice = Dice(seed);
+        let mut blocks = Blocks::default();
+        let mut expected = Vec::new();
+        let (key, other) = (key_of(0, 1), key_of(1, 1));
+        let mut end = 0;
+        for n in 0.. {
+            let block = block_at(n);
+            blocks.add(other, range(n + 1, n + 1), &block);
+            if dice.roll(3) == 0 {
+                continue;
+            }
+            // From one offset on to a good part of all that there are.
+            let mut size = |bits| {
+                let bits = dice.roll(bits);
+                dice.roll(1 << bits)
+            };
+            let first = end + 1 + size(20);
+            let last = (first + size(Offset::BITS as u64)).min(Offset::MAX.get());
+            blocks.add(key, range(first, last), &block);
+            expected.push((n, range(first, last)));
+            if last == Offset::MAX.get() || n > 200 {
+                break;
+            }
+            end = last;
+        }
+        let found = blocks.parts(key, all());
+        let number = |block: &Block| (block.addr.part - 1) * 10 + block.addr.seq;
+        let found: Vec<_> = found.map(|(block, of)| (number(&block), of)).collect();
+        assert_eq!(found, expected, "seed {seed}");
+        for (n, part) in expected {
+            for at in [part.first(), part.last()] {
+                let one = OffsetRange::new(at, at).unwrap();
+                let found: Vec<_> = blocks.parts(key, one).collect();
+                assert!(matches!(&found[..], [(block, of)] if number(block) == n && *of == one));
+            }
+        }
+    }
+}
+
+#[test]
+fn room_is_given_back() {
+    let (busy, quiet, stuck) = (key_of(0, 1), key_of(1, 1), key_of(2, 1));
+    let mut blocks = Blocks::default();
+    // A shard whose floor stands still keeps one block, and no more than that.
+    let first = block_at(0);
+    for key in [busy, quiet, stuck] {
+        blocks.add(key, range(1, 1), &first);
+    }
+    for n in 1..1_040 {
+        let block = block_at(n);
+        blocks.add(busy, range(n + 1, n + 1), &block);
+        blocks.add(quiet, range(n + 1, n + 1), &block);
+    }
+    assert_eq!(blocks.room().0, 1_040);
+    blocks.trim(quiet, off(1_040));
+    // As many come as go, for a long time. A ring that doubles would have
+    // room for 512 packs.
+    for n in 1_040..5_000 {
+        blocks.add(busy, range(n + 1, n + 1), &block_at(n));
+        blocks.trim(busy, off(n - 1_039));
+        let (there, _, packs) = blocks.room();
+        assert_eq!((there, blocks.size().1), (1_041, 1_041));
+        assert!((260..=330).contains(&packs), "{packs}");
+    }
+    blocks.trim(busy, off(4_990));
+    let (there, _, packs) = blocks.room();
+    assert!(there == 11 && packs <= 6, "{there} {packs}");
+    blocks.trim(stuck, off(1));
+    let (there, list, _) = blocks.room();
+    assert!(there == 10 && list <= 12, "{there} {list}");
+    blocks.trim(busy, Offset::MAX);
+    assert_eq!((blocks.size(), blocks.room()), ((0, 0), (0, 0, 0)));
+}
+
+#[test]
+fn what_comes_after_a_copy_is_packed_as_well() {
+    let key = key_of(0, 1);
+    let three = |n: u64| range(3 * n + 1, 3 * n + 3);
+    for at in 270..=309 {
+        let mut blocks = Blocks::default();
+        for n in 0..103 {
+            blocks.add(key, three(n), &block_at(n));
+        }
+        // What is left of the part goes on before the copy and behind it.
+        blocks.add(key, range(at, at), &block_at(103));
+        for n in 103..1_003 {
+            blocks.add(key, three(n), &block_at(n + 1));
+        }
+        let parts = 1_003 + 1 + usize::from(at % 3 == 2);
+        assert_eq!(blocks.size(), (1, parts));
+        let (_, _, packs) = blocks.room();
+        assert!(packs >= parts / 4 - 1, "{at}: {packs}");
+    }
 }
 
 #[test]
