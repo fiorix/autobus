@@ -150,6 +150,33 @@ impl LocalRegistry {
         Engine::join(files, admitted, random_seed()?, snapshot).map(drop)
     }
 
+    /// Creates the registry of a node in the new generation of a cluster that
+    /// was recovered, in `dir`, which must exist and be locked by the caller.
+    /// If this fails or the process dies, `dir` holds either the whole
+    /// registry or none.
+    ///
+    /// `genesis` and `snapshot` are what [`rewrite`](crate::rewrite) made,
+    /// and `replica` is the member ID of the node in there. A snapshot of
+    /// anything else, or in which the node may not take part, is
+    /// [`Unfit`](OpenError::Unfit), and nothing is written. All nodes have to
+    /// begin with the same two, or they are not one cluster. The caller keeps
+    /// the genesis and the replica for [`open`](Self::open).
+    ///
+    /// Nothing is sent. Until somebody opens the registry, `dir` can be
+    /// emptied and filled again, and never after that: the node would not
+    /// know what it has told the others.
+    ///
+    /// Blocks on file operations.
+    pub fn recover(
+        dir: &Path,
+        genesis: &Genesis,
+        snapshot: &Bytes,
+        replica: ReplicaId,
+    ) -> Result<(), OpenError> {
+        let seat = seat(genesis.clone(), replica, Box::new(()))?;
+        Engine::recover(Directory::new(dir.into()), seat, snapshot).map(drop)
+    }
+
     /// Starts the engine that `open` makes of the files in `dir`.
     fn start_in(
         dir: &Path,

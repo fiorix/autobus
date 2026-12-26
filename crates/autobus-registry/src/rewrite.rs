@@ -187,7 +187,7 @@ pub fn view_of(
 }
 
 /// Reads `snapshot` the way a node of `genesis` does that starts from it.
-fn read(snapshot: &Bytes, genesis: &Genesis) -> Result<(Registry, Snapshot), OpenError> {
+pub(crate) fn read(snapshot: &Bytes, genesis: &Genesis) -> Result<(Registry, Snapshot), OpenError> {
     let read = Checkpoint::from_bytes(snapshot);
     let state = read.map_err(|_| OpenError::Unfit(GARBLED))?.state;
     let registry = Registry::from_snapshot(&state).map_err(|error| match error {

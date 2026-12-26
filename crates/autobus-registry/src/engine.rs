@@ -32,6 +32,7 @@ use crate::machine::{Registry, SnapshotError, decode_proposal, founding};
 use crate::peer::Outbox;
 use crate::record::{Fate, Settled};
 use crate::relay::{Carried, Errands, Name};
+use crate::rewrite;
 #[cfg(test)]
 use crate::testing::Trail;
 use crate::transfer::{Offer, Snapshot, SnapshotPull};
@@ -364,6 +365,41 @@ impl<F: Files> Engine<F> {
         let seat = Seat::new(genesis, admitted.replica, seed, Box::new(()));
         let mut engine = Self::receive(files, seat, snapshot)?;
         engine.check_admitted(&admitted).map_err(OpenError::Unfit)?;
+        engine.advance(&mut Vec::new()).map_err(Failure::refuses)?;
+        Ok(engine)
+    }
+
+    /// Creates the registry of a node in the generation that a recovery has
+    /// made in `snapshot`.
+    pub fn recover(files: F, seat: Seat, snapshot: &Bytes) -> Result<Self, OpenError> {
+        if !fits_links(&seat.genesis) {
+            return Err(OpenError::Unfit(TOO_LARGE));
+        }
+        let (registry, made) = rewrite::read(snapshot, &seat.genesis)?;
+        let takes_part = registry.view().is_some_and(|view| {
+            let mut nodes = view.nodes.values();
+            nodes.any(|node| node.replica == seat.replica && node.state.is_member())
+        });
+        if !takes_part {
+            return Err(OpenError::Unfit("the node may not take part"));
+        }
+        let log = Log::create(files)?;
+        let config = config(
+            &seat.genesis,
+            seat.replica,
+            seat.seed,
+            follow_interval(&registry),
+        );
+        let (last, start) = (quepaxa::Slot(made.through.0), timestamp(MonoTime::ZERO));
+        let replica = Replica::recover_new_cluster(config, last, made.core, start);
+        let replica = replica.map_err(|_| OpenError::Unfit("no generation begins with it"))?;
+        let core = replica.core_state();
+        let mut engine = Self::new(seat, replica, registry, log);
+        engine.replacement = Some(Snapshot {
+            through: made.through,
+            state: made.state,
+            core,
+        });
         engine.advance(&mut Vec::new()).map_err(Failure::refuses)?;
         Ok(engine)
     }

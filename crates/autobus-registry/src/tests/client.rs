@@ -37,7 +37,7 @@ impl Wake for Unpark {
     }
 }
 
-fn waker() -> Waker {
+pub(super) fn waker() -> Waker {
     Arc::new(Unpark(thread::current())).into()
 }
 

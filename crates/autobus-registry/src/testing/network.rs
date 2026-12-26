@@ -189,19 +189,29 @@ impl Network {
         seed: u64,
     ) -> Result<Self, Rejected> {
         let (group, state) = Group::found(bootstrap, voters, others)?;
-        Self::begin(&group, &state, seed)
+        Self::begin(&group.genesis, &state, seed, |disk, seat| {
+            group.join(disk, seat)
+        })
     }
 
     /// The cluster that goes on in a new generation from what a recovery
     /// `made`, once every node that takes part has installed it.
     #[cfg(test)]
     pub(crate) fn recovered(made: &Rewritten, seed: u64) -> Self {
-        let group = Group::recovered(made).expect("consensus can go on");
-        Self::begin(&group, &made.view, seed).expect("a state to start from")
+        let begun = Self::begin(&made.genesis, &made.view, seed, |disk, seat| {
+            Engine::recover(disk, seat, &made.snapshot)
+        });
+        begun.expect("a generation to go on in")
     }
 
-    /// Starts all nodes of `state` that are not shut out as those of `group`.
-    fn begin(group: &Group, state: &RegistryView, seed: u64) -> Result<Self, Rejected> {
+    /// Starts all nodes of `state` that are not shut out, each with the
+    /// engine that `create` makes on its empty disk.
+    fn begin(
+        genesis: &Genesis,
+        state: &RegistryView,
+        seed: u64,
+        create: impl Fn(Memory, Seat) -> Result<Engine<Memory>, OpenError>,
+    ) -> Result<Self, Rejected> {
         let mut network = Self {
             now: MonoTime::ZERO,
             random: Random(seed),
@@ -221,7 +231,7 @@ impl Network {
             sieve: None,
             #[cfg(test)]
             lag: None,
-            genesis: group.genesis.clone(),
+            genesis: genesis.clone(),
         };
         let members = state
             .nodes
@@ -230,7 +240,7 @@ impl Network {
         for (id, node) in members {
             let disk = Memory::default();
             let (seat, outbox) = network.seat(node.replica);
-            let engine = group.join(disk.clone(), seat);
+            let engine = create(disk.clone(), seat);
             let host = Host {
                 replica: node.replica,
                 disk,
@@ -789,26 +799,6 @@ impl Group {
             genesis,
         };
         Ok((group, view))
-    }
-
-    /// The voters of a new generation, which begin with what `made` has.
-    #[cfg(test)]
-    fn recovered(made: &Rewritten) -> Option<Self> {
-        let genesis = made.genesis.clone();
-        let Snapshot {
-            through,
-            state,
-            core,
-        } = Snapshot::from_bytes(made.state.through, &made.snapshot)?;
-        let config = config(&genesis, *genesis.voters.first()?, [0; 32], 1_000);
-        let (last, now) = (quepaxa::Slot(through.0), timestamp(MonoTime::ZERO));
-        let replica = Replica::recover_new_cluster(config, last, core, now).ok()?;
-        Some(Self {
-            genesis,
-            through,
-            state,
-            core: replica.core_state(),
-        })
     }
 
     /// The engine of one of them, on an empty disk.
