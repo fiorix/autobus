@@ -18,7 +18,7 @@ use autobus_core::time::MonoTime;
 use crate::blocks::{Blocks, Part, Placed};
 use crate::count::{self, Count};
 use crate::inspect::check_node;
-use crate::io::{Device, finish, invalid};
+use crate::io::{AlignedBuf, Device, finish, invalid};
 use crate::journal::{self, Entry, Journal, Status};
 use crate::numbers::{Failed, Moment, Numbers, Shed, Timed};
 use crate::partition::{self, Batch, Flush};
@@ -483,15 +483,17 @@ impl Store {
         };
         let (journal, flush, copy) = match &self.active {
             Some(Active::Journal(changes)) => (changes.len(), 0, false),
-            Some(Active::Flush(_, waiters)) => (0, waiters.len(), false),
+            Some(Active::Flush(_, waiters)) => (0, 1 + waiters.len(), false),
             Some(Active::Install(..)) => (0, 0, true),
             Some(Active::Capacity) | None => (0, 0, false),
         };
+        let is_due = self.is_due() && !self.buffer.records.is_empty();
         let writing = self.writing().map_or(0, |batch| batch.bytes);
-        let slots = self.cfg.cold_slots * self.cfg.segment_bytes;
+        // Blocks can be larger than those that are written now.
+        let slot = AlignedBuf::allocated(crate::MAX_BLOCK, self.d.alignment());
         let waiting = [
             ("journal", self.changes.len() + journal),
-            ("flush", self.barriers.len() + flush),
+            ("flush", self.barriers.len() + usize::from(is_due) + flush),
             ("read", self.reads.len()),
             ("count", usize::from(self.counting.is_some())),
             ("copy", usize::from(copy || self.installing.is_some())),
@@ -504,7 +506,11 @@ impl Store {
                 2 * self.cfg.buffer_bytes,
             ),
             ("recent", self.recent.bytes(), self.cfg.tail_bytes),
-            ("read", self.driver.read_memory(), slots),
+            (
+                "read",
+                self.driver.read_memory(),
+                self.cfg.cold_slots * slot,
+            ),
         ];
         Moment {
             syncs: self.d.syncs(),
@@ -515,6 +521,11 @@ impl Store {
             is_full: self.full,
             stuck: self.stuck.len() as u64,
         }
+    }
+
+    // Whether what is in the buffer is to be written now.
+    fn is_due(&self) -> bool {
+        self.swap || !self.barriers.is_empty()
     }
 
     fn ticket(&mut self) -> Ticket {
@@ -1291,7 +1302,7 @@ impl Store {
             }
             self.active = Some(Active::Install(ticket, job.receipt.clone(), Vec::new()));
             self.driver.write(Job::Install(job));
-        } else if (self.swap || !self.barriers.is_empty()) && !self.buffer.records.is_empty() {
+        } else if self.is_due() && !self.buffer.records.is_empty() {
             self.swap = false;
             let spare = self.spare.take().expect("no flush in progress");
             let batch = Arc::new(std::mem::replace(&mut self.buffer, spare));
@@ -1454,6 +1465,7 @@ impl Store {
         for (entry, ticket) in std::mem::take(&mut self.changes) {
             if let Entry::Open(m, _) = entry {
                 affected.insert(m.key);
+                ticket.into_iter().for_each(|t| self.numbers.forget(t));
             }
             if let Some(t) = ticket {
                 self.complete(t, Err(error));
@@ -1507,9 +1519,9 @@ impl Store {
             }
             Active::Flush(writing, waiters) => {
                 let Writing { batch, since, .. } = writing;
-                self.numbers.flushed(since);
-                if err.is_some() {
-                    self.numbers.fail(Failed::Records);
+                match err {
+                    None => self.numbers.flushed(since),
+                    Some(_) => self.numbers.fail(Failed::Records),
                 }
                 self.pins.end_flush();
                 let mut changed = BTreeMap::new();
