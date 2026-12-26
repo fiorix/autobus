@@ -199,6 +199,7 @@ fn a_snapshot_that_nothing_can_go_on_from_is_refused() {
     assert!(view_of(&made.snapshot, &made.genesis).is_ok());
     let others = Genesis {
         voters: ids(&[1, 2]),
+        leader_order: ids(&[1, 2]),
         ..made.genesis.clone()
     };
     assert!(view_of(&made.snapshot, &others).is_err());
@@ -298,7 +299,8 @@ fn whatever_was_under_way_is_over() {
 /// waits for the others.
 #[test]
 fn every_generation_waits_for_its_nodes_from_its_first_boot() {
-    let rig = Rig::new(3, 1, 3);
+    // One node is enough for a shard, so nothing but the wait keeps it.
+    let rig = Rig::new(1, 1, 3);
     let (mut rig, _) = recovered(&rig, &plan(&[1, 2, 3], &[]));
     let holddown_ms = rig.view().cluster.settings.placement_holddown_ms;
     rig.boot(1);
@@ -312,6 +314,9 @@ fn every_generation_waits_for_its_nodes_from_its_first_boot() {
     rig.boot(1);
     rig.tick(holddown_ms - 1).expect("tick");
     assert_eq!(rig.shard().current, None);
+    let mut late = rig.clone();
+    late.tick(1).expect("tick");
+    assert!(late.shard().current.is_some());
     rig.boot(2);
     rig.boot(3);
     assert!(rig.shard().current.is_some());
