@@ -3095,6 +3095,11 @@ pub struct ShardForceEndResponse {
     /// contents are unknown and will be given up with the rest if they return).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Old sequencer incarnation (`GENERATION:NODE:SLOT`) when the epoch's
+    /// sequencer stop is not yet on record and `confirm-stop` is needed before
+    /// applying (recovered) or finishing recovery (decided).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_required_sequencer: Option<String>,
 }
 
 /// One member or potential copy holder missing from `--gone` during a
@@ -4361,6 +4366,7 @@ pub fn build_force_end_review(
                 unheld_down_nodes: Vec::new(),
                 holders: Vec::new(),
                 warnings: Vec::new(),
+                stop_required_sequencer: None,
             }),
             Err(Rejected::IncompleteEvidence { missing }) => {
                 Err(ForceEndReviewError::MissingGone {
@@ -4381,9 +4387,6 @@ pub fn build_force_end_review(
                     phase: epoch.phase,
                     version: None,
                 }))?;
-            if epoch.phase == Phase::Recovered && !epoch.stopped {
-                return Err(ForceEndReviewError::Rejected(Rejected::StopRequired));
-            }
             if range.first() <= epoch.floor {
                 return Err(ForceEndReviewError::Rejected(Rejected::Trimmed {
                     floor: LogPoint {
@@ -4443,6 +4446,7 @@ pub fn build_force_end_review(
                 unheld_down_nodes,
                 holders: Vec::new(),
                 warnings: Vec::new(),
+                stop_required_sequencer: (!epoch.stopped).then(|| epoch.sequencer.to_string()),
             })
         }
         Phase::Open | Phase::Closing => unreachable!("filtered above"),
@@ -4499,9 +4503,6 @@ pub fn validate_force_end_range_preview(
             phase: epoch.phase,
             version: None,
         }))?;
-    if epoch.phase == Phase::Recovered && !epoch.stopped {
-        return Err(ForceEndReviewError::Rejected(Rejected::StopRequired));
-    }
     if range.first() <= epoch.floor {
         return Err(ForceEndReviewError::Rejected(Rejected::Trimmed {
             floor: LogPoint {
@@ -4732,7 +4733,30 @@ pub fn build_force_end_range_review(
         unheld_down_nodes,
         holders,
         warnings,
+        stop_required_sequencer: (!epoch.stopped).then(|| epoch.sequencer.to_string()),
     })
+}
+
+/// Formats the exact `autobus shard confirm-stop` command for `key` and
+/// `sequencer`.
+pub fn format_confirm_stop_command(key: EpochKey, sequencer: Incarnation) -> String {
+    format!(
+        "autobus shard confirm-stop {} --generation {} --epoch {} --sequencer {} --confirm-fenced --reason \"...\"",
+        key.shard.0,
+        key.generation,
+        key.epoch.get(),
+        sequencer
+    )
+}
+
+/// Formats the operator-facing `stop_required` explanation and exact
+/// `confirm-stop` command when giving up a range whose old sequencer stop is
+/// not yet on record.
+pub fn format_stop_required_description(key: EpochKey, sequencer: Incarnation) -> String {
+    format!(
+        "the old sequencer {sequencer} must be known to have stopped before giving up records (it could still acknowledge records); first make sure that process no longer runs, then run: {}",
+        format_confirm_stop_command(key, sequencer)
+    )
 }
 
 fn format_offset_range_infos(ranges: &[OffsetRangeInfo]) -> String {
@@ -8138,9 +8162,84 @@ mod tests {
         }
         .parse_and_validate()
         .expect("parse");
+        // Unstopped recovered epoch preview does not stop at StopRequired:
+        // missing node 3 still reports MissingGone, and a complete gone list
+        // returns a review naming the old sequencer in stop_required_sequencer.
         assert_eq!(
             build_force_end_review(&view, &rec_req),
-            Err(ForceEndReviewError::Rejected(Rejected::StopRequired))
+            Err(ForceEndReviewError::MissingGone {
+                range_form: true,
+                missing: vec![MissingGoneNode {
+                    node: NodeId(3),
+                    up: false,
+                    down_boot: Some(inc(3, 20).to_string()),
+                }],
+            })
+        );
+        let unstopped_full_req = ShardForceEndRequest {
+            request_id: None,
+            shard: 1,
+            generation: gen2.to_string(),
+            epoch: 1,
+            expected_state: "recovered".into(),
+            decision_version: Some(1),
+            loss_range: Some(OffsetRangeInfo {
+                first: 30,
+                last: 40,
+            }),
+            reviewed: None,
+            gone: vec![inc(1, 6).to_string(), inc(3, 20).to_string()],
+            accept_loss: true,
+            reason: String::new(),
+            dry_run: true,
+        }
+        .parse_and_validate()
+        .expect("parse");
+        let unstopped_rev =
+            build_force_end_review(&view, &unstopped_full_req).expect("unstopped review ok");
+        assert_eq!(
+            unstopped_rev.stop_required_sequencer.as_deref(),
+            Some(inc(1, 6).to_string().as_str())
+        );
+
+        let unstopped_range_rev = build_force_end_range_review(
+            &view,
+            &unstopped_full_req,
+            &[
+                Holding {
+                    node: NodeId(1),
+                    has: Some(Vec::new()),
+                },
+                Holding {
+                    node: NodeId(3),
+                    has: None,
+                },
+            ],
+        )
+        .expect("unstopped range review ok");
+        assert_eq!(
+            unstopped_range_rev.stop_required_sequencer.as_deref(),
+            Some(inc(1, 6).to_string().as_str())
+        );
+        assert_eq!(unstopped_range_rev.holders.len(), 2);
+        assert_eq!(unstopped_range_rev.warnings.len(), 1);
+        let stop_desc = format_stop_required_description(
+            EpochKey {
+                generation: gen2,
+                shard: ShardId(1),
+                epoch: Epoch::FIRST,
+            },
+            inc(1, 6),
+        );
+        assert!(!stop_desc.contains("has loss"), "desc={stop_desc}");
+        assert!(
+            stop_desc.contains("could still acknowledge records")
+                && stop_desc.contains("no longer runs")
+                && stop_desc.contains(&format!(
+                    "autobus shard confirm-stop 1 --generation {gen2} --epoch 1 --sequencer {} --confirm-fenced --reason \"...\"",
+                    inc(1, 6)
+                )),
+            "desc={stop_desc}"
         );
 
         Arc::make_mut(&mut Arc::make_mut(&mut view.shards[1]).epochs[0]).stopped = true;

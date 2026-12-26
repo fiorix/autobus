@@ -84,28 +84,13 @@ fn grant_in_view(backend: &StubBackend, key: autobus_core::id::ClientKey, perms:
 }
 
 async fn run_cli(args: &[&str], stdin_data: Option<&[u8]>) -> Output {
-    run_cli_with_env(args, stdin_data, &[]).await
-}
-
-async fn run_cli_with_env(
-    args: &[&str],
-    stdin_data: Option<&[u8]>,
-    envs: &[(&str, &str)],
-) -> Output {
     let owned_args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
     let owned_stdin = stdin_data.map(|b| b.to_vec());
-    let owned_envs: Vec<(String, String)> = envs
-        .iter()
-        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-        .collect();
     tokio::task::spawn_blocking(move || {
         let mut cmd = Command::new(BIN);
         cmd.args(&owned_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for (k, v) in &owned_envs {
-            cmd.env(k, v);
-        }
         if owned_stdin.is_some() {
             cmd.stdin(Stdio::piped());
         } else {
@@ -6487,66 +6472,8 @@ async fn cli_shard_force_end_against_real_node() {
     .await;
     assert_eq!(fenced_wrong.status.code(), Some(1));
 
-    // 2. Unstopped recovered epoch is refused with StopRequired before confirm-stop.
-    let unstopped_out = run_cli(
-        &[
-            "--server",
-            &url,
-            "--key",
-            admin_key,
-            "shard",
-            "force-end",
-            "0",
-            "--generation",
-            &gen_str,
-            "--epoch",
-            "1",
-            "--expected-state",
-            "recovered",
-            "--decision-version",
-            "0",
-            "--loss-range",
-            "2:3",
-            "--gone",
-            &gone_boot2,
-            "--accept-loss",
-        ],
-        None,
-    )
-    .await;
-    assert_eq!(unstopped_out.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&unstopped_out.stderr).contains("stop"),
-        "stderr={}",
-        String::from_utf8_lossy(&unstopped_out.stderr)
-    );
-
-    // 3. Record sequencer stop on real node, then verify who_has refuses giving
-    //    up 2:3 while node 1 still holds those records intact on disk.
-    let stop_ok = run_cli(
-        &[
-            "--server",
-            &url,
-            "--key",
-            admin_key,
-            "shard",
-            "confirm-stop",
-            "0",
-            "--generation",
-            &gen_str,
-            "--epoch",
-            "1",
-            "--sequencer",
-            &seq1,
-            "--confirm-fenced",
-            "--reason",
-            "old process stopped",
-        ],
-        None,
-    )
-    .await;
-    assert_eq!(stop_ok.status.code(), Some(0));
-
+    // 2. While node 1 still holds 2:3 intact on disk (even before confirm-stop),
+    //    who_has runs on preview and refuses giving up 2:3 as still_held.
     let intact_refused = run_cli(
         &[
             "--server",
@@ -6582,7 +6509,7 @@ async fn cli_shard_force_end_against_real_node() {
         "stderr={ir_real}"
     );
 
-    // 4. Using stale epoch boot seq1 instead of current last boot gone_boot2 -> StaleIncarnation.
+    // 3. Using stale epoch boot seq1 instead of current last boot gone_boot2 -> StaleIncarnation.
     let stale_boot = run_cli(
         &[
             "--server",
@@ -6611,11 +6538,14 @@ async fn cli_shard_force_end_against_real_node() {
     .await;
     assert_eq!(stale_boot.status.code(), Some(1));
 
-    // 5. Damage records 2 and 3 in node 1's partition data file:
+    // 4. Damage records 2 and 3 in node 1's partition data file while the old
+    //    sequencer stop is NOT yet on record:
     //    - range 1:3 is refused as still_held naming 1:1 held and 2:3 unheld;
-    //    - preview without --gone for 2:3 succeeds with exit 2, shows node 1 has
-    //      nothing, and prints --gone + --confirm-force-end token;
-    //    - preview with --gone for 2:3 prints end 5 and exact token.
+    //    - preview without --gone for 2:3 still succeeds with exit 2, shows
+    //      end 5, gone, holders, AND the confirm-stop note/command before
+    //      ending with --gone + --confirm-force-end;
+    //    - applying 2:3 before confirm-stop is refused (exit 1) naming why,
+    //      what to make sure of, and the exact confirm-stop command (not "has loss").
     let corrupt_needle = |needle: &[u8]| {
         use std::io::{Read, Seek, SeekFrom};
         let mut hits = 0usize;
@@ -6678,6 +6608,9 @@ async fn cli_shard_force_end_against_real_node() {
     assert!(pr_err.contains("2:3"), "stderr={pr_err}");
 
     let expected_token = format!("shard-0/{gen_str}/e1:recovered:v0:range=2:3:gone=1:{boot2}=up");
+    let expected_stop_cmd = format!(
+        "autobus shard confirm-stop 0 --generation {gen_str} --epoch 1 --sequencer {seq1} --confirm-fenced --reason \"...\""
+    );
     let preview_no_gone = run_cli(
         &[
             "--server",
@@ -6706,15 +6639,92 @@ async fn cli_shard_force_end_against_real_node() {
     let png_err = String::from_utf8_lossy(&preview_no_gone.stderr);
     assert!(png_err.contains("end: 5"), "stderr={png_err}");
     assert!(
+        png_err.contains(&format!("gone: [{gone_boot2}]")),
+        "stderr={png_err}"
+    );
+    assert!(
         png_err.contains(&format!("node 1 ({gone_boot2}, up): has nothing")),
         "stderr={png_err}"
     );
     assert!(
-        png_err.contains(&format!(
-            "--gone {gone_boot2} --confirm-force-end {expected_token}"
-        )),
+        !png_err.contains("has loss")
+            && png_err.contains("could still acknowledge records")
+            && png_err.contains("no longer runs"),
         "stderr={png_err}"
     );
+    let stop_pos = png_err
+        .find(&expected_stop_cmd)
+        .expect("confirm-stop command in unstopped preview");
+    let tok_pos = png_err
+        .find(&format!(
+            "--gone {gone_boot2} --confirm-force-end {expected_token}"
+        ))
+        .expect("--gone and --confirm-force-end in preview");
+    assert!(stop_pos < tok_pos, "stderr={png_err}");
+
+    let apply_unstopped = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "force-end",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--expected-state",
+            "recovered",
+            "--decision-version",
+            "0",
+            "--loss-range",
+            "2:3",
+            "--gone",
+            &gone_boot2,
+            "--accept-loss",
+            "--confirm-force-end",
+            &expected_token,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(apply_unstopped.status.code(), Some(1));
+    let au_err = String::from_utf8_lossy(&apply_unstopped.stderr);
+    assert!(
+        !au_err.contains("has loss")
+            && au_err.contains("could still acknowledge records")
+            && au_err.contains("no longer runs")
+            && au_err.contains(&expected_stop_cmd),
+        "stderr={au_err}"
+    );
+
+    // 5. Record sequencer stop on the real node; preview with --gone now omits
+    //    the confirm-stop note and prints end 5 and exact token.
+    let stop_ok = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-fenced",
+            "--reason",
+            "old process stopped",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(stop_ok.status.code(), Some(0));
 
     let review = run_cli(
         &[
@@ -6749,6 +6759,7 @@ async fn cli_shard_force_end_against_real_node() {
         rev_err.contains(&format!("node 1 ({gone_boot2}, up): has nothing")),
         "stderr={rev_err}"
     );
+    assert!(!rev_err.contains("confirm-stop"), "stderr={rev_err}");
     assert!(rev_err.contains(&expected_token), "stderr={rev_err}");
 
     // 6. Apply with exact confirmation token and omitted --reason against real registry.
@@ -14504,14 +14515,6 @@ async fn cli_node_block_and_remove_wait_for_compare_and_report_lacking() {
     grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
     let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
     let url = format!("ws://{addr}");
-    let fast_wait = &[
-        ("AUTOBUS_COMPARE_WAIT", "5s"),
-        ("AUTOBUS_COMPARE_POLL", "40ms"),
-    ];
-    let short_timeout = &[
-        ("AUTOBUS_COMPARE_WAIT", "200ms"),
-        ("AUTOBUS_COMPARE_POLL", "40ms"),
-    ];
 
     // 1. node block: uncompared refusal clears on retry (no mention of --force,
     //    exactly one waiting line on stderr). Works in text AND --json.
@@ -14520,16 +14523,13 @@ async fn cli_node_block_and_remove_wait_for_compare_and_report_lacking() {
         backend.script_admin(Ok(Err(Rejected::Unsafe {
             concerns: vec![Concern::HidesLastCopy { shards: 1 }],
         })));
-        backend.script_admin(Ok(Err(Rejected::Unsafe {
-            concerns: vec![Concern::HidesLastCopy { shards: 1 }],
-        })));
         backend.script_admin(Ok(Ok(Applied::Block { changed: Slot(31) })));
-        let mut args = vec!["--server", &url, "--key", admin];
+        let mut args = vec!["--server", &url, "--key", admin, "--timeout", "5s"];
         if json_mode {
             args.push("--json");
         }
         args.extend_from_slice(&["node", "block", "1"]);
-        let out = run_cli_with_env(&args, None, fast_wait).await;
+        let out = run_cli(&args, None).await;
         assert_eq!(
             out.status.code(),
             Some(0),
@@ -14562,12 +14562,12 @@ async fn cli_node_block_and_remove_wait_for_compare_and_report_lacking() {
             concerns: vec![Concern::TakesLastCopy { shards: 1 }],
         })));
         backend.script_admin(Ok(Ok(Applied::Remove { changed: Slot(32) })));
-        let mut args = vec!["--server", &url, "--key", admin];
+        let mut args = vec!["--server", &url, "--key", admin, "--timeout", "5s"];
         if json_mode {
             args.push("--json");
         }
         args.extend_from_slice(&["node", "remove", "1"]);
-        let out = run_cli_with_env(&args, None, fast_wait).await;
+        let out = run_cli(&args, None).await;
         assert_eq!(
             out.status.code(),
             Some(0),
@@ -14589,22 +14589,38 @@ async fn cli_node_block_and_remove_wait_for_compare_and_report_lacking() {
         }
     }
 
-    // 3. Refusal still there after the wait expires (shortened wait via env):
-    //    prints one waiting line, then the refusal; node block mentions --force
-    //    only after waiting; node remove does not suggest shard force-end.
+    // 3. Refusal still there after --timeout expires:
+    //    prints one waiting line, polls every 1s (and once more at the end if
+    //    less than 1s remains), then prints the refusal; node block mentions
+    //    --force only after waiting; node remove does not suggest shard force-end.
     backend.clear_scripts();
-    for _ in 0..20 {
+    for _ in 0..5 {
         backend.script_admin(Ok(Err(Rejected::Unsafe {
             concerns: vec![Concern::HidesLastCopy { shards: 1 }],
         })));
     }
-    let block_timeout = run_cli_with_env(
-        &["--server", &url, "--key", admin, "node", "block", "1"],
+    let t_block = std::time::Instant::now();
+    let block_timeout = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "2s",
+            "node",
+            "block",
+            "1",
+        ],
         None,
-        short_timeout,
     )
     .await;
+    let block_elapsed = t_block.elapsed();
     assert_eq!(block_timeout.status.code(), Some(1));
+    assert!(
+        block_elapsed >= Duration::from_millis(1900) && block_elapsed < Duration::from_secs(6),
+        "expected ~2s wait, got {block_elapsed:?}"
+    );
     let bt_err = String::from_utf8_lossy(&block_timeout.stderr);
     assert_eq!(
         bt_err
@@ -14619,20 +14635,34 @@ async fn cli_node_block_and_remove_wait_for_compare_and_report_lacking() {
     assert!(wait_pos < force_pos, "stderr={bt_err}");
 
     backend.clear_scripts();
-    for _ in 0..20 {
+    for _ in 0..5 {
         backend.script_admin(Ok(Err(Rejected::Unsafe {
             concerns: vec![Concern::TakesLastCopy { shards: 1 }],
         })));
     }
-    let remove_timeout = run_cli_with_env(
+    let t_remove = std::time::Instant::now();
+    let remove_timeout = run_cli(
         &[
-            "--server", &url, "--key", admin, "--json", "node", "remove", "1",
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "1500ms",
+            "--json",
+            "node",
+            "remove",
+            "1",
         ],
         None,
-        short_timeout,
     )
     .await;
+    let remove_elapsed = t_remove.elapsed();
     assert_eq!(remove_timeout.status.code(), Some(1));
+    assert!(
+        remove_elapsed >= Duration::from_millis(1400) && remove_elapsed < Duration::from_secs(5),
+        "expected ~1.5s wait (1s + final 500ms retry), got {remove_elapsed:?}"
+    );
     let rt_err = String::from_utf8_lossy(&remove_timeout.stderr);
     assert_eq!(
         rt_err

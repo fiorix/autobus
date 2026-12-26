@@ -1564,6 +1564,13 @@ async fn run_node_undrain(global: &GlobalOpts, args: NodeUndrainArgs) -> u8 {
 }
 
 async fn run_node_block(global: &GlobalOpts, args: NodeBlockArgs) -> u8 {
+    let compare_wait = match resolve_timeout(global, DEFAULT_COMPARE_WAIT) {
+        Ok(t) => t,
+        Err((code, msg)) => {
+            eprintln!("autobus node block: {msg}");
+            return code;
+        }
+    };
     let (mut client, op_timeout) = match connect_admin_client(global, "node block").await {
         Ok(pair) => pair,
         Err(code) => return code,
@@ -1593,6 +1600,7 @@ async fn run_node_block(global: &GlobalOpts, args: NodeBlockArgs) -> u8 {
         global,
         "node block",
         op_timeout,
+        compare_wait,
         write_retry_policy(args.dry_run),
         async |c| c.block_node(&req).await,
     )
@@ -1688,6 +1696,13 @@ async fn run_node_unblock(global: &GlobalOpts, args: NodeUnblockArgs) -> u8 {
 }
 
 async fn run_node_remove(global: &GlobalOpts, args: NodeRemoveArgs) -> u8 {
+    let compare_wait = match resolve_timeout(global, DEFAULT_COMPARE_WAIT) {
+        Ok(t) => t,
+        Err((code, msg)) => {
+            eprintln!("autobus node remove: {msg}");
+            return code;
+        }
+    };
     let (mut client, op_timeout) = match connect_admin_client(global, "node remove").await {
         Ok(pair) => pair,
         Err(code) => return code,
@@ -1717,6 +1732,7 @@ async fn run_node_remove(global: &GlobalOpts, args: NodeRemoveArgs) -> u8 {
         global,
         "node remove",
         op_timeout,
+        compare_wait,
         write_retry_policy(args.dry_run),
         async |c| c.remove_node(&req).await,
     )
@@ -3155,6 +3171,18 @@ fn write_shard_force_end_review_text(
         && let Some(warning) = format_unheld_down_nodes_warning(&review.unheld_down_nodes)
     {
         writeln!(out, "  WARNING: {warning}")?;
+    }
+    if let Some(seq) = review.stop_required_sequencer.as_deref() {
+        let when = if review.phase == "recovered" {
+            "before applying this force-end"
+        } else {
+            "before recovery can finish after declaring loss"
+        };
+        writeln!(
+            out,
+            "  NOTE: the old sequencer {seq} must be known to have stopped {when} (it could still acknowledge records); first make sure that process no longer runs, then run:\n    autobus shard confirm-stop {} --generation {} --epoch {} --sequencer {seq} --confirm-fenced --reason \"...\"",
+            review.shard, review.generation, review.epoch
+        )?;
     }
     if omitted_gone && !review.gone.is_empty() {
         writeln!(
@@ -5109,25 +5137,7 @@ fn finish_refusal_after_uncertain(cmd: &str, err: ClientError) -> ClientError {
 }
 
 const DEFAULT_COMPARE_WAIT: Duration = Duration::from_secs(15);
-const DEFAULT_COMPARE_POLL: Duration = Duration::from_secs(1);
-
-fn compare_wait_schedule() -> (Duration, Duration) {
-    let wait = std::env::var("AUTOBUS_COMPARE_WAIT")
-        .ok()
-        .and_then(|v| parse_duration(&v).ok())
-        .unwrap_or(DEFAULT_COMPARE_WAIT);
-    let default_poll = if wait < DEFAULT_COMPARE_POLL {
-        (wait / 3).max(Duration::from_millis(20))
-    } else {
-        DEFAULT_COMPARE_POLL
-    };
-    let poll = std::env::var("AUTOBUS_COMPARE_POLL")
-        .ok()
-        .and_then(|v| parse_duration(&v).ok())
-        .unwrap_or(default_poll)
-        .max(Duration::from_millis(10));
-    (wait, poll)
-}
+const COMPARE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 fn uncompared_last_copy_nodes(err: &ClientError) -> Option<Vec<u64>> {
     let ClientError::Server(env) = err else {
@@ -5166,15 +5176,16 @@ async fn retry_admin_waiting_for_compare<T, F>(
     global: &GlobalOpts,
     cmd: &str,
     op_timeout: Duration,
+    compare_wait: Duration,
     policy: RetryPolicy,
     mut call: F,
 ) -> Result<T, ClientError>
 where
     F: AsyncFnMut(&Client) -> Result<T, ClientError>,
 {
-    let (max_wait, poll_interval) = compare_wait_schedule();
-    let wait_start = Instant::now();
+    let deadline = Instant::now() + compare_wait;
     let mut announced = false;
+    let mut final_try = false;
     loop {
         match retry_admin_raw(client, global, cmd, op_timeout, policy, async |c| {
             call(c).await
@@ -5184,8 +5195,8 @@ where
             Ok(resp) => return Ok(resp),
             Err(err) => {
                 if let Some(uncompared) = uncompared_last_copy_nodes(&err) {
-                    let remaining = max_wait.saturating_sub(wait_start.elapsed());
-                    if remaining.is_zero() {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if final_try || remaining.is_zero() {
                         return Err(err);
                     }
                     if !announced {
@@ -5198,7 +5209,13 @@ where
                         };
                         eprintln!("autobus {cmd}: waiting for {who} to finish comparing {what}...");
                     }
-                    tokio::time::sleep(poll_interval.min(remaining)).await;
+                    let sleep_for = if remaining <= COMPARE_POLL_INTERVAL {
+                        final_try = true;
+                        remaining
+                    } else {
+                        COMPARE_POLL_INTERVAL
+                    };
+                    tokio::time::sleep(sleep_for).await;
                     continue;
                 }
                 return Err(err);
@@ -7055,6 +7072,7 @@ mod tests {
             unheld_down_nodes: Vec::new(),
             holders: Vec::new(),
             warnings: Vec::new(),
+            stop_required_sequencer: None,
         };
         let tok_clean = format_force_end_confirm_token(&clean_resp, &nodes_1_up_3_down);
         assert_eq!(
@@ -7196,6 +7214,7 @@ mod tests {
             unheld_down_nodes: Vec::new(),
             holders: Vec::new(),
             warnings: Vec::new(),
+            stop_required_sequencer: None,
         };
         let tok_rec = format_force_end_confirm_token(&rec_resp, &nodes_1_up_3_down);
         assert_eq!(
@@ -7602,6 +7621,7 @@ mod tests {
             unheld_down_nodes: Vec::new(),
             holders: Vec::new(),
             warnings: Vec::new(),
+            stop_required_sequencer: None,
         };
         let nodes = vec![mk_node(3, false, Some(20), true)];
         let token = format_force_end_confirm_token(&review_resp, &nodes);
@@ -7697,6 +7717,7 @@ mod tests {
             unheld_down_nodes: Vec::new(),
             holders: Vec::new(),
             warnings: Vec::new(),
+            stop_required_sequencer: None,
         };
         let token = format_force_end_confirm_token(&resp, &[]);
         assert_eq!(
@@ -10007,6 +10028,7 @@ mod tests {
             warnings: vec![format!(
                 "node 3 ({g3}) is down and did not say; nobody knows what it has of 20:30"
             )],
+            stop_required_sequencer: Some(g1.clone()),
         };
         let rnodes = vec![
             mk_node(1, true, Some(11), true),
@@ -10034,12 +10056,28 @@ mod tests {
             rtext.contains("WARNING: node 3") && !rtext.contains("WARNING: node 1"),
             "rtext={rtext}"
         );
+        let stop_cmd = format!(
+            "autobus shard confirm-stop 0 --generation {gen_id} --epoch 1 --sequencer {g1} --confirm-fenced --reason \"...\""
+        );
+        let stop_pos = rtext
+            .find(&stop_cmd)
+            .expect("confirm-stop command in preview");
+        let confirm_pos = rtext
+            .find(&format!("--gone {g1},{g3} --confirm-force-end {rtok}"))
+            .expect("confirm-force-end at end of preview");
         assert!(
-            rtext.contains(&format!("--gone {g1},{g3} --confirm-force-end {rtok}")),
+            stop_pos < confirm_pos,
+            "preview must not end with confirm-stop note: {rtext}"
+        );
+        assert!(
+            rtext.contains("could still acknowledge records")
+                && rtext.contains("no longer runs")
+                && !rtext.contains("has loss"),
             "rtext={rtext}"
         );
 
-        // 4. Default range force-end timeout is >= 60s when --timeout is omitted.
+        // 4. Default range force-end timeout is >= 60s and compare wait is 15s
+        //    when --timeout is omitted, and respects --timeout when provided.
         let default_global = GlobalOpts {
             server: Vec::new(),
             key: None,
@@ -10052,6 +10090,18 @@ mod tests {
             resolve_timeout(&default_global, DEFAULT_FORCE_END_RANGE_TIMEOUT)
                 .expect("default range timeout")
                 >= Duration::from_secs(60)
+        );
+        assert_eq!(
+            resolve_timeout(&default_global, DEFAULT_COMPARE_WAIT).expect("default compare wait"),
+            Duration::from_secs(15)
+        );
+        let custom_global = GlobalOpts {
+            timeout: Some("2s".into()),
+            ..default_global
+        };
+        assert_eq!(
+            resolve_timeout(&custom_global, DEFAULT_COMPARE_WAIT).expect("custom compare wait"),
+            Duration::from_secs(2)
         );
 
         // 5. write_unsafe_refusal renders priority 1 (uncompared), priority 2 (lacking),

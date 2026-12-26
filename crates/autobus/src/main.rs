@@ -75,7 +75,7 @@ pub struct GlobalOpts {
     #[arg(long, global = true, env = "AUTOBUS_CA", value_name = "FILE")]
     pub ca: Option<PathBuf>,
 
-    /// Per-request timeout (e.g. `10s`; defaults to 10s, or 60s for `queue list` and range `shard force-end`).
+    /// Per-request timeout (e.g. `10s`; defaults to 10s, 15s for `node block`/`node remove` compare wait, or 60s for `queue list` and range `shard force-end`).
     #[arg(long, global = true, env = "AUTOBUS_TIMEOUT", value_name = "DUR")]
     pub timeout: Option<String>,
 

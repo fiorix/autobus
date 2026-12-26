@@ -2732,9 +2732,13 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
     );
     assert_eq!(s0_info.epochs[0].forced_losses[0].reason, None);
 
-    // 6. Recovered form on shard 2 epoch 1: unstopped -> 409 stop_required;
-    //    after confirm-stop, missing silent durable node 4 -> incomplete_evidence;
-    //    with both 1:11 and 4:24 -> dry_run preview & apply bump version 0 -> 1.
+    // 6. Recovered form on shard 2 epoch 1: unstopped preview still runs
+    //    who_has and returns stop_required_sequencer alongside holders/warnings,
+    //    while apply before confirm-stop fails with 409 stop_required naming
+    //    the exact confirm-stop command; after confirm-stop, preview clears
+    //    stop_required_sequencer, missing silent durable node 4 ->
+    //    incomplete_evidence, and with both 1:11 and 4:24 -> apply bumps
+    //    version 0 -> 1.
     let rec_preview_req = ShardForceEndRequest {
         request_id: None,
         shard: 2,
@@ -2752,11 +2756,48 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
         reason: "segment damaged".into(),
         dry_run: true,
     };
-    assert!(matches!(
-        admin_client.force_end(&rec_preview_req).await,
-        Err(ClientError::Server(ref env))
-            if env.error.code == 409 && env.error.reason == "stop_required"
-    ));
+    let unstopped_preview = admin_client
+        .force_end(&rec_preview_req)
+        .await
+        .expect("unstopped range preview succeeds with stop_required_sequencer");
+    assert!(unstopped_preview.dry_run);
+    assert_eq!(
+        unstopped_preview.stop_required_sequencer.as_deref(),
+        Some(format!("{GEN2}:2:12").as_str())
+    );
+    assert_eq!(unstopped_preview.holders.len(), 2);
+    assert_eq!(unstopped_preview.warnings.len(), 1);
+
+    let mut unstopped_apply = rec_preview_req.clone();
+    unstopped_apply.dry_run = false;
+    unstopped_apply.request_id = Some("01".repeat(16));
+    let stop_err = admin_client
+        .force_end(&unstopped_apply)
+        .await
+        .expect_err("unstopped apply must fail with stop_required");
+    match stop_err {
+        ClientError::Server(ref env) => {
+            assert_eq!(env.error.code, 409);
+            assert_eq!(env.error.reason, "stop_required");
+            assert!(
+                !env.error.description.contains("has loss"),
+                "desc={}",
+                env.error.description
+            );
+            assert!(
+                env.error
+                    .description
+                    .contains("could still acknowledge records")
+                    && env.error.description.contains("no longer runs")
+                    && env.error.description.contains(&format!(
+                        "autobus shard confirm-stop 2 --generation {GEN2} --epoch 1 --sequencer {GEN2}:2:12 --confirm-fenced --reason \"...\""
+                    )),
+                "desc={}",
+                env.error.description
+            );
+        }
+        other => panic!("expected 409 stop_required, got {other:?}"),
+    }
 
     // Confirm stop on shard 2 epoch 1, then verify may_hold requires silent durable node 4.
     admin_client
@@ -2781,6 +2822,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
         .await
         .expect("empty-gone range preview succeeds and names incarnations");
     assert!(rec_suggested.dry_run);
+    assert_eq!(rec_suggested.stop_required_sequencer, None);
     assert_eq!(
         rec_suggested.gone,
         vec![format!("{GEN2}:1:11"), format!("{GEN2}:4:24")]

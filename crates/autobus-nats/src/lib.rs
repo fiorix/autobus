@@ -46,12 +46,12 @@ pub use admin::{
     build_force_end_review, build_key_list, build_node_list, build_shard_info, build_shard_list,
     build_token_list, describe_missing_gone, encode_lower_hex, encode_queue_list_page,
     enrich_node_unsafe_concerns, evaluate_range_holdings, explain_invalid_settings,
-    format_holder_no_answer_envelope, format_missing_gone_after_check,
-    format_missing_gone_description, format_still_held_envelope, format_unheld_down_nodes_warning,
-    node_state_str, parse_canonical_u32, parse_canonical_u64, parse_empty_json_request,
-    parse_lower_hex, parse_optional_json_request, parse_permissions, parse_roles, paths_to_strings,
-    permissions_to_strings, phase_str, plan_upgrade_finalize, roles_to_strings, token_hash,
-    validate_force_end_range_preview,
+    format_confirm_stop_command, format_holder_no_answer_envelope, format_missing_gone_after_check,
+    format_missing_gone_description, format_still_held_envelope, format_stop_required_description,
+    format_unheld_down_nodes_warning, node_state_str, parse_canonical_u32, parse_canonical_u64,
+    parse_empty_json_request, parse_lower_hex, parse_optional_json_request, parse_permissions,
+    parse_roles, paths_to_strings, permissions_to_strings, phase_str, plan_upgrade_finalize,
+    roles_to_strings, token_hash, validate_force_end_range_preview,
 };
 pub use batch::{BatchVerifier, BatchVerifyError, VerifiedBatch, VerifiedItem, VerifiedRecord};
 pub use client::{
