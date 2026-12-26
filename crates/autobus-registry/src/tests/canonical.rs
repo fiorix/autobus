@@ -594,7 +594,7 @@ fn a_fixed_trace_has_a_fixed_digest() {
 const TRACE_DIGESTS: [&str; 3] = [
     "5a04ce3c8539a1cfc552b7fa88c59907b037531fae4864b98dc6fde41ee71f2e",
     "f16507ad2511f09188d13617af64d6ca449d23fbb875a9377ee537257d421c39",
-    "e04266b3f0745004fa05e76f80842f35cafd1ea8884b9fab55f68b0bc7c3ae1d",
+    "3238a0d76bac47b7f4191143fb8ba202efb641ac2574d2b1be7529a5ea1342e4",
 ];
 
 /// Copies that are told of after the recovery, by a member that was never
@@ -804,6 +804,11 @@ fn rebalance_of(state: &mut crate::state::State) -> &mut crate::state::Rebalance
     state.cluster.rebalance.as_mut().expect("begun")
 }
 
+fn left_of(state: &mut crate::state::State) -> &mut crate::state::Left {
+    let left = &mut rebalance_of(state).left;
+    left.get_or_insert(crate::state::Left::ALL)
+}
+
 fn abandonment_of(state: &mut crate::state::State) -> &mut crate::state::Abandonment {
     let mut epochs = state.shards[1].epochs.iter_mut().map(Arc::make_mut);
     let abandoned = epochs.find_map(|epoch| epoch.abandoned.as_mut());
@@ -916,7 +921,7 @@ fn restore(applied: Slot, state: crate::state::State) -> Result<Registry, Snapsh
 #[test]
 fn impossible_states_are_refused() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [Edit; 69] = [
+    let edits: [Edit; 71] = [
         |s| s.cluster.shard_count += 1,
         |s| s.cluster.settings.liveness_interval_ms = s.cluster.settings.node_timeout_ms,
         |s| s.cluster.generations.clear(),
@@ -1039,7 +1044,13 @@ fn impossible_states_are_refused() {
         |s| s.tokens.values_mut().for_each(|token| token.uses_left = 1),
         |s| rebalance_of(s).started = Slot(1_000),
         |s| rebalance_of(s).expected = rebalance_of(s).started,
-        |s| rebalance_of(s).next = Some(ShardId(s.cluster.shard_count)),
+        |s| left_of(s).next = ShardId(s.cluster.shard_count),
+        |s| left_of(s).passed = Some(left_of(s).next),
+        // It comes back once.
+        |s| {
+            let left = left_of(s);
+            (left.next, left.passed, left.again_ms) = (ShardId(1), Some(ShardId(0)), Some(0));
+        },
         |s| s.trickled_ms = s.clock.time_ms + 1,
     ];
     let (rig, _) = trace(|_| {});

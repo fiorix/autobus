@@ -7,13 +7,13 @@
 
 use std::collections::BTreeSet;
 
-use autobus_core::id::{ClientKey, NodeId, ReplicaId, Roles, ShardId, Slot};
+use autobus_core::id::{ClientKey, NodeId, ReplicaId, Roles, Slot};
 use autobus_core::registry::{
     Applied, Concern, NodeChange, NodeState, Outcome, Rejected, SettingsChange,
 };
 
 use crate::apply::{Changes, is_url, is_zone, settings_are_valid};
-use crate::state::{MAX_WEIGHT, Node, Rebalance, Shard, State};
+use crate::state::{Left, MAX_WEIGHT, Node, Rebalance, Shard, State};
 
 /// Who asks for a change, and on what grounds.
 #[derive(Clone, Copy)]
@@ -283,7 +283,7 @@ impl State {
             by: *order.by,
             expected: order.expect,
             started: slot,
-            next: Some(ShardId(0)),
+            left: Some(Left::ALL),
         });
         changes.cluster = true;
         Ok(Applied::Rebalance { started: slot })

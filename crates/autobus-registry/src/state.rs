@@ -165,7 +165,7 @@ codec_struct!(Cluster {
     rebalance
 });
 
-/// One pass through all shards that moves each to where a placement from
+/// A pass through all shards that moves each to where a placement from
 /// nothing would put it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Rebalance {
@@ -174,16 +174,41 @@ pub(crate) struct Rebalance {
     /// tells a repeated request.
     pub expected: Slot,
     pub started: Slot,
-    /// The next shard to look at, or `None` once it went through all.
-    pub next: Option<ShardId>,
+    /// `None` once it is through.
+    pub left: Option<Left>,
 }
 
 codec_struct!(Rebalance {
     by,
     expected,
     started,
-    next
+    left
 });
+
+/// What a rebalance has not looked at yet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Left {
+    /// The next shard to look at.
+    pub next: ShardId,
+    /// The first one that was passed over, to come back to.
+    pub passed: Option<ShardId>,
+    /// From which registry time on the second look goes on, once it is that.
+    pub again_ms: Option<u64>,
+}
+
+codec_struct!(Left {
+    next,
+    passed,
+    again_ms
+});
+
+impl Left {
+    pub const ALL: Self = Self {
+        next: ShardId(0),
+        passed: None,
+        again_ms: None,
+    };
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Clock {
@@ -832,9 +857,14 @@ impl State {
         )?;
         ensure(
             cluster.rebalance.is_none_or(|last| {
+                let is_possible = |left: Left| {
+                    left.next.0 < cluster.shard_count
+                        && left.passed.is_none_or(|passed| passed < left.next)
+                        && (left.passed.is_none() || left.again_ms.is_none())
+                };
                 last.expected < last.started
                     && last.started <= applied
-                    && last.next.is_none_or(|next| next.0 < cluster.shard_count)
+                    && last.left.is_none_or(is_possible)
             }) && self.trickled_ms <= self.clock.time_ms,
             "a rebalance that nobody can have begun",
         )?;

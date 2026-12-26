@@ -600,6 +600,11 @@ impl Crowd {
     /// Lets time pass, and holds what a tick starts to what it may start.
     fn tick(&mut self, delta_ms: u64) {
         let before = self.rig.view();
+        let left = |rig: &Rig| {
+            let state = rig.registry.state().expect("a cluster");
+            state.cluster.rebalance.and_then(|last| last.left)
+        };
+        let was_left = left(&self.rig);
         let votes = |id: &u64| {
             let node = &before.nodes[&NodeId(*id)];
             node.up && before.cluster.voters.contains(&node.replica)
@@ -669,8 +674,7 @@ impl Crowd {
         // Nothing is moved for the better before what has to move.
         assert!(chosen.is_empty() || waited.is_empty());
 
-        let next = |view: &RegistryView| view.cluster.rebalance.and_then(|last| last.next);
-        let (was_at, is_at) = (next(&before), next(&after));
+        let is_left = left(&self.rig);
         let state = self.rig.registry.state().expect("a cluster");
         let is_reseated = |shard: &ShardId| !state.shards[shard.0 as usize].reseats.is_empty();
         let is_handed_off = |shard: &ShardId| {
@@ -678,21 +682,37 @@ impl Crowd {
             shard.unresolved().next().is_some()
         };
         assert!(!chosen.iter().any(is_reseated));
-        if let Some(first) = was_at {
-            // Whatever it went past is where it belongs, or stuck.
-            let passed = first..is_at.unwrap_or(ShardId(after.shards.len() as u32));
+        // It waits for a handoff that gets on, and for nothing that fails.
+        let holds_up =
+            |shard: &ShardId| is_handed_off(shard) && !is_reseated(shard) && !stuck.contains(shard);
+        if let Some(was) = was_left {
+            let goes_on = is_left.filter(|is| is.again_ms == was.again_ms);
+            let end = goes_on.map_or(after.shards.len() as u32, |is| is.next.0);
+            let passed = was.next.0..end;
+            let passed: Vec<_> = passed.map(ShardId).collect();
             assert!(chosen.iter().all(|shard| passed.contains(shard)));
-            assert!(!elsewhere.iter().any(|shard| passed.contains(shard)));
-            let passed_over = |shard: &ShardId| {
-                let is_moving = is_handed_off(shard) || is_reseated(shard);
-                let is_moving = is_moving && !stuck.contains(shard);
-                passed.contains(shard) && is_moving && !chosen.contains(shard)
-            };
-            assert!(!after.shards.iter().any(|shard| passed_over(&shard.shard)));
-            if let Some(at) = is_at.filter(|_| has_room) {
-                let is_moving = is_handed_off(&at) || is_reseated(&at);
-                assert!(is_moving && !stuck.contains(&at));
+            // Whatever it went past is where it belongs, or fails.
+            elsewhere.retain(|shard| !is_reseated(shard) && passed.contains(shard));
+            assert_eq!(elsewhere, []);
+            let mut unchosen = passed.iter().filter(|shard| !chosen.contains(shard));
+            assert!(!unchosen.any(holds_up));
+            let is_early = was.again_ms.is_some_and(|from| after.time_ms < from);
+            assert!(!is_early || passed.is_empty());
+            if let Some(is) = goes_on.filter(|_| has_room && !is_early) {
+                assert!(holds_up(&is.next));
+                self.seen.insert("a rebalance that waits");
             }
+            // It keeps in mind where to come back to, and does so once.
+            let failed = passed.iter().copied().find(is_reseated);
+            let failed = was.passed.or(failed.filter(|_| was.again_ms.is_none()));
+            let kept = match is_left {
+                Some(is) if goes_on.is_none() => {
+                    self.seen.insert("a second look");
+                    Some(is.next)
+                }
+                is => is.and_then(|is| is.passed),
+            };
+            assert_eq!(kept, failed);
         } else {
             let stores = |node: &&NodeView| {
                 let gives = node.state == NodeState::Active && node.weight > 0;
@@ -727,15 +747,11 @@ impl Crowd {
             may_start == 0 && !is_paused && !waited.is_empty(),
             "no slot",
         );
-        see(was_at.is_none() && !chosen.is_empty(), "a trickle");
-        see(was_at.is_some() && !chosen.is_empty(), "a rebalance");
+        see(was_left.is_none() && !chosen.is_empty(), "a trickle");
+        see(was_left.is_some() && !chosen.is_empty(), "a rebalance");
         see(
-            was_at.is_some() && !started.is_empty(),
+            was_left.is_some() && !started.is_empty(),
             "a rebalance beside a drain",
-        );
-        see(
-            was_at.is_some() && is_at.is_some() && has_room,
-            "a rebalance that waits",
         );
     }
 
@@ -853,6 +869,7 @@ fn every_schedule_of_operators_and_failures_ends_in_place() {
         "a rebalance beside a drain",
         "a rebalance that waits",
         "a reseat",
+        "a second look",
         "a store no more",
         "a trickle",
         "a voter less",
