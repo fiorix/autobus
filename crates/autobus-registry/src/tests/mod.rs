@@ -506,8 +506,8 @@ impl Rig {
         };
         let mut registry = self.registry.clone();
         if !answers.is_empty() {
-            let nodes = self.view().nodes.clone();
-            let mut booted = nodes.keys().filter(|id| nodes[id].boot.is_some());
+            let view = self.view();
+            let mut members = view.nodes.iter().filter(|(_, node)| node.state.is_member());
             let slot = registry.next_slot();
             let fenced = Command::Fenced {
                 key: *key,
@@ -516,9 +516,9 @@ impl Rig {
             let proposal = Proposal {
                 version: 1,
                 id: ProposalId { seq: slot.0, ..ID },
-                from: booted.find_map(|node| {
-                    let by = self.incarnation(node.0);
-                    (!self.view().is_banned(by)).then_some(by)
+                from: members.find_map(|(id, _)| {
+                    let by = view.incarnation(*id)?;
+                    (!view.is_banned(by)).then_some(by)
                 }),
                 commands: vec![fenced],
             };
