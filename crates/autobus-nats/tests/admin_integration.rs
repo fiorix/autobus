@@ -19,9 +19,9 @@ use autobus_core::position::{Cursor, LogPoint};
 use autobus_core::range::{LossRange, OffsetRange};
 use autobus_core::registry::{
     Abandoned, Applied, ClusterView, Command, Concern, Decision, EpochEvidence, EpochView,
-    FenceReceipt, ForcedLoss, IdHold, Location, Mark, MemberEvidence, NodeState, NodeView, Phase,
-    RegistryView, Rejected, RepairReceipt, Settings, ShardView, StopEvidence, Suspicion,
-    TailReport, TokenView, VoterChange, WriteCap,
+    FenceReceipt, ForcedLoss, IdHold, KeyView, Location, Mark, MemberEvidence, NodeState, NodeView,
+    Phase, Rebalance, RegistryView, Rejected, RepairReceipt, Settings, ShardView, StopEvidence,
+    Suspicion, TailReport, TokenView, VoterChange, WriteCap,
 };
 use autobus_nats::envelope::{
     ERR_CODE_CONFLICT, ERR_CODE_HISTORY_UNAVAILABLE, ERR_CODE_INVALID_REQUEST,
@@ -33,11 +33,13 @@ use autobus_nats::proto::{
 };
 use autobus_nats::{
     Client, ClientConfig, ClientError, ClusterCancelVotersRequest, ConfigSetRequest, ErrorEnvelope,
-    KeyListRequest, LossRangeInfo, MAX_OPERATOR_REASON_BYTES, NKeySeed, NodeBlockRequest,
-    NodeDemoteRequest, NodeDrainRequest, NodeListRequest, NodePromoteRequest, NodeRemoveRequest,
-    NodeUnblockRequest, NodeUndrainRequest, OffsetRangeInfo, ReviewedEndInfo, Server, ServerConfig,
-    ShardAbandonEpochRequest, ShardConfirmStopRequest, ShardForceEndRequest, ShardInfoResponse,
-    ShardListRequest, TokenListRequest, encode_lower_hex, encode_user_public_key,
+    KeyAddRequest, KeyListRequest, KeyRevokeRequest, LossRangeInfo, MAX_OPERATOR_REASON_BYTES,
+    NKeySeed, NodeBlockRequest, NodeDemoteRequest, NodeDrainRequest, NodeListRequest,
+    NodePromoteRequest, NodeRemoveRequest, NodeRolesRequest, NodeUnblockRequest,
+    NodeUndrainRequest, NodeUpdateRequest, OffsetRangeInfo, RebalanceInfo, ReviewedEndInfo, Server,
+    ServerConfig, ShardAbandonEpochRequest, ShardConfirmStopRequest, ShardForceEndRequest,
+    ShardInfoResponse, ShardListRequest, ShardRebalanceRequest, TokenCreateRequest,
+    TokenListRequest, TokenRevokeRequest, encode_lower_hex, encode_user_public_key,
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -286,6 +288,7 @@ fn build_rich_view() -> Arc<RegistryView> {
     }));
 
     let mut tokens = BTreeMap::new();
+    let token_creator = ClientKey([0x10; 32]);
     for (idx, uses_left, roles) in [
         (0x11u8, 3, Roles::ALL),
         (0x22u8, 1, Roles::STORAGE),
@@ -296,6 +299,7 @@ fn build_rich_view() -> Arc<RegistryView> {
         tokens.insert(
             TokenId([idx; 16]),
             TokenView {
+                by: token_creator,
                 secret_sha256: [idx.wrapping_add(0x55); 32],
                 expires_ms: 500_000 + u64::from(idx),
                 uses_left,
@@ -305,14 +309,46 @@ fn build_rich_view() -> Arc<RegistryView> {
     }
 
     let mut keys = BTreeMap::new();
-    for (idx, perms) in [
-        (0x10u8, Permissions::ALL),
-        (0x20u8, Permissions::PUBLISH),
-        (0x30u8, Permissions::READ),
-        (0x40u8, Permissions::PUBLISH.union(Permissions::READ)),
-        (0x50u8, Permissions::ADMIN),
+    for (idx, perms, name, by, changed) in [
+        (0x10u8, Permissions::ALL, Some("bootstrap"), None, Slot(1)),
+        (
+            0x20u8,
+            Permissions::PUBLISH,
+            Some("writer"),
+            Some(token_creator),
+            Slot(10),
+        ),
+        (
+            0x30u8,
+            Permissions::READ,
+            None,
+            Some(token_creator),
+            Slot(11),
+        ),
+        (
+            0x40u8,
+            Permissions::PUBLISH.union(Permissions::READ),
+            Some("worker"),
+            Some(token_creator),
+            Slot(12),
+        ),
+        (
+            0x50u8,
+            Permissions::ADMIN,
+            Some("ops"),
+            Some(token_creator),
+            Slot(13),
+        ),
     ] {
-        keys.insert(ClientKey([idx; 32]), perms);
+        keys.insert(
+            ClientKey([idx; 32]),
+            KeyView {
+                permissions: perms,
+                name: name.map(str::to_owned),
+                by,
+                changed,
+            },
+        );
     }
 
     Arc::new(RegistryView {
@@ -336,6 +372,7 @@ fn build_rich_view() -> Arc<RegistryView> {
                 effective: None,
                 cancelled: false,
             }),
+            rebalance: None,
         }),
         nodes: Arc::new(nodes),
         keys: Arc::new(keys),
@@ -851,6 +888,7 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
             .key_list(&KeyListRequest {
                 after: k_cursor,
                 limit: Some(2),
+                include_revoked: false,
             })
             .await
             .expect("key page");
@@ -889,6 +927,7 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
             .key_list(&KeyListRequest {
                 after: Some("not-an-nkey".into()),
                 limit: None,
+                include_revoked: false,
             })
             .await,
         Err(ClientError::Server(ref env))
@@ -896,7 +935,7 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
     ));
 
     // Byte-budget pagination under tight max_payload for TOKEN.LIST and KEY.LIST.
-    backend.set_max_payload(340);
+    backend.set_max_payload(460);
     let mut byte_tokens = Vec::new();
     let mut next_tok = None;
     let mut tok_byte_pages = 0;
@@ -927,6 +966,7 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
             .key_list(&KeyListRequest {
                 after: next_key,
                 limit: None,
+                include_revoked: false,
             })
             .await
             .expect("key max_payload page");
@@ -3628,6 +3668,7 @@ fn build_ops_view() -> RegistryView {
             voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
             elected: Slot(30),
             change: None,
+            rebalance: None,
         }),
         nodes: Arc::new(nodes),
         keys: Arc::new(BTreeMap::new()),
@@ -4994,6 +5035,1074 @@ async fn block_unblock_remove_endpoints_enforce_permissions_expect_dry_run_conce
     admin_client.close().await;
     read_client.close().await;
     pub_client.close().await;
+    handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+#[tokio::test]
+async fn update_roles_keys_tokens_rebalance_and_multipage_lists_at_edge() {
+    let backend = StubBackend::new(CLUSTER, GEN2);
+    let mut view = build_ops_view();
+    let admin_seed = NKeySeed::generate_user();
+    let second_admin_seed = NKeySeed::generate_user();
+    let worker_seed = NKeySeed::generate_user();
+    let read_seed = NKeySeed::generate_user();
+    let pub_seed = NKeySeed::generate_user();
+
+    // Give nodes 1, 2, 3 distinct zones (z1, z2, z3) and node 4 z3 (active, not full)
+    // so moving node 1 into z2 drops active storage zones from 3 -> 2 (< R=3 -> FewerZones).
+    {
+        let nodes = Arc::make_mut(&mut view.nodes);
+        nodes.get_mut(&NodeId(1)).expect("n1").zone = Some("z1".into());
+        nodes.get_mut(&NodeId(2)).expect("n2").zone = Some("z2".into());
+        nodes.get_mut(&NodeId(3)).expect("n3").zone = Some("z3".into());
+        let n4 = nodes.get_mut(&NodeId(4)).expect("n4");
+        n4.zone = Some("z3".into());
+        n4.full = false;
+        n4.roles = Roles::STORAGE;
+        nodes.insert(
+            NodeId(5),
+            NodeView {
+                replica: ReplicaId(5),
+                key: NodeKey([5; 32]),
+                url: "ws://127.0.0.1:7425".into(),
+                zone: Some("z3".into()),
+                roles: Roles::STORAGE,
+                weight: 10,
+                state: NodeState::Removed,
+                changed: Slot(15),
+                full: false,
+                up: false,
+                boot: None,
+                stopped: false,
+                suspected_by: BTreeMap::new(),
+                banned: Vec::new(),
+            },
+        );
+        let keys = Arc::make_mut(&mut view.keys);
+        keys.insert(
+            admin_seed.client_key(),
+            KeyView {
+                permissions: Permissions::ALL,
+                name: Some("bootstrap-admin".into()),
+                by: None,
+                changed: Slot(1),
+            },
+        );
+        keys.insert(
+            read_seed.client_key(),
+            KeyView {
+                permissions: Permissions::READ,
+                name: Some("reader".into()),
+                by: Some(admin_seed.client_key()),
+                changed: Slot(2),
+            },
+        );
+    }
+    backend.set_registry_view(Some(Arc::new(view)));
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    backend.grant_key(read_seed.client_key(), Permissions::READ);
+    backend.grant_key(pub_seed.client_key(), Permissions::PUBLISH);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let (server, handle) =
+        Server::from_listener(listener, Arc::clone(&backend), ServerConfig::default())
+            .expect("server");
+    let addr = handle.local_addr();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    let url = format!("ws://{addr}");
+    let admin_client = Client::connect(ClientConfig {
+        servers: vec![url.clone()],
+        seed: admin_seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(3),
+        verbose: false,
+    })
+    .await
+    .expect("admin connect");
+    let read_client = Client::connect(ClientConfig {
+        servers: vec![url.clone()],
+        seed: read_seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(3),
+        verbose: false,
+    })
+    .await
+    .expect("read connect");
+
+    // 1. Non-admin (read-only) is refused with 403 on every new admin subject.
+    assert!(matches!(
+        read_client
+            .update_node(&NodeUpdateRequest {
+                node: 1,
+                weight: Some(20),
+                ..Default::default()
+            })
+            .await,
+        Err(ClientError::Server(ref env)) if env.error.code == 403
+    ));
+    assert!(matches!(
+        read_client
+            .set_node_roles(&NodeRolesRequest {
+                node: 1,
+                roles: vec!["storage".into()],
+                expect: None,
+                force: false,
+                dry_run: false,
+            })
+            .await,
+        Err(ClientError::Server(ref env)) if env.error.code == 403
+    ));
+    assert!(matches!(
+        read_client
+            .add_key(&KeyAddRequest {
+                key: worker_seed.public_key(),
+                permissions: vec!["read".into()],
+                name: None,
+                expect: None,
+                dry_run: false,
+            })
+            .await,
+        Err(ClientError::Server(ref env)) if env.error.code == 403
+    ));
+    assert!(matches!(
+        read_client
+            .revoke_key(&KeyRevokeRequest {
+                key: worker_seed.public_key(),
+                expect: None,
+                dry_run: false,
+            })
+            .await,
+        Err(ClientError::Server(ref env)) if env.error.code == 403
+    ));
+    assert!(matches!(
+        read_client
+            .revoke_token(&TokenRevokeRequest {
+                token_id: "aa".repeat(16),
+                dry_run: false,
+            })
+            .await,
+        Err(ClientError::Server(ref env)) if env.error.code == 403
+    ));
+    assert!(matches!(
+        read_client
+            .rebalance_shards(&ShardRebalanceRequest::default())
+            .await,
+        Err(ClientError::Server(ref env)) if env.error.code == 403
+    ));
+
+    // 2. NODE.UPDATE: FewerZones concern, force override, missing zone vs "zone": null,
+    //    weight=0, URL change + NotReached text distinction, Removed/Unknown/Invalid/Changed,
+    //    and lost-answer retry.
+    let fewer_zones = admin_client
+        .update_node(&NodeUpdateRequest {
+            node: 1,
+            zone: Some(Some("z2".into())),
+            dry_run: true,
+            ..Default::default()
+        })
+        .await
+        .expect_err("fewer zones");
+    match fewer_zones {
+        ClientError::Server(env) => {
+            assert_eq!(env.error.code, 409);
+            assert_eq!(env.error.reason, "unsafe");
+            let concerns = env.error.concerns.expect("concerns");
+            assert_eq!(concerns.len(), 1);
+            assert_eq!(concerns[0].kind, "fewer_zones");
+            assert!(concerns[0].forceable);
+            assert_eq!(concerns[0].left, Some(2));
+            assert_eq!(concerns[0].need, Some(3));
+        }
+        other => panic!("expected unsafe FewerZones, got {other:?}"),
+    }
+
+    // Dry-run with force succeeds without mutating view.
+    let dry_upd = admin_client
+        .update_node(&NodeUpdateRequest {
+            node: 1,
+            zone: Some(Some("z2".into())),
+            force: true,
+            dry_run: true,
+            ..Default::default()
+        })
+        .await
+        .expect("dry update ok");
+    assert!(dry_upd.dry_run);
+    assert_eq!(dry_upd.changed_slot, None);
+    assert_eq!(
+        backend
+            .registry_view_snapshot()
+            .expect("v")
+            .nodes
+            .get(&NodeId(1))
+            .expect("n1")
+            .zone
+            .as_deref(),
+        Some("z1")
+    );
+
+    // Real NODE.UPDATE omitting "zone" leaves zone as "z1" and changes weight only.
+    let upd_weight = admin_client
+        .update_node(&NodeUpdateRequest {
+            node: 1,
+            expect: Some(11),
+            weight: Some(25),
+            ..Default::default()
+        })
+        .await
+        .expect("weight update");
+    let slot_w = upd_weight.changed_slot.expect("changed_slot");
+    let n1_after_w = backend
+        .registry_view_snapshot()
+        .expect("v")
+        .nodes
+        .get(&NodeId(1))
+        .expect("n1")
+        .clone();
+    assert_eq!(n1_after_w.zone.as_deref(), Some("z1"));
+    assert_eq!(n1_after_w.weight, 25);
+
+    // Lost-answer retry with the SAME old expect=11 succeeds (no-op idempotent, not Changed!).
+    let retry_w = admin_client
+        .update_node(&NodeUpdateRequest {
+            node: 1,
+            expect: Some(11),
+            weight: Some(25),
+            ..Default::default()
+        })
+        .await
+        .expect("lost-answer retry ok");
+    assert_eq!(retry_w.changed_slot, Some(slot_w));
+
+    // Stale expect for a DIFFERENT change returns 409 Changed with current_slot = slot_w.
+    assert!(matches!(
+        admin_client
+            .update_node(&NodeUpdateRequest {
+                node: 1,
+                expect: Some(11),
+                weight: Some(30),
+                ..Default::default()
+            })
+            .await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.reason == "changed"
+                && env.error.current_slot == Some(slot_w)
+    ));
+
+    // "zone": null removes the zone (force needed since removing z1 from node 1 leaves z2, z3 + None -> 3 zones, so no FewerZones needed, wait: None is a distinct zone key in BTreeSet<Option<&String>>, so 3 zones remain!).
+    let upd_clear_zone = admin_client
+        .update_node(&NodeUpdateRequest {
+            node: 1,
+            expect: Some(slot_w),
+            zone: Some(None),
+            ..Default::default()
+        })
+        .await
+        .expect("clear zone");
+    let slot_cz = upd_clear_zone.changed_slot.expect("slot");
+    assert_eq!(
+        backend
+            .registry_view_snapshot()
+            .expect("v")
+            .nodes
+            .get(&NodeId(1))
+            .expect("n1")
+            .zone,
+        None
+    );
+
+    // Setting zone back to "z1" succeeds.
+    let upd_set_zone = admin_client
+        .update_node(&NodeUpdateRequest {
+            node: 1,
+            expect: Some(slot_cz),
+            zone: Some(Some("z1".into())),
+            ..Default::default()
+        })
+        .await
+        .expect("restore zone");
+    let slot_sz = upd_set_zone.changed_slot.expect("slot");
+    assert_eq!(
+        backend
+            .registry_view_snapshot()
+            .expect("v")
+            .nodes
+            .get(&NodeId(1))
+            .expect("n1")
+            .zone
+            .as_deref(),
+        Some("z1")
+    );
+
+    // URL update dial-back failure (AdminError::NotReached) says nobody with node's key answered at new URL.
+    backend.script_admin(Err(AdminError::NotReached { node: NodeId(1) }));
+    let url_nr = admin_client
+        .update_node(&NodeUpdateRequest {
+            node: 1,
+            expect: Some(slot_sz),
+            url: Some("ws://127.0.0.1:9999".into()),
+            ..Default::default()
+        })
+        .await
+        .expect_err("url not reached");
+    match url_nr {
+        ClientError::Server(env) => {
+            assert_eq!(env.error.code, 503);
+            assert!(env.error.retryable);
+            assert_eq!(env.error.reason, "node_not_reached");
+            assert_eq!(env.error.node, Some(1));
+            assert!(
+                env.error.description.contains("new URL"),
+                "desc={}",
+                env.error.description
+            );
+            assert!(
+                env.error.description.contains("key of node 1"),
+                "desc={}",
+                env.error.description
+            );
+        }
+        other => panic!("expected node_not_reached, got {other:?}"),
+    }
+
+    // Contrast with NODE.REMOVE NotReached: says node counts as up and did not answer.
+    backend.script_admin(Err(AdminError::NotReached { node: NodeId(1) }));
+    let rem_nr = admin_client
+        .remove_node(&NodeRemoveRequest {
+            node: 4,
+            expect: Some(14),
+            force: true,
+            dry_run: false,
+        })
+        .await
+        .expect_err("remove not reached");
+    match rem_nr {
+        ClientError::Server(env) => {
+            assert_eq!(env.error.reason, "node_not_reached");
+            assert!(
+                env.error.description.contains("counts as up"),
+                "desc={}",
+                env.error.description
+            );
+            assert!(
+                !env.error.description.contains("new URL"),
+                "desc={}",
+                env.error.description
+            );
+        }
+        other => panic!("expected remove not_reached, got {other:?}"),
+    }
+
+    // Refusals on NODE.UPDATE: UnknownNode (404), NodeIs(Removed) (409), Invalid (400: empty, weight>64, empty zone).
+    assert!(matches!(
+        admin_client
+            .update_node(&NodeUpdateRequest {
+                node: 99,
+                weight: Some(10),
+                ..Default::default()
+            })
+            .await,
+        Err(ClientError::Server(ref env)) if env.error.code == 404 && env.error.reason == "not_found"
+    ));
+    assert!(matches!(
+        admin_client
+            .update_node(&NodeUpdateRequest {
+                node: 5,
+                weight: Some(10),
+                ..Default::default()
+            })
+            .await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.reason == "node_is"
+                && env.error.node_state.as_deref() == Some("removed")
+    ));
+    assert!(matches!(
+        admin_client
+            .update_node(&NodeUpdateRequest {
+                node: 1,
+                ..Default::default()
+            })
+            .await,
+        Err(ClientError::Server(ref env)) if env.error.code == 400
+    ));
+    assert!(matches!(
+        admin_client
+            .update_node(&NodeUpdateRequest {
+                node: 1,
+                weight: Some(65),
+                ..Default::default()
+            })
+            .await,
+        Err(ClientError::Server(ref env)) if env.error.code == 400
+    ));
+    assert!(matches!(
+        admin_client
+            .update_node(&NodeUpdateRequest {
+                node: 1,
+                zone: Some(Some(String::new())),
+                ..Default::default()
+            })
+            .await,
+        Err(ClientError::Server(ref env)) if env.error.code == 400
+    ));
+
+    // 3. NODE.ROLES: dry_run, real update, lost-answer retry, Unsafe (TooFewStores/NoSequencer/FewerZones) + force.
+    let dry_roles = admin_client
+        .set_node_roles(&NodeRolesRequest {
+            node: 4,
+            roles: vec!["storage".into(), "sequencer".into()],
+            expect: None,
+            force: false,
+            dry_run: true,
+        })
+        .await
+        .expect("dry roles");
+    assert!(dry_roles.dry_run);
+    assert_eq!(dry_roles.roles, vec!["storage", "sequencer"]);
+    assert_eq!(dry_roles.changed_slot, None);
+
+    let set_roles = admin_client
+        .set_node_roles(&NodeRolesRequest {
+            node: 4,
+            roles: vec!["storage".into(), "sequencer".into()],
+            expect: Some(14),
+            force: false,
+            dry_run: false,
+        })
+        .await
+        .expect("set roles");
+    let roles_slot = set_roles.changed_slot.expect("roles slot");
+    // Lost-answer retry with old expect=14 succeeds.
+    let retry_roles = admin_client
+        .set_node_roles(&NodeRolesRequest {
+            node: 4,
+            roles: vec!["storage".into(), "sequencer".into()],
+            expect: Some(14),
+            force: false,
+            dry_run: false,
+        })
+        .await
+        .expect("retry roles");
+    assert_eq!(retry_roles.changed_slot, Some(roles_slot));
+
+    // Dropping STORAGE from node 1 triggers FewerZones (since node 1 is sole holder of z1).
+    let roles_unsafe = admin_client
+        .set_node_roles(&NodeRolesRequest {
+            node: 1,
+            roles: vec!["sequencer".into()],
+            expect: Some(slot_sz),
+            force: false,
+            dry_run: false,
+        })
+        .await
+        .expect_err("roles unsafe");
+    assert!(matches!(
+        roles_unsafe,
+        ClientError::Server(ref env)
+            if env.error.code == 409
+                && env.error.reason == "unsafe"
+                && env.error.concerns.as_ref().is_some_and(|c| c.iter().any(|x| x.kind == "fewer_zones"))
+    ));
+    let roles_forced = admin_client
+        .set_node_roles(&NodeRolesRequest {
+            node: 1,
+            roles: vec!["sequencer".into()],
+            expect: Some(slot_sz),
+            force: true,
+            dry_run: false,
+        })
+        .await
+        .expect("roles forced");
+    assert!(roles_forced.changed_slot.is_some());
+
+    // Setting weight=0 on node 2 while only 3 storage nodes remain (2, 3, 4) triggers
+    // TooFewStores { left: 2, need: 3 } AND FewerZones { left: 1, need: 2 }.
+    let weight_zero_unsafe = admin_client
+        .update_node(&NodeUpdateRequest {
+            node: 2,
+            weight: Some(0),
+            dry_run: true,
+            ..Default::default()
+        })
+        .await
+        .expect_err("weight 0 unsafe");
+    match weight_zero_unsafe {
+        ClientError::Server(env) => {
+            assert_eq!(env.error.code, 409);
+            assert_eq!(env.error.reason, "unsafe");
+            let concerns = env.error.concerns.expect("concerns");
+            assert!(
+                concerns
+                    .iter()
+                    .any(|c| c.kind == "too_few_stores" && c.left == Some(2) && c.need == Some(3))
+            );
+            assert!(
+                concerns
+                    .iter()
+                    .any(|c| c.kind == "fewer_zones" && c.left == Some(1) && c.need == Some(2))
+            );
+        }
+        other => panic!("expected TooFewStores + FewerZones, got {other:?}"),
+    }
+
+    // Dry-run dropping SEQUENCER from the only remaining sequencer triggers NoSequencer.
+    {
+        let mut v = (*backend.registry_view_snapshot().expect("v")).clone();
+        let nodes = Arc::make_mut(&mut v.nodes);
+        nodes.get_mut(&NodeId(2)).expect("n2").roles = Roles::STORAGE;
+        nodes.get_mut(&NodeId(3)).expect("n3").roles = Roles::STORAGE;
+        nodes.get_mut(&NodeId(4)).expect("n4").roles = Roles::STORAGE;
+        backend.set_registry_view(Some(Arc::new(v)));
+    }
+    let no_seq = admin_client
+        .set_node_roles(&NodeRolesRequest {
+            node: 1,
+            roles: vec!["storage".into()],
+            expect: None,
+            force: false,
+            dry_run: true,
+        })
+        .await
+        .expect_err("no sequencer");
+    assert!(matches!(
+        no_seq,
+        ClientError::Server(ref env)
+            if env.error.code == 409
+                && env.error.reason == "unsafe"
+                && env.error.concerns.as_ref().is_some_and(|c| c.iter().any(|x| x.kind == "no_sequencer"))
+    ));
+    // Invalid empty roles / unknown role return 400.
+    assert!(matches!(
+        admin_client
+            .set_node_roles(&NodeRolesRequest {
+                node: 1,
+                roles: Vec::new(),
+                expect: None,
+                force: false,
+                dry_run: true,
+            })
+            .await,
+        Err(ClientError::Server(ref env)) if env.error.code == 400
+    ));
+    assert!(matches!(
+        admin_client
+            .add_key(&KeyAddRequest {
+                key: worker_seed.public_key(),
+                permissions: vec!["read".into()],
+                name: Some(String::new()),
+                expect: None,
+                dry_run: true,
+            })
+            .await,
+        Err(ClientError::Server(ref env)) if env.error.code == 400
+    ));
+    assert!(matches!(
+        admin_client
+            .revoke_token(&TokenRevokeRequest {
+                token_id: "not-hex".into(),
+                dry_run: true,
+            })
+            .await,
+        Err(ClientError::Server(ref env)) if env.error.code == 400
+    ));
+
+    // 4. KEY.ADD, KEY.REVOKE, KEY.LIST (active vs include_revoked), re-adding a revoked key, LastAdmin.
+    // Revoking the sole active admin key fails with LastAdmin (409, non-retryable, never forceable).
+    let last_admin_revoke = admin_client
+        .revoke_key(&KeyRevokeRequest {
+            key: admin_seed.public_key(),
+            expect: Some(1),
+            dry_run: false,
+        })
+        .await
+        .expect_err("last admin revoke");
+    assert!(matches!(
+        last_admin_revoke,
+        ClientError::Server(ref env)
+            if env.error.code == 409 && !env.error.retryable && env.error.reason == "last_admin"
+    ));
+
+    // Demoting the sole active admin key via KEY.ADD (dropping admin) also fails with LastAdmin.
+    let last_admin_add = admin_client
+        .add_key(&KeyAddRequest {
+            key: admin_seed.public_key(),
+            permissions: vec!["publish".into(), "read".into()],
+            name: None,
+            expect: Some(1),
+            dry_run: false,
+        })
+        .await
+        .expect_err("last admin demote");
+    assert!(matches!(
+        last_admin_add,
+        ClientError::Server(ref env) if env.error.code == 409 && env.error.reason == "last_admin"
+    ));
+
+    // Add worker key with [publish, read] and name "worker-1", then replace with [read] only (full set!).
+    let added = admin_client
+        .add_key(&KeyAddRequest {
+            key: worker_seed.public_key(),
+            permissions: vec!["publish".into(), "read".into()],
+            name: Some("worker-1".into()),
+            expect: Some(0),
+            dry_run: false,
+        })
+        .await
+        .expect("add worker");
+    let add_slot = added.changed_slot.expect("add slot");
+    // Lost-answer retry with expect=0 succeeds.
+    let retry_add = admin_client
+        .add_key(&KeyAddRequest {
+            key: worker_seed.public_key(),
+            permissions: vec!["publish".into(), "read".into()],
+            name: Some("worker-1".into()),
+            expect: Some(0),
+            dry_run: false,
+        })
+        .await
+        .expect("retry add");
+    assert_eq!(retry_add.changed_slot, Some(add_slot));
+
+    // Replace permissions with [read] only (omitting name preserves "worker-1").
+    let narrowed = admin_client
+        .add_key(&KeyAddRequest {
+            key: worker_seed.public_key(),
+            permissions: vec!["read".into()],
+            name: None,
+            expect: Some(add_slot),
+            dry_run: false,
+        })
+        .await
+        .expect("narrow perms");
+    let narrow_slot = narrowed.changed_slot.expect("narrow slot");
+    let active_keys = admin_client
+        .key_list(&KeyListRequest::default())
+        .await
+        .expect("key list");
+    let wk = active_keys
+        .keys
+        .iter()
+        .find(|k| k.key == worker_seed.public_key())
+        .expect("worker listed");
+    assert_eq!(wk.permissions, vec!["read"]);
+    assert_eq!(wk.name.as_deref(), Some("worker-1"));
+    assert_eq!(wk.by.as_deref(), Some(admin_seed.public_key().as_str()));
+    assert_eq!(wk.changed_slot, narrow_slot);
+
+    // Revoke worker key: hidden from default KEY.LIST, visible with include_revoked: true.
+    let revoked = admin_client
+        .revoke_key(&KeyRevokeRequest {
+            key: worker_seed.public_key(),
+            expect: Some(narrow_slot),
+            dry_run: false,
+        })
+        .await
+        .expect("revoke worker");
+    let revoke_slot = revoked.changed_slot.expect("revoke slot");
+    // Lost-answer retry on KEY.REVOKE with old expect succeeds idempotently.
+    let retry_rev = admin_client
+        .revoke_key(&KeyRevokeRequest {
+            key: worker_seed.public_key(),
+            expect: Some(narrow_slot),
+            dry_run: false,
+        })
+        .await
+        .expect("retry revoke");
+    assert_eq!(retry_rev.changed_slot, Some(revoke_slot));
+
+    let default_list = admin_client
+        .key_list(&KeyListRequest::default())
+        .await
+        .expect("default list");
+    assert!(
+        !default_list
+            .keys
+            .iter()
+            .any(|k| k.key == worker_seed.public_key()),
+        "revoked key must be hidden by default"
+    );
+    let all_list = admin_client
+        .key_list(&KeyListRequest {
+            after: None,
+            limit: None,
+            include_revoked: true,
+        })
+        .await
+        .expect("all list");
+    let rev_entry = all_list
+        .keys
+        .iter()
+        .find(|k| k.key == worker_seed.public_key())
+        .expect("revoked key visible with include_revoked");
+    assert!(rev_entry.permissions.is_empty());
+    assert_eq!(rev_entry.changed_slot, revoke_slot);
+
+    // Re-adding the revoked key with expect=0 fails Changed(revoke_slot), while using
+    // omitted expect OR expect=rev_entry.changed_slot succeeds cleanly!
+    assert!(matches!(
+        admin_client
+            .add_key(&KeyAddRequest {
+                key: worker_seed.public_key(),
+                permissions: vec!["publish".into()],
+                name: None,
+                expect: Some(0),
+                dry_run: false,
+            })
+            .await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.reason == "changed"
+                && env.error.current_slot == Some(revoke_slot)
+    ));
+    let readded = admin_client
+        .add_key(&KeyAddRequest {
+            key: worker_seed.public_key(),
+            permissions: vec!["publish".into()],
+            name: None,
+            expect: None,
+            dry_run: false,
+        })
+        .await
+        .expect("re-add revoked key with omitted expect");
+    assert_eq!(readded.expect, revoke_slot);
+    assert!(readded.changed_slot.expect("readd slot") > revoke_slot);
+
+    // Add second admin, create a token with it, then revoke second admin -> token uses_left becomes 0.
+    admin_client
+        .add_key(&KeyAddRequest {
+            key: second_admin_seed.public_key(),
+            permissions: vec!["admin".into(), "read".into()],
+            name: Some("ops-2".into()),
+            expect: None,
+            dry_run: false,
+        })
+        .await
+        .expect("add second admin");
+    let second_admin_client = Client::connect(ClientConfig {
+        servers: vec![url.clone()],
+        seed: second_admin_seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(3),
+        verbose: false,
+    })
+    .await
+    .expect("second admin connect");
+    let tok_a = autobus_core::id::JoinToken {
+        cluster: CLUSTER,
+        token: TokenId([0xaa; 16]),
+        secret: [0x11; 32],
+    };
+    second_admin_client
+        .create_token(&TokenCreateRequest::from_join_token(
+            &tok_a,
+            900_000,
+            4,
+            Roles::ALL,
+        ))
+        .await
+        .expect("create token by second admin");
+    let tok_b = autobus_core::id::JoinToken {
+        cluster: CLUSTER,
+        token: TokenId([0xbb; 16]),
+        secret: [0x22; 32],
+    };
+    admin_client
+        .create_token(&TokenCreateRequest::from_join_token(
+            &tok_b,
+            900_000,
+            3,
+            Roles::STORAGE,
+        ))
+        .await
+        .expect("create token by primary admin");
+    let tok_c = autobus_core::id::JoinToken {
+        cluster: CLUSTER,
+        token: TokenId([0xcc; 16]),
+        secret: [0x33; 32],
+    };
+    admin_client
+        .create_token(&TokenCreateRequest::from_join_token(
+            &tok_c,
+            900_000,
+            2,
+            Roles::SEQUENCER,
+        ))
+        .await
+        .expect("create third token");
+
+    // 5. TOKEN.REVOKE: dry_run, real revoke, lost-answer retry, unknown token 404, TOKEN.LIST `by`.
+    let dry_tr = admin_client
+        .revoke_token(&TokenRevokeRequest {
+            token_id: tok_b.token.to_string(),
+            dry_run: true,
+        })
+        .await
+        .expect("dry token revoke");
+    assert!(dry_tr.dry_run);
+    let real_tr = admin_client
+        .revoke_token(&TokenRevokeRequest {
+            token_id: tok_b.token.to_string(),
+            dry_run: false,
+        })
+        .await
+        .expect("real token revoke");
+    assert!(!real_tr.dry_run);
+    // Lost-answer retry on TOKEN.REVOKE succeeds idempotently.
+    admin_client
+        .revoke_token(&TokenRevokeRequest {
+            token_id: tok_b.token.to_string(),
+            dry_run: false,
+        })
+        .await
+        .expect("retry token revoke");
+    // Unknown token returns 404 not_found.
+    assert!(matches!(
+        admin_client
+            .revoke_token(&TokenRevokeRequest {
+                token_id: "ff".repeat(16),
+                dry_run: false,
+            })
+            .await,
+        Err(ClientError::Server(ref env)) if env.error.code == 404 && env.error.reason == "not_found"
+    ));
+
+    // Revoking second_admin zeroes uses_left on tok_a!
+    admin_client
+        .revoke_key(&KeyRevokeRequest {
+            key: second_admin_seed.public_key(),
+            expect: None,
+            dry_run: false,
+        })
+        .await
+        .expect("revoke second admin");
+    let tokens_now = admin_client
+        .token_list(&TokenListRequest::default())
+        .await
+        .expect("token list");
+    let ta = tokens_now
+        .tokens
+        .iter()
+        .find(|t| t.token_id == tok_a.token.to_string())
+        .expect("ta");
+    assert_eq!(ta.by, second_admin_seed.public_key());
+    assert_eq!(ta.uses_left, 0);
+    let tb = tokens_now
+        .tokens
+        .iter()
+        .find(|t| t.token_id == tok_b.token.to_string())
+        .expect("tb");
+    assert_eq!(tb.by, admin_seed.public_key());
+    assert_eq!(tb.uses_left, 0);
+    let tc = tokens_now
+        .tokens
+        .iter()
+        .find(|t| t.token_id == tok_c.token.to_string())
+        .expect("tc");
+    assert_eq!(tc.uses_left, 2);
+
+    // 6. SHARD.REBALANCE + INFO progress + lost-answer retry + Changed refusal.
+    assert_eq!(
+        read_client.cluster_info().await.expect("info").rebalance,
+        None
+    );
+    let dry_rb = admin_client
+        .rebalance_shards(&ShardRebalanceRequest {
+            expect: None,
+            dry_run: true,
+        })
+        .await
+        .expect("dry rebalance");
+    assert!(dry_rb.dry_run);
+    assert_eq!(dry_rb.expect, 0);
+    assert_eq!(dry_rb.started_slot, None);
+
+    let real_rb = admin_client
+        .rebalance_shards(&ShardRebalanceRequest {
+            expect: Some(0),
+            dry_run: false,
+        })
+        .await
+        .expect("real rebalance");
+    let rb_slot = real_rb.started_slot.expect("started_slot");
+    // Lost-answer retry with same caller + same expect=0 returns same started_slot!
+    let retry_rb = admin_client
+        .rebalance_shards(&ShardRebalanceRequest {
+            expect: Some(0),
+            dry_run: false,
+        })
+        .await
+        .expect("retry rebalance");
+    assert_eq!(retry_rb.started_slot, Some(rb_slot));
+
+    let info_running = read_client.cluster_info().await.expect("info running");
+    assert_eq!(
+        info_running.rebalance,
+        Some(RebalanceInfo {
+            running: true,
+            started_slot: rb_slot,
+            next_shard: Some(0),
+            checked_shards: 0,
+            total_shards: 2,
+        })
+    );
+
+    // Advance rebalance to shard 1, then finished.
+    {
+        let mut v = (*backend.registry_view_snapshot().expect("v")).clone();
+        Arc::make_mut(&mut v.cluster).rebalance = Some(Rebalance {
+            by: admin_seed.client_key(),
+            expected: Slot(0),
+            started: Slot(rb_slot),
+            next: Some(ShardId(1)),
+        });
+        backend.set_registry_view(Some(Arc::new(v)));
+    }
+    let info_mid = read_client.cluster_info().await.expect("info mid");
+    assert_eq!(
+        info_mid.rebalance,
+        Some(RebalanceInfo {
+            running: true,
+            started_slot: rb_slot,
+            next_shard: Some(1),
+            checked_shards: 1,
+            total_shards: 2,
+        })
+    );
+    {
+        let mut v = (*backend.registry_view_snapshot().expect("v")).clone();
+        Arc::make_mut(&mut v.cluster).rebalance = Some(Rebalance {
+            by: admin_seed.client_key(),
+            expected: Slot(0),
+            started: Slot(rb_slot),
+            next: None,
+        });
+        backend.set_registry_view(Some(Arc::new(v)));
+    }
+    let info_done = read_client.cluster_info().await.expect("info done");
+    assert_eq!(
+        info_done.rebalance,
+        Some(RebalanceInfo {
+            running: false,
+            started_slot: rb_slot,
+            next_shard: None,
+            checked_shards: 2,
+            total_shards: 2,
+        })
+    );
+    // Starting another rebalance with wrong expect (e.g. 999) returns Changed(rb_slot).
+    assert!(matches!(
+        admin_client
+            .rebalance_shards(&ShardRebalanceRequest {
+                expect: Some(999),
+                dry_run: false,
+            })
+            .await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.reason == "changed"
+                && env.error.current_slot == Some(rb_slot)
+    ));
+
+    // 7. Multi-page pagination (>1 page) for NODE.LIST, SHARD.LIST, TOKEN.LIST, KEY.LIST (active & all).
+    let mut nodes_collected = Vec::new();
+    let mut n_after = None;
+    let mut n_pages = 0;
+    loop {
+        let p = read_client
+            .node_list(&NodeListRequest {
+                after: n_after,
+                limit: Some(2),
+            })
+            .await
+            .expect("node page");
+        n_pages += 1;
+        nodes_collected.extend(p.nodes.into_iter().map(|n| n.node_id));
+        n_after = p.next_cursor;
+        if n_after.is_none() {
+            break;
+        }
+    }
+    assert!(n_pages >= 3);
+    assert_eq!(nodes_collected, vec![1, 2, 3, 4, 5]);
+
+    let mut shards_collected = Vec::new();
+    let mut s_after = None;
+    let mut s_pages = 0;
+    loop {
+        let p = read_client
+            .shard_list(&ShardListRequest {
+                after: s_after,
+                limit: Some(1),
+                stalled: false,
+            })
+            .await
+            .expect("shard page");
+        s_pages += 1;
+        shards_collected.extend(p.shards.into_iter().map(|s| s.shard));
+        s_after = p.next_cursor;
+        if s_after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(s_pages, 2);
+    assert_eq!(shards_collected, vec![0, 1]);
+
+    let mut toks_collected = Vec::new();
+    let mut t_after = None;
+    let mut t_pages = 0;
+    loop {
+        let p = admin_client
+            .token_list(&TokenListRequest {
+                after: t_after,
+                limit: Some(2),
+            })
+            .await
+            .expect("token page");
+        t_pages += 1;
+        toks_collected.extend(p.tokens.into_iter().map(|t| t.token_id));
+        t_after = p.next_cursor;
+        if t_after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(t_pages, 2);
+    assert_eq!(toks_collected.len(), 3);
+
+    let mut keys_all_collected = Vec::new();
+    let mut k_after = None;
+    let mut k_pages = 0;
+    loop {
+        let p = admin_client
+            .key_list(&KeyListRequest {
+                after: k_after,
+                limit: Some(2),
+                include_revoked: true,
+            })
+            .await
+            .expect("key all page");
+        k_pages += 1;
+        keys_all_collected.extend(p.keys);
+        k_after = p.next_cursor;
+        if k_after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(k_pages, 2);
+    assert_eq!(keys_all_collected.len(), 4);
+    assert!(
+        keys_all_collected
+            .iter()
+            .any(|k| k.key == second_admin_seed.public_key() && k.permissions.is_empty())
+    );
+
+    second_admin_client.close().await;
+    admin_client.close().await;
+    read_client.close().await;
     handle.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
 }

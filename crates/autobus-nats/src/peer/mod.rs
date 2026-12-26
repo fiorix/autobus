@@ -640,6 +640,7 @@ mod tests {
                 voters: vec![ReplicaId(1)],
                 elected: Slot(1),
                 change: None,
+                rebalance: None,
             }),
             nodes: Arc::new(nodes),
             keys: Arc::new(BTreeMap::new()),

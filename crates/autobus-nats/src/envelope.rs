@@ -4,7 +4,7 @@
 //! All numeric `err_code` assignments and JSON field names live here so any
 //! specification adjustment is localized to one module.
 
-use autobus_core::id::Epoch;
+use autobus_core::id::{Epoch, NodeId};
 use autobus_core::ingress::{
     AdminError, InvalidPublish, PublishAck, PublishError, PublishInfo, ReadError, ReadRequest,
     ReadStart,
@@ -110,8 +110,8 @@ pub struct ErrorBody {
     /// the node in open or unrecovered epochs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shards: Option<u32>,
-    /// Present on `node_not_reached` errors to identify the node that counts as
-    /// up in the registry view but did not answer.
+    /// Present on `node_not_reached` errors to identify the node that did not
+    /// answer (either where known while counted as up, or at a new URL).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<u64>,
 }
@@ -540,6 +540,13 @@ impl ErrorEnvelope {
                 "trimmed",
                 format!("epoch is trimmed (shard floor {floor})"),
             ),
+            Rejected::LastAdmin => (
+                409,
+                ERR_CODE_CONFLICT,
+                false,
+                "last_admin",
+                "cannot revoke or remove admin permission from the last active admin key; add another admin key first (cannot be overridden with force)".to_owned(),
+            ),
         };
         Self::from_body(ErrorBody::new(
             code,
@@ -548,6 +555,22 @@ impl ErrorEnvelope {
             retryable,
             reason,
         ))
+    }
+
+    /// Builds a 503 envelope when a `NODE.UPDATE` URL dial-back check failed
+    /// because nobody holding `node`'s key answered at the new URL.
+    pub fn node_url_not_reached(node: NodeId) -> Self {
+        let mut error = ErrorBody::new(
+            503,
+            ERR_CODE_TEMPORARY_UNAVAILABLE,
+            format!(
+                "nobody with the key of node {node} answered at the new URL; nothing was proposed"
+            ),
+            true,
+            "node_not_reached",
+        );
+        error.node = Some(node.0);
+        Self::from_body(error)
     }
 
     /// Builds a non-retryable refusal envelope when a `TokenCreate` command
@@ -1186,5 +1209,27 @@ mod tests {
         let nr_json = serde_json::to_string(&not_reached).expect("node_not_reached json");
         let nr_rt: ErrorEnvelope = serde_json::from_str(&nr_json).expect("round-trip");
         assert_eq!(nr_rt, not_reached);
+
+        let url_nr = ErrorEnvelope::node_url_not_reached(autobus_core::id::NodeId(4));
+        assert_eq!(url_nr.error.code, 503);
+        assert!(url_nr.error.retryable);
+        assert_eq!(url_nr.error.reason, "node_not_reached");
+        assert_eq!(url_nr.error.node, Some(4));
+        assert!(url_nr.error.description.contains("new URL"));
+        assert!(url_nr.error.description.contains("key of node 4"));
+        assert!(!url_nr.error.description.contains("counts as up"));
+
+        let last_admin = ErrorEnvelope::from_rejected(Rejected::LastAdmin);
+        assert_eq!(last_admin.error.code, 409);
+        assert_eq!(last_admin.error.err_code, ERR_CODE_CONFLICT);
+        assert!(!last_admin.error.retryable);
+        assert_eq!(last_admin.error.reason, "last_admin");
+        assert!(last_admin.error.description.contains("last active admin"));
+        assert!(
+            last_admin
+                .error
+                .description
+                .contains("cannot be overridden with force")
+        );
     }
 }
