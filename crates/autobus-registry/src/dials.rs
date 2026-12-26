@@ -256,9 +256,7 @@ impl Dials {
     /// round that a majority answered left at `end`.
     pub fn weigh(&mut self, now: MonoTime, end: MonoTime) {
         let reach = self.reach(end);
-        if reach.is_too_few() {
-            (self.is_void, self.enough) = (true, None);
-        }
+        self.is_void |= reach.is_too_few();
         if !self.is_void {
             return;
         }
