@@ -711,6 +711,112 @@ fn no_shard_goes_back_by_itself_to_a_node_that_was_given_up_on() {
     assert!(asked.unresolved().len() > 1);
 }
 
+/// Nor does any other new epoch take it, whatever that one begins for, while
+/// there are enough others.
+#[test]
+fn a_node_that_was_given_up_on_is_the_last_choice_for_every_shard() {
+    /// The seats of node 4 in `now` that it did not have in `before`.
+    fn taken(before: &Seats, now: &Seats) -> usize {
+        let new = |(old, new): (&Option<(NodeId, Vec<NodeId>)>, &Option<_>)| {
+            let ((led, held), (leads, holds)) = (old.as_ref()?, new.as_ref()?);
+            let holds: &Vec<NodeId> = holds;
+            let leads = *leads == NodeId(4) && *led != NodeId(4);
+            let holds = holds.contains(&NodeId(4)) && !held.contains(&NodeId(4));
+            Some(usize::from(leads) + usize::from(holds))
+        };
+        before.iter().zip(now).filter_map(new).sum()
+    }
+    let mut rig = Rig::new(3, 24, 6);
+    rig.trickle(0);
+    let first = *rig.held_by(4).first().expect("one of many");
+    rig.reseat_shard(first, &[4], 0).expect("reseat");
+    rig.finish_all();
+    // The shard itself forgets it after half a minute.
+    rig.elapse(MINUTE_MS);
+    let held = rig.held_by(4).len();
+    assert!(held > 0 && !rig.held_by(4).contains(&first));
+
+    let mut trusted = rig.clone();
+    trusted.edit_node(4, |node| node.given_up_ms = None);
+    let mut counts = Vec::new();
+    for rig in [&mut rig, &mut trusted] {
+        let mut count = 0;
+        for node in [1, 2, 3, 5, 6] {
+            let before = rig.all_seats();
+            rig.down(node).expect("down");
+            rig.finish_all();
+            count += taken(&before, &rig.all_seats());
+            rig.boot(node);
+        }
+        counts.push(count);
+    }
+    assert_eq!(counts[0], 0);
+    assert!(counts[1] > 0, "it is in the way of nothing");
+    // It gets on with what it has, so nothing takes that away.
+    assert!(!rig.held_by(4).is_empty());
+
+    // Without it there would be too few stores, and then it is as good as any.
+    let mut few = rig.clone();
+    for node in [1, 2, 3] {
+        few.down(node).expect("down");
+    }
+    few.finish_all();
+    assert_eq!(few.held_by(4).len(), 24);
+    for node in [1, 2, 3] {
+        few.boot(node);
+    }
+    few.finish_all();
+    assert_eq!(few.held_by(4).len(), 24);
+
+    // After an hour it is one like the others.
+    rig.elapse(HOUR_MS);
+    let before = rig.all_seats();
+    for node in [1, 2, 3, 5, 6] {
+        rig.down(node).expect("down");
+        rig.finish_all();
+        rig.boot(node);
+    }
+    assert!(taken(&before, &rig.all_seats()) > 0);
+}
+
+/// Shards that leave a sequencer because it has no room for the moment, or
+/// because another one restarts, would only have to come back.
+#[test]
+fn a_sequencer_that_is_away_is_waited_for_like_a_store() {
+    let with = |roles| TestNode {
+        roles,
+        ..plain_node()
+    };
+    let mut first = bootstrap(1, 24);
+    first.roles = Roles::STORAGE;
+    let mut rig = Rig::cold(first, vec![with(Roles::SEQUENCER); 3]);
+    for node in 1..=4 {
+        rig.boot(node);
+    }
+    rig.limit(24, 0);
+    let target = rig.all_seats();
+    assert!((2..=4).all(|node| !rig.held_by(node).is_empty()));
+    rig.capacity(2, true).expect("noted");
+    rig.elapse(5 * MINUTE_MS);
+    assert_eq!(rig.all_seats(), target);
+    rig.capacity(2, false).expect("noted");
+
+    // One that was away has lost its seats, and waits until all are there.
+    rig.down(2).expect("down");
+    rig.down(3).expect("down");
+    rig.finish_all();
+    rig.boot(2);
+    let before = rig.all_seats();
+    rig.elapse(5 * MINUTE_MS);
+    assert_eq!(rig.all_seats(), before);
+    rig.boot(3);
+    for _ in 0..24 {
+        rig.elapse(MINUTE_MS);
+        rig.finish_all();
+    }
+    assert_eq!(elsewhere(&rig, &target), []);
+}
+
 #[test]
 fn everybody_whom_a_reseat_names_or_moves_is_given_up_on() {
     let given_up = |rig: &Rig| -> Vec<(u64, u64)> {

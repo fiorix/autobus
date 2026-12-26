@@ -12,13 +12,13 @@ use autobus_core::id::{
     Epoch, EpochKey, Incarnation, NodeId, Offset, ReplicaId, Roles, ShardId, Slot,
 };
 use autobus_core::registry::{
-    Applied, Bootstrap, Command, DurableReport, MAX_PAYLOAD, MAX_SHARDS, NodeState, Outcome, Phase,
-    Proposal, Rebind, Rejected, Settings,
+    Applied, Bootstrap, Command, DurableReport, MAX_PAYLOAD, MAX_SHARDS, Outcome, Phase, Proposal,
+    Rebind, Rejected, Settings,
 };
 
 use crate::admission::{Candidate, Checked, TokenRequest};
 use crate::operator::Order;
-use crate::placement::{Seats, Vacancy, can_place, place};
+use crate::placement::{Cause, Seats, Vacancy, can_place, place};
 use crate::record::{Fate, Record, Settled};
 use crate::state::{
     Boot, Chain, Clock, Cluster, EpochState, Generation, Key, MAX_WEIGHT, MemberState, Node, Shard,
@@ -813,7 +813,7 @@ impl State {
     /// Creates the next epoch of a shard that has no open one, if placement
     /// and the epoch space allow.
     fn assign(&mut self, slot: Slot, id: ShardId, leave: Option<NodeId>) -> Option<EpochKey> {
-        let seats = self.seats(id, self.last_epoch(id), leave)?;
+        let seats = self.seats(id, Cause::Handoff, leave)?;
         let epoch = self.successor(slot, id, &seats)?;
         let key = epoch.key;
         self.install(epoch);
@@ -833,18 +833,13 @@ impl State {
         self.shards[id.0 as usize].epochs.last().map(Arc::as_ref)
     }
 
-    /// Who would hold and sequence a shard after `previous`, or if nobody
-    /// had until now.
-    pub(crate) fn seats(
-        &self,
-        id: ShardId,
-        previous: Option<&EpochState>,
-        leave: Option<NodeId>,
-    ) -> Option<Seats> {
+    /// Who would hold and sequence a shard in an epoch that begins now.
+    pub(crate) fn seats(&self, id: ShardId, cause: Cause, leave: Option<NodeId>) -> Option<Seats> {
         let vacancy = Vacancy {
             shard: id,
             replication: self.cluster.settings.replication,
-            previous,
+            cause,
+            last: self.last_epoch(id),
             exclusions: &self.shards[id.0 as usize].exclusions,
             leave,
         };
@@ -928,9 +923,7 @@ impl State {
         let waiting = self
             .cold_since_ms
             .is_some_and(|since| self.clock.time_ms.saturating_sub(since) < holddown_ms);
-        waiting
-            && self.nodes.values().any(|node| {
-                node.state == NodeState::Active && node.roles.contains(Roles::STORAGE) && !node.up
-            })
+        let is_awaited = |node: &Node| node.kept_roles() != Roles::NONE && !node.up;
+        waiting && self.nodes.values().any(is_awaited)
     }
 }

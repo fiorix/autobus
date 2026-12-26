@@ -50,7 +50,7 @@ impl Rig {
     }
 
     /// Changes `node` in a way that no command does yet.
-    fn edit_node(&mut self, node: u64, change: impl Fn(&mut crate::state::Node)) {
+    pub(super) fn edit_node(&mut self, node: u64, change: impl Fn(&mut crate::state::Node)) {
         self.registry
             .edit(|state| change(state.nodes.get_mut(&NodeId(node)).expect("a node")));
         self.restored = self.registry.clone();
