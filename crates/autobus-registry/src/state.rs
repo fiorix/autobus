@@ -1172,9 +1172,7 @@ impl State {
                     "a sequencer that a recovery cannot have stopped",
                 )?;
                 ensure(
-                    generation == self.generation()
-                        || epoch.stop.is_some()
-                        || !epoch.is_unresolved(),
+                    generation == self.generation() || epoch.stop.is_some(),
                     "a sequencer of an earlier generation that may still run",
                 )?;
                 ensure(

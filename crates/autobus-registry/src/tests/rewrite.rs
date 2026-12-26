@@ -58,7 +58,7 @@ pub(super) fn recovered(rig: &Rig, plan: &Plan) -> (Rig, Rewritten) {
     (Rig::of(registry), made)
 }
 
-fn boot_all(rig: &mut Rig, nodes: std::ops::RangeInclusive<u64>) {
+fn boot_all(rig: &mut Rig, nodes: impl IntoIterator<Item = u64>) {
     for node in nodes {
         rig.boot(node);
     }
@@ -297,9 +297,15 @@ fn whatever_was_under_way_is_over() {
     for shard in &rig.registry.state().expect("a cluster").shards {
         assert_eq!(shard.pending_loss_window_ms, Some(window_ms));
     }
-    // What had its end keeps it, and so does whoever stopped it.
-    let (was, is) = (before.epoch(closed), now.epoch(closed));
-    assert_eq!(format!("{is:?}"), format!("{was:?}"));
+    // What had its end keeps it. Only its sequencer has stopped for certain.
+    let was = before.epoch(closed).expect("on record");
+    let mut expected = was.clone();
+    let mut evidence = (*was.evidence).clone();
+    assert_eq!((was.stopped, &evidence.stop), (false, &None));
+    evidence.stop = Some(StopEvidence::Recovery { generation: NEXT });
+    (expected.stopped, expected.evidence) = (true, Arc::new(evidence));
+    let is = now.epoch(closed).expect("on record");
+    assert_eq!(format!("{is:?}"), format!("{expected:?}"));
 }
 
 /// The second recovery comes while the first boot of the one before still
@@ -448,6 +454,30 @@ fn an_end_that_is_known_stays() {
     rig.run(command).expect("recovered");
     // The one that was open then has to end first.
     assert_eq!(rig.unresolved(), [S0]);
+}
+
+/// A clean end needs no word that the sequencer has stopped, but a loss does,
+/// and the last copy can go with the nodes that are destroyed.
+#[test]
+fn what_was_handed_over_can_be_declared_lost_later() {
+    let mut rig = Rig::new(3, 1, 6);
+    let key = hand_over(&mut rig, 5);
+    let holders = members(&rig, key);
+    assert_eq!(rig.epoch(key).phase, Phase::Recovered);
+    let all = range(1, 5);
+    let lost = super::retention::force(&rig, key, all);
+    assert_eq!(rig.clone().run(lost), Err(Rejected::StopRequired));
+
+    let left: Vec<_> = (1..=6).filter(|node| !holders.contains(node)).collect();
+    let (mut rig, _) = recovered(&rig, &plan(&left, &holders));
+    boot_all(&mut rig, left);
+    let mut lost = super::retention::force(&rig, key, all);
+    if let Command::ForceEnd { gone, .. } = &mut lost {
+        gone.retain(|gone| holders.contains(&gone.node.0));
+    }
+    rig.run(lost).expect("nothing of before runs any more");
+    let decision = rig.epoch(key).decision.expect("decided");
+    assert_eq!(decision.losses.len(), 1);
 }
 
 /// The first of them is what stopped the sequencer. The second one stops
