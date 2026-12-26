@@ -171,9 +171,7 @@ impl Inspection {
 
         let read = Snapshot::from_bytes(through, &bytes);
         let read = read.ok_or(OpenError::Unfit("it does not decode"))?;
-        let seat = Seat::new(held.genesis.clone(), held.replica, [0; 32], Box::new(()));
-        let other = Engine::receive(Discarding(()), seat, read)?;
-        if other.registry().digest() != sha256 || !other.agrees_on_voters() {
+        if receive(read, &held.genesis, held.replica)?.digest() != sha256 {
             return Err(OpenError::Unfit("it reads as something else"));
         }
         Ok(Export {
@@ -181,5 +179,20 @@ impl Inspection {
             sha256: Sha256::digest(&bytes).into(),
             bytes,
         })
+    }
+}
+
+/// Starts `replica` from `snapshot`, without a disk.
+pub(crate) fn receive(
+    snapshot: Snapshot,
+    genesis: &Genesis,
+    replica: ReplicaId,
+) -> Result<Registry, OpenError> {
+    let seat = Seat::new(genesis.clone(), replica, [0; 32], Box::new(()));
+    let engine = Engine::receive(Discarding(()), seat, snapshot)?;
+    if engine.agrees_on_voters() {
+        Ok(engine.into_parts().0)
+    } else {
+        Err(OpenError::Unfit("it names other voters than consensus"))
     }
 }

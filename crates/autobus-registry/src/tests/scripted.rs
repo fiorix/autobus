@@ -10,11 +10,12 @@ use autobus_core::registry::{
 use autobus_core::time::MonoTime;
 
 use super::durable::create;
+use super::rewrite::plan;
 use super::*;
 use crate::client::{Handle, MAX_OPEN, MAX_REHEARSALS, connect};
 use crate::testing::Random;
 use crate::testing::disk::Memory;
-use crate::{ScriptedClient, ScriptedRegistry};
+use crate::{ScriptedClient, ScriptedRegistry, rewrite, view_of};
 
 const N1: NodeId = NodeId(1);
 const N2: NodeId = NodeId(2);
@@ -48,7 +49,7 @@ fn boot_command(view: &RegistryView, node: NodeId) -> Command {
     let mut nonce = [node.0 as u8; 16];
     nonce[..8].copy_from_slice(&view.applied.0.to_le_bytes());
     Command::Boot {
-        generation: GENERATION,
+        generation: view.active_generation().expect("bootstrapped"),
         node,
         expected_prev: view.nodes[&node].boot,
         nonce,
@@ -1098,4 +1099,121 @@ fn the_same_calls_lead_to_the_same_run() {
         assert!(told.len() > 10, "seed {seed}");
         assert_eq!(told, wander(seed), "seed {seed}");
     }
+}
+
+/// Nodes 1 and 2 are lost, and with them the last slot. Whatever was in
+/// flight then is lost as well.
+#[test]
+fn a_cluster_goes_on_from_an_earlier_slot_without_the_lost_nodes() {
+    let (mut registry, mut clients) = running(3);
+    let seen = registry.view().applied;
+    assert!(registry.tick(&ALL, 100));
+    let through = registry.view().applied;
+    registry.advance(N1, u64::MAX);
+    registry.set_leads(N1, true);
+    assert!(registry.tick(&ALL, 100));
+    let lost = clients[1].submit(vec![tick(&registry.view())]);
+    let late = registry.flights()[0].id;
+    let barrier = clients[2].read_barrier(MonoTime::ZERO);
+    assert!(
+        registry
+            .barriers()
+            .iter()
+            .any(|open| open.request == barrier)
+    );
+
+    let steps = registry.steps().to_vec();
+    for at in [seen, through] {
+        let (snapshot, genesis, state) = registry.snapshot(at);
+        let (read, view) = view_of(&snapshot, &genesis).expect("reads");
+        assert_eq!((read, state.through), (state, at));
+        let known = &steps[at.0 as usize].view;
+        assert_eq!(format!("{view:?}"), format!("{known:?}"));
+    }
+    let (snapshot, genesis, _) = registry.snapshot(through);
+    let made = rewrite(&snapshot, &genesis, &plan(&[4, 3], &[1, 2]));
+    let made = made.expect("both are left");
+
+    drop(clients);
+    registry.begin(&made);
+    let is = |view: &Arc<RegistryView>| format!("{view:?}") == format!("{:?}", made.view);
+    assert!(is(&registry.view()));
+    let slots = registry.steps().iter().map(|step| step.slot);
+    assert!(slots.eq((0..=through.0).map(Slot)));
+    let last = registry.steps().last().expect("a slot");
+    assert!(last.changed.all && last.landed.is_empty() && is(&last.view));
+    assert!(registry.flights().is_empty() && registry.barriers().is_empty());
+    assert!(!registry.expire(late), "{lost:?} is no longer waited for");
+
+    // Everybody starts to read there, and nobody leads.
+    let mut client = registry.start(N1, noop());
+    assert!(is(&client.view()));
+    assert_eq!(registry.position(N1), through);
+    let told = drain(&mut client);
+    assert!(
+        matches!(told[..], [RegistryEvent::Leads(false)]),
+        "{told:?}"
+    );
+    drop(client);
+    let mut clients = [N3, N4].map(|node| boot(&mut registry, node));
+    let view = registry.view();
+    assert_eq!(view.applied, Slot(through.0 + 2));
+    for node in [N3, N4] {
+        let boot = view.incarnation(node).expect("booted");
+        assert!(boot.generation == made.genesis.generation && boot.boot_slot > through);
+    }
+    registry.set_leads(N4, true);
+    assert!(registry.tick(&[N3, N4], 100), "the lost ones have no vote");
+    let request = clients[0].submit(vec![tick(&registry.view())]);
+    while registry.settle() {}
+    let done = outcomes(&drain(&mut clients[0]), request);
+    assert!(matches!(done[..], [Ok(Applied::Tick { .. })]), "{done:?}");
+
+    // The same again, from what the second generation has by now.
+    let end = registry.view().applied;
+    let (snapshot, genesis, _) = registry.snapshot(end);
+    let again = crate::Plan {
+        generation: GenerationId([0x33; 16]),
+        ..plan(&[3], &[4])
+    };
+    let made = rewrite(&snapshot, &genesis, &again).expect("one is left");
+    drop(clients);
+    registry.begin(&made);
+    let _client = boot(&mut registry, N3);
+    assert!(registry.tick(&[N3], 100));
+    assert_eq!(registry.view().cluster.generations.len(), 3);
+}
+
+#[test]
+fn settings_that_no_command_changed_are_in_a_snapshot() {
+    let (mut registry, _clients) = running(3);
+    let change = |settings: &mut autobus_core::registry::Settings| {
+        settings.trickle_rebalance_rate += 1;
+    };
+    let slot = registry.change_settings(change).expect("valid");
+    let (snapshot, genesis, _) = registry.snapshot(slot);
+    let (_, view) = view_of(&snapshot, &genesis).expect("reads");
+    assert_eq!(format!("{view:?}"), format!("{:?}", registry.view()));
+}
+
+#[test]
+#[should_panic(expected = "still runs")]
+fn nobody_of_before_runs_in_the_next_generation() {
+    let (mut registry, _clients) = running(3);
+    let through = registry.view().applied;
+    let (snapshot, genesis, _) = registry.snapshot(through);
+    let made = rewrite(&snapshot, &genesis, &plan(&[1], &[])).expect("made");
+    registry.begin(&made);
+}
+
+#[test]
+#[should_panic(expected = "no state of this generation at 1")]
+fn what_was_before_the_generation_is_over() {
+    let (mut registry, clients) = running(3);
+    let through = registry.view().applied;
+    let (snapshot, genesis, _) = registry.snapshot(through);
+    let made = rewrite(&snapshot, &genesis, &plan(&[1], &[])).expect("made");
+    drop(clients);
+    registry.begin(&made);
+    registry.snapshot(Slot(1));
 }

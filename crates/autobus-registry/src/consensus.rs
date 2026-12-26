@@ -23,10 +23,19 @@ const ENTRY_FRAMING: u32 = 29;
 /// cluster that begins with `first` as its only voter. It never changes, so
 /// a node keeps it for as long as it takes part.
 pub fn genesis(generation: GenerationId, first: ReplicaId) -> Genesis {
+    genesis_of(generation, vec![first], vec![first])
+}
+
+/// The same for a cluster that begins `generation` with `voters`.
+pub(crate) fn genesis_of(
+    generation: GenerationId,
+    voters: Vec<ReplicaId>,
+    leader_order: Vec<ReplicaId>,
+) -> Genesis {
     Genesis {
         generation,
-        voters: vec![first],
-        leader_order: vec![first],
+        voters,
+        leader_order,
         max_entry_bytes: MAX_ENTRY as u32,
         max_message_bytes: MAX_CONSENSUS_FRAME as u32,
     }

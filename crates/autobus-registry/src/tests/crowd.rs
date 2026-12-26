@@ -18,9 +18,11 @@ use super::leaving::demote;
 use super::moves::{drain, limits, replicas, set_config, undrain};
 use super::nodes::{roles, trickles, update, weight, zone};
 use super::rebalance::rebalance;
+use super::rewrite::{plan, recovered};
 use super::shut_out::{block, remove, unblock};
 use super::voters::promote;
 use super::*;
+use crate::Plan;
 
 const SECOND_MS: u64 = 1_000;
 const MINUTE_MS: u64 = 60 * SECOND_MS;
@@ -561,7 +563,12 @@ impl Crowd {
         let known = before.keys.get(&key).cloned();
         let was_admin = before.permissions(&key).contains(Permissions::ADMIN);
         let refusal = match node.state {
+            // It has not run since the cluster was recovered.
+            _ if before.active_generation() != Some(from.generation) => {
+                Some(Rejected::StaleIncarnation { current: node.boot })
+            }
             state if !state.is_member() => Some(Rejected::NotPermitted),
+            _ if before.is_banned(from) => Some(Rejected::NotPermitted),
             _ if is_used => Some(Rejected::GrantUsed),
             state if state != NodeState::Active => Some(Rejected::NodeIs { state }),
             _ if !votes => Some(Rejected::NotVoter),
@@ -640,8 +647,9 @@ impl Crowd {
             }),
             _ => Some(current),
         };
+        let generation = before.active_generation().expect("bootstrapped");
         let command = Command::Rebind {
-            generation: GENERATION,
+            generation,
             node: NodeId(id),
             expect,
             operation,
@@ -837,7 +845,9 @@ impl Crowd {
             // One without an epoch gets the first in the same tick.
             let is_filled = old.current.is_none() && new.current.is_some();
             let last = |shard: &ShardView| {
+                let active = after.active_generation();
                 let last = shard.epochs.last();
+                let last = last.filter(|epoch| Some(epoch.key.generation) == active);
                 last.map_or(0, |epoch| epoch.key.epoch.get())
             };
             let moves = last(new) - last(old) - u32::from(is_filled);
@@ -992,6 +1002,42 @@ impl Crowd {
         assert_eq!(stayed.count(), stay.count().min(replication));
     }
 
+    /// Some nodes never come back, and the rest goes on in `generation`.
+    /// Whatever operators sent off before can still arrive.
+    fn lose_nodes(&mut self, generation: GenerationId) {
+        let mut nodes: Vec<u64> = (1..=NODES).collect();
+        self.random.shuffle(&mut nodes);
+        let mut destroyed = nodes.split_off(NODES as usize - self.random.below(3) as usize);
+        let mut voters = nodes;
+        voters.retain(|id| self.node(*id).state.is_member());
+        if voters.is_empty() {
+            let is_member = |id: &u64| self.node(*id).state.is_member();
+            let spared = destroyed.iter().position(is_member);
+            voters.push(destroyed.remove(spared.expect("most voters are")));
+        }
+        voters.truncate(1 + self.random.below(3) as usize);
+        let plan = Plan {
+            generation,
+            ..plan(&voters, &destroyed)
+        };
+        let before = self.rig.view();
+        let (rig, _) = recovered(&self.rig, &plan);
+        self.rig = rig;
+        let view = self.rig.view();
+        assert!(view.nodes.values().all(|node| !node.up));
+        assert!(view.shards.iter().all(|shard| shard.current.is_none()));
+        for id in destroyed {
+            assert!(!self.node(id).state.is_member());
+            self.seen.insert("a node lost for good");
+        }
+        let unresolved = |view: &RegistryView| {
+            let all = view.shards.iter().flat_map(|shard| shard.unresolved());
+            all.count()
+        };
+        self.seen
+            .extend((unresolved(&before) > 0).then_some("a handoff goes on"));
+    }
+
     /// Everybody comes back and every handoff ends, until nothing moves any
     /// more. If there is room for all of it, whoever drains is in no epoch
     /// then, and every shard is where a placement from nothing would put it.
@@ -1054,6 +1100,52 @@ impl Crowd {
                 self.seen.insert("drained");
             }
         }
+    }
+}
+
+/// With an unresolved epoch in every shard to begin with, everything still
+/// ends in its place.
+#[test]
+fn every_schedule_goes_on_in_a_new_generation() {
+    let batches: Vec<_> = (0..4_u64)
+        .map(|batch| {
+            std::thread::spawn(move || {
+                let mut seen = BTreeMap::new();
+                for seed in batch * 12 + 1..=batch * 12 + 12 {
+                    let mut crowd = Crowd::new(1_000 + seed);
+                    for next in [0x22, 0x33] {
+                        let steps = crowd.random.below(150);
+                        (0..steps).for_each(|_| crowd.step());
+                        crowd.lose_nodes(GenerationId([next; 16]));
+                    }
+                    (0..100).for_each(|_| crowd.step());
+                    crowd.settle();
+                    for what in crowd.seen {
+                        *seen.entry(what).or_insert(0) += 1;
+                    }
+                }
+                seen
+            })
+        })
+        .collect();
+    let mut seen = BTreeMap::<&str, u32>::new();
+    for batch in batches {
+        for (what, count) in batch.join().expect("every schedule passes") {
+            *seen.entry(what).or_insert(0) += count;
+        }
+    }
+    println!("{seen:?}");
+    for what in [
+        "a handoff goes on",
+        "a node lost for good",
+        "all in place as asked",
+        "all in place by themselves",
+        "another member ID",
+        "drained",
+        "let in",
+    ] {
+        let count = seen.get(what).copied().unwrap_or(0);
+        assert!(count >= 2, "{what}: {count} times");
     }
 }
 

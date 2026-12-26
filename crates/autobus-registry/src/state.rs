@@ -136,15 +136,22 @@ codec_struct!(AdminResult {
 
 /// A part of the history that one line of voters decided. The next one goes
 /// on from a snapshot of it, and what was decided after that is lost.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Generation {
     pub id: GenerationId,
     /// Its first slot. Everything that the state holds from the generation
     /// before is of an earlier one, so a slot tells the generation.
     pub begins: Slot,
+    /// The nodes of which an operator said then that they never come back.
+    /// An epoch that waits for one waits until somebody gives it up there.
+    pub destroyed: BTreeSet<NodeId>,
 }
 
-codec_struct!(Generation { id, begins });
+codec_struct!(Generation {
+    id,
+    begins,
+    destroyed
+});
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Cluster {
@@ -896,6 +903,14 @@ impl State {
                 && self.cluster.active().begins.0 <= applied.0.saturating_add(1),
             "generations that do not follow each other",
         )?;
+        let mut destroyed = generations.iter().flat_map(|known| &known.destroyed);
+        ensure(
+            generations
+                .first()
+                .is_some_and(|first| first.destroyed.is_empty())
+                && destroyed.all(|id| self.nodes.contains_key(id)),
+            "a destroyed node that nobody knows",
+        )?;
         ensure(
             self.shards.len() as u64 == u64::from(self.cluster.shard_count),
             "shard count",
@@ -1146,6 +1161,21 @@ impl State {
                             && epoch.incarnations().all(|named| self.is_banned(named))
                     }),
                     "an abandoned epoch that is not given up",
+                )?;
+                let stopped_by = match &epoch.stop {
+                    Some(StopEvidence::Recovery { generation }) => Some(*generation),
+                    _ => None,
+                };
+                let place = |generation| self.cluster.place(generation);
+                ensure(
+                    stopped_by.is_none_or(|by| place(by) > place(generation)),
+                    "a sequencer that a recovery cannot have stopped",
+                )?;
+                ensure(
+                    generation == self.generation()
+                        || epoch.stop.is_some()
+                        || !epoch.is_unresolved(),
+                    "a sequencer of an earlier generation that may still run",
                 )?;
                 ensure(
                     epoch.stop.is_some() || epoch.final_commit.is_none(),

@@ -74,8 +74,12 @@ pub(super) fn cluster(voters: usize, others: usize, shards: u32, seed: u64) -> C
 pub(super) fn cluster_of(bootstrap: Bootstrap, voters: usize, others: usize, seed: u64) -> Cluster {
     let nodes = |count| (0..count).map(|_| plain_node()).collect();
     let network = Network::new(bootstrap, nodes(voters - 1), nodes(others), seed);
+    around(network.expect("valid"))
+}
+
+pub(super) fn around(network: Network) -> Cluster {
     Cluster {
-        network: network.expect("valid"),
+        network,
         heard: BTreeMap::new(),
         leads: BTreeMap::new(),
         holds_all: BTreeMap::new(),
@@ -260,8 +264,9 @@ impl Cluster {
     pub fn boot_command(&mut self, node: NodeId, nonce: u64) -> Command {
         let mut bytes = [0xb0; 16];
         bytes[..8].copy_from_slice(&nonce.to_le_bytes());
+        let generation = self.view(node).active_generation();
         Command::Boot {
-            generation: GENERATION,
+            generation: generation.expect("bootstrapped"),
             node,
             expected_prev: self.view(node).nodes[&node].boot,
             nonce: bytes,

@@ -3,7 +3,9 @@
 use std::collections::BTreeSet;
 
 use autobus_core::id::{Epoch, Permissions};
-use autobus_core::registry::{Concern, Moves, Phase, STALLED_AFTER_MS, SettingsChange};
+use autobus_core::registry::{
+    Concern, ExpectedState, Moves, Phase, STALLED_AFTER_MS, SettingsChange,
+};
 
 use super::canonical::Random;
 use super::keys::set_key;
@@ -116,8 +118,25 @@ impl Rig {
                 let members = epoch.replicas.iter().map(|member| member.node.0);
                 let is_heard = |id: &u64| self.is_heard(self.incarnation(*id));
                 let members: Vec<_> = members.filter(is_heard).collect();
-                if members.is_empty() {
+                if members.is_empty() && epoch.phase == Phase::Closing {
                     return self.given_up(key);
+                }
+                let silent = epoch.replicas.iter().map(|member| member.node.0);
+                let silent: Vec<_> = silent.filter(|id| !members.contains(id)).collect();
+                if epoch.is_cut_off(self.view().active_generation()) && !silent.is_empty() {
+                    // Each of them could know of a later commit, so somebody
+                    // has to say that they are gone.
+                    let is_new = |id: &&u64| {
+                        let known = epoch.evidence_of(NodeId(**id));
+                        known.is_none_or(|known| known.tail.is_none())
+                    };
+                    let tails = members.iter().filter(is_new);
+                    let tails: Vec<_> = tails.map(|id| (*id, tail(false, 0, 0))).collect();
+                    let answers = self.answers(key, &tails);
+                    if epoch.phase == Phase::Fenced {
+                        return self.without(key, &silent, answers);
+                    }
+                    return Command::Fenced { key, answers };
                 }
                 // Without the word of all members only a clean tail tells
                 // that nothing is missing.
@@ -130,9 +149,36 @@ impl Rig {
     }
 
     /// The end of `key` if nobody is there to close it.
-    fn given_up(&self, key: EpochKey) -> Command {
+    /// The word of an admin that `key` has to end without the nodes `gone`,
+    /// with what the others have on record and in `answers`.
+    pub(super) fn without(&self, key: EpochKey, gone: &[u64], answers: Vec<SealAnswer>) -> Command {
+        let epoch = self.epoch(key);
+        self.review(Command::ForceEnd {
+            request_id: self.request_id(),
+            by: self.admin(),
+            key,
+            expect: ExpectedState {
+                phase: epoch.phase,
+                version: epoch.decision.map(|decision| decision.version),
+            },
+            range: None,
+            reviewed: None,
+            gone: gone.iter().map(|id| self.incarnation(*id)).collect(),
+            answers,
+            accept_loss: true,
+            reason: "they are gone".to_owned(),
+        })
+    }
+
+    /// One that no other request before the next slot has.
+    fn request_id(&self) -> [u8; 16] {
         let mut request_id = [0; 16];
         request_id[..8].copy_from_slice(&self.registry.next_slot().0.to_le_bytes());
+        request_id
+    }
+
+    fn given_up(&self, key: EpochKey) -> Command {
+        let request_id = self.request_id();
         let epoch = self.epoch(key);
         Command::AbandonEpoch {
             request_id,

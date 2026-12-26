@@ -37,6 +37,7 @@ mod recovery;
 mod relay;
 mod reports;
 mod retention;
+mod rewrite;
 mod state;
 #[cfg(any(test, feature = "testing"))]
 mod testing;
@@ -57,6 +58,7 @@ pub use machine::{
 };
 pub use peer::{Inbox, Outbox};
 pub use record::Settled;
+pub use rewrite::{Plan, RewriteError, Rewritten, rewrite, view_of};
 pub use state::SCHEMA_VERSION;
 #[cfg(any(test, feature = "testing"))]
 pub use testing::{

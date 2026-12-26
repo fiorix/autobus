@@ -1,18 +1,19 @@
 //! Clusters for deterministic tests.
 
 #[cfg(test)]
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 #[cfg(test)]
 use std::sync::{Arc, Mutex, MutexGuard};
 
 #[cfg(test)]
 use autobus_core::hash::xxh64;
-use autobus_core::id::{GenerationId, NodeId, NodeKey, ReplicaId, Roles, ShardId, Slot};
+use autobus_core::id::{GenerationId, NodeId, NodeKey, ReplicaId, Roles, Slot};
 use autobus_core::registry::{Bootstrap, Rejected};
 
+use crate::Plan;
 use crate::machine::{Registry, founding};
-use crate::record::Record;
-use crate::state::{Generation, Node, State};
+use crate::state::{Node, State};
 
 pub(crate) mod disk;
 pub(crate) mod network;
@@ -86,36 +87,24 @@ impl Registry {
     }
 
     /// Goes on in the generation `id`, of which no node has booted, once all
-    /// of them are stopped. This stands in for the recovery of a cluster that
-    /// has lost its majority.
+    /// of them are stopped, as [`rewrite`](crate::rewrite()) does with a file.
     pub fn begin_generation(&mut self, id: GenerationId) {
         let slot = self.applied().expect("a cluster");
         self.edit(|state| next_generation(state, slot, id));
     }
 }
 
-/// Goes on with `state`, which is that of `slot`, in the generation `id`.
+/// Goes on with `state`, which is that of `slot`, in the generation `id`. The
+/// same nodes vote, and none is destroyed.
 pub(crate) fn next_generation(state: &mut State, slot: Slot, id: GenerationId) {
-    let begins = Slot(slot.0 + 1);
-    state.cluster.generations.push(Generation { id, begins });
-    for shard in (0..state.cluster.shard_count).map(ShardId) {
-        state.supersede(slot, shard);
-    }
-    let window_ms = state.cluster.max_dedup_window_ms;
-    for shard in state.shards.iter_mut() {
-        shard.high_water = None;
-        shard.exclusions.clear();
-        shard.reseats.clear();
-        shard.owe_id_hold(window_ms);
-        shard.settle(slot);
-    }
-    for node in state.nodes.values_mut() {
-        node.stopped = node.boot.is_some();
-        node.up = false;
-        node.full = false;
-        node.reports.clear();
-        node.record = Record::default();
-    }
+    let votes = |node: &Node| state.cluster.voters.contains(&node.replica);
+    let voters = state.nodes.iter().filter(|(_, node)| votes(node));
+    let plan = Plan {
+        generation: id,
+        voters: voters.map(|(id, _)| *id).collect(),
+        destroyed: BTreeSet::new(),
+    };
+    state.go_on_in(slot, &plan).expect("a plan for this state");
     state.check(slot).expect("as it could have come to be");
 }
 
@@ -183,6 +172,7 @@ impl Trail {
 }
 
 /// SplitMix64.
+#[derive(Clone)]
 pub(crate) struct Random(pub u64);
 
 impl Random {

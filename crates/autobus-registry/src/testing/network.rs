@@ -1,6 +1,7 @@
 //! A whole cluster in one thread, under virtual time.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Waker;
 use std::time::Duration;
@@ -18,6 +19,8 @@ use quepaxa::{Action, Input, Outbound, Replica};
 use super::Trail;
 use super::disk::{Memory, Unsynced};
 use super::{Random, TestNode};
+#[cfg(test)]
+use crate::Rewritten;
 use crate::admission::Admitted;
 use crate::client::{Handle, Worker, connect};
 use crate::consensus::{config, genesis, member, mono_time, timestamp};
@@ -186,6 +189,19 @@ impl Network {
         seed: u64,
     ) -> Result<Self, Rejected> {
         let (group, state) = Group::found(bootstrap, voters, others)?;
+        Self::begin(&group, &state, seed)
+    }
+
+    /// The cluster that goes on in a new generation from what a recovery
+    /// `made`, once every node that takes part has installed it.
+    #[cfg(test)]
+    pub(crate) fn recovered(made: &Rewritten, seed: u64) -> Self {
+        let group = Group::recovered(made).expect("consensus can go on");
+        Self::begin(&group, &made.view, seed).expect("a state to start from")
+    }
+
+    /// Starts all nodes of `state` that are not shut out as those of `group`.
+    fn begin(group: &Group, state: &RegistryView, seed: u64) -> Result<Self, Rejected> {
         let mut network = Self {
             now: MonoTime::ZERO,
             random: Random(seed),
@@ -207,7 +223,11 @@ impl Network {
             lag: None,
             genesis: group.genesis.clone(),
         };
-        for (id, node) in state.nodes.iter() {
+        let members = state
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.state.is_member());
+        for (id, node) in members {
             let disk = Memory::default();
             let (seat, outbox) = network.seat(node.replica);
             let engine = group.join(disk.clone(), seat);
@@ -743,6 +763,7 @@ impl Network {
 /// What the voters of a new cluster start from.
 pub(crate) struct Group {
     pub genesis: Genesis,
+    through: Slot,
     state: Bytes,
     core: Bytes,
 }
@@ -762,6 +783,7 @@ impl Group {
         genesis.leader_order.clone_from(&view.cluster.voters);
         let payload = founding(bootstrap).to_bytes().into();
         let group = Self {
+            through: Slot(0),
             state: registry.snapshot().into(),
             core: decide_first(&genesis, payload).ok_or(Rejected::Invalid)?,
             genesis,
@@ -769,15 +791,61 @@ impl Group {
         Ok((group, view))
     }
 
+    /// The voters of a new generation, which begin with what `made` has.
+    #[cfg(test)]
+    fn recovered(made: &Rewritten) -> Option<Self> {
+        let genesis = made.genesis.clone();
+        let Snapshot {
+            through,
+            state,
+            core,
+        } = Snapshot::from_bytes(made.state.through, &made.snapshot)?;
+        let config = config(&genesis, *genesis.voters.first()?, [0; 32], 1_000);
+        let (last, now) = (quepaxa::Slot(through.0), timestamp(MonoTime::ZERO));
+        let replica = Replica::recover_new_cluster(config, last, core, now).ok()?;
+        Some(Self {
+            genesis,
+            through,
+            state,
+            core: replica.core_state(),
+        })
+    }
+
     /// The engine of one of them, on an empty disk.
     pub fn join(&self, disk: Memory, seat: Seat) -> Result<Engine<Memory>, OpenError> {
         let snapshot = Snapshot {
-            through: Slot(0),
+            through: self.through,
             state: self.state.clone(),
             core: self.core.clone(),
         };
         Engine::adopt(disk, seat, snapshot)
     }
+}
+
+/// The core state of the voters of `genesis` behind the slot `through`, as if
+/// they had decided nothing but empty entries that nobody proposed.
+pub(crate) fn decided_through(genesis: &Genesis, through: Slot) -> Option<Bytes> {
+    /// After the version, the flags and the name of the group comes the first
+    /// slot that is not decided.
+    const NEXT: Range<usize> = 18..26;
+    let core = decide_first(genesis, Bytes::from_static(b"first"))?;
+    let (state, _) = core.split_last_chunk::<4>()?;
+    let mut state = state.to_vec();
+    let next = through.0.checked_add(1)?;
+    debug_assert_eq!(state[NEXT], 1_u64.to_le_bytes());
+    state[NEXT].copy_from_slice(&next.to_le_bytes());
+    let sum = crc32c(&state).to_le_bytes();
+    state.extend(sum);
+    Some(state.into())
+}
+
+/// The checksum that ends a core state.
+fn crc32c(bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(!0, |crc, byte| {
+        (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+            (crc >> 1) ^ if crc & 1 == 1 { 0x82f6_3b78 } else { 0 }
+        })
+    })
 }
 
 /// Lets the voters of `genesis` decide `payload` as slot 0 and returns the

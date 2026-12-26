@@ -22,7 +22,11 @@ use super::retention::{AGE_MS, short_lived};
 use super::shut_out::{block, remove, unblock};
 use super::*;
 
+mod disaster;
+
+/// How many nodes there are at first, and at most.
 const NODES: usize = 5;
+const MOST: usize = 12;
 const MAX_OFFSET: u64 = 40;
 const WINDOW_MS: u64 = 120_000;
 
@@ -73,41 +77,41 @@ const MAX_SKEW_MS: u64 = 3_600_000;
 struct Truth {
     key: EpochKey,
     sequencer: Incarnation,
-    members: [Option<Incarnation>; NODES],
+    members: [Option<Incarnation>; MOST],
     issued: u64,
     /// Highest offset each member ever acknowledged.
-    accepted: [u64; NODES],
-    stored: [u64; NODES],
-    durable: [u64; NODES],
+    accepted: [u64; MOST],
+    stored: [u64; MOST],
+    durable: [u64; MOST],
     /// What was durable once and no longer verifies. A store knows that.
-    damaged: [u64; NODES],
+    damaged: [u64; MOST],
     /// What was copied from others once the end was fixed. A store keeps it
     /// aside, and its report does not tell of it.
-    copied: [u64; NODES],
+    copied: [u64; MOST],
     /// What came on record of each node by a receipt.
-    told: [u64; NODES],
+    told: [u64; MOST],
     /// What of it did so only after the recovery.
-    late: [u64; NODES],
+    late: [u64; MOST],
     /// Receipts that were taken, as a delayed command can carry them.
     receipts: Vec<RepairReceipt>,
     /// Highest contiguous offset ever synced.
-    history: [u64; NODES],
-    learned: [u64; NODES],
-    fenced: [bool; NODES],
-    clean: [bool; NODES],
+    history: [u64; MOST],
+    learned: [u64; MOST],
+    fenced: [bool; MOST],
+    clean: [bool; MOST],
     /// Every answer to a seal that a member ever gave.
     answers: Vec<SealAnswer>,
     /// The one report that each member gives in the boot it runs as.
-    said: [Option<(Slot, TailReport)>; NODES],
+    said: [Option<(Slot, TailReport)>; MOST],
     /// The report of the latest boot of each member that got through.
-    heard: [Option<(Slot, TailReport)>; NODES],
+    heard: [Option<(Slot, TailReport)>; MOST],
     committed: u64,
     stopped: bool,
     end: Option<u64>,
     losses: Vec<LossRange>,
     released: bool,
     /// The floor each store was told, below which it holds nothing.
-    floors: [u64; NODES],
+    floors: [u64; MOST],
     /// Since when each offset is readable, that of the start in front.
     readable: [Option<u64>; MAX_OFFSET as usize + 1],
     /// Since when all of it is, with every gap.
@@ -144,18 +148,21 @@ impl Truth {
     }
 }
 
+#[derive(Clone)]
 struct World {
     rig: Rig,
+    /// How many nodes there are.
+    nodes: usize,
     random: Random,
     /// Chooses what is tried out on copies.
     aside: Random,
     /// The epochs whose view was last compared with apply.
     compared: Vec<Arc<EpochView>>,
-    alive: [bool; NODES],
-    destroyed: [bool; NODES],
+    alive: [bool; MOST],
+    destroyed: [bool; MOST],
     /// Which nodes are blocked. Their processes go on, and nobody hears
     /// them, so they do not count as alive.
-    out: [bool; NODES],
+    out: [bool; MOST],
     epochs: Vec<Truth>,
     /// How many of the epochs are trimmed whole.
     gone: usize,
@@ -163,7 +170,7 @@ struct World {
     done: Vec<(&'static str, Command)>,
     now_ms: u64,
     /// By how much the clock of each node is ahead of that.
-    ahead: [u64; NODES],
+    ahead: [u64; MOST],
     /// The timestamp that was last told of what is trimmed.
     trim_ms: u64,
     /// The latest slot that fixed an end, also of an epoch that is gone.
@@ -180,17 +187,18 @@ impl World {
     fn new(seed: u64) -> Self {
         let mut world = Self {
             rig: short_lived(3, 1, NODES as u64),
+            nodes: NODES,
             random: Random::new(seed),
             aside: Random::new(!seed),
             compared: Vec::new(),
-            alive: [true; NODES],
-            destroyed: [false; NODES],
-            out: [false; NODES],
+            alive: std::array::from_fn(|n| n < NODES),
+            destroyed: [false; MOST],
+            out: [false; MOST],
             epochs: Vec::new(),
             gone: 0,
             done: Vec::new(),
             now_ms: 0,
-            ahead: [0; NODES],
+            ahead: [0; MOST],
             trim_ms: 0,
             decided_at: Slot(0),
             id_wait_from: None,
@@ -217,11 +225,40 @@ impl World {
         self.rig.incarnation(node as u64 + 1)
     }
 
+    /// Whether `boot` is what runs on its node, or ran there last in this
+    /// generation.
+    fn is_last(&self, boot: Incarnation) -> bool {
+        let active = self.rig.view().active_generation();
+        let is_over = active != Some(boot.generation);
+        !is_over && self.incarnation(boot.node.0 as usize - 1) == boot
+    }
+
+    /// The first node that anybody listens to.
+    fn first_heard(&self) -> Option<Incarnation> {
+        let mut last = (0..self.nodes).map(|n| self.incarnation(n));
+        last.find(|boot| self.is_last(*boot) && !self.is_banned(*boot))
+    }
+
     /// Any node whose process runs, to act as coordinator.
     fn speaker(&mut self) -> Option<Incarnation> {
-        let up: Vec<usize> = (0..NODES).filter(|n| self.alive[*n]).collect();
+        let up: Vec<usize> = (0..self.nodes).filter(|n| self.alive[*n]).collect();
         let node = *up.get(self.random.below(up.len().max(1) as u64) as usize)?;
         Some(self.incarnation(node))
+    }
+
+    /// The same if it votes, or else another one that runs and does.
+    fn voter(&mut self) -> Option<Incarnation> {
+        let from = self.speaker()?;
+        let view = self.rig.view();
+        let votes = |node: NodeId| {
+            let replica = &view.nodes[&node].replica;
+            view.cluster.voters.contains(replica)
+        };
+        let up = (0..self.nodes).filter(|n| self.alive[*n]);
+        let mut up = up.map(|n| self.incarnation(n));
+        votes(from.node)
+            .then_some(from)
+            .or_else(|| up.find(|boot| votes(boot.node)))
     }
 
     fn submit(&mut self, name: &'static str, command: Command) -> bool {
@@ -351,7 +388,7 @@ impl World {
     /// Answers of a random part of the members that run.
     fn collect(&mut self, e: usize, percent: u64) -> Vec<SealAnswer> {
         let mut answers = Vec::new();
-        for n in 0..NODES {
+        for n in 0..self.nodes {
             if self.epochs[e].members[n].is_some() && self.alive[n] && self.chance(percent) {
                 let report = self.report(e, n);
                 let with_tail = self.chance(90);
@@ -368,7 +405,7 @@ impl World {
     /// answers at another time. It is in place of what they say now, or it
     /// is all that is heard of them.
     fn mix_in_earlier(&mut self, e: usize, answers: &mut Vec<SealAnswer>) {
-        for n in 0..NODES {
+        for n in 0..self.nodes {
             let node = NodeId(n as u64 + 1);
             let given = self.epochs[e].answers.iter();
             let given = given.filter(|a| a.fence.member.node == node && a.tail.is_some());
@@ -390,7 +427,7 @@ impl World {
         let key = self.epochs[e].key;
         let running =
             |world: &Self, n: &usize| world.alive[*n] && world.epochs[e].members[*n].is_some();
-        let members: Vec<usize> = (0..NODES).filter(|n| running(self, n)).collect();
+        let members: Vec<usize> = (0..self.nodes).filter(|n| running(self, n)).collect();
         let mut said = Vec::new();
         for _ in 0..3 {
             for n in &members {
@@ -418,7 +455,7 @@ impl World {
             1 => oldest.unwrap_or(self.gone),
             _ => self.gone + self.pick(self.epochs.len() - self.gone),
         };
-        let n = self.pick(NODES);
+        let n = self.pick(self.nodes);
         let key = self.epochs[e].key;
         let phase = self.rig.epoch(key).phase;
         match self.random.below(34) {
@@ -487,7 +524,7 @@ impl World {
             20 | 21 if phase == Phase::Decided => self.recover(e),
             22 if phase != Phase::Open => self.stop(e),
             23 if phase >= Phase::Fenced => self.force(e, phase),
-            24 if self.chance(20) => (0..NODES).for_each(|n| self.kill(n, false)),
+            24 if self.chance(20) => (0..self.nodes).for_each(|n| self.kill(n, false)),
             25 if phase == Phase::Closing => self.abandon(e),
             26 if phase >= Phase::Decided => self.tell(e),
             27..=29 => self.release(),
@@ -544,9 +581,9 @@ impl World {
     /// as having it, because nobody can know.
     fn remove_some(&mut self) {
         let mut rig = self.rig.clone();
-        let mut order: Vec<usize> = (0..NODES).collect();
+        let mut order: Vec<usize> = (0..self.nodes).collect();
         self.aside.shuffle(&mut order);
-        let mut left = self.alive;
+        let (mut left, mut removed) = (self.alive, [false; MOST]);
         for n in order {
             let id = n as u64 + 1;
             left[n] = false;
@@ -556,7 +593,7 @@ impl World {
             rig.hand_votes(&[by as u32 + 1]);
             let by = by as u64 + 1;
             // By now the voters have noticed who does not run any more.
-            for silent in (0..NODES).filter(|m| !self.alive[*m]) {
+            for silent in (0..self.nodes).filter(|m| !self.alive[*m]) {
                 let silent = silent as u64 + 1;
                 if rig.is_up(silent) {
                     let suspect = Command::Suspect {
@@ -582,6 +619,8 @@ impl World {
             let fewest = state.holdings(NodeId(id)).fewest as usize;
             let outcome = rig.by(by, remove(id, node(&rig).changed, true));
             // What the node has that is still wanted, and who else has it.
+            // One that nobody was told of is missed only if nobody else in
+            // the cluster has the record, whether that one runs or not.
             let (mut has, mut is_last, mut is_told) = (false, false, true);
             for epoch in &self.epochs[self.gone..] {
                 let view = rig.epoch(epoch.key);
@@ -590,11 +629,14 @@ impl World {
                 };
                 let wanted = retained(view.floor, decision.end, &decision.losses);
                 for at in wanted.iter().flat_map(|r| r.first().get()..=r.last().get()) {
-                    let others = || (0..NODES).filter(|m| left[*m]);
+                    let others = || (0..self.nodes).filter(|m| left[*m]);
                     if holds(epoch.held(n), at) {
                         has = true;
-                        let had = |m: usize| epoch.held(m) | epoch.damaged[m];
-                        is_last |= !others().any(|m| holds(had(m), at));
+                        let had = |m: usize| holds(epoch.held(m) | epoch.damaged[m], at);
+                        let is_known = holds(epoch.known(n) | epoch.told[n], at);
+                        let mut silent = (0..self.nodes).filter(|m| *m != n && !removed[*m]);
+                        let is_there = !is_known && silent.any(had);
+                        is_last |= !others().any(had) && !is_there;
                     }
                     let told = |m: usize| epoch.known(m) | epoch.told[m];
                     is_told &= others().any(|m| holds(told(m), at));
@@ -614,6 +656,7 @@ impl World {
                         "removed"
                     };
                     *self.applied.entry(name).or_default() += 1;
+                    removed[n] = true;
                     continue;
                 }
                 Err(Rejected::StillAssigned { shards: 1 }) => {
@@ -654,7 +697,9 @@ impl World {
         };
         // Of the epochs before its own it knows only that they are over.
         let last = shard.marks.last().map(|mark| mark.through);
-        let own = |point: LogPoint| point.epoch == open.key.epoch;
+        let own = |point: LogPoint| {
+            (point.generation, point.epoch) == (open.key.generation, open.key.epoch)
+        };
         let newest_ms = if last.or(shard.floor()).is_some_and(own) {
             self.epochs[e].stamps[told as usize]
         } else {
@@ -674,7 +719,7 @@ impl World {
     /// Some of the stores hear how far the shard is trimmed by now, and
     /// delete what goes with that.
     fn trim_stores(&mut self) {
-        for n in 0..NODES {
+        for n in 0..self.nodes {
             if !self.alive[n] || self.aside.below(2) == 0 {
                 continue;
             }
@@ -708,8 +753,7 @@ impl World {
                 continue;
             }
             let (name, command) = (*name, command.clone());
-            let mut speakers = (0..NODES).map(|n| self.incarnation(n));
-            let Some(from) = speakers.find(|by| !self.is_banned(*by)) else {
+            let Some(from) = self.first_heard() else {
                 return;
             };
             let key = match &command {
@@ -832,8 +876,7 @@ impl World {
         }
         let key = epoch.key;
         let speakers: Vec<Incarnation> = answers.iter().map(|a| a.fence.answered_by).collect();
-        let running = |by: &Incarnation| self.incarnation(by.node.0 as usize - 1) == *by;
-        let over = !speakers.iter().all(running);
+        let over = !speakers.iter().all(|by| self.is_last(*by));
         let banned = speakers.iter().any(|by| self.is_banned(*by));
         let command = Command::SealClean {
             key,
@@ -847,8 +890,7 @@ impl World {
             Ok(_) => {
                 assert!(!over && !banned, "{command:?}");
                 // Any of them, if it is not the one that proposes this.
-                let from = (0..NODES).map(|n| self.incarnation(n));
-                let from = from.clone().find(|by| !self.is_banned(*by));
+                let from = self.first_heard();
                 let others = speakers.iter().filter(|by| Some(**by) != from);
                 for blocked in others {
                     let mut aside = self.rig.clone();
@@ -900,7 +942,7 @@ impl World {
         let running = self.alive[s] && self.incarnation(s) == self.epochs[e].sequencer;
         let epoch = &mut self.epochs[e];
         if running && !epoch.stopped {
-            let members = (0..NODES).filter(|n| epoch.members[*n].is_some());
+            let members = (0..self.nodes).filter(|n| epoch.members[*n].is_some());
             let all = members.map(|n| epoch.accepted[n]).min().unwrap_or(0);
             epoch.committed = epoch.committed.max(all);
         }
@@ -930,6 +972,14 @@ impl World {
         }
         self.alive[n] = false;
         let incarnation = self.incarnation(n);
+        self.close(n, graceful);
+        if graceful {
+            self.submit_as("down", incarnation, Command::Down { incarnation });
+        }
+    }
+
+    /// What the end of its process leaves on the disk of node `n`.
+    fn close(&mut self, n: usize, graceful: bool) {
         for epoch in &mut self.epochs {
             if epoch.members[n].is_none() || epoch.fenced[n] {
                 continue;
@@ -941,9 +991,6 @@ impl World {
                 epoch.stored[n] = epoch.prefix(n);
             }
         }
-        if graceful {
-            self.submit_as("down", incarnation, Command::Down { incarnation });
-        }
     }
 
     /// Brings every surviving node back and drives each superseded epoch to
@@ -951,7 +998,7 @@ impl World {
     fn settle(&mut self) {
         // Whoever is blocked comes back once somebody else runs.
         for _ in 0..2 {
-            (0..NODES).for_each(|n| self.restart(n));
+            (0..self.nodes).for_each(|n| self.restart(n));
         }
         for e in self.gone..self.epochs.len() {
             let key = self.epochs[e].key;
@@ -959,7 +1006,7 @@ impl World {
                 let phase = self.rig.epoch(key).phase;
                 if matches!(phase, Phase::Closing | Phase::Fenced) {
                     let mut answers = Vec::new();
-                    for n in 0..NODES {
+                    for n in 0..self.nodes {
                         if self.alive[n] && self.epochs[e].members[n].is_some() {
                             let tail = self.report(e, n).or_else(|| {
                                 self.kill(n, false);
@@ -976,9 +1023,11 @@ impl World {
                         commits: Vec::new(),
                         durable: Vec::new(),
                     };
-                    // Nobody answers for a lone member whose disk is gone,
+                    // Nobody answers for members whose disks are all gone,
                     // so the epoch is given up once its sequencer is over.
-                    if answers.is_empty() {
+                    if answers.is_empty() && phase == Phase::Fenced {
+                        self.force(e, phase);
+                    } else if answers.is_empty() {
                         let sequencer = self.epochs[e].sequencer;
                         let n = sequencer.node.0 as usize - 1;
                         if self.alive[n] && self.incarnation(n) == sequencer {
@@ -993,12 +1042,12 @@ impl World {
                 } else if phase == Phase::Decided {
                     // A member that missed the decision is fenced before it
                     // takes repaired records.
-                    for n in 0..NODES {
+                    for n in 0..self.nodes {
                         if self.alive[n] && self.epochs[e].members[n].is_some() {
                             self.report(e, n);
                         }
                     }
-                    (0..NODES).for_each(|n| self.repair(e, n));
+                    (0..self.nodes).for_each(|n| self.repair(e, n));
                     self.force(e, phase);
                     self.stop(e);
                     // Not everybody has to vouch for what it has.
@@ -1023,9 +1072,9 @@ impl World {
             for _ in 0..2 + self.aside.below(3) {
                 let e = self.epochs.len() - 1;
                 for _ in 0..1 + self.aside.below(8) {
-                    (0..NODES).for_each(|n| self.store(e, n));
+                    (0..self.nodes).for_each(|n| self.store(e, n));
                 }
-                (0..NODES).for_each(|n| self.sync(e, n));
+                (0..self.nodes).for_each(|n| self.sync(e, n));
                 self.release();
                 self.tick_after(10_000);
             }
@@ -1053,7 +1102,7 @@ impl World {
                 return;
             }
             let e = some[self.aside.below(some.len() as u64) as usize];
-            let n = self.aside.below(NODES as u64) as usize;
+            let n = self.aside.below(self.nodes as u64) as usize;
             match self.aside.below(12) {
                 0 => self.step(),
                 1 => self.kill(n, false),
@@ -1070,7 +1119,7 @@ impl World {
     fn wear(&mut self, e: usize) {
         let end = self.epochs[e].end.expect("decided");
         let bit = 1 << self.aside.below(end);
-        for n in 0..NODES {
+        for n in 0..self.nodes {
             let epoch = &mut self.epochs[e];
             if epoch.held(n) & bit != 0 && self.aside.below(5) != 0 {
                 epoch.durable[n] &= !bit;
@@ -1101,7 +1150,8 @@ impl World {
         (self.alive[n], self.out[n]) = (true, false);
         let is_in = self.submit_as("let in", from, unblock(node.0, changed));
         assert!(is_in, "nothing speaks against it");
-        if self.is_banned(self.incarnation(n)) || self.aside.below(3) == 0 {
+        let last = self.incarnation(n);
+        if self.is_banned(last) || !self.is_last(last) || self.aside.below(3) == 0 {
             self.kill(n, false);
             self.restart(n);
         }
@@ -1128,7 +1178,7 @@ impl World {
     /// All members of an epoch crash at once and come back with damaged
     /// disks, some of them at the same record.
     fn lose_power(&mut self, e: usize) {
-        let members = (0..NODES).filter(|n| self.epochs[e].members[*n].is_some());
+        let members = (0..self.nodes).filter(|n| self.epochs[e].members[*n].is_some());
         let members: Vec<usize> = members.collect();
         for n in &members {
             for _ in 0..self.aside.below(8) {
@@ -1200,12 +1250,12 @@ impl World {
         unmarked.edit(|state| state.shards[0].marks.clear());
         let mut unmarked = Rig::of(unmarked);
         let open = self.rig.shard().current;
-        if self.submit("tick", tick.clone()) {
+        let Some(voter) = self.voter() else { return };
+        if self.submit_as("tick", voter, tick.clone()) {
             if open.is_some() && self.rig.shard().current != open {
                 *self.applied.entry("moved").or_default() += 1;
             }
-            let Some(from) = self.speaker() else { return };
-            let _ = unmarked.apply(Some(from), tick);
+            let _ = unmarked.apply(Some(voter), tick);
             let (shard, other) = (self.rig.shard(), unmarked.shard());
             if self.rig.view().tick_seq == unmarked.view().tick_seq {
                 assert_eq!(shard.store_gate, other.store_gate);
@@ -1219,7 +1269,10 @@ impl World {
     /// sequencer or of the members themselves.
     fn history(&mut self, e: usize) -> Vec<DurableReport> {
         let mut reports = Vec::new();
-        for n in 0..NODES {
+        for n in 0..self.nodes {
+            if self.is_cut_off(e) {
+                break;
+            }
             let member = self.epochs[e].members[n];
             if member.is_some_and(|member| !self.is_banned(member)) && self.chance(60) {
                 let epoch = &self.epochs[e];
@@ -1237,7 +1290,7 @@ impl World {
         let alive = self.alive;
         let epoch = &mut self.epochs[e];
         for at in stretches {
-            if (0..NODES).any(|m| alive[m] && holds(epoch.held(m), at)) {
+            if (0..self.nodes).any(|m| alive[m] && holds(epoch.held(m), at)) {
                 epoch.copied[n] |= 1 << (at - 1);
             }
         }
@@ -1260,7 +1313,7 @@ impl World {
     fn recover_from(&mut self, e: usize, percent: u64) {
         let end = self.epochs[e].end.expect("decided");
         let mut receipts = Vec::new();
-        for n in 0..NODES {
+        for n in 0..self.nodes {
             if self.alive[n] && self.chance(percent) {
                 receipts.push((n as u64 + 1, runs(self.epochs[e].held(n) & through(end))));
             }
@@ -1274,7 +1327,7 @@ impl World {
             for (node, ranges) in receipts {
                 self.is_told(e, node as usize - 1, ranges);
             }
-            self.epochs[e].late = [0; NODES];
+            self.epochs[e].late = [0; MOST];
             self.compare_disks(e, &self.rig.epoch(self.epochs[e].key));
         }
     }
@@ -1287,7 +1340,7 @@ impl World {
         let key = self.epochs[e].key;
         let epoch = self.rig.epoch(key);
         let decision = epoch.decision.as_ref().expect("decided");
-        for n in 0..NODES {
+        for n in 0..self.nodes {
             let part = self.aside.below(1 << decision.end.get().min(MAX_OFFSET));
             let whole = self.aside.below(2) == 0;
             if self.alive[n] && self.aside.below(2) == 0 {
@@ -1431,7 +1484,7 @@ impl World {
         let view = self.rig.epoch(key);
         self.request = self.request.wrapping_add(1);
         let (range, gone, answers) = if phase == Phase::Fenced {
-            let gone: Vec<usize> = (0..NODES).filter(|n| self.destroyed[*n]).collect();
+            let gone: Vec<usize> = (0..self.nodes).filter(|n| self.destroyed[*n]).collect();
             if gone.is_empty() {
                 return;
             }
@@ -1440,7 +1493,7 @@ impl World {
             // Something the epoch should hold and no store has any more.
             let end = self.epochs[e].end.expect("decided");
             let floor = view.floor.get();
-            let held = (0..NODES).fold(0, |held, n| held | self.epochs[e].held(n));
+            let held = (0..self.nodes).fold(0, |held, n| held | self.epochs[e].held(n));
             let decision = view.decision.as_ref().expect("decided");
             let missing = (floor + 1..=end)
                 .filter(|at| !holds(held, *at))
@@ -1449,7 +1502,7 @@ impl World {
             let Some(range) = runs(missing).first().copied() else {
                 return;
             };
-            (Some(range), (0..NODES).collect(), Vec::new())
+            (Some(range), (0..self.nodes).collect(), Vec::new())
         };
         let command = Command::ForceEnd {
             request_id: [self.request; 16],
@@ -1507,9 +1560,15 @@ impl World {
 
     /// Whether nobody listens to `incarnation` any more.
     fn is_banned(&self, incarnation: Incarnation) -> bool {
-        let node = incarnation.node;
-        let is_banned = self.rig.view().nodes[&node].banned.contains(&incarnation);
-        self.out[node.0 as usize - 1] || is_banned
+        let view = self.rig.view();
+        let node = &view.nodes[&incarnation.node];
+        !node.state.is_member() || node.banned.contains(&incarnation)
+    }
+
+    /// Whether all processes of epoch `e` are of a generation that is over,
+    /// and with them whatever they knew and nobody had written down.
+    fn is_cut_off(&self, e: usize) -> bool {
+        self.rig.view().active_generation() != Some(self.epochs[e].key.generation)
     }
 
     /// What the sequencer says to have committed, unless nobody may pass it
@@ -1517,7 +1576,7 @@ impl World {
     fn commits(&self, e: usize) -> Vec<CommitReport> {
         let epoch = &self.epochs[e];
         let report = self.rig.commit(epoch.key, epoch.committed);
-        let is_heard = !self.is_banned(epoch.sequencer);
+        let is_heard = !self.is_banned(epoch.sequencer) && !self.is_cut_off(e);
         is_heard.then_some(report).into_iter().collect()
     }
 
@@ -1537,7 +1596,7 @@ impl World {
             if self.epochs.iter().any(|known| known.key == epoch.key) {
                 continue;
             }
-            let mut members = [None; NODES];
+            let mut members = [None; MOST];
             for replica in &epoch.replicas {
                 members[replica.node.0 as usize - 1] = Some(*replica);
             }
@@ -1546,27 +1605,27 @@ impl World {
                 sequencer: epoch.sequencer,
                 members,
                 issued: 0,
-                accepted: [0; NODES],
-                stored: [0; NODES],
-                durable: [0; NODES],
-                damaged: [0; NODES],
-                copied: [0; NODES],
-                told: [0; NODES],
-                late: [0; NODES],
+                accepted: [0; MOST],
+                stored: [0; MOST],
+                durable: [0; MOST],
+                damaged: [0; MOST],
+                copied: [0; MOST],
+                told: [0; MOST],
+                late: [0; MOST],
                 receipts: Vec::new(),
-                history: [0; NODES],
-                learned: [0; NODES],
-                fenced: [false; NODES],
-                clean: [true; NODES],
+                history: [0; MOST],
+                learned: [0; MOST],
+                fenced: [false; MOST],
+                clean: [true; MOST],
                 answers: Vec::new(),
-                said: [const { None }; NODES],
-                heard: [const { None }; NODES],
+                said: [const { None }; MOST],
+                heard: [const { None }; MOST],
                 committed: 0,
                 stopped: false,
                 end: None,
                 losses: Vec::new(),
                 released: false,
-                floors: [0; NODES],
+                floors: [0; MOST],
                 readable: [None; MAX_OFFSET as usize + 1],
                 whole: None,
                 stamps: [0; MAX_OFFSET as usize + 1],
@@ -1601,10 +1660,20 @@ impl World {
             self.decided_at = self.decided_at.max(decision.decided_at);
             let end = decision.end.get();
             let unasked = epoch.evidence.forced.is_empty() && epoch.evidence.abandoned.is_none();
+            let decided_in = view.cluster.generation_at(decision.decided_at);
+            let is_cut_off = decided_in != Some(epoch.key.generation);
+            if is_cut_off {
+                // The rest can have been denied before, and consumers can
+                // have gone on behind it.
+                assert!(end <= truth.committed, "nobody proved {end}");
+            }
             if truth.end.is_none() && unasked && !decision.losses.is_empty() {
                 // Nobody gave anything up, so a record is lost only if it
                 // is on no disk, as far as the disks could be read.
-                let kept = (0..NODES).fold(0, |all, n| all | truth.known(n));
+                let mut kept = (0..self.nodes).fold(0, |all, n| all | truth.known(n));
+                if is_cut_off {
+                    kept &= through(epoch.committed_prefix.get());
+                }
                 let mut lost = decision.losses.iter();
                 let wrong = lost
                     .find(|l| (1..=MAX_OFFSET).any(|at| l.contains(offset(at)) && holds(kept, at)));
@@ -1649,10 +1718,12 @@ impl World {
             if releasing {
                 for at in (floor + 1..=end).filter(|at| !lost(*at)) {
                     let proven = at <= truth.committed
-                        && (0..NODES)
+                        && (0..self.nodes)
                             .filter(|n| truth.members[*n].is_some())
                             .all(|n| truth.history[n] >= at);
-                    let copies = (0..NODES).filter(|n| holds(truth.held(*n), at)).count();
+                    let copies = (0..self.nodes)
+                        .filter(|n| holds(truth.held(*n), at))
+                        .count();
                     let need = truth.members.iter().flatten().count();
                     assert!(
                         proven || copies >= need,
@@ -1706,8 +1777,7 @@ impl World {
         key: EpochKey,
         command: Command,
     ) -> Option<(Outcome, EpochView)> {
-        let mut speakers = (0..NODES).map(|n| self.incarnation(n));
-        let from = speakers.find(|by| !self.is_banned(*by))?;
+        let from = self.first_heard()?;
         let slot = registry.next_slot();
         let proposal = Proposal {
             version: 1,
@@ -1760,7 +1830,7 @@ impl World {
                 continue;
             }
             let may_hold = epoch.may_hold(range);
-            for n in 0..NODES {
+            for n in 0..self.nodes {
                 let node = NodeId(n as u64 + 1);
                 let truth = &self.epochs[e];
                 let copied = holds(truth.told[n] & truth.held(n), at);
@@ -1783,7 +1853,7 @@ impl World {
             let members = epoch.replicas.iter().enumerate();
             let gone = members.filter(|(at, _)| given_up >> at & 1 == 1);
             let gone: BTreeSet<NodeId> = gone.map(|(_, member)| member.node).collect();
-            let found = epoch.review(&gone);
+            let found = epoch.review(&gone, self.rig.view().active_generation());
             let mut command = self.force_of(epoch, &gone);
             if let Command::ForceEnd { reviewed, .. } = &mut command {
                 *reviewed = Some(found.clone().unwrap_or(ReviewedEnd {
@@ -1844,7 +1914,7 @@ impl World {
         if let Some(node) = holders.iter().nth(left_out) {
             all_but_one.remove(node);
         }
-        let nodes = (1..=NODES as u64).map(NodeId);
+        let nodes = (1..=self.nodes as u64).map(NodeId);
         let some = nodes.filter(|_| self.aside.below(2) == 0).collect();
         for named in [holders.clone(), all_but_one, some] {
             let mut command = self.force_of(epoch, &named);

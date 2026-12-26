@@ -1,0 +1,559 @@
+//! What a new generation begins with, made out of a snapshot of the last one.
+
+use autobus_core::position::LogPoint;
+use autobus_core::registry::{Genesis, NodeView, Phase, Rebind, VoterChange};
+use bytes::Bytes;
+
+use super::cluster::{Cluster, around, cluster};
+use super::moves::limits;
+use super::retention::{hand_over, members, release, short_lived};
+use super::voters::{ids, promote};
+use super::*;
+use crate::consensus::{Checkpoint, genesis_of};
+use crate::testing::network::decided_through;
+use crate::transfer::Snapshot;
+use crate::{Admitted, Network, OpenError, Plan, RewriteError, Rewritten, rewrite, view_of};
+
+const NEXT: GenerationId = GenerationId([0x22; 16]);
+
+/// A new generation in which `voters` vote. The first of them leads, and
+/// the nodes `destroyed` never come back.
+pub(super) fn plan(voters: &[u64], destroyed: &[u64]) -> Plan {
+    Plan {
+        generation: NEXT,
+        voters: voters.iter().copied().map(NodeId).collect(),
+        destroyed: destroyed.iter().copied().map(NodeId).collect(),
+    }
+}
+
+/// What a node has that applied the same as `rig`.
+fn export(rig: &Rig) -> (Bytes, Genesis) {
+    let (through, view) = (rig.applied(), rig.view());
+    let generation = view.active_generation().expect("bootstrapped");
+    let voters = view.cluster.voters.clone();
+    let genesis = genesis_of(generation, voters.clone(), voters);
+    let snapshot = Snapshot {
+        through,
+        state: rig.registry.snapshot().into(),
+        core: decided_through(&genesis, through).expect("decided"),
+    };
+    (snapshot.to_bytes(), genesis)
+}
+
+/// Goes on from `rig` as `plan` says, with all that is left of it in a file.
+pub(super) fn recovered(rig: &Rig, plan: &Plan) -> (Rig, Rewritten) {
+    let (snapshot, genesis) = export(rig);
+    let made = rewrite(&snapshot, &genesis, plan).expect("a plan for this cluster");
+    let state = Checkpoint::from_bytes(&made.snapshot)
+        .expect("decodes")
+        .state;
+    let registry = Registry::from_snapshot(&state).expect("decodes");
+    (Rig::of(registry), made)
+}
+
+fn boot_all(rig: &mut Rig, nodes: std::ops::RangeInclusive<u64>) {
+    for node in nodes {
+        rig.boot(node);
+    }
+}
+
+fn refusal(rig: &Rig, plan: &Plan) -> RewriteError {
+    let (snapshot, genesis) = export(rig);
+    rewrite(&snapshot, &genesis, plan).expect_err("nobody can carry that out")
+}
+
+#[test]
+fn a_new_generation_names_its_voters_and_where_it_comes_from() {
+    let mut rig = Rig::new(3, 2, 5);
+    rig.hand_votes(&[1, 2, 3]);
+    let (snapshot, genesis) = export(&rig);
+    let (before, view) = view_of(&snapshot, &genesis).expect("reads");
+    assert_eq!(format!("{view:?}"), format!("{:?}", rig.view()));
+    assert_eq!(before.sha256, rig.registry.digest());
+    let through = rig.applied();
+    assert_eq!((before.generation, before.through), (GENERATION, through));
+
+    let plan = plan(&[5, 1, 4], &[2, 3]);
+    let (next, made) = recovered(&rig, &plan);
+    let new = &made.genesis;
+    assert_eq!((new.generation, &new.voters), (NEXT, &ids(&[1, 4, 5])));
+    assert_eq!(new.leader_order, ids(&[5, 1, 4]));
+    let limits = |genesis: &Genesis| (genesis.max_entry_bytes, genesis.max_message_bytes);
+    assert_eq!(limits(new), limits(&crate::genesis(NEXT, ReplicaId(1))));
+    let digest = next.registry.digest();
+    assert_eq!(made.state.sha256, digest);
+    assert_ne!(digest, before.sha256);
+    let state = (made.state.generation, made.state.through, made.state.schema);
+    assert_eq!(state, (NEXT, through, before.schema));
+
+    let cluster = &made.view.cluster;
+    assert_eq!(cluster.voters, new.voters);
+    assert_eq!((cluster.elected, &cluster.change), (through, &None));
+    assert_eq!(cluster.generations, [GENERATION, NEXT]);
+    assert_eq!(cluster.begins, [Slot(0), Slot(through.0 + 1)]);
+    // Whoever gets the file reads the same, and nobody else's genesis fits.
+    let (state, view) = view_of(&made.snapshot, new).expect("reads");
+    assert_eq!(state, made.state);
+    assert_eq!(format!("{view:?}"), format!("{:?}", made.view));
+    assert!(matches!(
+        view_of(&made.snapshot, &genesis),
+        Err(OpenError::Unfit(_))
+    ));
+
+    // Consensus goes on from the same as before, and nothing is left to
+    // chance.
+    let core = |bytes: &Bytes| Checkpoint::from_bytes(bytes).expect("decodes").core;
+    assert_eq!(core(&made.snapshot), core(&snapshot));
+    let again = rewrite(&snapshot, &genesis, &plan).expect("again");
+    assert_eq!(again.snapshot, made.snapshot);
+    assert_eq!((again.genesis, again.state), (made.genesis, made.state));
+}
+
+#[test]
+fn a_plan_that_nobody_can_carry_out_says_why() {
+    let mut rig = Rig::new(1, 1, 6);
+    rig.hand_votes(&[1]);
+    rig.block(4, true).expect("blocked");
+    rig.finish_all();
+    rig.block(5, true).expect("blocked");
+    rig.finish_all();
+    rig.remove(5, true).expect("removed");
+    let known = Plan {
+        generation: GENERATION,
+        ..plan(&[1], &[])
+    };
+    let used = format!("the cluster has already been in generation {GENERATION}");
+    for (plan, text) in [
+        (known, used.as_str()),
+        (plan(&[], &[1]), "no voter is named"),
+        (plan(&[1; 1_025], &[]), "there can be at most 1024 voters"),
+        (plan(&[1, 2, 1], &[]), "node 1 is named twice as a voter"),
+        (plan(&[1, 9], &[]), "the snapshot does not know node 9"),
+        (plan(&[1], &[3, 9]), "the snapshot does not know node 9"),
+        (
+            plan(&[2, 3], &[3]),
+            "node 3 cannot both vote and be destroyed",
+        ),
+        (
+            plan(&[1, 4], &[]),
+            "node 4 cannot vote, because it is blocked",
+        ),
+        (plan(&[5], &[]), "node 5 cannot vote, because it is removed"),
+    ] {
+        assert_eq!(refusal(&rig, &plan).to_string(), text);
+    }
+    recovered(&rig, &plan(&[6, 3], &[1, 2, 4, 5]));
+}
+
+#[test]
+fn a_snapshot_that_nothing_can_go_on_from_is_refused() {
+    let rig = Rig::new(3, 1, 3);
+    let (snapshot, genesis) = export(&rig);
+    let plan = plan(&[1], &[]);
+    let unfit = |snapshot: &Bytes, genesis: &Genesis, what: &str| {
+        let read = view_of(snapshot, genesis).err();
+        let made = rewrite(snapshot, genesis, &plan).err();
+        let (Some(OpenError::Unfit(why)), Some(RewriteError::Snapshot(error))) = (read, made)
+        else {
+            panic!("{what} is taken");
+        };
+        assert!(why.contains(what), "{why}");
+        assert_eq!(error.to_string(), format!("unfit registry snapshot: {why}"));
+    };
+    for short in [0, 3, 100, snapshot.len() - 1] {
+        unfit(&snapshot.slice(..short), &genesis, "does not decode");
+    }
+    let other = Genesis {
+        generation: NEXT,
+        ..genesis.clone()
+    };
+    unfit(&snapshot, &other, "another generation");
+    let nobody = Genesis {
+        voters: Vec::new(),
+        ..genesis.clone()
+    };
+    unfit(&snapshot, &nobody, "names no voter");
+
+    let through = rig.applied();
+    let pack = |registry: &Registry, genesis: &Genesis, core_through| {
+        let snapshot = Snapshot {
+            through,
+            state: registry.snapshot().into(),
+            core: decided_through(genesis, core_through).expect("decided"),
+        };
+        snapshot.to_bytes()
+    };
+    let earlier = pack(&rig.registry, &genesis, Slot(through.0 - 1));
+    unfit(&earlier, &genesis, "another slot");
+    let mut other = rig.registry.clone();
+    other.edit(|state| state.cluster.voters = ids(&[1, 2]));
+    let strange = pack(&other, &genesis, through);
+    unfit(&strange, &genesis, "other voters");
+    let mut wrong = rig.registry.clone();
+    wrong.edit(|state| state.next_node = NodeId(1));
+    let wrong = pack(&wrong, &genesis, through);
+    assert!(view_of(&wrong, &genesis).is_err());
+}
+
+/// Nothing goes on that somebody did in the generation before, and what is
+/// known of the past stays.
+#[test]
+fn whatever_was_under_way_is_over() {
+    let mut rig = Rig::new(3, 4, 6);
+    rig.hand_votes(&[1, 2, 3]);
+    let closed = hand_over(&mut rig, 5);
+    rig.capacity(4, true).expect("noted");
+    let silent = Command::Suspect {
+        target: rig.incarnation(5),
+        seq: 1,
+        failed: autobus_core::id::Paths::HEARTBEAT,
+    };
+    rig.by(1, silent).expect("noted");
+    let expect = rig.view().cluster.configured;
+    rig.run(super::moves::set_config(expect, limits(1, 0), false))
+        .expect("changed");
+    let elected = rig.view().cluster.elected;
+    rig.run(promote(elected.0, &[4])).expect("recorded");
+    rig.run(super::rebalance::rebalance(Slot(0)))
+        .expect("begun");
+    let before = rig.view();
+    let change = before.cluster.change.as_ref();
+    assert!(change.is_some_and(|change: &VoterChange| change.effective.is_none()));
+    assert!(
+        before
+            .cluster
+            .rebalance
+            .is_some_and(|last| last.next.is_some())
+    );
+    assert!(!before.nodes[&NodeId(5)].suspected_by.is_empty());
+
+    let (rig, made) = recovered(&rig, &plan(&[1, 4], &[2]));
+    let (slot, now) = (rig.applied(), made.view);
+    assert_eq!(
+        (now.cluster.change.clone(), now.cluster.elected),
+        (None, slot)
+    );
+    assert_eq!(now.cluster.rebalance.and_then(|last| last.next), None);
+    let kept = |view: &RegistryView| {
+        let cluster = &view.cluster;
+        let settings = (cluster.settings.clone(), cluster.configured);
+        (settings, view.time_ms, view.tick_seq, view.keys.len())
+    };
+    assert_eq!(kept(&now), kept(&before));
+    for (id, node) in now.nodes.iter() {
+        let was = &before.nodes[id];
+        assert!(
+            !node.up && !node.full && node.suspected_by.is_empty(),
+            "{node:?}"
+        );
+        assert_eq!(
+            (node.boot, node.replica, node.key),
+            (was.boot, was.replica, was.key)
+        );
+        assert_eq!(rig.incarnation(id.0).generation, GENERATION);
+    }
+    assert_eq!((now.has_place(), now.moves().waiting), (false, 0));
+    for shard in &now.shards {
+        assert_eq!(shard.current, None);
+        let last = shard.epochs.last().expect("assigned once");
+        assert_eq!((last.phase, last.superseded), (Phase::Closing, Some(slot)));
+        let generation = NEXT;
+        let recovery = StopEvidence::Recovery { generation };
+        assert_eq!(last.evidence.stop, Some(recovery));
+        assert!(last.stopped);
+    }
+    // Every shard can have accepted something since, also an idle one. So
+    // its IDs come back a whole window after the last handoff.
+    let window_ms = now.cluster.max_dedup_window_ms;
+    for shard in &rig.registry.state().expect("a cluster").shards {
+        assert_eq!(shard.pending_loss_window_ms, Some(window_ms));
+    }
+    // What had its end keeps it, and so does whoever stopped it.
+    let (was, is) = (before.epoch(closed), now.epoch(closed));
+    assert_eq!(format!("{is:?}"), format!("{was:?}"));
+}
+
+/// No command says that a cluster was recovered. Whoever takes one that does
+/// would believe it of a sequencer that still runs.
+#[test]
+fn nobody_reports_a_recovery() {
+    let mut rig = Rig::new(3, 1, 3);
+    let key = rig.current();
+    let sequencer = rig.epoch(key).sequencer;
+    rig.reseat(&[], 0).expect("reseat");
+    let generation = GENERATION;
+    let evidence = StopEvidence::Recovery { generation };
+    let stop = Command::StopSequencer {
+        key,
+        sequencer,
+        evidence,
+    };
+    assert_eq!(rig.run(stop), Err(Rejected::Invalid));
+    assert!(!rig.epoch(key).stopped);
+}
+
+#[test]
+fn a_destroyed_node_is_blocked_with_the_last_process_that_ran_there() {
+    let mut rig = Rig::new(1, 1, 6);
+    rig.hand_votes(&[1]);
+    for node in [5, 6] {
+        rig.block(node, true).expect("blocked");
+        rig.finish_all();
+    }
+    rig.remove(5, true).expect("removed");
+    let before = rig.view();
+    let last = rig.incarnation(2);
+    let (mut rig, _) = recovered(&rig, &plan(&[1], &[2, 5, 6]));
+    let slot = rig.applied();
+    let now = rig.view();
+    let node = |view: &RegistryView, id| -> NodeView { view.nodes[&NodeId(id)].clone() };
+    let state = |id| (node(&now, id).state, node(&now, id).changed);
+    let was = |id| (node(&before, id).state, node(&before, id).changed);
+    assert_eq!(state(2), (NodeState::Blocked, slot));
+    assert_eq!((state(1), state(3)), (was(1), was(3)));
+    // For these two somebody had decided that before.
+    assert_eq!((state(5), state(6)), (was(5), was(6)));
+    assert_eq!(state(5).0, NodeState::Removed);
+    let banned = |id| node(&now, id).banned.clone();
+    assert!(banned(2).contains(&last) && banned(3).is_empty());
+    assert!(banned(6).contains(&rig.incarnation(6)));
+
+    // Whoever finds it after all lets it in as any other that is blocked.
+    let boot = rig.boot_command(2);
+    assert_eq!(rig.apply(None, boot), Err(Rejected::NotPermitted));
+    rig.boot(1);
+    rig.unblock(2).expect("let in");
+    rig.boot(2);
+    assert!(rig.is_up(2) && rig.view().is_banned(last));
+}
+
+/// The members did not hear of a commit that was told of when it was to be
+/// trimmed some day. Consumers can have read everything through there.
+#[test]
+fn a_mark_is_a_commit_as_well() {
+    let ends_at = |tails: [u64; 3], said_clean: Option<u64>| {
+        let mut rig = short_lived(3, 1, 3);
+        let key = rig.current();
+        release(&mut rig, key, 6).expect("noted");
+        let point = LogPoint {
+            generation: GENERATION,
+            epoch: key.epoch,
+            offset: offset(6),
+        };
+        let marks = &rig.shard().marks;
+        assert_eq!(marks.last().map(|mark| mark.through), Some(point));
+        if let Some(end) = said_clean {
+            rig.edit(|state| {
+                let slot = Slot(state.shards[0].epochs[0].created.0 + 1);
+                state.supersede(slot, S0);
+            });
+            let answers = rig.answers(key, &[(1, tail(true, end, 0))]);
+            rig.run(Command::Fenced { key, answers }).expect("fenced");
+        }
+        let (mut rig, _) = recovered(&rig, &plan(&[1], &[]));
+        boot_all(&mut rig, 1..=3);
+        let said = tails.map(|end| tail(said_clean == Some(end), end, 0));
+        let said = [1, 2, 3].into_iter().zip(said);
+        let command = rig.decided(key, &said.collect::<Vec<_>>());
+        rig.run(command).expect("decided");
+        let decision = rig.epoch(key).decision.expect("decided");
+        (decision.end.get(), decision.losses[0].first().get())
+    };
+    assert_eq!(ends_at([9, 8, 9], None), (6, 7));
+    // Below it every member has all that was committed.
+    assert_eq!(ends_at([4, 5, 4], None), (5, 6));
+    // One of the two cannot be true, and still the epoch has to end.
+    assert_eq!(ends_at([4, 4, 4], Some(4)), (4, 5));
+}
+
+/// Of an epoch whose end is on record nothing is lost with the later slots.
+#[test]
+fn an_end_that_is_known_stays() {
+    let mut rig = Rig::new(3, 1, 4);
+    let key = rig.current();
+    let nodes = members(&rig, key);
+    rig.reseat(&[], 0).expect("reseat");
+    let ends = [9, 5, 7];
+    let tails = [0, 1, 2].map(|at| (nodes[at], tail(false, ends[at], 2)));
+    let command = rig.decided(key, &tails);
+    rig.run(command).expect("decided");
+    let decision = rig.epoch(key).decision;
+    let (mut rig, _) = recovered(&rig, &plan(&[1, 2, 3], &[]));
+    let epoch = rig.epoch(key);
+    assert_eq!((epoch.phase, epoch.stopped), (Phase::Decided, true));
+    assert_eq!(epoch.decision, decision);
+    assert!(decision.is_some_and(|decision| decision.end == offset(9)));
+    boot_all(&mut rig, 1..=4);
+    let whole = [range(3, 9)];
+    let holders: Vec<_> = nodes.iter().map(|node| (*node, &whole[..])).collect();
+    let command = rig.recovered(key, &holders);
+    rig.run(command).expect("recovered");
+    // The one that was open then has to end first.
+    assert_eq!(rig.unresolved(), [S0]);
+}
+
+/// The first of them is what stopped the sequencer. The second one stops
+/// what ran since.
+#[test]
+fn a_second_recovery_leaves_the_first_one_as_it_is() {
+    let rig = Rig::new(3, 1, 3);
+    let old = rig.current();
+    let (mut rig, _) = recovered(&rig, &plan(&[1, 2, 3], &[]));
+    boot_all(&mut rig, 1..=3);
+    let current = rig.current();
+    let last = GenerationId([0x33; 16]);
+    let again = Plan {
+        generation: last,
+        ..plan(&[2, 3], &[1])
+    };
+    let (mut rig, made) = recovered(&rig, &again);
+    let stop = |rig: &Rig, key| rig.epoch(key).evidence.stop.clone();
+    let by = |generation| Some(StopEvidence::Recovery { generation });
+    assert_eq!((stop(&rig, old), stop(&rig, current)), (by(NEXT), by(last)));
+    assert_eq!(made.view.cluster.generations, [GENERATION, NEXT, last]);
+    let known = Plan {
+        generation: NEXT,
+        ..plan(&[2], &[])
+    };
+    assert!(matches!(
+        refusal(&rig, &known),
+        RewriteError::KnownGeneration(NEXT)
+    ));
+    // Both are gone with the node, as far as nobody else has them.
+    for node in [2, 3] {
+        rig.boot(node);
+    }
+    for key in [old, current] {
+        let tails = [2, 3].map(|node| (node, tail(true, 4, 4)));
+        let answers = rig.answers(key, &tails);
+        let missing = vec![NodeId(1)];
+        let command = rig.seal_clean(key, &tails);
+        let refused = Err(Rejected::IncompleteEvidence { missing });
+        assert_eq!(rig.by(2, command), refused);
+        rig.by(2, Command::Fenced { key, answers }).expect("fenced");
+        let command = rig.without(key, &[1], Vec::new());
+        rig.by(2, command).expect("forced");
+        let decision = rig.epoch(key).decision.expect("decided");
+        assert_eq!(decision.end, offset(4));
+    }
+}
+
+/// Real registries stop, one of them is copied, and others go on from that.
+fn lose_two_of_three(seed: u64) -> (Cluster, Rewritten) {
+    let mut network = cluster(3, 2, 2, seed);
+    network.boot_all();
+    for _ in 0..3 {
+        let command = network.tick(NodeId(1));
+        network.submit(NodeId(1), command).expect("ticks");
+    }
+    // Nodes 1 and 2 decide with node 3 what the others do not hear of.
+    for (from, to) in [(1, 4), (2, 4), (3, 4), (5, 4)] {
+        network.cut(NodeId(from), NodeId(to));
+    }
+    let command = network.tick(NodeId(1));
+    network.submit(NodeId(1), command).expect("ticks");
+    let ahead = network.view(NodeId(1)).applied;
+    for node in 1..=5 {
+        network.crash(NodeId(node));
+    }
+    let voters = ids(&[1, 2, 3]);
+    let genesis = genesis_of(GENERATION, voters.clone(), voters);
+    let seen = crate::inspect::look(network.disk(NodeId(4)), &genesis, ReplicaId(4));
+    let export = seen.export().expect("exported");
+    assert!(export.state.through < ahead, "it missed nothing");
+    let made = rewrite(&export.bytes, &genesis, &plan(&[4, 3, 5], &[1, 2]));
+    let made = made.expect("made");
+    (around(Network::recovered(&made, seed)), made)
+}
+
+#[test]
+fn real_registries_go_on_in_the_new_generation() {
+    for seed in 0..4 {
+        let (mut network, made) = lose_two_of_three(seed);
+        assert_eq!(network.up(), [3, 4, 5].map(NodeId));
+        network.boot_all();
+        let view = network.view(NodeId(5));
+        let begins = Slot(made.state.through.0 + 1);
+        for node in [3, 4, 5] {
+            let boot = view.incarnation(NodeId(node)).expect("booted");
+            assert!(boot.generation == NEXT && boot.boot_slot >= begins);
+        }
+        // Two of the three are a majority, and the lost ones are not missed.
+        network.crash(NodeId(4));
+        let command = network.tick(NodeId(3));
+        let ticked = network.submit(NodeId(3), command);
+        assert!(matches!(ticked, Ok(Applied::Tick { .. })), "{ticked:?}");
+        network.restart(NodeId(4)).expect("opens");
+        network.boot(NodeId(4), 9);
+        network.level();
+    }
+}
+
+/// The registry of a node is lost before it has run in the new generation.
+/// Its store knows the last boot of the one before, and so does the cluster.
+#[test]
+fn a_survivor_gets_another_registry_before_its_first_boot() {
+    let (mut network, made) = lose_two_of_three(7);
+    let node = NodeId(5);
+    let last_boot = made.view.incarnation(node);
+    assert!(last_boot.is_some_and(|boot| boot.generation == GENERATION));
+    network.crash(node);
+    // The others vote without it first.
+    let seed = NodeId(3);
+    network.boot(NodeId(4), 1);
+    network.boot(seed, 2);
+    let elected = network.view(seed).cluster.elected;
+    let demoted = super::leaving::demote(elected.0, node.0);
+    network.submit(seed, demoted).expect("recorded");
+    super::voters::settle(&mut network, seed);
+    assert_eq!(network.view(seed).cluster.voters, ids(&[3, 4]));
+
+    let ask = |generation, last_boot| Command::Rebind {
+        generation,
+        node,
+        expect: ReplicaId(5),
+        operation: [7; 16],
+        last_boot,
+    };
+    let current = last_boot.map(|boot| boot.boot_slot);
+    let same_slot = last_boot.map(|boot| Incarnation {
+        generation: NEXT,
+        ..boot
+    });
+    for wrong in [None, same_slot] {
+        let refused = network.submit(seed, ask(NEXT, wrong));
+        assert_eq!(refused, Err(Rejected::StaleBoot { current }));
+    }
+    let replica = ReplicaId(6);
+    let rebound = network.submit(seed, ask(NEXT, last_boot));
+    assert_eq!(rebound, Ok(Applied::Rebind { replica }));
+    network.catch_up(seed);
+    let view = network.view(seed);
+    let known = &view.nodes[&node];
+    let previous = ReplicaId(5);
+    let operation = [7; 16];
+    let last = Rebind {
+        operation,
+        previous,
+    };
+    assert_eq!((known.replica, known.rebind), (replica, Some(last)));
+    let admitted = |last_boot| Admitted {
+        key: known.key,
+        node,
+        replica,
+        genesis: made.genesis.clone(),
+        through: view.applied,
+        last_boot,
+        ..super::admission::second()
+    };
+    let through = view.applied;
+    let snapshot = network.read_snapshot(node, seed, through).expect("arrives");
+    for wrong in [None, same_slot] {
+        let refused = network.join(admitted(wrong), snapshot.clone());
+        assert!(matches!(refused, Err(OpenError::Unfit(_))), "{refused:?}");
+    }
+    network.join(admitted(last_boot), snapshot).expect("joins");
+    let boot = network.boot(node, 3);
+    assert_eq!(boot.generation, NEXT);
+    network.level();
+}
