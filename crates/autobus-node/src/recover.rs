@@ -439,12 +439,8 @@ impl<'a> Source<'a> {
         if let Some(last) = last.filter(|last| last.boot_slot > through) {
             return later("its store", last.boot_slot);
         }
-        let generation = self.state.generation;
-        let known = known.boot.map(|boot_slot| Incarnation {
-            generation,
-            node,
-            boot_slot,
-        });
+        // It can have taken part in this generation without a start in it.
+        let known = self.view.incarnation(node);
         if last != known {
             return Err(format!(
                 "its store ran last in {}, and the last start that the cluster knows is {}: it \
@@ -584,7 +580,9 @@ impl Stopped {
 mod tests {
     use autobus_core::id::{ClientKey, ClusterId, Roles};
     use autobus_core::registry::{Bootstrap, Settings, VoterChange};
+    use autobus_core::store::Startup;
     use autobus_registry::{ScriptedRegistry, TestNode};
+    use autobus_storage::inspect::Checked;
 
     use super::*;
 
@@ -647,6 +645,22 @@ mod tests {
         }
     }
 
+    fn checked(highest_slot: Slot) -> Checked {
+        Checked {
+            startup: Startup {
+                last_boot: None,
+                clean_shutdown: false,
+                highest_slot,
+                full: false,
+                epochs: Vec::new(),
+                copies: Vec::new(),
+            },
+            missing_copies: Vec::new(),
+            unknown_files: Vec::new(),
+            repairs: Vec::new(),
+        }
+    }
+
     #[test]
     fn only_a_node_that_knows_of_nothing_later_goes_on_from_a_snapshot() {
         let mut view = view();
@@ -666,6 +680,35 @@ mod tests {
         for highest in [boot, end] {
             assert_eq!(covers(node, key, store(node, Some(boot), highest)), Ok(()));
         }
+        // A copy names a later slot than the journal does.
+        let mut ahead = store(node, Some(boot), boot);
+        ahead.checked = Some(checked(Slot(end.0 + 1)));
+        let refusal = covers(node, key, ahead).expect_err("a later copy");
+        assert!(refusal.contains("latest state"), "{refusal}");
+        // The cluster was recovered once before, and the node has not run
+        // since. A start of that slot in the new generation never was.
+        let next = GenerationId([9; 16]);
+        let mut second = (*view).clone();
+        let cluster = Arc::make_mut(&mut second.cluster);
+        cluster.generations.push(next);
+        cluster.begins.push(Slot(boot.0 + 1));
+        let second = Source {
+            state: Digest {
+                generation: next,
+                ..digest(end, 0)
+            },
+            digests: &[],
+            view: Arc::new(second),
+        };
+        let old = store(node, Some(boot), end);
+        assert_eq!(second.covers(node, key, &old, None), Ok(()));
+        let mut other = old;
+        other.last_boot = other.last_boot.map(|boot| Incarnation {
+            generation: next,
+            ..boot
+        });
+        let refusal = second.covers(node, key, &other, None);
+        assert!(refusal.expect_err("another history").contains("set back"));
         let later = Slot(end.0 + 1);
         for (why, node, key, store) in [
             ("no such node", NodeId(9), key, store(node, Some(boot), end)),
