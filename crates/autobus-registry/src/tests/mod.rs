@@ -145,6 +145,14 @@ pub(crate) struct Rig {
 /// Every one of so many states is compared with all that follow.
 const PAST_INTERVAL: u64 = 50;
 
+/// The nonce of a boot of `node` that is ordered for `slot`.
+fn nonce_at(node: u64, slot: Slot) -> [u8; 16] {
+    let mut nonce = [0; 16];
+    nonce[..8].copy_from_slice(&slot.0.to_le_bytes());
+    nonce[8] = node as u8;
+    nonce
+}
+
 impl Rig {
     /// `nodes` identical nodes, all booted, so every shard is placed.
     pub fn new(replication: u8, shards: u32, nodes: u64) -> Self {
@@ -285,9 +293,7 @@ impl Rig {
     }
 
     pub fn boot_command(&self, node: u64) -> Command {
-        let mut nonce = [0; 16];
-        nonce[..8].copy_from_slice(&self.registry.next_slot().0.to_le_bytes());
-        nonce[8] = node as u8;
+        let nonce = nonce_at(node, self.registry.next_slot());
         Command::Boot {
             generation: self.view().active_generation().expect("bootstrapped"),
             node: NodeId(node),
@@ -296,6 +302,13 @@ impl Rig {
             binary_version: "0.1.0".to_owned(),
             max_cluster_version: 1,
         }
+    }
+
+    /// The refusal of whoever takes another boot of `node` for the last one.
+    pub fn stale_boot(&self, node: u64) -> Rejected {
+        let current = self.view().nodes[&NodeId(node)].boot;
+        let nonce = current.map(|slot| nonce_at(node, slot));
+        Rejected::StaleBoot { current, nonce }
     }
 
     pub fn boot(&mut self, node: u64) -> Incarnation {

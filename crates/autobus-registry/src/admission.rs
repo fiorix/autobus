@@ -245,8 +245,7 @@ impl State {
             return Err(Rejected::StillVotes);
         }
         if last_boot != self.incarnation(id) {
-            let current = node.boot_slot();
-            return Err(Rejected::StaleBoot { current });
+            return Err(node.stale_boot());
         }
         if node.up {
             return Err(Rejected::StillRuns);

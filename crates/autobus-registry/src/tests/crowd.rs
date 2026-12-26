@@ -747,7 +747,7 @@ impl Crowd {
         } else if before.cluster.voters.contains(&present) {
             Err(Rejected::StillVotes)
         } else if last_boot != Some(current) {
-            Err(Rejected::StaleBoot { current: node.boot })
+            Err(self.rig.stale_boot(id))
         } else if node.up {
             Err(Rejected::StillRuns)
         } else {

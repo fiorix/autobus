@@ -193,6 +193,11 @@ fn boot_is_conditional_and_an_exact_replay_changes_nothing() {
         max_cluster_version,
     };
     let current = rig.view().nodes[&NodeId(1)].boot;
+    // It names the process that has the node.
+    let stale = Rejected::StaleBoot {
+        current,
+        nonce: Some(nonce),
+    };
     for conflicting in [
         boot(current, nonce, &binary_version, max_cluster_version),
         boot(expected_prev, nonce, "0.2.0", max_cluster_version),
@@ -203,11 +208,11 @@ fn boot_is_conditional_and_an_exact_replay_changes_nothing() {
     // A delayed request from before the current boot.
     assert_eq!(
         rig.apply(None, boot(expected_prev, [9; 16], "0.1.0", 1)),
-        Err(Rejected::StaleBoot { current })
+        Err(stale.clone())
     );
     assert_eq!(
         rig.apply(None, boot(None, [9; 16], "0.1.0", 1)),
-        Err(Rejected::StaleBoot { current })
+        Err(stale.clone())
     );
     assert_eq!(
         rig.apply(None, boot(current, [9; 16], "0.1.0", 0)),
@@ -237,6 +242,23 @@ fn boot_is_conditional_and_an_exact_replay_changes_nothing() {
     assert_eq!(rig.apply(None, stranger), Err(Rejected::UnknownNode));
 }
 
+/// A node tells by the nonce whether the last start was one of its own.
+#[test]
+fn a_refused_boot_names_the_last_one_also_after_a_snapshot() {
+    let mut rig = Rig::new(3, 1, 4);
+    rig.boot(4);
+    let stale = rig.stale_boot(4);
+    let snapshot = rig.registry.snapshot();
+    let restored = Registry::from_snapshot(&snapshot).expect("decodes");
+    for mut rig in [rig, Rig::of(restored)] {
+        let mut late = rig.boot_command(4);
+        if let Command::Boot { expected_prev, .. } = &mut late {
+            *expected_prev = None;
+        }
+        assert_eq!(rig.apply(None, late), Err(stale.clone()));
+    }
+}
+
 #[test]
 fn two_boots_in_one_slot_cannot_both_succeed() {
     // Whatever the second one expects.
@@ -261,8 +283,7 @@ fn two_boots_in_one_slot_cannot_both_succeed() {
         let entries = rig.registry.apply_slot(slot, &proposals).expect("next");
         let outcomes = outcomes(entries);
         assert!(outcomes[0].is_ok());
-        let current = Some(slot);
-        assert_eq!(outcomes[1], Err(Rejected::StaleBoot { current }));
+        assert_eq!(outcomes[1], Err(rig.stale_boot(1)));
         assert_eq!(outcomes[2], outcomes[0]);
     }
 }
@@ -929,9 +950,15 @@ impl Processes {
                     self.current = Some(process);
                 }
             }
-            Err(Rejected::StaleBoot { current }) => {
+            Err(Rejected::StaleBoot { current, nonce }) => {
                 assert_ne!(self.current, Some(process));
                 assert_eq!(current, self.rig.view().nodes[&NodeId(1)].boot);
+                let last = self.current.map(|process| &self.boots[process]);
+                let of = |boot: &Command| match boot {
+                    Command::Boot { nonce, .. } => *nonce,
+                    _ => unreachable!("only boots"),
+                };
+                assert_eq!(nonce, last.map(of));
             }
             other => panic!("{other:?}"),
         }

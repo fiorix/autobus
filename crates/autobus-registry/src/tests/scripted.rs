@@ -77,7 +77,6 @@ fn drain(client: &mut impl RegistryClient) -> Vec<RegistryEvent> {
 /// Its kind, the request it answers and the slot it names.
 fn brief(event: &RegistryEvent) -> (&'static str, Option<RequestId>, Option<Slot>) {
     match event {
-        RegistryEvent::DialsNobody(_) => ("dials nobody", None, None),
         RegistryEvent::Applied { view, .. } => ("applied", None, Some(view.applied)),
         RegistryEvent::Completed { request, slot, .. } => {
             ("completed", Some(*request), Some(*slot))

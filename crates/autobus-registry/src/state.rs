@@ -16,8 +16,8 @@ use autobus_core::id::{
 use autobus_core::position::Cursor;
 use autobus_core::range::{LossRange, OffsetRange, retained};
 use autobus_core::registry::{
-    Applied, KeyAuthor, Mark, NodeState, Phase, Rebind, Settings, StopEvidence, TailReport,
-    keeps_seat,
+    Applied, KeyAuthor, Mark, NodeState, Phase, Rebind, Rejected, Settings, StopEvidence,
+    TailReport, keeps_seat,
 };
 
 use crate::moves::counts_still;
@@ -358,6 +358,15 @@ impl Node {
 
     pub fn boot_slot(&self) -> Option<Slot> {
         self.boot.as_ref().map(|boot| boot.slot)
+    }
+
+    /// Refuses whoever takes another boot for the last one, and says whose
+    /// that is.
+    pub fn stale_boot(&self) -> Rejected {
+        Rejected::StaleBoot {
+            current: self.boot_slot(),
+            nonce: self.boot.as_ref().map(|boot| boot.nonce),
+        }
     }
 
     /// Whether the current boot is banned. Only a later one brings the node

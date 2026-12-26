@@ -807,13 +807,17 @@ fn a_survivor_gets_another_registry_before_its_first_boot() {
         last_boot,
     };
     let current = last_boot.map(|boot| boot.boot_slot);
+    // It is the one that the node ran as before the recovery.
+    let mut nonce = [0xb0; 16];
+    nonce[..8].copy_from_slice(&node.0.to_le_bytes());
+    let nonce = Some(nonce);
     let same_slot = last_boot.map(|boot| Incarnation {
         generation: NEXT,
         ..boot
     });
     for wrong in [None, same_slot] {
         let refused = network.submit(seed, ask(NEXT, wrong));
-        assert_eq!(refused, Err(Rejected::StaleBoot { current }));
+        assert_eq!(refused, Err(Rejected::StaleBoot { current, nonce }));
     }
     let replica = ReplicaId(6);
     let rebound = network.submit(seed, ask(NEXT, last_boot));

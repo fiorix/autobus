@@ -599,7 +599,7 @@ impl State {
         // have seen the slot being applied, so the later one is stale.
         let current = node.boot_slot();
         if boot.expected_prev != current || current >= Some(slot) {
-            return Err(Rejected::StaleBoot { current });
+            return Err(node.stale_boot());
         }
         if node.used_nonces.contains(&boot.nonce) {
             return Err(Rejected::NonceConflict);
