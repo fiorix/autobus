@@ -1230,10 +1230,13 @@ pub async fn run(
     }
     let mut links = PeerConfig::new(signer, Arc::clone(&view), local);
     links.ca_pem = ca;
-    let asking = handle.clone();
+    let (asking, wired) = (handle.clone(), wire.clone());
     links.catch_up = Some(Arc::new(move |_| {
-        let handle = asking.clone();
-        Box::pin(async move { handle.registry().await.ok() })
+        let (handle, patience) = (asking.clone(), wired.patience());
+        Box::pin(async move {
+            let found = tokio::time::timeout(patience, handle.registry()).await;
+            found.ok()?.ok()
+        })
     }));
     let (dialer, peer, receivers, acceptor) = peer_transport(links);
     wire.bind(peer.clone());
