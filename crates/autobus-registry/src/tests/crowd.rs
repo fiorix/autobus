@@ -25,6 +25,8 @@ use super::*;
 use crate::Plan;
 use crate::state::Left;
 
+mod stores;
+
 const SECOND_MS: u64 = 1_000;
 const MINUTE_MS: u64 = 60 * SECOND_MS;
 const NODES: u64 = 6;
@@ -43,6 +45,7 @@ fn seats(epoch: &EpochView) -> Seats {
 /// Many shards on a few nodes that come and go, drain and fill up, vote or
 /// not, change, are blocked, let in again and removed.
 /// The reseats that gave up on a node.
+#[derive(Clone)]
 struct GivenUp {
     first_ms: u64,
     last_ms: u64,
@@ -50,6 +53,7 @@ struct GivenUp {
     down_ms: Option<u64>,
 }
 
+#[derive(Clone)]
 struct Crowd {
     rig: Rig,
     random: Random,
