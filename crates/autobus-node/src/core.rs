@@ -2028,6 +2028,27 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         alone
     }
 
+    // Whether a read stops at `at` because this node has the only copy of an
+    // epoch and cannot vouch for more of it, whatever the registry knows.
+    #[cfg(test)]
+    fn vouches_no_further(&self, shard: ShardId, at: Cursor) -> bool {
+        let Some(shard) = self.view.shard(shard) else {
+            return false;
+        };
+        self.vouched(shard).into_iter().any(|(key, offset)| {
+            let end = Cursor::At {
+                generation: key.generation,
+                epoch: key.epoch,
+                offset,
+            };
+            at == end
+                && shard.current != Some(key)
+                && shard.epoch(key).is_some_and(|epoch| {
+                    epoch.phase != Phase::Recovered && offset < epoch.committed_prefix
+                })
+        })
+    }
+
     /// Batches of reads that finished since the last call.
     pub fn take_reads(&mut self) -> Vec<(ReadId, Result<ReadBatch, ReadError>)> {
         std::mem::take(&mut self.finished)
@@ -3763,6 +3784,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             let running = self.process.as_ref().zip(current);
             let sequences =
                 running.is_some_and(|(process, key)| process.sequencers.contains_key(&key));
+            let short = self.shorts.remove(&id) || self.vouches_no_further(shard, batch.next_after);
             trace
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3772,7 +3794,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     batch: batch.clone(),
                     view: Arc::clone(&self.view),
                     sequences,
-                    short: self.shorts.remove(&id),
+                    short,
                 });
         }
         self.finished.push((id, result));
