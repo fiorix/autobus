@@ -186,6 +186,9 @@ pub struct Oracle {
     // Those of the cluster, in history order.
     generations: Vec<GenerationId>,
     state: Decided,
+    // Where epochs ended that did not go on into the new generation: what
+    // was behind it was discarded, and readers may have been told so.
+    discarded: BTreeMap<EpochKey, Offset>,
     // What it was after each slot, if the run goes back to one of them.
     before: Option<BTreeMap<Slot, Decided>>,
 }
@@ -263,7 +266,8 @@ impl Oracle {
         let before = self.before.as_mut().ok_or("no state was kept")?;
         before.retain(|slot, _| *slot <= through);
         let (_, state) = before.last_key_value().ok_or("no state to go back to")?;
-        self.state = state.clone();
+        let forgotten = std::mem::replace(&mut self.state, state.clone());
+        self.discarded.extend(forgotten.ends);
         let all = &view.cluster.generations;
         ensure!(
             all.len() == self.generations.len() + 1 && all.starts_with(&self.generations),
@@ -675,6 +679,13 @@ impl Oracle {
                 };
                 let end = *self.state.ends.entry(key).or_insert(decision.end);
                 ensure!(end == decision.end, "end changed: {key:?}");
+                if let Some(before) = self.discarded.get(&key) {
+                    ensure!(
+                        end <= *before,
+                        "{key:?} ended at {before:?} before, and what was discarded behind that \
+                         is back up to {end:?}"
+                    );
+                }
                 for loss in &decision.losses {
                     match loss.last() {
                         Some(last) => ensure!(
@@ -2816,6 +2827,23 @@ mod tests {
         assert!(error.contains("inside the hold"), "{error}");
         place_next(&mut oracle, 2, None, &whole, early).expect("without an ID");
         place_next(&mut oracle, 3, Some("b"), &whole, early + 1).expect("after the hold");
+    }
+
+    #[test]
+    fn what_was_discarded_before_the_disaster_does_not_come_back() {
+        let seq = incarnation(1, 5);
+        let closing = after(14, epoch_view(2, seq, &[seq], 9, Phase::Closing), false);
+        // Epoch 2 had an end at 2 by the time of the disaster.
+        for (end, error) in [(2, None), (3, Some("is back up to"))] {
+            let mut oracle = struck();
+            oracle.begun_anew(Slot(14), &closing, 10_000).expect("anew");
+            let state = after(16, cut(Phase::Decided, end, Vec::new()), true);
+            let judged = oracle.applied(&state, 11_000);
+            match error {
+                None => assert_eq!(judged, Ok(())),
+                Some(error) => assert!(failure(judged).contains(error)),
+            }
+        }
     }
 
     #[test]

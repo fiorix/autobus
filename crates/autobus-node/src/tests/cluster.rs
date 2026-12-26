@@ -15,7 +15,8 @@ use std::task::Waker;
 
 use autobus_core::hash::shard_of;
 use autobus_core::id::{
-    ClusterId, Epoch, EpochKey, Incarnation, Member, NodeId, NodeKey, Offset, Roles, ShardId, Slot,
+    ClusterId, Epoch, EpochKey, GenerationId, Incarnation, Member, NodeId, NodeKey, Offset, Roles,
+    ShardId, Slot,
 };
 use autobus_core::ingress::{
     Gap, GapKind, Publish, PublishAck, PublishError, ReadBatch, ReadError, ReadItem, ReadRequest,
@@ -49,8 +50,18 @@ mod epochs;
 mod moves;
 mod trims;
 
-// How many of the nodes vote. They come first.
+// How many of the nodes vote when a cluster begins. They come first.
 const VOTERS: usize = 3;
+
+// Those that vote now.
+fn voters_of(view: &RegistryView) -> Vec<u64> {
+    let voters = view.cluster.voters.iter();
+    let named = voters.flat_map(|voter| {
+        let mut nodes = view.nodes.iter();
+        nodes.find(|(_, node)| node.replica == *voter)
+    });
+    named.map(|(id, _)| id.0).collect()
+}
 
 // How long a registry waits for a proposal it cannot get decided.
 const GIVES_UP_MS: u64 = 5_000;
@@ -104,7 +115,7 @@ impl Voice {
     fn new(log: &Rc<RefCell<Log>>, node: NodeId, process: [u8; 16]) -> Self {
         let mut inner = log.borrow_mut();
         // Nodes without a vote never lead, whatever a test says.
-        let votes = node.0 <= VOTERS as u64;
+        let votes = voters_of(&inner.registry.view()).contains(&node.0);
         let leads = votes && inner.leads.unwrap_or(true);
         inner.registry.set_leads(node, leads);
         let client = inner.registry.start(node, Waker::noop().clone());
@@ -125,7 +136,8 @@ impl Log {
     fn serve(&mut self, node: NodeId) {
         if let Some(served) = &self.served {
             // The first voter that is served leads, and nobody else does.
-            let first = served.iter().find(|node| node.0 <= VOTERS as u64);
+            let voters = voters_of(&self.registry.view());
+            let first = served.iter().find(|node| voters.contains(&node.0));
             let leads = first == Some(&node);
             self.registry.set_leads(node, leads);
             if !served.contains(&node) {
@@ -148,8 +160,8 @@ impl Log {
             }
         }
         if let Some(leads) = self.leads {
-            self.registry
-                .set_leads(node, leads && node.0 <= VOTERS as u64);
+            let votes = voters_of(&self.registry.view()).contains(&node.0);
+            self.registry.set_leads(node, leads && votes);
         }
         for flight in self.registry.flights() {
             let seals = |command: &Command| {
@@ -659,10 +671,11 @@ impl Cluster {
         if !self.strict {
             return;
         }
-        let voters = 1..=VOTERS as u64;
+        let voters = voters_of(&self.view());
         let majority = |cluster: &Self, node: u64| {
             let hears = |voter: &u64| cluster.reaches(node, *voter) && !cluster.shut_out(*voter);
-            !cluster.shut_out(node) && 2 * voters.clone().filter(hears).count() > VOTERS
+            !cluster.shut_out(node)
+                && 2 * voters.iter().filter(|voter| hears(voter)).count() > voters.len()
         };
         let served: BTreeSet<NodeId> = self
             .nodes()
@@ -674,10 +687,8 @@ impl Cluster {
         for target in self.nodes() {
             let mut out_of_reach = Vec::new();
             let mut in_reach = Vec::new();
-            for voter in voters
-                .clone()
-                .filter(|voter| served.contains(&NodeId(*voter)))
-            {
+            let heard = voters.iter().copied();
+            for voter in heard.filter(|voter| served.contains(&NodeId(*voter))) {
                 if self.reaches(voter, target) {
                     self.silent.remove(&(voter, target));
                     in_reach.push(NodeId(voter));
@@ -769,14 +780,20 @@ impl Cluster {
         // with it.
         let is_trimmed = |key: EpochKey, offset: Offset| {
             let shard = view.shard(key.shard).expect("a shard");
-            shard.epochs.first().is_some_and(|oldest| {
-                let through = match oldest.trimmed() {
-                    Trimmed::Nothing => Offset::ZERO,
-                    Trimmed::Through(through) => through,
-                    Trimmed::Whole => Offset::MAX,
-                };
-                (key.epoch, offset) <= (oldest.key.epoch, through)
-            })
+            // One that the generations after it know nothing of.
+            let is_forgotten = Some(&key.generation) != view.cluster.generations.last()
+                && shard.epoch(key).is_none();
+            let mut kept = shard.epochs.iter();
+            let oldest = kept.find(|epoch| epoch.key.generation == key.generation);
+            is_forgotten
+                || oldest.is_some_and(|oldest| {
+                    let through = match oldest.trimmed() {
+                        Trimmed::Nothing => Offset::ZERO,
+                        Trimmed::Through(through) => through,
+                        Trimmed::Whole => Offset::MAX,
+                    };
+                    (key.epoch, offset) <= (oldest.key.epoch, through)
+                })
         };
         for node in self.nodes() {
             // Looking for every number there can be takes too long to do it
@@ -2690,8 +2707,9 @@ struct Covered {
     whole_counts: u64,
 }
 
-// Where a record sits in its shard: epoch and offset.
-type Place = (u32, u64);
+// Where a record sits in its shard: the how manieth generation, epoch and
+// offset.
+type Place = (usize, u32, u64);
 
 // What a schedule asked for with one publish.
 #[derive(Clone)]
@@ -2727,19 +2745,30 @@ fn check_served(seed: u64, history: &History) {
     } = history;
     let name = queue("orders");
     let shard = shard_of(&name, SHARDS);
-    let place = |position: Position| (position.epoch().get(), position.offset().get());
+    let generations = &view.cluster.generations;
+    let generation = |of: GenerationId| {
+        let place = generations.iter().position(|known| *known == of);
+        place.unwrap_or_else(|| panic!("seed {seed}: {of} never was"))
+    };
+    let place = |position: Position| {
+        let generation = generation(position.generation());
+        (generation, position.epoch().get(), position.offset().get())
+    };
     // What is trimmed is no longer served. The oracle judged each time
     // whether it could go.
-    let trim = view.shard(shard).expect("the shard").trim;
-    let trimmed = |ack: &PublishAck| trim.is_some_and(|trim| ack.position.cursor() <= trim);
+    let state = view.shard(shard).expect("the shard");
+    let trimmed = |ack: &PublishAck| {
+        let generation = ack.position.generation();
+        let trim = state.trimmed_in(generation);
+        trim.is_some_and(|trim| ack.position.cursor() <= trim)
+    };
     // Positions only go up. A read of the oldest there is meets no trim:
     // whatever else is missing is reported as a loss.
-    let mut records: BTreeMap<(u32, u64), &Record> = BTreeMap::new();
+    let mut records: BTreeMap<Place, &Record> = BTreeMap::new();
     for item in &batch.items {
         match item {
             ReadItem::Record(record) => {
                 let at = place(record.position());
-                assert_eq!(record.position().generation(), GENERATION, "seed {seed}");
                 assert!(
                     records
                         .last_key_value()
@@ -2752,20 +2781,24 @@ fn check_served(seed: u64, history: &History) {
             ReadItem::Gap(gap) => assert_eq!(gap.kind, GapKind::Loss, "seed {seed}: {gap:?}"),
         }
     }
-    // Whether the registry recorded the loss of what `ack` names.
+    // Whether the registry recorded the loss of what `ack` names. An epoch
+    // that it knows nothing of was lost with the end of its generation.
     let recorded_lost = |ack: &PublishAck| {
-        view.epoch(ack.position.epoch_key(ack.shard))
-            .and_then(|epoch| epoch.decision.as_ref())
-            .is_some_and(|decision| {
-                decision
-                    .losses
-                    .iter()
-                    .any(|loss| loss.contains(ack.position.offset()))
-            })
+        let epoch = view.epoch(ack.position.epoch_key(ack.shard));
+        let is_old = generation(ack.position.generation()) + 1 < generations.len();
+        epoch.is_none() && is_old
+            || epoch
+                .and_then(|epoch| epoch.decision.as_ref())
+                .is_some_and(|decision| {
+                    decision
+                        .losses
+                        .iter()
+                        .any(|loss| loss.contains(ack.position.offset()))
+                })
     };
     // Whether a reader is told of a loss where `at` would have been
     // served: between the records on either side of it.
-    let gap_where = |at: (u32, u64)| {
+    let gap_where = |at: Place| {
         let mut gap = false;
         for item in &batch.items {
             match item {
@@ -2778,7 +2811,7 @@ fn check_served(seed: u64, history: &History) {
     };
     // Every record served is one that was published, as it was
     // published, and it is served once.
-    let mut places: BTreeMap<u64, (u32, u64)> = BTreeMap::new();
+    let mut places: BTreeMap<u64, Place> = BTreeMap::new();
     for (at, record) in &records {
         let payload = String::from_utf8_lossy(record.payload()).into_owned();
         let token: u64 = payload
@@ -2825,7 +2858,6 @@ fn check_served(seed: u64, history: &History) {
         let at = place(ack.position);
         let asked = &sent[token];
         assert_eq!(ack.shard, shard, "seed {seed}: publish {token}");
-        assert_eq!(ack.position.generation(), GENERATION, "seed {seed}");
         let served = records.get(&at);
         if ack.duplicate {
             // Only a message ID makes a duplicate, and only of a record
