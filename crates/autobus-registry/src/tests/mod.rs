@@ -11,6 +11,7 @@ mod dials;
 mod digests;
 mod durable;
 mod files;
+mod generations;
 mod health;
 pub(crate) mod inspect;
 mod keys;
@@ -51,7 +52,7 @@ use autobus_core::registry::{
 use crate::apply::Changes;
 use crate::placement::can_place;
 use crate::record::Record;
-use crate::state::State;
+use crate::state::{Generation, State};
 use crate::{Entry, Registry, TestNode, decode_proposal};
 
 pub(crate) const GENERATION: GenerationId = GenerationId([0x11; 16]);
@@ -239,7 +240,7 @@ impl Rig {
         nonce[..8].copy_from_slice(&self.registry.next_slot().0.to_le_bytes());
         nonce[8] = node as u8;
         Command::Boot {
-            generation: GENERATION,
+            generation: self.view().active_generation().expect("bootstrapped"),
             node: NodeId(node),
             expected_prev: self.view().nodes[&NodeId(node)].boot,
             nonce,
@@ -351,13 +352,9 @@ impl Rig {
         self.registry.applied().expect("applied")
     }
 
-    /// The current boot of `node`.
+    /// The last boot of `node`.
     pub fn incarnation(&self, node: u64) -> Incarnation {
-        Incarnation {
-            generation: GENERATION,
-            node: NodeId(node),
-            boot_slot: self.view().nodes[&NodeId(node)].boot.expect("booted"),
-        }
+        self.view().incarnation(NodeId(node)).expect("booted")
     }
 
     /// What `node` answers to a seal of `key`.

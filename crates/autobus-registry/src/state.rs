@@ -134,12 +134,24 @@ codec_struct!(AdminResult {
     applied
 });
 
+/// A part of the history that one line of voters decided. The next one goes
+/// on from a snapshot of it, and what was decided after that is lost.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Generation {
+    pub id: GenerationId,
+    /// Its first slot. Everything that the state holds from the generation
+    /// before is of an earlier one, so a slot tells the generation.
+    pub begins: Slot,
+}
+
+codec_struct!(Generation { id, begins });
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Cluster {
     pub id: ClusterId,
     pub version: u32,
     /// History order, the active generation last. Never empty.
-    pub generations: Vec<GenerationId>,
+    pub generations: Vec<Generation>,
     pub shard_count: u32,
     pub max_payload: u32,
     pub max_dedup_window_ms: u64,
@@ -246,7 +258,9 @@ pub(crate) struct Node {
     /// Whether it runs, as [`State::is_up`] found when that last changed.
     pub up: bool,
     pub boot: Option<Boot>,
-    /// Whether the current boot has reported its own end.
+    /// Whether the current boot has reported its own end, or was in an
+    /// earlier generation: all of those were stopped before the cluster was
+    /// recovered.
     pub stopped: bool,
     /// What the voters last said about the current boot.
     pub reports: BTreeMap<NodeId, Report>,
@@ -256,11 +270,9 @@ pub(crate) struct Node {
     /// The admin keys it brought in, by the IDs of their grants. They stay for
     /// good, or a revoked key could come back from its disk.
     pub used_grants: BTreeSet<[u8; 16]>,
-    /// The boots that were given up together with an epoch they held, all of
-    /// the active generation. The next one can use the slot of a boot again,
-    /// so before a ban may outlive its generation, whatever compares the
-    /// slot alone has to compare both: `Node::is_banned` here and
-    /// `view::is_banned`.
+    /// The boots that were given up together with an epoch they held. All of
+    /// them are on record, so no two of a node have the same slot, whatever
+    /// their generations.
     pub banned: BTreeSet<Incarnation>,
     /// Of the current boot.
     pub record: Record,
@@ -396,6 +408,8 @@ pub(crate) struct Shard {
     /// The cursor right after the last record or gap that is trimmed. It
     /// outlives the epoch that it names.
     pub trim: Option<Cursor>,
+    /// Where that ended in each generation before, if it had anything.
+    pub earlier_trims: Vec<Cursor>,
     /// No record that is trimmed has a later timestamp. It moves only with
     /// [`trim`](Self::trim).
     pub trim_ms: u64,
@@ -419,6 +433,7 @@ codec_struct!(Shard {
     high_water,
     epochs,
     trim,
+    earlier_trims,
     trim_ms,
     marks,
     last_decision,
@@ -769,26 +784,44 @@ impl Cluster {
     pub fn place(&self, generation: GenerationId) -> Option<usize> {
         self.generations
             .iter()
-            .position(|known| *known == generation)
+            .position(|known| known.id == generation)
+    }
+
+    /// The generation that decided `slot`.
+    pub fn generation_at(&self, slot: Slot) -> Option<GenerationId> {
+        let mut known = self.generations.iter().rev();
+        Some(known.find(|known| known.begins <= slot)?.id)
+    }
+
+    /// The active generation.
+    pub fn active(&self) -> &Generation {
+        let last = self.generations.last();
+        last.expect("bootstrap records the first generation")
     }
 }
 
 impl State {
     pub fn generation(&self) -> GenerationId {
-        *self
-            .cluster
-            .generations
-            .last()
-            .expect("bootstrap records the first generation")
+        self.cluster.active().id
     }
 
-    /// The current incarnation of `node`, if it is known and has booted.
+    /// The last incarnation of `node`, if it is known and has booted. After
+    /// a recovery of the cluster it can be one of an earlier generation,
+    /// until the node boots again.
     pub fn incarnation(&self, node: NodeId) -> Option<Incarnation> {
+        let boot_slot = self.nodes.get(&node)?.boot_slot()?;
         Some(Incarnation {
-            generation: self.generation(),
+            generation: self.cluster.generation_at(boot_slot)?,
             node,
-            boot_slot: self.nodes.get(&node)?.boot_slot()?,
+            boot_slot,
         })
+    }
+
+    /// Whether `incarnation` can be a boot of this history. One that an
+    /// earlier generation decided after the snapshot from which the cluster
+    /// was recovered is not: its slot is of a later generation here.
+    pub fn is_of_history(&self, incarnation: Incarnation) -> bool {
+        self.cluster.generation_at(incarnation.boot_slot) == Some(incarnation.generation)
     }
 
     /// The node of `incarnation`, if that is its current boot.
@@ -797,8 +830,11 @@ impl State {
             .then(|| self.nodes.get(&incarnation.node))?
     }
 
+    /// Whether `incarnation` is the last boot of its node, and of the active
+    /// generation. No other can say anything about today.
     pub fn is_current(&self, incarnation: Incarnation) -> bool {
-        self.incarnation(incarnation.node) == Some(incarnation)
+        incarnation.generation == self.generation()
+            && self.incarnation(incarnation.node) == Some(incarnation)
     }
 
     pub fn is_banned(&self, incarnation: Incarnation) -> bool {
@@ -845,7 +881,17 @@ impl State {
     /// refused.
     pub fn check(&self, applied: Slot) -> Result<(), &'static str> {
         let ensure = |ok: bool, what| if ok { Ok(()) } else { Err(what) };
-        ensure(!self.cluster.generations.is_empty(), "no generation")?;
+        let generations = &self.cluster.generations;
+        let distinct: BTreeSet<_> = generations.iter().map(|known| known.id).collect();
+        ensure(
+            generations
+                .first()
+                .is_some_and(|known| known.begins <= applied)
+                && distinct.len() == generations.len()
+                && generations.is_sorted_by_key(|known| known.begins)
+                && self.cluster.active().begins.0 <= applied.0.saturating_add(1),
+            "generations that do not follow each other",
+        )?;
         ensure(
             self.shards.len() as u64 == u64::from(self.cluster.shard_count),
             "shard count",
@@ -923,14 +969,19 @@ impl State {
         ensure(
             self.nodes.iter().all(|(id, node)| {
                 let mut banned = node.banned.iter();
-                banned.all(|b| b.node == *id && Some(b.boot_slot) <= node.boot_slot())
+                banned.all(|b| {
+                    let is_known = b.node == *id && Some(b.boot_slot) <= node.boot_slot();
+                    is_known && self.is_of_history(*b)
+                })
             }),
             "a ban of a boot that never was",
         )?;
-        let mut banned = self.nodes.values().flat_map(|node| &node.banned);
+        let is_over = |node: &Node| node.boot_slot() < Some(self.cluster.active().begins);
         ensure(
-            banned.all(|b| b.generation == self.generation()),
-            "a ban from another generation",
+            self.nodes
+                .values()
+                .all(|node| node.boot.is_none() || node.stopped || !is_over(node)),
+            "a boot of an earlier generation that still runs",
         )?;
         ensure(
             self.nodes.iter().all(|(id, node)| {
@@ -998,19 +1049,24 @@ impl State {
             for (i, epoch) in shard.epochs.iter().enumerate() {
                 let last = i + 1 == shard.epochs.len();
                 ensure(epoch.key.shard.0 as usize == index, "epoch in wrong shard")?;
+                let generation = epoch.key.generation;
                 ensure(
-                    self.cluster.generations.contains(&epoch.key.generation),
-                    "epoch of unknown generation",
+                    self.cluster.generation_at(epoch.created) == Some(generation)
+                        && epoch.incarnations().all(|named| {
+                            named.generation == generation && self.is_of_history(named)
+                        }),
+                    "epoch of another generation",
                 )?;
+                let place = |epoch: &EpochState| {
+                    let generation = self.cluster.place(epoch.key.generation);
+                    (generation, epoch.key.epoch)
+                };
                 ensure(
-                    i == 0
-                        || shard.epochs[i - 1].key.generation != epoch.key.generation
-                        || shard.epochs[i - 1].key.epoch < epoch.key.epoch,
+                    i == 0 || place(&shard.epochs[i - 1]) < place(epoch),
                     "epochs out of order",
                 )?;
                 ensure(
-                    epoch.key.generation != self.generation()
-                        || shard.high_water >= Some(epoch.key.epoch),
+                    generation != self.generation() || shard.high_water >= Some(epoch.key.epoch),
                     "epoch above the high-water mark",
                 )?;
                 ensure(
@@ -1021,7 +1077,10 @@ impl State {
                             .all(|pair| pair[0].replica.node < pair[1].replica.node),
                     "epoch members",
                 )?;
-                ensure(epoch.phase != Phase::Open || last, "open epoch in history")?;
+                ensure(
+                    epoch.phase != Phase::Open || last && generation == self.generation(),
+                    "open epoch in history",
+                )?;
                 ensure(
                     (epoch.phase == Phase::Open) == epoch.superseded.is_none(),
                     "supersession and phase disagree",

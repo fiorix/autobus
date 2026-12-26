@@ -7,6 +7,7 @@ use bytes::Bytes;
 
 use super::cluster::{Cluster, LONG, cluster};
 use super::durable::{create, seat, submit};
+use super::generations::go_on;
 use super::inspect::open_as_seen;
 use super::*;
 use crate::engine::{Engine, Seat};
@@ -648,7 +649,8 @@ fn a_node_joins_only_from_a_registry_whose_parts_agree() {
     let edits: [(&str, Edit); 8] = [
         ("another cluster", |s| s.cluster.id.0[0] ^= 1),
         ("another generation", |s| {
-            s.cluster.generations.push(GenerationId([0x22; 16]));
+            let last = s.nodes.values().map(|node| node.changed).max();
+            go_on(s, last.expect("a node"), GenerationId([0x22; 16]));
         }),
         ("another registry", |s| {
             s.cluster.voters = vec![ReplicaId(3)];

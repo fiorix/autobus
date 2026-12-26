@@ -135,8 +135,9 @@ impl State {
         }
         self.require_heard(by)?;
         // A restart keeps the store, so any boot from the assigned one
-        // through the current one can have synced the fence.
-        let same_store = by.generation == member.generation
+        // through the current one can have synced the fence, also in a later
+        // generation.
+        let same_store = self.is_of_history(by)
             && by.node == member.node
             && by.boot_slot >= member.boot_slot
             && self

@@ -80,7 +80,7 @@ fn point(key: EpochKey, at: u64) -> LogPoint {
     }
 }
 
-fn cursor(key: EpochKey, at: u64) -> Option<Cursor> {
+pub(super) fn cursor(key: EpochKey, at: u64) -> Option<Cursor> {
     Some(Cursor::At {
         generation: key.generation,
         epoch: key.epoch,
@@ -817,7 +817,7 @@ fn a_copy_of_what_is_trimmed_comes_on_no_record() {
 }
 
 /// Restores the state of `rig` with an `edit`.
-fn restore_with(rig: &Rig, edit: impl Fn(&mut State)) -> Result<(), SnapshotError> {
+pub(super) fn restore_with(rig: &Rig, edit: impl Fn(&mut State)) -> Result<(), SnapshotError> {
     let mut state = rig.registry.state().expect("a cluster").clone();
     edit(&mut state);
     let mut snapshot = 1_u32.to_bytes();
@@ -836,9 +836,12 @@ fn what_is_trimmed_is_of_a_generation_that_came_before() {
         generation: other,
         epoch: first.epoch,
     };
+    // All of the epochs are of the last one.
+    let begins = Slot(0);
     let restore = |generations: &[GenerationId]| {
         restore_with(&rig, |state| {
-            state.cluster.generations = generations.to_vec();
+            let all = generations.iter().map(|id| Generation { id: *id, begins });
+            state.cluster.generations = all.collect();
             state.shards[0].trim = Some(end);
         })
     };
@@ -846,7 +849,6 @@ fn what_is_trimmed_is_of_a_generation_that_came_before() {
     let what = "a trim position that is not at the floor";
     let refused = Err(SnapshotError::Inconsistent(what));
     assert_eq!(restore(&[GENERATION]), refused);
-    assert_eq!(restore(&[GENERATION, other]), refused);
 }
 
 #[test]
@@ -1134,4 +1136,4 @@ fn a_trimmed_shard_has_a_fixed_digest() {
     assert_eq!(hex(&digest), TRIMMED_DIGEST);
 }
 
-const TRIMMED_DIGEST: &str = "4f351540ef150f3b77d2c9038b0ac81023f9e4d7c26f5d9ea918908095394337";
+const TRIMMED_DIGEST: &str = "8463bd90ff01fba675dbd35a95966f8365a8d0dc436da1e8787cfd652f29ec6f";

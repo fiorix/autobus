@@ -21,7 +21,8 @@ use crate::operator::Order;
 use crate::placement::{Seats, Vacancy, can_place, place};
 use crate::record::{Fate, Record, Settled};
 use crate::state::{
-    Boot, Chain, Clock, Cluster, EpochState, Key, MAX_WEIGHT, MemberState, Node, Shard, State,
+    Boot, Chain, Clock, Cluster, EpochState, Generation, Key, MAX_WEIGHT, MemberState, Node, Shard,
+    State,
 };
 
 /// Longest advertised URL, in bytes.
@@ -468,7 +469,10 @@ fn bootstrap(slot: Slot, version: u32, request: &Bootstrap) -> Result<State, Rej
         cluster: Cluster {
             id: request.cluster_id,
             version: request.cluster_version,
-            generations: vec![request.generation],
+            generations: vec![Generation {
+                id: request.generation,
+                begins: slot,
+            }],
             shard_count: request.shard_count,
             max_payload: request.max_payload,
             max_dedup_window_ms: request.max_dedup_window_ms,
@@ -498,7 +502,11 @@ impl State {
     /// part in the cluster, and not banned.
     pub(crate) fn require_current(&self, incarnation: Incarnation) -> Result<(), Rejected> {
         let node = self.require_last_boot(incarnation)?;
-        if node.is_member() && !node.is_banned() {
+        if !self.is_current(incarnation) {
+            Err(Rejected::StaleIncarnation {
+                current: node.boot_slot(),
+            })
+        } else if node.is_member() && !node.is_banned() {
             Ok(())
         } else {
             Err(Rejected::NotPermitted)
@@ -516,14 +524,15 @@ impl State {
         }
     }
 
-    /// Requires `incarnation` to be the current boot of its node, which can
-    /// have been banned, blocked or removed since.
+    /// Requires `incarnation` to be the last boot of its node, which can
+    /// have been banned, blocked or removed since. It can also be over, if
+    /// the cluster was recovered and the node has not run since.
     pub(crate) fn require_last_boot(&self, incarnation: Incarnation) -> Result<&Node, Rejected> {
         let node = self
             .nodes
             .get(&incarnation.node)
             .ok_or(Rejected::UnknownNode)?;
-        if self.is_current(incarnation) {
+        if self.incarnation(incarnation.node) == Some(incarnation) {
             Ok(node)
         } else {
             Err(Rejected::StaleIncarnation {
@@ -600,7 +609,10 @@ impl State {
     }
 
     fn boot(&mut self, slot: Slot, id: NodeId, boot: Boot, changes: &mut Changes) -> Outcome {
-        let generation = self.generation();
+        let Generation {
+            id: generation,
+            begins,
+        } = *self.cluster.active();
         let need = self.cluster.version;
         let node = self.nodes.get_mut(&id).ok_or(Rejected::UnknownNode)?;
         if !node.is_member() {
@@ -623,7 +635,7 @@ impl State {
             return if node.is_banned() {
                 // The process must not begin what it can never take part in.
                 Err(Rejected::NotPermitted)
-            } else if *current == replay {
+            } else if *current == replay && current.slot >= begins {
                 accepted(current.slot)
             } else {
                 Err(Rejected::NonceConflict)
