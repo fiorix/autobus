@@ -280,7 +280,9 @@ impl Replica {
             Ok(RangeDone::Page(page)) => page,
             // A refusal to serve the page says nothing about the
             // target's earlier scan or the state of the stretch.
-            Ok(RangeDone::Verified(_)) | Err(_) => return Err(RangeError::Unfinished),
+            Ok(RangeDone::Verified(_) | RangeDone::Counted(_)) | Err(_) => {
+                return Err(RangeError::Unfinished);
+            }
         };
         let min_ms = match pull.work.step {
             Step::Install { last_ms, .. } => last_ms,

@@ -911,6 +911,17 @@ fn concurrent_calls_are_bounded_and_halt_releases_each_waiter_once() {
     assert!(
         matches!(out.pop(),Some(Output::Reply{reply:Reply::Range(r),..}) if r.result==Err(RangeError::Busy))
     );
+    // Nor is there room for a count of what may be read.
+    let count = Count {
+        call: decided_call(span(1, 1)),
+        of: CountOf::Queue(QueueName::new("orders").unwrap()),
+    };
+    let link = origin(LinkClass::Bulk, 67);
+    replica.on_request(&mut store, NOW, link, Request::Count(count), &mut out);
+    assert_eq!(store.ops.len(), 64);
+    assert!(
+        matches!(out.pop(),Some(Output::Reply{reply:Reply::Range(r),..}) if r.result==Err(RangeError::Busy))
+    );
     let retry = RangeCall {
         id: 66,
         ..decided_call(span(1, 1))

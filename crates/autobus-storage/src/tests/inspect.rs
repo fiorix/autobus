@@ -54,6 +54,9 @@ pub(super) fn foretells(d: &Memory, cfg: Config) -> Option<Report> {
         ..full.clone()
     };
     assert_eq!(quick.unwrap(), headers);
+    for report in [&headers, &full] {
+        super::surplus::agrees(report);
+    }
     for file in &full.files {
         looks_the_same(file, checked.unknown_files.contains(&file.part));
     }
