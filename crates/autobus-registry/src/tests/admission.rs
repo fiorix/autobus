@@ -674,6 +674,16 @@ fn a_node_joins_only_from_a_registry_whose_parts_agree() {
     for (why, edit) in edits {
         unfit(second(), state_of(edit), why);
     }
+    // Its store has run, and nobody here knows of that.
+    let ran = Admitted {
+        last_boot: Some(Incarnation {
+            generation: second().genesis.generation,
+            node: second().node,
+            boot_slot: Slot(1),
+        }),
+        ..second()
+    };
+    unfit(ran, state_of(|_| {}), "has run as another boot");
     let with = |through: Slot, state: &Bytes, core: &Bytes| Snapshot {
         through,
         state: state.clone(),
