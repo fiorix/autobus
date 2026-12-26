@@ -49,6 +49,7 @@ use crate::identity::{
 };
 use crate::peers::{self, Wire};
 use crate::rebind;
+use crate::starts::{self, Starts};
 
 // The node key while it is being written. The store knows this name too.
 const NODE_KEY_TMP: &str = "node.key.tmp";
@@ -1186,9 +1187,11 @@ pub async fn run(
         return Err(failed("run", data, runs_elsewhere(&url)));
     }
 
+    let nonce = random()?;
     let config = Config {
         node: node_id,
-        nonce: random()?,
+        nonce,
+        unsettled: Starts::read(&meta)?.add(nonce)?,
         binary_version: env!("CARGO_PKG_VERSION").to_owned(),
         max_cluster_version: SCHEMA_VERSION,
         limits: Limits::default(),
@@ -1292,6 +1295,7 @@ pub async fn run(
     look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let granting = hand_in(grants, |grant| handle.grant(grant), &notify);
     let mut granted = false;
+    let mut settled = false;
     tokio::pin!(shutdown, granting);
     let ended = loop {
         tokio::select! {
@@ -1301,7 +1305,16 @@ pub async fn run(
             () = &mut shutdown => break Ended::Asked,
             core = &mut running => break Ended::Core(core),
             edge = &mut serving => break Ended::Edge(edge),
-            _ = look.tick() => told.look(&handle, &peer, node.node_id, &notify),
+            _ = look.tick() => {
+                told.look(&handle, &peer, node.node_id, &notify);
+                // Clients are admitted only after the store has begun the
+                // boot. If the file stays, the next start tries again.
+                if !settled && handle.readiness().gains > 0 {
+                    settled = true;
+                    let meta = meta.clone();
+                    tokio::task::spawn_blocking(move || starts::settle(&meta));
+                }
+            }
             () = &mut granting, if !granted => granted = true,
             Some(notice) = link_noticed.recv() => notify(notice),
         }
@@ -1436,6 +1449,14 @@ pub async fn run(
              If the node goes on elsewhere, this is an old copy of it and must not run",
             replica.0,
             node.replica,
+            data.display(),
+        ))),
+        (Status::Halted(HaltReason::Superseded { by }), _) => Err(Error::new(format!(
+            "another process has started as this node, at slot {}, and {} has nothing of what it \
+             did. If that is a copy or a restored backup, it must never run: join a new node with \
+             empty directories in its place. If it is the original, a copy of it has run, and what \
+             that one acknowledged is only there",
+            by.0,
             data.display(),
         ))),
         (Status::Halted(HaltReason::RunsElsewhere { .. }), _) => {

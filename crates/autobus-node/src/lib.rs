@@ -18,6 +18,7 @@ mod peers;
 mod rebind;
 mod recover;
 mod remote;
+mod starts;
 mod trim;
 
 pub use crate::core::{Alert, Answer, AskId, Clock, Config, Core, Outbound, Probe, ReadId, Status};

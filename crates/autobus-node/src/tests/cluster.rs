@@ -40,7 +40,9 @@ use autobus_shard::sequencer::Limits;
 use autobus_storage::Memory;
 use bytes::Bytes;
 
-use super::{ADMIN, GENERATION, SHARDS, Stepped, TestClock, delivered, queue, storage_config};
+use super::{
+    ADMIN, GENERATION, SHARDS, Stepped, TestClock, Unsettled, delivered, queue, storage_config,
+};
 use crate::core::{Trace, Traced, pin_sets};
 use crate::count::{About, Counted};
 use crate::{Answer, Clock, Config, Core, Outbound, Status};
@@ -252,6 +254,7 @@ struct Process {
     disk: Memory,
     core: Option<Core<Stepped, Voice, TestClock>>,
     starts: u8,
+    unsettled: Unsettled,
 }
 
 struct Cluster {
@@ -445,6 +448,7 @@ impl Cluster {
                     disk: Memory::default(),
                     core: None,
                     starts: 0,
+                    unsettled: Unsettled::default(),
                 })
                 .collect(),
             links: BTreeMap::new(),
@@ -488,10 +492,12 @@ impl Cluster {
         member.starts += 1;
         let nonce = [node as u8 * 16 + member.starts; 16];
         let store = Stepped::new(member.disk.open(storage_config()).expect("opens"));
+        let unsettled = member.unsettled.add(nonce, &store);
         let voice = Voice::new(&log, NodeId(node), nonce);
         let config = Config {
             node: NodeId(node),
             nonce,
+            unsettled,
             binary_version: "0.1.0".to_owned(),
             max_cluster_version: 1,
             limits: Limits::default(),
@@ -5373,12 +5379,14 @@ mod hosts {
     }
 
     fn start(cluster: &Cluster, wire: &Arc<Mutex<Wire>>, node: u64) -> Handle {
-        let store = Stepped::new(Memory::default().open(storage_config()).expect("opens"));
+        let disk = &cluster.members[node as usize - 1].disk;
+        let store = Stepped::new(disk.open(storage_config()).expect("opens"));
         let nonce = [node as u8; 16];
         let voice = Voice::new(&cluster.log, NodeId(node), nonce);
         let config = Config {
             node: NodeId(node),
             nonce,
+            unsettled: Vec::new(),
             binary_version: "0.1.0".to_owned(),
             max_cluster_version: 1,
             limits: Limits::default(),
@@ -5494,6 +5502,7 @@ mod hosts {
         let config = Config {
             node: NodeId(1),
             nonce: [1; 16],
+            unsettled: Vec::new(),
             binary_version: "0.1.0".to_owned(),
             max_cluster_version: 1,
             limits: Limits::default(),

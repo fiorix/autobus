@@ -337,8 +337,8 @@ fn refused_with(data: &Path, extra: &[&str]) -> String {
         }
         if started.elapsed() > Duration::from_secs(20) {
             let _ = child.kill();
-            let _ = child.wait();
-            panic!("the node kept running where it should have refused to start");
+            let out = child.wait_with_output().expect("its output");
+            panic!("it still runs: {}", String::from_utf8_lossy(&out.stderr));
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -719,6 +719,7 @@ fn an_admin_key_left_with_a_voter_counts_from_its_next_start_and_once() {
 
 // A second node for the cluster in `dir`, and its URL.
 fn join(dir: &Path, client: &Client) -> (PathBuf, String) {
+    client.look(1, &|node| node["up"] == true);
     let token = client.run(&["token", "create", "--ttl", "10m", "--uses", "1"]);
     assert!(token.status.success(), "{token:?}");
     let token_file = dir.join("token");
@@ -746,7 +747,7 @@ fn copy(from: &Path, to: &Path) -> PathBuf {
 
 #[test]
 #[ignore = "needs real files under the target directory and free ports"]
-fn a_copy_of_a_node_does_not_start_while_the_original_answers() {
+fn a_copy_of_a_node_does_not_start_whether_the_original_answers_or_not() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("node-copy-{}", std::process::id()));
     let (first, client) = cluster(&dir);
@@ -788,6 +789,30 @@ fn a_copy_of_a_node_does_not_start_while_the_original_answers() {
         body: body.to_owned(),
     });
     assert_eq!(through.read_all(), items);
+
+    // Nobody answers there any more, and it is still no more than a copy.
+    two.stop_gracefully();
+    for _ in 0..2 {
+        let why = refused_with(&twin, &[]);
+        assert!(why.contains("has started as this node"), "{why}");
+    }
+    let two = Node::start(&second);
+    let is_after = |last: &serde_json::Value| {
+        client.look(2, &|node| node["up"] == true && node["boot_slot"] != *last)
+    };
+    let known = is_after(&known[1])["boot_slot"].clone();
+    assert_eq!(through.read_all(), items);
+    // Its store knows of this start, so what says that it may not is gone. A
+    // store that is set back alone is not let in by it.
+    let started = Instant::now();
+    while second.join("starts").exists() {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(50));
+    }
+    // The original goes on after it was killed as well.
+    two.kill();
+    let two = Node::start(&second);
+    is_after(&known);
     two.stop_gracefully();
     one.stop_gracefully();
     let _ = std::fs::remove_dir_all(&dir);

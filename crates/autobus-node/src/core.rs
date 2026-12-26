@@ -72,6 +72,9 @@ pub struct Config {
     /// A value fresh for this process start. A retry of the same start
     /// repeats it.
     pub nonce: [u8; 16],
+    /// Those of earlier process starts whose boot can be on record without
+    /// the store knowing of it, because they were cut off in between.
+    pub unsettled: Vec<[u8; 16]>,
     /// The version of this binary.
     pub binary_version: String,
     /// The highest cluster version this binary supports.
@@ -446,6 +449,8 @@ pub struct Core<S, R, C> {
     // its own last boot would otherwise name an older one and be turned
     // away as stale.
     boot_barrier: Option<RequestId>,
+    // The boot that the one of this process succeeds.
+    last_boot: Option<Slot>,
     // The boot as it was first requested. A retry repeats it exactly, so
     // the registry answers one that already applied with the same result.
     boot_command: Option<Command>,
@@ -661,6 +666,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let view = registry.view();
         let startup = store.startup();
         let first_boot = startup.last_boot.is_none();
+        let last_boot = startup.last_boot.map(|boot| boot.boot_slot);
         let full = startup.full;
         let saved_commits = startup
             .epochs
@@ -677,6 +683,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             view,
             status: Status::Booting,
             boot_barrier: None,
+            last_boot,
             boot_command: None,
             boot_request: None,
             // Due at once: the first call asks for the barrier.
@@ -2377,8 +2384,33 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     _ if self.own_state() == Some(NodeState::Blocked) => {
                         self.boot_retry_at = Some(self.now + BOOT_RETRY);
                     }
-                    // The registry holds a boot this process did not make,
-                    // or refuses this binary: there is nothing to run as.
+                    // An earlier process of this node was cut off before
+                    // its store knew of its boot. This one goes on from it.
+                    Some(Err(Rejected::StaleBoot {
+                        current: Some(current),
+                        nonce: Some(nonce),
+                    })) if self.last_boot < Some(*current)
+                        && self.config.unsettled.contains(nonce) =>
+                    {
+                        self.last_boot = Some(*current);
+                        if self.stop_requested {
+                            self.status = Status::Stopped;
+                        } else {
+                            self.request_boot();
+                        }
+                    }
+                    // Somebody else has run as this node since its store was
+                    // last used, so the store lacks what that one
+                    // acknowledged. It is a copy, or there is one.
+                    Some(Err(Rejected::StaleBoot {
+                        current: Some(current),
+                        ..
+                    })) => self.halt(HaltReason::Superseded { by: *current }),
+                    Some(Err(Rejected::VersionTooOld { need })) => {
+                        self.halt(HaltReason::UnsupportedVersion { needed: *need });
+                    }
+                    // The registry has lost the boot of the store, or takes
+                    // none from this process: there is nothing to run as.
                     _ => self.halt(HaltReason::Superseded {
                         by: self.view.applied,
                     }),
@@ -2567,8 +2599,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         }
     }
 
-    // Requests the boot of this process, as the successor of the boot the
-    // current view shows for the node.
+    // Requests the boot of this process, as the successor of the last boot
+    // that the store knows of. If the registry shows another one, that is no
+    // boot to succeed: the answer says whose it was.
     fn request_boot(&mut self) {
         let Some(generation) = self.view.active_generation() else {
             // No generation is active: there is nothing to boot into.
@@ -2582,15 +2615,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             self.boot_retry_at = Some(self.now + BOOT_RETRY);
             return;
         }
-        let expected_prev = self
-            .view
-            .nodes
-            .get(&self.config.node)
-            .and_then(|node| node.boot);
         let command = Command::Boot {
             generation,
             node: self.config.node,
-            expected_prev,
+            expected_prev: self.last_boot,
             nonce: self.config.nonce,
             binary_version: self.config.binary_version.clone(),
             max_cluster_version: self.config.max_cluster_version,

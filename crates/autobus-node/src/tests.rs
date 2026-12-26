@@ -506,16 +506,40 @@ fn brief(result: &Result<PublishAck, PublishError>) -> Acked {
 }
 
 // One machine: a disk, a registry and at most one running process.
+// What a node keeps of its starts beside its store.
+#[derive(Default)]
+struct Unsettled {
+    begun: Option<Incarnation>,
+    nonces: Vec<[u8; 16]>,
+}
+
+impl Unsettled {
+    // Adds the start with `nonce` on `store`, and returns those before it
+    // whose boot the store cannot know.
+    fn add(&mut self, nonce: [u8; 16], store: &impl LocalStore) -> Vec<[u8; 16]> {
+        let last = store.startup().last_boot;
+        if self.begun != last {
+            self.begun = last;
+            self.nonces.clear();
+        }
+        self.nonces.push(nonce);
+        self.nonces[..self.nonces.len() - 1].to_vec()
+    }
+}
+
 struct Machine {
     disk: Memory,
     durable: Rc<RefCell<Durable>>,
     core: Option<Core<Stepped, Handle, TestClock>>,
     starts: u8,
+    unsettled: Unsettled,
     clock: TestClock,
     // How many message IDs a sequencer of the next start may hold.
     max_ids: usize,
     // Whether the store of the next start answers ID reads at once.
     instant_ids: bool,
+    // The highest cluster version that the next start supports.
+    max_version: u32,
 }
 
 impl Machine {
@@ -565,9 +589,11 @@ impl Machine {
             durable,
             core: None,
             starts: 0,
+            unsettled: Unsettled::default(),
             clock: TestClock::default(),
             max_ids: Limits::default().max_ids,
             instant_ids: false,
+            max_version: 1,
         }
     }
 
@@ -584,6 +610,8 @@ impl Machine {
         self.starts += 1;
         let mut store = Stepped::new(self.disk.open(storage_config()).expect("opens"));
         store.instant_ids = self.instant_ids;
+        let nonce = [self.starts; 16];
+        let unsettled = self.unsettled.add(nonce, &store);
         let handle = Handle {
             durable: Rc::clone(&self.durable),
             pending: VecDeque::new(),
@@ -594,9 +622,10 @@ impl Machine {
         };
         let config = Config {
             node: NODE,
-            nonce: [self.starts; 16],
+            nonce,
+            unsettled,
             binary_version: "0.1.0".to_owned(),
-            max_cluster_version: 1,
+            max_cluster_version: self.max_version,
             limits: Limits {
                 max_ids: self.max_ids,
                 ..Limits::default()
@@ -2003,6 +2032,92 @@ fn another_boot_of_the_node_halts_this_process() {
     );
     machine.submit(2, "orders", None);
     assert_eq!(machine.acks(), [(2, Err(PublishError::ShardUnavailable))]);
+}
+
+// A node that was stopped, and at which slot another process with the nonce
+// 0xee has booted as it since.
+fn left_behind() -> (Machine, Slot) {
+    let mut machine = Machine::init();
+    machine.publish(1, "orders", None).expect("acknowledged");
+    let mine = machine.core().boot().expect("booted");
+    machine.stop();
+    let boot = Command::Boot {
+        generation: GENERATION,
+        node: NODE,
+        expected_prev: Some(mine.boot_slot),
+        nonce: [0xee; 16],
+        binary_version: "0.1.0".to_owned(),
+        max_cluster_version: 1,
+    };
+    let proposal = Proposal {
+        version: SCHEMA_VERSION,
+        id: ProposalId {
+            process: [0xee; 16],
+            seq: 1,
+        },
+        from: None,
+        commands: vec![boot],
+    };
+    let mut durable = machine.durable.borrow_mut();
+    let slot = durable.registry.next_slot();
+    let entry = durable.registry.apply(slot, &proposal).expect("in order");
+    assert!(matches!(entry.outcomes[..], [Ok(Applied::Boot { .. })]));
+    drop(durable);
+    (machine, slot)
+}
+
+#[test]
+fn a_store_from_before_the_last_boot_of_its_node_is_not_started() {
+    let (mut machine, by) = left_behind();
+    machine.start();
+    let ended = Status::Halted(HaltReason::Superseded { by });
+    assert_eq!(machine.core().status(), ended);
+    machine.pass(60_000);
+    assert_eq!(machine.core().status(), ended);
+    // It is no better the second time.
+    machine.crash();
+    machine.start();
+    assert_eq!(machine.core().status(), ended);
+    let durable = machine.durable.borrow();
+    let boots = durable
+        .log
+        .iter()
+        .filter(|entry| matches!(entry, (Command::Boot { .. }, Ok(_))));
+    assert_eq!(boots.count(), 1);
+}
+
+#[test]
+fn a_binary_that_is_too_old_for_the_cluster_says_so_and_ends() {
+    let mut machine = Machine::created();
+    machine.max_version = 0;
+    machine.start();
+    let ended = Status::Halted(HaltReason::UnsupportedVersion { needed: 1 });
+    assert_eq!(machine.core().status(), ended);
+}
+
+#[test]
+fn a_node_that_was_cut_off_before_its_store_knew_of_its_boot_starts_again() {
+    let (mut machine, by) = left_behind();
+    // The store began the boot before that one, and nothing was left of the
+    // starts up to there.
+    machine.unsettled = Unsettled {
+        begun: machine
+            .disk
+            .open(storage_config())
+            .expect("opens")
+            .startup()
+            .last_boot,
+        nonces: vec![[0xee; 16]],
+    };
+    machine.start();
+    assert_eq!(machine.core().status(), Status::Running);
+    assert!(machine.core().boot().expect("booted").boot_slot > by);
+    let acked = machine.publish(2, "orders", None);
+    assert!(matches!(acked, Ok((_, _, false))), "{acked:?}");
+    // The store knows of a later boot now, so the first one counts no more.
+    machine.stop();
+    machine.make();
+    assert!(!machine.unsettled.nonces.contains(&[0xee; 16]));
 }
 
 #[test]
