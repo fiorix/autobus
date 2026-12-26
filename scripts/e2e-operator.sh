@@ -65,6 +65,11 @@
 set -eu
 
 cd "$(dirname "$0")/.."
+command -v python3 > /dev/null || {
+    echo "e2e: skipped, nothing was checked: python3 is not installed"
+    exit 0
+}
+
 cargo build --locked -p autobus
 BIN=$PWD/target/debug/autobus
 DIR=$(mktemp -d "$PWD/target/e2e-ops.XXXXXX")
