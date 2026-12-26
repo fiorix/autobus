@@ -23,8 +23,8 @@ use autobus_core::ingress::{
 use autobus_core::queue::QueueName;
 use autobus_core::registry::{
     Applied, Bootstrap, Command, HaltReason, KeyView, MAX_TOKEN_LIFE_MS, Outcome, Phase, Proposal,
-    ProposalId, Reached, RegistryClient, RegistryEvent, RegistryView, RequestId, Settings,
-    SettingsChange, SubmitError,
+    ProposalId, Reached, RegistryClient, RegistryEvent, RegistryView, Rejected, RequestId,
+    Settings, SettingsChange, SubmitError,
 };
 use autobus_core::store::{
     IdHit, LocalStore, ReadItems, ReadPage, Select, Started, Startup, StoreError, StoreEvent,
@@ -71,6 +71,7 @@ impl Clock for TestClock {
 // How a test has the registry answer its next submission.
 enum Answer {
     Refuse(SubmitError),
+    Reject(Rejected),
     Lose,
 }
 
@@ -176,6 +177,15 @@ impl RegistryClient for Handle {
             Some(Answer::Refuse(reason)) => {
                 let refused = RegistryEvent::Refused { request, reason };
                 self.events.push_back(refused);
+            }
+            Some(Answer::Reject(reason)) => {
+                let outcomes = vec![Err(reason)];
+                let slot = self.durable.borrow().registry.next_slot();
+                self.events.push_back(RegistryEvent::Completed {
+                    request,
+                    slot,
+                    outcomes,
+                });
             }
             Some(Answer::Lose) => self.events.push_back(RegistryEvent::Unknown { request }),
             None => self.pending.push_back((request, commands)),
@@ -2190,10 +2200,24 @@ fn a_store_from_before_the_last_boot_of_its_node_is_not_started() {
 fn a_binary_that_is_too_old_for_the_cluster_says_so_and_ends() {
     let mut machine = Machine::created();
     machine.max_version = 0;
-    machine.start();
+    machine.make();
+    machine.core().poll();
     let ended = Status::Halted(HaltReason::UnsupportedVersion { needed: 1 });
     assert_eq!(machine.core().status(), ended);
-    // It can be started over and over like that, and leaves nothing.
+    // It is started over and over like that. So it leaves nothing, and does
+    // not count on an answer to know that it has to take something back: voters
+    // other than itself end it without one.
+    assert_eq!(machine.core().take_errand(), None);
+    assert!(machine.durable.borrow().log.is_empty());
+    machine.kill();
+
+    // The cluster is upgraded right before the boot is asked for.
+    machine.max_version = 1;
+    let refusal = Answer::Reject(Rejected::VersionTooOld { need: 2 });
+    machine.durable.borrow_mut().answer_next = Some(refusal);
+    machine.start();
+    let ended = Status::Halted(HaltReason::UnsupportedVersion { needed: 2 });
+    assert_eq!(machine.core().status(), ended);
     assert!(machine.unsettled.0.is_empty());
 }
 

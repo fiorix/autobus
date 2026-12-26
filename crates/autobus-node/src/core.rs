@@ -2666,6 +2666,14 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             self.boot_retry_at = Some(self.now + BOOT_RETRY);
             return;
         }
+        // An upgrade is never taken back, so this binary can never boot. It ends
+        // before it leaves anything: whatever watches the node starts it again
+        // and again.
+        let needed = self.view.cluster.cluster_version;
+        if !self.is_noted && self.config.max_cluster_version < needed {
+            self.halt(HaltReason::UnsupportedVersion { needed });
+            return;
+        }
         if !self.is_noted {
             // If this process ends after its boot was applied and before its
             // store has begun it, the next one can tell only by this that
