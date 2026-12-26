@@ -778,6 +778,97 @@ fn a_copy_of_a_node_does_not_start_while_the_original_answers() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// Runs one of the commands for a node that is stopped.
+fn local(args: &[&str], paths: &[(&str, &Path)]) -> Output {
+    let mut command = Command::new(BIN);
+    command.args(["--json", "local"]).args(args);
+    for (flag, path) in paths {
+        command.arg(flag).arg(path);
+    }
+    command.output().expect("the command runs")
+}
+
+#[test]
+#[ignore = "needs real files under the target directory and free ports"]
+fn a_node_that_knows_more_than_a_new_generation_keeps_out_of_it() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("node-generation-{}", std::process::id()));
+    let (ahead, client) = cluster(&dir);
+    let node = Node::start(&ahead);
+    client.publish("record-1");
+    node.stop_gracefully();
+    let behind = copy(&ahead, &dir.join("behind"));
+    let node = Node::start(&ahead);
+    client.publish("record-2");
+    node.stop_gracefully();
+
+    // The cluster goes on from the state that is older.
+    let (snapshot, bundle) = (dir.join("snapshot"), dir.join("bundle"));
+    let exported = local(
+        &["snapshot-export"],
+        &[("--data", &behind), ("--out", &snapshot)],
+    );
+    assert!(exported.status.success(), "{exported:?}");
+    let prepare = |data: &Path| {
+        local(
+            &["recover-cluster", "prepare", "--voters", "1"],
+            &[
+                ("--data", data),
+                ("--snapshot", &snapshot),
+                ("--out", &bundle),
+            ],
+        )
+    };
+    let install = |data: &Path| {
+        local(
+            &["recover-cluster", "install"],
+            &[("--data", data), ("--bundle", &bundle)],
+        )
+    };
+    let refused = |output: Output| {
+        let why = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(1), "{why}");
+        assert!(why.contains("and the snapshot ends at"), "{why}");
+    };
+    refused(prepare(&ahead));
+    let made = prepare(&behind);
+    assert!(made.status.success(), "{made:?}");
+    refused(install(&ahead));
+    let installed = install(&behind);
+    assert!(installed.status.success(), "{installed:?}");
+
+    // What was known is there, then every reader is told of the break, and
+    // then comes what is new. The one that is left out cannot come back.
+    let node = Node::start(&behind);
+    client.look(1, &|node| node["up"] == true);
+    client.publish("record-3");
+    let why = refused_with(&ahead, &["--listen", &format!("127.0.0.1:{}", free_port())]);
+    assert!(why.contains("runs elsewhere"), "{why}");
+    let read = client.run(&["read", QUEUE, "--format", "jsonl"]);
+    let read = String::from_utf8_lossy(&read.stdout).into_owned();
+    let read = read.lines().map(serde_json::from_str);
+    let read: Vec<serde_json::Value> = read.collect::<Result<_, _>>().expect("JSON lines");
+    let [old, gap, new] = &read[..] else {
+        panic!("two records and what is between them: {read:?}");
+    };
+    assert_eq!([&old["data"], &new["data"]], ["record-1", "record-3"]);
+    assert_eq!(gap["reason"], "cluster_recovery", "{gap}");
+    // The epochs count from the start again. So both records have the same
+    // number, and only the whole position tells them apart.
+    let begin = |line: &serde_json::Value, field: &str| {
+        let position = line[field].as_str().expect("a position");
+        let (generation, rest) = position.split_once(':').expect("a generation");
+        (generation.to_owned(), rest.to_owned())
+    };
+    let (before, first) = begin(old, "cursor");
+    let (after, same) = begin(new, "cursor");
+    assert_eq!((old["seq"].as_u64(), first), (new["seq"].as_u64(), same));
+    assert_ne!(before, after);
+    assert_eq!(begin(gap, "next_after"), (after, "0:0".to_owned()));
+    node.stop_gracefully();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 #[ignore = "needs real files under the target directory and free ports"]
 fn a_node_that_lost_its_registry_goes_on_as_the_same_node() {
