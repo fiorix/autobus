@@ -22,9 +22,7 @@ use crate::daemon::{
     Error, JOIN_WAIT, ca_bundle, failed, hex, is_initialised, pull, random, replace, sync_dir,
     unhex,
 };
-use crate::identity::{
-    ConsensusFile, NodeFile, REGISTRY_DIR, is_registry_name, read_node_file, read_signer,
-};
+use crate::identity::{NodeFile, is_registry_name, read_node_file, read_signer};
 
 const REBIND_FILE: &str = "rebind.json";
 const REBIND_FILE_TMP: &str = "rebind.json.tmp";
@@ -310,32 +308,19 @@ async fn rebind_with(
         return Err(refused("the seed gave it the member ID that it had"));
     }
 
-    // One that a run before this one was cut off in. Nothing ever used it.
-    let name = format!("{REGISTRY_DIR}-{:.8}-{}", node.generation, given.replica);
-    let dir = meta.join(&name);
-    match fs::remove_dir_all(&dir) {
-        Err(error) if error.kind() != ErrorKind::NotFound => {
-            return Err(failed("remove", &dir, error));
-        }
-        _ => fs::create_dir(&dir).map_err(|error| failed("create", &dir, error))?,
-    }
-    sync_dir(&meta)?;
-    let consensus = ConsensusFile::of(&given.genesis);
     let itself = Admitted {
         cluster,
         key: signer.node_key(),
         node: given.node,
         replica: given.replica,
-        genesis: given.genesis,
+        genesis: given.genesis.clone(),
         through: given.through,
         last_boot: store.last_boot,
     };
-    LocalRegistry::join(&dir, itself, given.snapshot)
-        .map_err(|error| failed("create the registry in", &dir, format!("{error:?}")))?;
-    node.replica = given.replica.0;
-    node.registry = name;
-    node.consensus = consensus;
-    node.publish(&meta)?;
+    node.move_to(&meta, &given.genesis, given.replica, |dir| {
+        let joined = LocalRegistry::join(dir, itself, given.snapshot);
+        joined.map_err(|error| error.to_string())
+    })?;
     claim.end()?;
     Ok(rebound(&meta, &node, previous))
 }
