@@ -32,7 +32,7 @@ use autobus_core::registry::{
 };
 use autobus_core::store::{LocalStore as _, ReadItems, ReadPage, StoreEvent};
 use autobus_core::time::MonoTime;
-use autobus_core::wire::{RangeCall, RangeDone, RangeReply, Reply, Request, Seal};
+use autobus_core::wire::{RangeCall, RangeDone, RangeError, RangeReply, Reply, Request, Seal};
 use autobus_registry::{ScriptedClient, ScriptedRegistry, TestNode};
 use autobus_shard::oracle::{Began, Oracle, hold};
 use autobus_shard::sequencer::Limits;
@@ -296,6 +296,12 @@ struct Cluster {
     // and then loses on the way.
     unsent: BTreeSet<&'static str>,
     lost: BTreeSet<&'static str>,
+    // For how long what a sequencer says of its commits is on its way, and
+    // what is: when it arrives, where, and on which connection.
+    commits_take: u64,
+    on_their_way: Vec<(u64, u64, Origin, PeerMessage)>,
+    // Nodes that turn every count away, as while an epoch closes.
+    refuse_counts: BTreeSet<u64>,
     token: u64,
     // The kind of every request carried between two nodes, in order.
     carried: Vec<&'static str>,
@@ -428,6 +434,9 @@ impl Cluster {
             full: BTreeSet::new(),
             unsent: BTreeSet::new(),
             lost: BTreeSet::new(),
+            commits_take: 0,
+            on_their_way: Vec::new(),
+            refuse_counts: BTreeSet::new(),
             token: 0,
             carried: Vec::new(),
         };
@@ -569,8 +578,19 @@ impl Cluster {
                 self.core(to).peer(origin, message);
                 self.stored(to);
             }
-            Outbound::Reply { origin, message } => {
+            Outbound::Reply {
+                origin,
+                mut message,
+            } => {
                 let to = origin.peer.node.0;
+                if let PeerMessage::Reply(Reply::Range(reply)) = &mut message
+                    && matches!(reply.result, Ok(RangeDone::Counted(_)))
+                    && self.refuse_counts.contains(&from)
+                {
+                    let one = Offset::new(1).expect("an offset");
+                    let all = OffsetRange::new(one, one).expect("a range");
+                    reply.result = Err(RangeError::Unavailable(all));
+                }
                 // An answer goes out on the connection its request came
                 // on, or not at all.
                 let live = self.links.get(&(to, from, origin.class)) == Some(&origin.link);
@@ -583,9 +603,23 @@ impl Cluster {
                     dialed: true,
                     link: origin.link,
                 };
+                if self.commits_take > 0 && matches!(message, PeerMessage::Commits(_)) {
+                    let at = self.clock.0.0.get() + self.commits_take;
+                    self.on_their_way.push((at, to, back, message));
+                    return;
+                }
                 self.core(to).peer(back, message);
                 self.stored(to);
             }
+        }
+    }
+
+    // Hands over what has been on its way for long enough.
+    fn arrive(&mut self) {
+        let now = self.clock.0.0.get();
+        let there = self.on_their_way.extract_if(.., |(at, ..)| *at <= now);
+        for (_, to, origin, message) in there.collect::<Vec<_>>() {
+            self.core(to).peer(origin, message);
         }
     }
 
@@ -712,6 +746,7 @@ impl Cluster {
         // passes, and not after it.
         self.watch();
         self.clock.0.0.set(self.clock.0.0.get() + ms);
+        self.arrive();
         self.settle();
         self.look_at_files();
     }

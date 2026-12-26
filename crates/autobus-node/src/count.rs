@@ -14,7 +14,7 @@ use autobus_core::position::{Cursor, Position};
 use autobus_core::queue::QueueName;
 use autobus_core::range::{OffsetRange, intersect};
 use autobus_core::store::{CountOf, CountPage};
-use autobus_shard::released::behind;
+use autobus_shard::released::{Released, behind};
 
 /// Room for the names of one answer.
 const PAGE_BYTES: u64 = 1 << 20;
@@ -49,6 +49,10 @@ pub(crate) struct Stretch {
     counts: bool,
     /// The nodes that cannot tell what is there.
     pub failed: BTreeSet<NodeId>,
+    /// Those that could not in this round, and may in the next one.
+    pub turned: BTreeSet<NodeId>,
+    /// How many rounds there were.
+    pub rounds: u32,
 }
 
 impl Stretch {
@@ -92,10 +96,11 @@ impl Tally {
         matches!(self.about, About::Names(..))
     }
 
-    /// Adds what is released of one shard, in the order of its history.
-    /// `generations` are those of the cluster, oldest first.
-    pub fn add(&mut self, generations: &[GenerationId], shard: Vec<(EpochKey, OffsetRange)>) {
-        for (place, (key, range)) in shard.into_iter().enumerate() {
+    /// Adds what there is of one shard. `generations` are those of the
+    /// cluster, oldest first.
+    pub fn add(&mut self, generations: &[GenerationId], shard: Released) {
+        self.uncounted += shard.waiting;
+        for (place, (key, range)) in shard.stretches.into_iter().enumerate() {
             let counted = match &self.about {
                 About::Queue(_, Some(cursor)) => behind(generations, *cursor, key, range),
                 _ => Some(range),
@@ -111,6 +116,8 @@ impl Tally {
                     place,
                     counts,
                     failed: BTreeSet::new(),
+                    turned: BTreeSet::new(),
+                    rounds: 0,
                 }));
             }
         }
@@ -355,11 +362,14 @@ mod tests {
             world
         }
 
-        fn released(&self, shard: u32) -> Vec<(EpochKey, OffsetRange)> {
+        fn released(&self, shard: u32) -> Released {
             let ours = self.records.iter();
             let ours = ours.filter(|(key, records)| key.shard.0 == shard && !records.is_empty());
-            ours.map(|(key, records)| (*key, range(1, records.len() as u64)))
-                .collect()
+            let stretches = ours.map(|(key, records)| (*key, range(1, records.len() as u64)));
+            Released {
+                stretches: stretches.collect(),
+                waiting: 0,
+            }
         }
 
         // What `node` answers. It stops where it likes.
@@ -537,7 +547,11 @@ mod tests {
         let shard = shard_of(&name(1), 1);
         let ask = || {
             let mut tally = Tally::new(About::Names(Some(name(0)), 2));
-            tally.add(&[GENERATION], vec![(key(shard.0, 1), range(5, 20))]);
+            let shard = Released {
+                stretches: vec![(key(shard.0, 1), range(5, 20))],
+                waiting: 0,
+            };
+            tally.add(&[GENERATION], shard);
             tally
         };
         let count = |n, first, last, records| QueueCount {

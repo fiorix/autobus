@@ -746,6 +746,19 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         reads.chain(counts).next()
     }
 
+    // How many of those a count waits on.
+    #[cfg(test)]
+    pub(crate) fn asked_commits(&self) -> usize {
+        self.counts.values().flat_map(Counting::asked).count()
+    }
+
+    // Has this node see another registry than there is, until it hears of the
+    // next change.
+    #[cfg(test)]
+    pub(crate) fn edit_view(&mut self, edit: impl FnOnce(&mut RegistryView)) {
+        edit(Arc::make_mut(&mut self.view));
+    }
+
     // Has this node vouch for its own copy of `key` only that far, as after
     // a start that found the end of its log torn.
     #[cfg(test)]
@@ -1223,6 +1236,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 let Some(process) = &mut self.process else {
                     return;
                 };
+                let may_commit = matches!(request, Request::Store(_) | Request::Commit(_));
                 let mut out = Vec::new();
                 process
                     .replica
@@ -1230,7 +1244,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 self.route_replica(out);
                 // A store or a commit may have moved what this member
                 // knows as committed, which a waiting read goes by.
-                self.wake_reads();
+                if may_commit {
+                    self.wake_reads();
+                }
             }
             PeerMessage::Reply(reply) => {
                 // A durability report travels on a link its sender
@@ -1943,7 +1959,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let queue = &opening.request.queue;
         let shard = shard_of(queue, self.view.cluster.shard_count);
         if self.outside(shard).is_some() {
-            let asked = self.ask_commit(shard);
+            let asked = self.ask_commit(shard, None);
             let asking = Asking {
                 shard,
                 id: asked,
@@ -2020,12 +2036,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     // only copy here. It ends there for a reader. Of any other epoch the
     // rest is somewhere else.
     fn vouched(&self, shard: &ShardView) -> BTreeMap<EpochKey, Offset> {
-        let mut alone = self.saved_commits.clone();
-        alone.retain(|key, _| {
-            let epoch = shard.epoch(*key);
-            epoch.is_some_and(|epoch| epoch.replicas.len() == 1)
-        });
-        alone
+        let alone = shard.epochs.iter().filter(|e| e.replicas.len() == 1);
+        let saved = alone.filter_map(|e| Some((e.key, *self.saved_commits.get(&e.key)?)));
+        saved.collect()
     }
 
     // Whether a read stops at `at` because this node has the only copy of an
@@ -3562,7 +3575,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             } else if now >= asking.until {
                 self.end_read(id, Err(ReadError::Unavailable));
             } else {
-                let asked = self.ask_commit(asking.shard);
+                let asked = self.ask_commit(asking.shard, Some(asking.id));
                 let again = now + ASK_COMMIT_AGAIN;
                 self.asking.insert(
                     id,
@@ -3730,8 +3743,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     match read.ask {
                         _ if !outside => read.ask = None,
                         Some((_, again)) if now < again => {}
-                        _ => {
-                            let asked = self.ask_commit(shard_id);
+                        before => {
+                            let asked = self.ask_commit(shard_id, before.map(|(id, _)| id));
                             if let Some(read) = self.reads.get_mut(&id) {
                                 read.ask = Some((asked, now + ASK_COMMIT_AGAIN));
                             }
@@ -3885,31 +3898,42 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             .note(node, self.now.saturating_since(asked), self.now);
     }
 
-    // The epoch of `shard` that is open and that this node neither
-    // sequences nor holds, with its sequencer.
-    fn outside(&self, shard: ShardId) -> Option<(EpochKey, NodeId)> {
+    // The open epoch of `shard` and its sequencer, unless that is this node.
+    fn sequenced_elsewhere(&self, shard: ShardId) -> Option<(EpochKey, NodeId)> {
         let epoch = self.view.shard(shard)?.current()?;
-        let sequences = self
-            .process
-            .as_ref()
-            .is_some_and(|process| process.sequencers.contains_key(&epoch.key));
-        let holds = epoch.replica(self.config.node).is_some();
-        (!sequences && !holds).then_some((epoch.key, epoch.sequencer.node))
+        let mut processes = self.process.iter();
+        let ours = processes.any(|process| process.sequencers.contains_key(&epoch.key));
+        (!ours).then_some((epoch.key, epoch.sequencer.node))
+    }
+
+    // The same, unless this node has a copy of the epoch: then it hears what
+    // is committed without asking.
+    fn outside(&self, shard: ShardId) -> Option<(EpochKey, NodeId)> {
+        let (key, sequencer) = self.sequenced_elsewhere(shard)?;
+        let holds = self.view.epoch(key)?.replica(self.config.node).is_some();
+        (!holds).then_some((key, sequencer))
     }
 
     // Asks what is committed in the open epoch of `shard`, and returns the
-    // number of the question.
-    fn ask_commit(&mut self, shard: ShardId) -> u64 {
-        self.read_seq += 1;
-        let id = self.read_seq;
+    // number of the question. Asked again under the number it had, an answer
+    // to an earlier try counts too, however long it was on its way.
+    fn ask_commit(&mut self, shard: ShardId, before: Option<u64>) -> u64 {
+        let id = before.unwrap_or_else(|| {
+            self.read_seq += 1;
+            self.read_seq
+        });
         if let Some((key, to)) = self.outside(shard) {
-            self.outbound.push(Outbound::To {
-                to,
-                class: LinkClass::Data,
-                message: PeerMessage::AskCommit(AskCommit { id, key }),
-            });
+            self.send_ask(id, key, to);
         }
         id
+    }
+
+    fn send_ask(&mut self, id: u64, key: EpochKey, to: NodeId) {
+        self.outbound.push(Outbound::To {
+            to,
+            class: LinkClass::Data,
+            message: PeerMessage::AskCommit(AskCommit { id, key }),
+        });
     }
 
     // The sequencer of an epoch answered question `asked`.
