@@ -20,7 +20,6 @@ use autobus_core::registry::{
     keeps_seat,
 };
 
-use crate::apply::settings_are_valid;
 use crate::moves::counts_still;
 use crate::record::Record;
 use crate::reports::Report;
@@ -919,7 +918,7 @@ impl State {
         ensure(self.cluster.version > 0, "cluster version")?;
         let cluster = &self.cluster;
         ensure(
-            settings_are_valid(&cluster.settings, cluster.max_dedup_window_ms),
+            cluster.settings.check(cluster.max_dedup_window_ms).is_ok(),
             "settings",
         )?;
         let known: BTreeSet<_> = self.nodes.values().map(|node| node.replica).collect();

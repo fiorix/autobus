@@ -13,7 +13,7 @@ use autobus_core::registry::{
     Applied, Concern, NodeChange, NodeState, Outcome, Rejected, SettingsChange,
 };
 
-use crate::apply::{Changes, is_url, is_zone, settings_are_valid};
+use crate::apply::{Changes, is_url, is_zone};
 use crate::state::{Left, MAX_WEIGHT, Node, Rebalance, Shard, State};
 
 /// Who asks for a change, and on what grounds.
@@ -397,7 +397,8 @@ impl State {
         let settings = now.with(change);
         if settings != *now {
             order.require_seen(self.cluster.configured, slot)?;
-            if !settings_are_valid(&settings, self.cluster.max_dedup_window_ms) {
+            let longest_ms = self.cluster.max_dedup_window_ms;
+            if settings.check(longest_ms).is_err() {
                 return Err(Rejected::Invalid);
             }
             let mut concerns = Vec::new();

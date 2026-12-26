@@ -13,7 +13,7 @@ use autobus_core::id::{
 };
 use autobus_core::registry::{
     Applied, Bootstrap, Command, DurableReport, MAX_PAYLOAD, MAX_SHARDS, Outcome, Phase, Proposal,
-    Rebind, Rejected, Settings,
+    Rebind, Rejected,
 };
 
 use crate::admission::{Candidate, Checked, TokenRequest};
@@ -36,17 +36,6 @@ pub(crate) const MAX_REASON: usize = 1_024;
 /// Reseats of one shard that apply within the reseat cooldown. The second
 /// moves the sequencer, and a third would only repeat what failed twice.
 const MAX_RESEATS: usize = 2;
-/// Shortest deduplication window. Release is sampled four times per window,
-/// and one millisecond is the finest interval.
-const MIN_DEDUP_WINDOW_MS: u64 = 4;
-/// The longest interval or timeout, one day. A longer one is a slip that
-/// would hit all nodes at once.
-const MAX_TIMER_MS: u64 = 24 * 60 * 60 * 1_000;
-
-/// The least for what repeats all the time, and for a disk to sync a record.
-const OFTEN_MS: u64 = 100;
-
-const SECOND_MS: u64 = 1_000;
 
 const FIRST_NODE: NodeId = NodeId(1);
 const FIRST_REPLICA: ReplicaId = ReplicaId(1);
@@ -399,55 +388,12 @@ pub(crate) fn describes_node(url: &str, zone: Option<&String>, roles: Roles, wei
     is_url(url) && is_zone(zone) && roles != Roles::NONE && (1..=MAX_WEIGHT).contains(&weight)
 }
 
-/// Whether a cluster can run with these.
-pub(crate) fn settings_are_valid(settings: &Settings, max_dedup_window_ms: u64) -> bool {
-    // Below these a cluster can shut out whoever could set them right, or have
-    // no time for anything else. The next start reads the same ones again.
-    let least = [
-        // A proof of contact is an answer of a majority. If it takes longer
-        // than this, no node is ready and no admin can connect.
-        (settings.node_timeout_ms, SECOND_MS),
-        // Each of these is a round of messages, and a tick a slot in every
-        // log as well.
-        (settings.liveness_interval_ms, OFTEN_MS),
-        (settings.tick_interval_ms, OFTEN_MS),
-        (settings.follow_interval_ms, OFTEN_MS),
-        // A member has to sync a record in that time, or each write costs the
-        // shard its epoch.
-        (settings.store_timeout_ms, OFTEN_MS),
-        // The members of a new epoch hear of it after its sequencer does, and
-        // are behind until then. They would end it at once.
-        (settings.lag_reply_budget_ms, SECOND_MS),
-        // Everybody would begin the same recovery, and every node open
-        // connections to every other without a pause.
-        (settings.recovery_takeover_timeout_ms, SECOND_MS),
-        (settings.fresh_dial_interval_ms, SECOND_MS),
-        // Registry time would fall behind the clock with every tick, and
-        // whatever waits by it would hardly end.
-        (settings.max_tick_delta_ms, settings.tick_interval_ms),
-        // These only put something off.
-        (settings.reseat_cooldown_ms, 0),
-        (settings.placement_holddown_ms, 0),
-        (settings.seal_clean_wait_ms, 0),
-    ];
-    matches!(settings.replication, 1 | 3)
-        && least
-            .iter()
-            .all(|(ms, least)| (*least..=MAX_TIMER_MS).contains(ms))
-        && settings.store_timeout_ms < settings.node_timeout_ms
-        // After one that is lost the next one still comes in time, with a
-        // whole interval to spare.
-        && settings.liveness_interval_ms <= settings.node_timeout_ms / 3
-        && (MIN_DEDUP_WINDOW_MS..=max_dedup_window_ms).contains(&settings.dedup_window_ms)
-        && settings.retention_ms > max_dedup_window_ms
-}
-
 fn bootstrap(slot: Slot, version: u32, request: &Bootstrap) -> Result<State, Rejected> {
     let valid = request.cluster_version > 0
         && request.cluster_version == version
         && (1..=MAX_SHARDS).contains(&request.shard_count)
         && (1..=MAX_PAYLOAD).contains(&request.max_payload)
-        && settings_are_valid(&request.settings, request.max_dedup_window_ms)
+        && request.settings.check(request.max_dedup_window_ms).is_ok()
         && describes_node(
             &request.url,
             request.zone.as_ref(),
