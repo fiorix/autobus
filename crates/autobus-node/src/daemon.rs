@@ -8,7 +8,7 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
 use std::task::Waker;
 use std::time::Duration;
 
@@ -39,7 +39,7 @@ use autobus_registry::{
 use autobus_shard::sequencer::Limits;
 use autobus_storage::{ProvisionLock, StoreLock};
 
-use crate::core::{Alert, Config, Core, Errand, Status};
+use crate::core::{Alert, Config, Core, Status};
 use crate::disk::SILENT;
 use crate::grants::{Voucher, hand_in};
 use crate::host::{Edge, Handle, Host, Readiness, SystemClock, Wakeup};
@@ -49,7 +49,7 @@ use crate::identity::{
 };
 use crate::peers::{self, Wire};
 use crate::rebind;
-use crate::starts;
+use crate::starts::{self, Record};
 
 // The node key while it is being written. The store knows this name too.
 const NODE_KEY_TMP: &str = "node.key.tmp";
@@ -1262,20 +1262,11 @@ pub async fn run(
         said,
         Arc::clone(&refused),
     );
-    let unrecorded = Arc::new(Mutex::new(None));
+    let record = Arc::new(Record::new(&meta));
     let host = host.with_links(Box::new(links), events);
     let host = host.with_records({
-        let (meta, unrecorded) = (meta.clone(), Arc::clone(&unrecorded));
-        Arc::new(move |errand| {
-            let done = match errand {
-                Errand::Note(start) => starts::note(&meta, start),
-                Errand::Forget => starts::forget(&meta),
-            };
-            let failed = done.err();
-            let is_done = failed.is_none();
-            *unrecorded.lock().unwrap_or_else(PoisonError::into_inner) = failed;
-            is_done
-        })
+        let record = Arc::clone(&record);
+        Arc::new(move |errand| record.carry_out(errand))
     });
     let edge = ServerConfig {
         peer: Some(acceptor),
@@ -1422,11 +1413,13 @@ pub async fn run(
     // time before something is waited for: what it holds already, then
     // what the registry found while the node was stopping, once the
     // registry has ended. Neither waits for the store.
+    let recorded = Arc::clone(&record);
     let close = move |say: &dyn Fn(Vec<Alert>)| {
         let mut core = core;
         say(core.take_alerts());
         say(core.last_alerts());
         drop(core);
+        recorded.close();
         drop(lock);
     };
     let (wait, cause) = teardown(status);
@@ -1447,11 +1440,7 @@ pub async fn run(
         }));
     }
     // What the node had to have on record says more than that it stopped.
-    let unrecorded = unrecorded
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take();
-    if let Some(error) = unrecorded {
+    if let Some(error) = record.failure() {
         return Err(error);
     }
     match (status, edge_failure) {
@@ -1477,10 +1466,10 @@ pub async fn run(
             data.display(),
         ))),
         (Status::Halted(HaltReason::Superseded { by }), _) => Err(Error::new(format!(
-            "another process has started as this node, at slot {}, and nothing of what it did is \
-             in {}. If this directory is a copy or a restored backup, it must never run: join a \
-             new node with empty directories in its place. If it is the original, a copy of it has \
-             run, and what that one acknowledged is only there",
+            "another process has started as this node, at slot {}, and {} knows nothing of it. If \
+             this directory is a copy or a restored backup, it must never run: join a new node with \
+             empty directories in its place. If it is the original, a copy of it was started. That \
+             one has records of its own only if it was ever ready",
             by.0,
             data.display(),
         ))),
@@ -1495,10 +1484,6 @@ pub async fn run(
                  after {SCHEMA_VERSION}: start the node with a newer one"
         ))),
         (Status::Halted(HaltReason::RunsElsewhere { .. }), _) => {
-            // This is a copy, and its boot can be applied all the same, by a
-            // voter that did not find the original. No later start of it may
-            // take that for its own.
-            starts::forget(&meta)?;
             let view = handle.view();
             let known = view.as_ref().and_then(|view| view.nodes.get(&node_id));
             let url = known.map_or(&url, |known| &known.url);

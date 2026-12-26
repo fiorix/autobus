@@ -53,8 +53,7 @@ pub enum Fault {
     },
 }
 
-#[derive(Default)]
-#[cfg_attr(any(test, feature = "testing"), derive(Clone))]
+#[derive(Clone, Default)]
 struct Image {
     current: BTreeMap<String, Vec<u8>>,
     allocated: BTreeMap<String, u64>,
@@ -136,6 +135,13 @@ impl Memory {
         let guard = Arc::new(());
         image.owner = Arc::downgrade(&guard);
         Ok(guard)
+    }
+
+    /// Another disk with the same on it, which no store has open.
+    pub fn copy(&self) -> Self {
+        let mut image = self.image().clone();
+        image.owner = Weak::new();
+        Self(Arc::new(Mutex::new(image)))
     }
 
     /// Looks into the store on this disk, without a change to it.

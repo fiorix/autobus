@@ -261,8 +261,11 @@ const MAX_ASKS: usize = 1_024;
 pub enum Errand {
     /// Add this start. Its boot is asked for after that.
     Note(Start),
-    /// Forget them all, as the store has begun a boot. The node takes part
-    /// after that.
+    /// Take this start out again: its boot was refused, and will never be on
+    /// record.
+    TakeBack(Start),
+    /// Forget them all, as the store has begun a boot or is a copy. A node
+    /// takes part only after that.
     Forget,
 }
 
@@ -474,6 +477,8 @@ pub struct Core<S, R, C> {
     errand: Option<Errand>,
     // Whether this start is on record.
     is_noted: bool,
+    // What the node ends with once its last errand is carried out.
+    ending: Option<HaltReason>,
     // The boot that the one of this process succeeds. It is the last one that
     // the store knows of, or that of a start that was cut off after it.
     last_boot: Option<Slot>,
@@ -724,6 +729,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             opening: None,
             errand: None,
             is_noted: false,
+            ending: None,
             process: None,
             work: VecDeque::new(),
             outbound: Vec::new(),
@@ -2132,7 +2138,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 // Nothing is in flight to wait for, and no boot of this
                 // process can be on record: none was asked that was not
                 // refused outright.
-                if self.boot_request.is_none() && self.opening.is_none() && !self.boot_ambiguous {
+                if self.boot_request.is_none()
+                    && self.opening.is_none()
+                    && self.ending.is_none()
+                    && !self.boot_ambiguous
+                {
                     self.status = Status::Stopped;
                 } else {
                     // A boot that applies is taken back in order. If
@@ -2396,7 +2406,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 request, outcomes, ..
             } if Some(request) == self.boot_request => {
                 self.boot_request = None;
-                self.boot_ambiguous = false;
+                // Nobody knows what became of an earlier one without an answer.
+                let is_certain = !std::mem::take(&mut self.boot_ambiguous);
                 let current = self
                     .view
                     .nodes
@@ -2440,9 +2451,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     Some(Err(Rejected::StaleBoot {
                         current: Some(current),
                         ..
-                    })) => self.halt(HaltReason::Superseded { by: *current }),
+                    })) => {
+                        let reason = HaltReason::Superseded { by: *current };
+                        self.boot_refused(reason, is_certain);
+                    }
                     Some(Err(Rejected::VersionTooOld { need })) => {
-                        self.halt(HaltReason::UnsupportedVersion { needed: *need });
+                        let reason = HaltReason::UnsupportedVersion { needed: *need };
+                        self.boot_refused(reason, is_certain);
                     }
                     // The registry has lost the boot of the store, or takes
                     // none from this process: there is nothing to run as.
@@ -2457,7 +2472,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 reason: SubmitError::Running { boot },
             } if Some(request) == self.boot_request => {
                 self.boot_request = None;
-                self.halt(HaltReason::RunsElsewhere { boot });
+                // The boot can be applied all the same, by a voter that did
+                // not find the original. No later start of this copy may take
+                // that for its own.
+                self.end_after(Errand::Forget, HaltReason::RunsElsewhere { boot });
             }
             // The boot was not started. With a stop already asked for there
             // is nothing to boot for. Otherwise it is asked again.
@@ -2667,6 +2685,24 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         self.boot_command = Some(command);
     }
 
+    // The registry refused the boot, for a reason that does not go away again.
+    // If such starts stayed on record, a node that is started over and over
+    // would push out the one that its store needs. This one stays only if an
+    // earlier request of it may have been granted.
+    fn boot_refused(&mut self, reason: HaltReason, is_certain: bool) {
+        if is_certain {
+            let start = self.start_with(self.config.nonce);
+            self.end_after(Errand::TakeBack(start), reason);
+        } else {
+            self.halt(reason);
+        }
+    }
+
+    fn end_after(&mut self, errand: Errand, reason: HaltReason) {
+        self.errand = Some(errand);
+        self.ending = Some(reason);
+    }
+
     // The start of this very store with `nonce`.
     fn start_with(&self, nonce: [u8; 16]) -> Start {
         Start {
@@ -2707,6 +2743,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     pub fn recorded(&mut self, is_done: bool) {
         self.tick();
         if self.status != Status::Booting {
+            return;
+        }
+        if let Some(reason) = self.ending.take() {
+            self.halt(reason);
             return;
         }
         match self.opening {
@@ -3650,7 +3690,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         // that does not answer.
         if self.status == Status::Booting && self.boot_stop_at.is_some_and(|at| now >= at) {
             self.boot_stop_at = None;
-            if self.opening.is_some() {
+            if let Some(reason) = self.ending.take() {
+                self.halt(reason);
+            } else if self.opening.is_some() {
                 self.halt(HaltReason::Storage);
             } else {
                 self.boot_request = None;

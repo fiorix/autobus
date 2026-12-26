@@ -39,7 +39,7 @@ use bytes::Bytes;
 
 use crate::core::{Errand, Start};
 use crate::host::admitted;
-use crate::{Alert, Clock, Config, Core, ReadId, Status};
+use crate::{Alert, Clock, Config, Core, ReadId, Status, starts};
 
 mod cluster;
 
@@ -514,7 +514,8 @@ struct Unsettled(Vec<Start>);
 impl Unsettled {
     fn carry_out(&mut self, errand: Errand) {
         match errand {
-            Errand::Note(start) => self.0.push(start),
+            Errand::Note(start) => starts::add(&mut self.0, start),
+            Errand::TakeBack(start) => self.0.retain(|other| *other != start),
             Errand::Forget => self.0.clear(),
         }
     }
@@ -525,7 +526,7 @@ struct Machine {
     disk: Memory,
     durable: Rc<RefCell<Durable>>,
     core: Option<Core<Stepped, Handle, TestClock>>,
-    starts: u8,
+    starts: u32,
     unsettled: Unsettled,
     clock: TestClock,
     // How many message IDs a sequencer of the next start may hold.
@@ -604,7 +605,7 @@ impl Machine {
         self.starts += 1;
         let mut store = Stepped::new(self.disk.open(storage_config()).expect("opens"));
         store.instant_ids = self.instant_ids;
-        let nonce = [self.starts; 16];
+        let nonce = self.nonce();
         let handle = Handle {
             durable: Rc::clone(&self.durable),
             pending: VecDeque::new(),
@@ -627,6 +628,11 @@ impl Machine {
             shutdown_seal_grace_ms: 5_000,
         };
         self.core = Some(Core::new(config, store, handle, self.clock.clone()));
+    }
+
+    // What the last process that was made named itself.
+    fn nonce(&self) -> [u8; 16] {
+        u128::from(self.starts).to_be_bytes()
     }
 
     // Starts a process and lets the host call it once.
@@ -2015,6 +2021,87 @@ fn a_copy_does_not_wait_for_the_original_to_go() {
     assert!(machine.commands().is_empty());
 }
 
+// Another voter may not have found the original, and then the boot of the copy
+// is applied after all.
+#[test]
+fn a_copy_never_goes_on_from_a_boot_of_its_own() {
+    let mut machine = Machine::init();
+    let boot = machine.core().boot().expect("booted").boot_slot;
+    machine.stop();
+    machine.make();
+    let refusal = Answer::Refuse(SubmitError::Running { boot });
+    machine.durable.borrow_mut().answer_next = Some(refusal);
+    machine.core().poll();
+    let start = Start {
+        after: Some(boot),
+        nonce: machine.nonce(),
+    };
+    assert_eq!(machine.core().take_errand(), Some(Errand::Note(start)));
+    machine.unsettled.carry_out(Errand::Note(start));
+    machine.core().recorded(true);
+    machine.core().poll();
+    // It does not end before the start is forgotten, also not if it is told to.
+    machine.core().stop();
+    assert_eq!(machine.core().status(), Status::Booting);
+    assert_eq!(machine.core().take_errand(), Some(Errand::Forget));
+    machine.unsettled.carry_out(Errand::Forget);
+    machine.core().recorded(true);
+    let ended = Status::Halted(HaltReason::RunsElsewhere { boot });
+    assert_eq!(machine.core().status(), ended);
+    machine.kill();
+    let late = Command::Boot {
+        generation: GENERATION,
+        node: NODE,
+        expected_prev: Some(boot),
+        nonce: start.nonce,
+        binary_version: "0.1.0".to_owned(),
+        max_cluster_version: 1,
+    };
+    machine.durable.borrow_mut().foreign.push_back(vec![late]);
+    machine.start();
+    let status = machine.core().status();
+    let is_known = matches!(status, Status::Halted(HaltReason::Superseded { .. }));
+    assert!(is_known, "{status:?}");
+}
+
+#[test]
+fn a_start_is_taken_back_only_if_its_boot_can_never_be_on_record() {
+    // The boot of somebody else is on record.
+    let (mut machine, by) = left_behind();
+    let ended = Status::Halted(HaltReason::Superseded { by });
+    machine.start();
+    assert_eq!(machine.core().status(), ended);
+    assert!(machine.unsettled.0.is_empty());
+    machine.kill();
+    // Nobody knows what became of the first request.
+    machine.durable.borrow_mut().answer_next = Some(Answer::Lose);
+    machine.start();
+    assert_eq!(machine.core().status(), Status::Booting);
+    machine.pass(60_000);
+    assert_eq!(machine.core().status(), ended);
+    assert_eq!(machine.unsettled.0.len(), 1);
+
+    // The disk does not answer: that holds up the end for as long as a stop
+    // may take, and no longer.
+    let (mut machine, by) = left_behind();
+    machine.make();
+    machine.core().poll();
+    assert!(matches!(
+        machine.core().take_errand(),
+        Some(Errand::Note(_))
+    ));
+    machine.core().recorded(true);
+    machine.core().poll();
+    let errand = machine.core().take_errand();
+    assert!(matches!(errand, Some(Errand::TakeBack(_))), "{errand:?}");
+    machine.core().stop();
+    assert_eq!(machine.core().status(), Status::Booting);
+    machine.set_ms(60_000);
+    machine.core().poll();
+    let ended = Status::Halted(HaltReason::Superseded { by });
+    assert_eq!(machine.core().status(), ended);
+}
+
 #[test]
 fn another_boot_of_the_node_halts_this_process() {
     let mut machine = Machine::init();
@@ -2073,6 +2160,12 @@ fn left_behind() -> (Machine, Slot) {
     (machine, slot)
 }
 
+// The last boot that the store on `disk` knows of.
+fn last_boot(disk: &Memory) -> Option<Slot> {
+    let store = disk.copy().open(storage_config()).expect("opens");
+    store.startup().last_boot.map(|boot| boot.boot_slot)
+}
+
 #[test]
 fn a_store_from_before_the_last_boot_of_its_node_is_not_started() {
     let (mut machine, by) = left_behind();
@@ -2100,15 +2193,15 @@ fn a_binary_that_is_too_old_for_the_cluster_says_so_and_ends() {
     machine.start();
     let ended = Status::Halted(HaltReason::UnsupportedVersion { needed: 1 });
     assert_eq!(machine.core().status(), ended);
+    // It can be started over and over like that, and leaves nothing.
+    assert!(machine.unsettled.0.is_empty());
 }
 
 #[test]
 fn a_node_that_was_cut_off_before_its_store_knew_of_its_boot_starts_again() {
     let (mut machine, by) = left_behind();
-    let store = machine.disk.open(storage_config()).expect("opens");
-    let after = store.startup().last_boot.map(|boot| boot.boot_slot);
+    let after = last_boot(&machine.disk);
     assert!(after.is_some());
-    drop(store);
     let nonce = [0xee; 16];
     machine.unsettled = Unsettled(vec![Start { after, nonce }]);
     machine.start();
@@ -2162,6 +2255,190 @@ fn a_start_on_record_excuses_no_older_store_that_is_put_in_the_place_of_its_own(
     assert!(machine.unsettled.0.is_empty());
 }
 
+// What an earlier start asked for can be decided long after it was cut off, and
+// between two requests of a later one as well.
+#[test]
+fn a_start_goes_on_from_each_earlier_one_of_its_store() {
+    let (mut machine, first) = left_behind();
+    let after = last_boot(&machine.disk);
+    let starts = [[0xee; 16], [0xdd; 16]].map(|nonce| Start { after, nonce });
+    machine.unsettled = Unsettled(starts.to_vec());
+    machine.durable.borrow_mut().hold = true;
+    machine.start();
+    {
+        // It hears of the first one, and cannot ask again at once.
+        let mut durable = machine.durable.borrow_mut();
+        durable.answer_next = Some(Answer::Refuse(SubmitError::Busy));
+        durable.hold = false;
+    }
+    machine.poll();
+    assert_eq!(machine.core().status(), Status::Booting);
+    // The second one had heard of the first as well.
+    let late = Command::Boot {
+        generation: GENERATION,
+        node: NODE,
+        expected_prev: Some(first),
+        nonce: [0xdd; 16],
+        binary_version: "0.1.0".to_owned(),
+        max_cluster_version: 1,
+    };
+    machine.durable.borrow_mut().foreign.push_back(vec![late]);
+    machine.pass(60_000);
+    assert_eq!(machine.core().status(), Status::Running);
+    assert!(machine.unsettled.0.is_empty());
+}
+
+// How far a start gets that is cut off.
+#[derive(Clone, Copy, Debug)]
+enum Stage {
+    // Its nonce is on record.
+    Note,
+    // Its boot is applied.
+    Boot,
+    // Its store has begun the boot, and the nonce is still there.
+    Store,
+}
+
+impl Machine {
+    // Starts a process that dies on the way. With `power` the disk loses what
+    // was not synced as well.
+    fn cut_off(&mut self, stage: Stage, power: bool) {
+        self.make();
+        self.store().hold = !matches!(stage, Stage::Store);
+        self.core().poll();
+        while let Some(errand) = self.core().take_errand() {
+            if errand == Errand::Forget {
+                break;
+            }
+            self.unsettled.carry_out(errand);
+            if matches!(stage, Stage::Note) {
+                break;
+            }
+            self.core().recorded(true);
+            self.core().poll();
+        }
+        assert_eq!(self.core().status(), Status::Booting);
+        self.kill();
+        if power {
+            self.disk.crash();
+        }
+    }
+
+    // The process dies, and the disk has all that it was given.
+    fn kill(&mut self) {
+        drop(self.core.take().expect("running").into_store());
+    }
+}
+
+#[test]
+fn whatever_cuts_starts_off_the_store_goes_on_and_no_older_one_does() {
+    let (mut ran, mut refused, mut cut_off) = (0, 0, [0; 3]);
+    for seed in 1..=100_u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut roll = move |sides: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as usize % sides
+        };
+        let mut machine = Machine::init();
+        // The last boot in which the node took part.
+        let mut took_part = last_boot(&machine.disk);
+        let mut backups: Vec<Memory> = Vec::new();
+        for step in 0..40 {
+            if machine.core.is_some() {
+                match roll(5) {
+                    0 | 1 => {
+                        let acked = machine.publish(step, "orders", None);
+                        acked.expect("acknowledged");
+                    }
+                    2 => machine.stop(),
+                    3 => machine.crash(),
+                    _ => machine.kill(),
+                }
+                continue;
+            }
+            match roll(6) {
+                0 => {
+                    machine.start();
+                    assert_eq!(machine.core().status(), Status::Running, "seed {seed}");
+                    assert!(machine.unsettled.0.is_empty(), "seed {seed}");
+                    took_part = last_boot(&machine.disk);
+                    ran += 1;
+                }
+                1 => backups.push(machine.disk.copy()),
+                2 if !backups.is_empty() => {
+                    // One of the last boot in which the node took part cannot
+                    // be told from the store, and one from after that lacks
+                    // nothing.
+                    let backup = &backups[roll(backups.len())];
+                    if last_boot(backup) >= took_part {
+                        continue;
+                    }
+                    let disk = std::mem::replace(&mut machine.disk, backup.copy());
+                    machine.start();
+                    let status = machine.core().status();
+                    let is_known = matches!(status, Status::Halted(HaltReason::Superseded { .. }));
+                    assert!(is_known, "seed {seed}: {status:?}");
+                    machine.kill();
+                    machine.disk = disk;
+                    refused += 1;
+                }
+                _ => {
+                    let all = [Stage::Note, Stage::Boot, Stage::Store];
+                    let at = roll(all.len());
+                    machine.cut_off(all[at], roll(2) == 0);
+                    cut_off[at] += 1;
+                }
+            }
+        }
+    }
+    let often = [&[ran, refused][..], &cut_off].concat();
+    assert!(often.iter().all(|times| *times > 100), "{often:?}");
+}
+
+// Whoever restarts a node by itself does that within minutes.
+#[test]
+fn starts_that_are_refused_over_and_over_never_keep_the_right_store_out() {
+    let mut machine = Machine::init();
+    machine.publish(1, "orders", None).expect("acknowledged");
+    machine.stop();
+    let older = machine.disk.copy();
+    machine.start();
+    let (epoch, offset, _) = machine.publish(2, "orders", None).expect("acknowledged");
+    machine.stop();
+    machine.cut_off(Stage::Boot, true);
+    let left = machine.unsettled.0.clone();
+    assert_eq!(left.len(), 1);
+
+    // An older store in the place of the right one, by mistake.
+    let disk = std::mem::replace(&mut machine.disk, older);
+    for _ in 0..=starts::KEPT {
+        machine.start();
+        let status = machine.core().status();
+        let is_known = matches!(status, Status::Halted(HaltReason::Superseded { .. }));
+        assert!(is_known, "{status:?}");
+        machine.kill();
+    }
+    assert_eq!(machine.unsettled.0, left);
+    machine.disk = disk;
+    // The right one, with a binary from before an upgrade of the cluster.
+    machine.max_version = 0;
+    for _ in 0..=starts::KEPT {
+        machine.start();
+        let ended = Status::Halted(HaltReason::UnsupportedVersion { needed: 1 });
+        assert_eq!(machine.core().status(), ended);
+        machine.kill();
+    }
+    assert_eq!(machine.unsettled.0, left);
+
+    machine.max_version = 1;
+    machine.start();
+    assert_eq!(machine.core().status(), Status::Running);
+    let served = delivered(&machine.read("orders", 1_000).expect("a batch"));
+    assert!(served.contains(&format!("{epoch}:{offset}")), "{served:?}");
+}
+
 #[test]
 fn a_start_is_on_record_from_before_its_boot_until_its_store_has_begun_it() {
     let mut machine = Machine::created();
@@ -2175,7 +2452,7 @@ fn a_start_is_on_record_from_before_its_boot_until_its_store_has_begun_it() {
     };
     let start = Start {
         after: None,
-        nonce: [machine.starts; 16],
+        nonce: machine.nonce(),
     };
     machine.core().poll();
     assert_eq!(machine.core().take_errand(), Some(Errand::Note(start)));

@@ -6,7 +6,7 @@ use autobus_core::id::{Epoch, EpochKey, NodeId, Offset, Slot};
 use autobus_core::range::LossRange;
 use autobus_core::registry::{
     Applied, Command, EpochView, ExpectedState, IdHold, Location, Phase, Rejected, ReviewedEnd,
-    StopEvidence, TailReport, WriteCap,
+    StopEvidence, TailReport, WriteCap, window_over_ms,
 };
 
 use super::*;
@@ -502,7 +502,10 @@ fn all_dirty_keeps_what_any_of_them_has_and_waits_for_the_sequencer() {
     // starts after it.
     s.tick(60_000).expect("tick");
     assert_eq!(s.shard().id_hold, hold(Some(60_000)));
-    s.elapse(119_999);
+    // The clock of a sequencer can be a little slower than the registry's.
+    let over = window_over_ms(120_000);
+    assert!(over > 120_000);
+    s.elapse(over - 1);
     assert_eq!(s.shard().id_hold, hold(Some(60_000)));
     s.tick(1).expect("tick");
     assert_eq!(s.shard().id_hold, None);
@@ -1266,8 +1269,43 @@ fn a_running_hold_is_hidden_but_not_forgotten_by_a_clean_handoff() {
     let command = s.seal_clean(second, &tails);
     s.run(command).expect("sealed");
     assert_eq!(s.shard().id_hold, Some(hold));
-    s.elapse(120_000);
+    s.elapse(window_over_ms(120_000));
     assert_eq!(s.shard().id_hold, None);
+}
+
+#[test]
+fn a_loss_of_a_shorter_window_never_cuts_short_what_is_left_of_a_longer_one() {
+    let mut rig = Rig::new(3, 1, 4);
+    let first = rig.current();
+    rig.registry
+        .edit(|state| state.cluster.settings.dedup_window_ms = 5_000);
+    rig.restored = rig.registry.clone();
+    rig.reseat(&[], 0).expect("reseat");
+    let second = rig.current();
+    let lose = |rig: &mut Rig, key| {
+        let members = rig.epoch(key).replicas;
+        let tails = members
+            .iter()
+            .map(|member| (member.node.0, tail(false, 0, 0)));
+        let command = rig.decided(key, &tails.collect::<Vec<_>>());
+        rig.run(command).expect("decided");
+        let command = rig.stop(key, 0);
+        rig.run(command).expect("stopped");
+        let command = rig.recovered(key, &[]);
+        rig.run(command).expect("recovered");
+        rig.shard().id_hold.expect("a loss holds IDs back")
+    };
+    let long = lose(&mut rig, first);
+    assert_eq!(long.window_ms, 120_000);
+    // The window is over by the registry's clock, and not yet by the slowest
+    // one that a sequencer can have.
+    rig.elapse(1);
+    rig.elapse(120_000);
+    rig.reseat(&[], 0).expect("reseat");
+    assert_eq!(rig.epoch(second).dedup_window_ms, 5_000);
+    let next = lose(&mut rig, second);
+    assert!(next.since > long.since);
+    assert_eq!((next.window_ms, next.base_ms), (120_000, None));
 }
 
 #[test]
@@ -2556,7 +2594,7 @@ fn every_epoch_keeps_the_settings_it_was_assigned_with() {
         // The longer window of the two is owed. It counts from the first
         // tick after the recovery.
         rig.elapse(1);
-        rig.elapse(119_999);
+        rig.elapse(window_over_ms(120_000) - 1);
         assert!(rig.shard().id_hold.is_some());
         rig.elapse(1);
         assert_eq!(rig.shard().id_hold, None);
