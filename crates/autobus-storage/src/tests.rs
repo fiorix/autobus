@@ -137,12 +137,15 @@ fn running(d: &Memory) -> Store {
     s
 }
 fn reopen(s: Store, d: &Memory) -> Store {
+    reopen_with(s, d, &config())
+}
+fn reopen_with(s: Store, d: &Memory, cfg: &Config) -> Store {
     drop(s);
     d.crash();
     if !d.is_armed() {
-        inspect::foretells(d, config());
+        inspect::foretells(d, cfg.clone());
     }
-    d.open(config()).unwrap()
+    d.open(cfg.clone()).unwrap()
 }
 fn restart(s: Store, d: &Memory) -> Store {
     let mut s = reopen(s, d);
@@ -701,18 +704,27 @@ mod ext4 {
                     .any(|e| matches!(e, StoreEvent::Complete { result: Ok(_), .. }))
             );
         }
-        d.inject(Fault::ReadPanic);
-        let Started::Pending(ticket) = s.submit(StoreOp::Read(read(1)), NOW).unwrap() else {
-            panic!()
+        let count = CountOp {
+            key: member().key,
+            after: off(0),
+            through: off(1),
+            of: counts::all(),
+            deadline: NOW,
         };
-        signaled();
-        assert_eq!(
-            s.poll(),
-            Some(StoreEvent::Complete {
-                ticket,
-                result: Err(StoreError::Io)
-            })
-        );
+        for op in [StoreOp::Read(read(1)), StoreOp::Count(count)] {
+            d.inject(Fault::ReadPanic);
+            let Started::Pending(ticket) = s.submit(op, NOW).unwrap() else {
+                panic!()
+            };
+            signaled();
+            assert_eq!(
+                s.poll(),
+                Some(StoreEvent::Complete {
+                    ticket,
+                    result: Err(StoreError::Io)
+                })
+            );
+        }
         let mut tickets = Vec::new();
         for _ in 0..2 {
             let Started::Pending(t) = s.submit(StoreOp::Read(read(1)), NOW).unwrap() else {
@@ -2837,6 +2849,7 @@ fn halt_follows_all_faults_and_tickets_even_with_a_read_in_flight() {
 }
 
 mod blocks;
+mod counts;
 mod crashes;
 mod damage;
 mod floors;

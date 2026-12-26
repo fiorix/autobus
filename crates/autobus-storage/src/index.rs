@@ -121,6 +121,13 @@ codec_struct!(Epoch {
 const EPOCH: usize = 28 + 8 + 2 * EXTENT + 4;
 
 impl Epoch {
+    /// Whether it has the records of `range` once each and no others. For
+    /// that all of them have to be in the file, and then it is their number:
+    /// it can have a copy of some as well, or what is before or behind them.
+    pub fn is_all(&self, range: OffsetRange) -> bool {
+        self.records == range.len()
+    }
+
     /// Where the names are, from the part on that can have `first`.
     pub fn names(&self, first: Option<&QueueName>) -> impl Iterator<Item = Extent> {
         let further = &self.further;
@@ -144,6 +151,19 @@ impl Contents {
     pub fn epoch(&self, key: EpochKey) -> Option<&Epoch> {
         self.epochs.get(&key)
     }
+
+    /// How many blocks it is of.
+    pub fn blocks(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// The place of a block.
+    pub fn place(&self, addr: Address) -> Option<u32> {
+        let at = self.blocks.binary_search_by_key(&addr.seq, |of| of.seq);
+        at.ok()
+            .filter(|at| self.blocks[*at] == addr)
+            .map(|at| at as u32)
+    }
 }
 
 /// Reads a directory. What it read last stays in the slot.
@@ -153,6 +173,8 @@ pub(crate) struct Directory<'a> {
     of: Pointer,
     path: String,
     there: Range<u64>,
+    /// How many bytes it read.
+    pub cost: u64,
 }
 
 impl<'a> Directory<'a> {
@@ -163,6 +185,7 @@ impl<'a> Directory<'a> {
             of,
             path: path(of.part),
             there: 0..0,
+            cost: 0,
         }
     }
 
@@ -185,6 +208,7 @@ impl<'a> Directory<'a> {
             let read = self.slot.read(self.d, &self.path, offset, len as usize);
             read.ok()?;
             self.there = start..last;
+            self.cost += len;
         }
         let at = (from - self.there.start) as usize;
         let bytes = self.slot.last().get(at..at + extent.len as usize)?;
@@ -193,6 +217,11 @@ impl<'a> Directory<'a> {
 
     pub async fn contents(&mut self) -> Option<Contents> {
         Contents::from_slice(self.bytes(self.of.contents).await?).ok()
+    }
+
+    /// Which part of an epoch each block has, by its place.
+    pub async fn spans(&mut self, epoch: &Epoch) -> Option<Spans> {
+        Spans::from_slice(self.bytes(epoch.spans).await?).ok()
     }
 
     /// One part of the names of an epoch.

@@ -273,11 +273,11 @@ impl Reads for Memory {
             return (buf, Err(invalid("misaligned direct IO")));
         }
         let mut i = self.image();
+        if i.take(Fault::ReadPanic) {
+            drop(i);
+            panic!("injected read panic");
+        }
         if path.ends_with(".data") {
-            if i.take(Fault::ReadPanic) {
-                drop(i);
-                panic!("injected read panic");
-            }
             if let Some(Fault::ReadRefused(at)) = i.fault
                 && (offset..offset + buf.len() as u64).contains(&at)
             {
