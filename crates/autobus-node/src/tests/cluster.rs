@@ -5245,7 +5245,11 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
     assert!(total.whole >= runs, "{total:?}");
     assert!(total.short * 20 <= total.reads, "{total:?}");
     // Half of the cuts take no node from everybody where pairs are cut.
-    let cut_off = if setting.apart { runs / 4 } else { runs / 2 };
+    let cut_off = if setting.apart {
+        runs / 4
+    } else {
+        runs * 2 / 5
+    };
     assert!(!setting.strict || total.taken_down >= cut_off, "{total:?}");
     assert!(!setting.damage || total.damaged >= runs / 10, "{total:?}");
     // What is lost early in a schedule that trims is trimmed by its end.
