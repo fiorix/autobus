@@ -1951,6 +1951,12 @@ impl ShardView {
         })
     }
 
+    /// The cursor right after what is trimmed of `generation`, or `None` if
+    /// nothing of it is. Whoever has read this far of it missed nothing.
+    pub fn trimmed_in(&self, generation: GenerationId) -> Option<Cursor> {
+        self.trim.filter(|trim| trim.generation() == generation)
+    }
+
     /// Superseded epochs that are not yet recovered, oldest first.
     pub fn unresolved(&self) -> impl Iterator<Item = &EpochView> {
         self.epochs
