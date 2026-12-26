@@ -31,8 +31,13 @@ pub enum Fault {
     MetaZeros(usize),
     /// Leave a zero byte in an otherwise complete unconfirmed block.
     DataTear(usize),
-    /// Fail a data read covering this file offset.
+    /// Fail a data read covering this file offset, and the next one that does.
+    /// One alone counts for nothing.
     ReadError(u64),
+    /// Fail only one data read covering this file offset.
+    ReadGlitch(u64),
+    /// Bring a wrong byte for this file offset in one data read.
+    ReadFlip(u64),
     /// Refuse a data read covering this file offset, for a reason that says
     /// nothing of the bytes.
     ReadRefused(u64),
@@ -291,10 +296,11 @@ impl Reads for Memory {
                 let error = Error::new(ErrorKind::PermissionDenied, format!("refused {path}"));
                 return (buf, Err(error));
             }
-            if let Some(Fault::ReadError(at)) = i.fault
+            if let Some(Fault::ReadError(at) | Fault::ReadGlitch(at)) = i.fault
                 && (offset..offset + buf.len() as u64).contains(&at)
             {
-                i.fault = None;
+                let is_first = matches!(i.fault, Some(Fault::ReadError(_)));
+                i.fault = is_first.then_some(Fault::ReadGlitch(at));
                 #[cfg(target_os = "linux")]
                 let error = Error::from_raw_os_error(libc::EIO);
                 #[cfg(not(target_os = "linux"))]
@@ -320,6 +326,13 @@ impl Reads for Memory {
         let slice = data.get(offset as usize..).unwrap_or_default();
         let n = buf.len().min(slice.len()).min(most);
         buf[..n].copy_from_slice(&slice[..n]);
+        if let Some(Fault::ReadFlip(at)) = i.fault
+            && path.ends_with(".data")
+            && (offset..offset + n as u64).contains(&at)
+        {
+            buf[(at - offset) as usize] ^= 0x80;
+            i.fault = None;
+        }
         (buf, Ok(n))
     }
     fn read_meta(&self, path: &str) -> io::Result<Vec<u8>> {

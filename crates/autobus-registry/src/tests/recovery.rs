@@ -2766,11 +2766,13 @@ fn one_clean_tail_of_a_later_process_does_not_end_an_epoch() {
         // others, and nobody knows whether more followed.
         (0, vec![later(3), dirty(8), dirty(6)], lossy(8)),
         (0, vec![later(8), dirty(3), dirty(6)], lossy(8)),
-        // One that ends before what is proved is the copy, so the lowest of
-        // the others has all. If all of them do, none says anything.
-        (5, vec![later(3), later(8)], whole(8)),
+        // One that ends before what is proved is a copy and none of the two.
+        // With a single other one all have to report as well.
+        (5, vec![later(3), later(8)], Err(vec![2])),
+        (5, vec![later(3), later(9), later(8)], whole(9)),
+        (5, vec![later(3), dirty(9), later(8)], lossy(9)),
         (5, vec![later(3), later(4)], Err(vec![2])),
-        (5, vec![later(3), later(4), later(8)], whole(8)),
+        (5, vec![later(3), later(4), later(8)], lossy(8)),
         (5, vec![later(3), later(4), dirty(8)], lossy(8)),
         (5, vec![later(3), dirty(4), dirty(4)], lossy(4)),
     ];
@@ -2779,11 +2781,11 @@ fn one_clean_tail_of_a_later_process_does_not_end_an_epoch() {
     }
 }
 
-/// The member itself was heard before its node came back with less. So it is
-/// known which of them is the copy, and the lowest of the others has all.
+/// The member itself was heard before its node came back with less. So its word
+/// is known to be of a copy and is none of the two that have to agree.
 #[test]
-fn a_known_copy_leaves_no_doubt_about_the_others() {
-    for (is_known, end) in [(false, 6), (true, 5)] {
+fn a_known_copy_says_nothing_about_the_others() {
+    for (is_known, end) in [(false, 6), (true, 7)] {
         let mut s = closing(0);
         let (key, by) = (s.key, s.spare);
         let [a, b, c] = s.members;
@@ -2800,6 +2802,69 @@ fn a_known_copy_leaves_no_doubt_about_the_others() {
         s.by(by, decide).expect("decided");
         let decision = s.epoch(key).decision.expect("decided");
         assert_eq!((decision.end, decision.losses), (offset(end), Vec::new()));
+    }
+}
+
+/// The other member that spoke can run on a copy as well. So the epoch waits for
+/// the third, and if that one is gone an operator ends it. Nobody knows then
+/// whether more had followed.
+#[test]
+fn an_operator_ends_what_a_known_copy_and_one_other_leave_open() {
+    let mut s = closing(5);
+    let (key, by) = (s.key, s.spare);
+    let [a, b, c] = s.members;
+    s.boot(a);
+    s.boot(b);
+    let tails = [(a, 3), (b, 8)].map(|(node, end)| (node, tail(true, end, 0)));
+    let decide = s.decided(key, &tails);
+    let missing = vec![NodeId(c)];
+    assert_eq!(
+        s.by(by, decide),
+        Err(Rejected::IncompleteEvidence { missing })
+    );
+    let answers = s.answers(key, &tails);
+    s.by(by, Command::Fenced { key, answers }).expect("fenced");
+    let command = force(&s, None, &[c], 1);
+    s.by(by, command).expect("forced");
+    let decision = s.epoch(key).decision.expect("decided");
+    assert_eq!(
+        (decision.end, decision.losses),
+        (offset(8), vec![unknown_tail(9)])
+    );
+}
+
+/// Its answers can overtake each other, and what it says last is that it lacks
+/// something. Then it has no part in a clean handoff, which nobody repairs, and
+/// it is on record with what it has left.
+#[test]
+fn a_boot_that_found_damage_is_not_clean_again() {
+    for order in [[true, false], [false, true]] {
+        let mut s = closing(0);
+        let (key, by) = (s.key, s.spare);
+        let [a, b, c] = s.members;
+        let whole = tail(true, 8, 0);
+        for is_clean in order {
+            let said = if is_clean { 8 } else { 4 };
+            let answers = s.answers(key, &[(a, tail(is_clean, said, 0))]);
+            s.by(by, Command::Fenced { key, answers }).expect("true");
+        }
+        let seal = s.seal_clean(key, &[a, b, c].map(|node| (node, whole.clone())));
+        let missing = vec![NodeId(a)];
+        assert_eq!(
+            s.by(by, seal),
+            Err(Rejected::IncompleteEvidence { missing })
+        );
+        let decide = s.decided(key, &[(b, whole.clone()), (c, whole)]);
+        s.by(by, decide).expect("the others have it all");
+        let epoch = s.epoch(key);
+        let decision = epoch.decision.clone().expect("decided");
+        assert_eq!((decision.end, decision.losses), (offset(8), Vec::new()));
+        let mut listed = vec![at(a, 1, 4), at(b, 1, 8), at(c, 1, 8)];
+        listed.sort_unstable_by_key(|copy| copy.node);
+        assert_eq!(decision.sources, listed);
+        let mut copies = epoch.copies();
+        copies.sort_unstable_by_key(|copy| copy.node);
+        assert_eq!(copies, listed);
     }
 }
 
@@ -2900,7 +2965,7 @@ fn what_is_proven_can_be_more_than_a_later_process_has() {
         for is_commit in [true, false] {
             let mut s = closing(0);
             let (key, by) = (s.key, s.spare);
-            let [a, b, _] = s.members;
+            let [a, b, c] = s.members;
             let (commits, durable) = match is_commit {
                 true => (vec![s.commit(key, 5)], Vec::new()),
                 false => (Vec::new(), vec![s.durable(key, a, 5)]),
@@ -2926,10 +2991,19 @@ fn what_is_proven_can_be_more_than_a_later_process_has() {
                 false => epoch.durable[0],
             };
             assert_eq!(proven, offset(5));
+            // Of the others one can still be a copy that nobody knows of.
             s.boot(b);
+            s.boot(c);
             let decide = s.decided(key, &[(b, tail(true, 8, 0))]);
-            s.by(by, decide).expect("the other is no copy");
-            assert_eq!(s.epoch(key).decision.expect("decided").end, offset(8));
+            let missing = vec![NodeId(c)];
+            assert_eq!(
+                s.by(by, decide),
+                Err(Rejected::IncompleteEvidence { missing })
+            );
+            let tails = [(b, 8), (c, 9)].map(|(node, end)| (node, tail(true, end, 0)));
+            let decide = s.decided(key, &tails);
+            s.by(by, decide).expect("two are no known copies");
+            assert_eq!(s.epoch(key).decision.expect("decided").end, offset(9));
         }
     }
 }

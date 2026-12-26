@@ -11,10 +11,13 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use crate::id::{ClientKey, ClusterId, Epoch, GenerationId, NodeId, Permissions, ShardId};
+use crate::id::{
+    ClientKey, ClusterId, Epoch, EpochKey, GenerationId, NodeId, Permissions, ShardId,
+};
 use crate::metrics::Page;
 use crate::position::{Cursor, Position, stream_name};
 use crate::queue::QueueName;
+use crate::range::OffsetRange;
 use crate::record::Record;
 use crate::registry::{Command, Outcome, RegistryView};
 use crate::{codec_enum, codec_struct};
@@ -588,12 +591,39 @@ pub trait Backend: Send + Sync + 'static {
         async { Err(AdminError::NotReady) }
     }
 
+    /// Has every node that may hold records of `range` read them now, in an
+    /// epoch whose end is fixed, and says what each of them has. In any other
+    /// epoch, and where nobody may hold any, it names no node.
+    ///
+    /// An operator who gives records up asks first: what a node said that it
+    /// lacks can be more than that. It takes some seconds, longer if one of
+    /// the nodes is slow, and an answer that does not come is given up on.
+    fn who_has(
+        &self,
+        key: EpochKey,
+        range: OffsetRange,
+    ) -> impl Future<Output = Result<Vec<Holding>, NotReady>> + Send {
+        let _ = (key, range);
+        async { Err(NotReady) }
+    }
+
     /// The numbers that the node keeps of itself, without those of the edge.
     /// A node answers this also when it admits no clients. One that does not
     /// answer at all hangs, and whoever asks has to give up at some point.
     fn metrics(&self) -> impl Future<Output = Result<Page, NotReady>> + Send {
         async { Err(NotReady) }
     }
+}
+
+/// What one node has of a stretch, for [`Backend::who_has`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Holding {
+    /// The node.
+    pub node: NodeId,
+    /// The parts that its store has just read and found intact, ascending.
+    /// `None` if it did not say of all of the stretch whether it has it:
+    /// it is down, or was not done in time.
+    pub has: Option<Vec<OffsetRange>>,
 }
 
 /// Why an admin command has no outcome.

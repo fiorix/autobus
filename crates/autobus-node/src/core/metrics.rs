@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use autobus_core::id::{EpochKey, ShardId};
 use autobus_core::ingress::{PublishAck, PublishError, ReadBatch, ReadError};
 use autobus_core::metrics::{Histogram, Page};
+use autobus_core::range::OffsetRange;
 use autobus_core::registry::{Command, RegistryClient};
 use autobus_core::store::LocalStore;
 use autobus_core::time::MonoTime;
@@ -320,6 +321,23 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         );
 
         let process = self.process.as_ref();
+        let lacks = |key, ranges: &[OffsetRange]| self.store.lacks(key, ranges);
+        let (mut epochs, mut copied) = (0, 0);
+        if let Some(process) = process {
+            epochs = crate::mend::epochs_lacking(&self.view, self.config.node, &lacks);
+            copied = process.mend.copied();
+        }
+        page.gauge(
+            "autobus_node_lacking_epochs",
+            "Epochs of which the store of this node lacks records that it had, open ones and ended \
+             ones. Those of an ended epoch are copied from another node that has them.",
+            epochs,
+        );
+        page.counter(
+            "autobus_node_copied_records_total",
+            "Records in the stretches that this node copied from others because it lacked them.",
+            copied,
+        );
         page.gauge(
             "autobus_shard_sequencers",
             "Epochs whose sequencer runs here.",

@@ -5,6 +5,7 @@
 //! a host calls it with the current time, and it moves whatever the
 //! registry and the store have reported since the last call.
 
+mod compare;
 mod core;
 mod count;
 pub mod daemon;
@@ -14,7 +15,10 @@ mod holdings;
 pub mod host;
 mod identity;
 pub mod local;
+mod look;
+mod mend;
 mod peers;
+mod piece;
 mod rebind;
 mod recover;
 mod remote;

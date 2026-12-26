@@ -2381,7 +2381,11 @@ mod tests {
             |answers: &[SealAnswer]| proposed_for(handoff(3, Phase::Closing, 22, |_| {}), answers);
         // It can be a copy of the disk from before the last records.
         assert_eq!(ends(&[answer_since(1, true, 0)]), "fenced");
-        let two = [answer_since(1, true, 0), answer_since(2, true, 100)];
+        let mut two = [answer_since(1, true, 0), answer_since(2, true, 100)];
+        // What is committed was held by all, so the first is of a copy. That
+        // the second is of none has only its own word.
+        assert_eq!(ends(&two), "fenced");
+        two[1].tail.as_mut().expect("a tail").committed = Offset::ZERO;
         assert_eq!(ends(&two), "decided");
         let with_own = [answer_since(1, true, 0), answer(2, true, 100)];
         assert_eq!(ends(&with_own), "decided");
@@ -2507,6 +2511,7 @@ mod tests {
             boot: Some(Slot(boot)),
             binary: None,
             stopped: false,
+            compared: false,
             suspected_by: std::collections::BTreeMap::new(),
             banned: Vec::new(),
             changed: Slot(0),

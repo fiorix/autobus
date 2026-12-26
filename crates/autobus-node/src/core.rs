@@ -15,8 +15,8 @@ use autobus_core::id::{
     ClientKey, EpochKey, Incarnation, Member, NodeId, NodeKey, Offset, Permissions, ShardId, Slot,
 };
 use autobus_core::ingress::{
-    AdminError, NotReady, Publish, PublishAck, PublishError, PublishInfo, ReadBatch, ReadError,
-    ReadRequest,
+    AdminError, Holding, NotReady, Publish, PublishAck, PublishError, PublishInfo, ReadBatch,
+    ReadError, ReadRequest,
 };
 use autobus_core::peer::{
     AskCommit, Commits, Forward, Forwarded, LinkClass, Origin, PeerId, PeerMessage,
@@ -36,8 +36,8 @@ use autobus_core::store::{
 };
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{
-    Commit, Count, DecisionRef, Digest, Fetch, RangeCall, RangeDone, RangeError, RangeReply, Reply,
-    Request,
+    Commit, Count, DecisionRef, Digest, Fetch, RangeCall, RangeDone, RangeError, RangeReply,
+    Repair, Reply, Request,
 };
 use autobus_registry::TickTimer;
 use autobus_shard::coordinator::{self, Coordinator};
@@ -45,9 +45,12 @@ use autobus_shard::reader::{Reader, Step};
 use autobus_shard::replica::{self, Replica};
 use autobus_shard::sequencer::{self, IdReadiness, Limits, Sequencer, Token};
 
+use crate::compare::Compare;
 use crate::count::{About, Counted};
 use crate::disk::Watch;
 use crate::holdings::{self, Holdings};
+use crate::look::{Calls, Look};
+use crate::mend::Mend;
 use crate::remote::{Holder, answers, holders};
 use crate::trim::{self, Floors, Reports};
 
@@ -173,6 +176,12 @@ const REPLICA_CALLS: u64 = 1 << 63;
 /// Marks the range calls of this node's reads. A replica marks its own
 /// with the bit above, and the coordinator numbers its calls below both.
 const READ_CALLS: u64 = 1 << 62;
+
+/// Names a question of who has some records.
+pub type LookId = u64;
+
+/// How many of those a node has open at once. They are for operators.
+const MAX_LOOKS: usize = 8;
 
 /// How long a holder has to answer with a page. Another one is asked then.
 /// One that is known to be slow has [`STORE_READ_BUDGET`]: it is asked only
@@ -359,6 +368,8 @@ struct Process {
     sequencers: BTreeMap<EpochKey, Sequencer>,
     coordinator: Coordinator,
     holdings: Holdings,
+    compare: Compare,
+    mend: Mend,
     reports: Reports,
     // Before when the registry is not told again whether the disk is full.
     full_told: Option<MonoTime>,
@@ -370,6 +381,12 @@ enum Work {
     Request(Request),
     ToSequencer(Reply),
     ToCoordinator(Reply),
+}
+
+impl Work {
+    fn copy(copy: Repair) -> Self {
+        Self::Request(Request::Repair(copy))
+    }
 }
 
 struct Read {
@@ -515,6 +532,9 @@ pub struct Core<S, R, C> {
     count_next: BTreeMap<CountId, (About, MonoTime)>,
     counts: BTreeMap<CountId, Counting>,
     counted: Vec<(CountId, Result<Counted, ReadError>)>,
+    looks: BTreeMap<LookId, Look>,
+    looked: Vec<(LookId, Option<Vec<Holding>>)>,
+    look_calls: Calls,
     // The scans of earlier message IDs, by the epoch whose sequencer they
     // are for.
     id_scans: BTreeMap<EpochKey, IdScan>,
@@ -746,6 +766,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             count_next: BTreeMap::new(),
             counts: BTreeMap::new(),
             counted: Vec::new(),
+            looks: BTreeMap::new(),
+            looked: Vec::new(),
+            look_calls: Calls::default(),
             id_scans: BTreeMap::new(),
             id_scans_failed: BTreeMap::new(),
             id_pages_left: ID_SCAN_PAGES,
@@ -1056,6 +1079,14 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                         .next_deadline()
                         .filter(|_| self.status == Status::Running),
                     process
+                        .compare
+                        .next_deadline()
+                        .filter(|_| self.status == Status::Running),
+                    process
+                        .mend
+                        .next_deadline()
+                        .filter(|_| self.status == Status::Running),
+                    process
                         .reports
                         .next_deadline()
                         .filter(|_| self.status == Status::Running),
@@ -1086,6 +1117,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             None => scan.retry_at,
         });
         let counts = self.counts.values().map(|count| Some(count.due()));
+        let looks = self.looks.values().map(|look| Some(look.next_deadline()));
         let disks = self.disks.iter().map(Watch::next_look);
         machines
             .chain(disks)
@@ -1094,6 +1126,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             .chain(forwards)
             .chain(scans)
             .chain(counts)
+            .chain(looks)
             .chain([
                 tick,
                 self.boot_retry_at,
@@ -2208,6 +2241,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             self.finished.push((id, Err(ReadError::Unavailable)));
         }
         self.end_counts();
+        self.end_looks();
         // No new stores from here on. Fences and seals still run, which is
         // what the handoff that follows needs.
         let _ = self.store.submit(StoreOp::Drain, self.now);
@@ -2298,6 +2332,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             self.finished.push((id, Err(ReadError::Unavailable)));
         }
         self.end_counts();
+        self.end_looks();
     }
 
     // The store failed a flush: the records of that flush are gone from
@@ -2856,6 +2891,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         self.process = Some(Process {
             boot,
             holdings: Holdings::new(boot, copied),
+            compare: Compare::new(boot),
+            mend: Mend::new(boot),
             reports: Reports::default(),
             full_told: None,
             replica: Replica::new(boot, Arc::clone(&self.view)),
@@ -2926,7 +2963,21 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             // The store takes no further work, so neither does the node.
             StoreEvent::Halted => self.halt(HaltReason::Storage),
             StoreEvent::Fault { .. } => self.fail(),
+            StoreEvent::Damage { key } => self.compare(key),
             other @ StoreEvent::Durable { .. } => self.replica_event(other),
+        }
+    }
+
+    // The store lacks something else of the epoch than before.
+    fn compare(&mut self, key: EpochKey) {
+        if self.status == Status::Running
+            && let Some(process) = &mut self.process
+        {
+            let lacks = |key, ranges: &[OffsetRange]| self.store.lacks(key, ranges);
+            let told = process.compare.on_store(self.now, &self.view, key, &lacks);
+            self.work.extend(told.map(|told| Work::Propose(vec![told])));
+            let copy = process.mend.on_store(self.now, &self.view, key, &lacks);
+            self.work.extend(copy.map(Work::copy));
         }
     }
 
@@ -2994,6 +3045,21 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     holdings.on_reply(now, &self.view, *reply, &mut out);
                 }
                 self.route_holdings(out);
+            }
+            Work::ToCoordinator(Reply::Range(reply)) if Look::asked(&reply) => {
+                for look in self.looks.values_mut() {
+                    look.on_reply(now, &reply);
+                }
+                self.step_looks();
+            }
+            Work::ToCoordinator(Reply::Range(reply)) if Mend::asked(&reply) => {
+                if self.status == Status::Running
+                    && let Some(process) = &mut self.process
+                {
+                    let lacks = |key, ranges: &[OffsetRange]| self.store.lacks(key, ranges);
+                    let copy = process.mend.on_reply(now, &self.view, &reply, &lacks);
+                    self.work.extend(copy.map(Work::copy));
+                }
             }
             Work::ToCoordinator(reply) => {
                 let mut out = Vec::new();
@@ -3142,6 +3208,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let mut held = Vec::new();
         if !stopping {
             process.holdings.on_view(now, &view, &mut held);
+            let lacks = |key, ranges: &[OffsetRange]| self.store.lacks(key, ranges);
+            let told = process.compare.on_view(now, &view, &lacks);
+            self.work.extend(told.map(|told| Work::Propose(vec![told])));
+            let copy = process.mend.on_view(now, &view, &lacks);
+            self.work.extend(copy.map(Work::copy));
         }
         // A sequencer that lacks the message IDs of earlier epochs gets
         // them from where they are stored, once every one of those epochs is
@@ -3617,8 +3688,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             {
                 let mut held = Vec::new();
                 let holdings = &mut process.holdings;
-                holdings.copied(self.now, &self.view, receipt.key, &mut held);
+                let key = receipt.key;
+                holdings.copied(self.now, &self.view, key, &mut held);
                 self.route_holdings(held);
+                self.compare(key);
             }
             match output {
                 replica::Output::Reply { origin, reply } if origin.link == LOCAL_LINK => {
@@ -3680,6 +3753,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             let mut held = Vec::new();
             if self.status == Status::Running {
                 process.holdings.on_timeout(now, &self.view, &mut held);
+                let lacks = |key, ranges: &[OffsetRange]| self.store.lacks(key, ranges);
+                let told = process.compare.on_timeout(now, &self.view, &lacks);
+                self.work.extend(told.map(|told| Work::Propose(vec![told])));
+                let copy = process.mend.on_timeout(now, &self.view, &lacks);
+                self.work.extend(copy.map(Work::copy));
                 let boot = process.boot;
                 let commits = process.sequencers.values().map(|run| Release {
                     commit: CommitReport {
@@ -3878,6 +3956,58 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             self.step_read(id);
         }
         self.poll_counts();
+        self.step_looks();
+    }
+
+    /// Has every node that may hold records of `range` read them. What they
+    /// said is collected with [`take_looks`](Self::take_looks).
+    pub fn who_has(&mut self, id: LookId, key: EpochKey, range: OffsetRange) {
+        self.tick();
+        if self.status != Status::Running || self.looks.len() >= MAX_LOOKS {
+            self.looked.push((id, None));
+            return;
+        }
+        match Look::new(self.now, &self.view, key, range) {
+            Some(look) => {
+                self.looks.insert(id, look);
+                self.step_looks();
+            }
+            None => self.looked.push((id, Some(Vec::new()))),
+        }
+    }
+
+    /// The looks that ended since the last call, with what each node has.
+    /// There is nothing where this node could not look.
+    pub fn take_looks(&mut self) -> Vec<(LookId, Option<Vec<Holding>>)> {
+        std::mem::take(&mut self.looked)
+    }
+
+    fn step_looks(&mut self) {
+        for look in self.looks.values_mut() {
+            for call in look.step(self.now, &mut self.look_calls) {
+                let request = Request::Verify(call);
+                if call.to.node == self.config.node {
+                    self.work.push_back(Work::Request(request));
+                } else {
+                    self.outbound.push(Outbound::To {
+                        to: call.to.node,
+                        class: request.class(),
+                        message: PeerMessage::Request(request),
+                    });
+                }
+            }
+        }
+        let ended = |(id, look): (&LookId, &Look)| Some((*id, look.finish()?));
+        let ended: Vec<_> = self.looks.iter().filter_map(ended).collect();
+        for (id, said) in ended {
+            self.looks.remove(&id);
+            self.looked.push((id, Some(said)));
+        }
+    }
+
+    fn end_looks(&mut self) {
+        let ended = std::mem::take(&mut self.looks).into_keys();
+        self.looked.extend(ended.map(|id| (id, None)));
     }
 
     /// Nobody waits for this read any more.

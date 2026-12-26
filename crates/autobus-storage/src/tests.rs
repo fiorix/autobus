@@ -2,7 +2,7 @@ use super::*;
 use autobus_core::id::*;
 use autobus_core::position::Position;
 use autobus_core::queue::QueueName;
-use autobus_core::range::OffsetRange;
+use autobus_core::range::{OffsetRange, without};
 use autobus_core::record::{Record, RecordFields};
 use autobus_core::registry::{FenceReceipt, MemberEvidence, SealAnswer, TailReport, Trimmed};
 use autobus_core::store::*;
@@ -159,6 +159,13 @@ fn report(s: &mut Store) -> TailReport {
         panic!()
     };
     r
+}
+
+// What a member that knows of damage says that it lacks.
+fn lacks(s: &mut Store) -> Vec<OffsetRange> {
+    let said = report(s);
+    assert!(!said.clean, "{said:?}");
+    said.unavailable
 }
 
 #[test]
@@ -462,7 +469,7 @@ fn tail_and_cold_pages_obey_limits() {
             scanned_through: off(3)
         }))
     );
-    d.inject(Fault::ShortReads { most: 0, times: 1 });
+    d.inject(Fault::ShortReads { most: 0, times: 2 });
     assert_eq!(
         call(&mut s, StoreOp::Read(op)),
         Err(StoreError::Corrupt(range(1, 3)))
@@ -2120,7 +2127,7 @@ fn failed_partition_is_never_reused_by_another_epoch() {
 }
 
 #[test]
-fn observed_damage_withdraws_a_clean_seal_until_rescan() {
+fn observed_damage_withdraws_a_clean_seal_and_the_next_one_names_it() {
     let image = Memory::default();
     let mut s = running(&image);
     assert!(image.open(config()).is_err());
@@ -2132,12 +2139,12 @@ fn observed_damage_withdraws_a_clean_seal_until_rescan() {
         .unwrap();
     let error = StoreError::Corrupt(range(1, 1));
     assert_eq!(call(&mut s, StoreOp::Read(read(2))), Err(error));
-    assert_eq!(call(&mut s, seal()), Err(error));
+    let live = report(&mut s);
+    assert!(!live.clean);
+    assert_eq!(live.unavailable, [range(1, 1)]);
+    assert_eq!(live.beyond, [range(2, 2)]);
     let mut s = restart(s, &image);
-    let r = report(&mut s);
-    assert!(!r.clean);
-    assert_eq!(r.unavailable, [range(1, 1)]);
-    assert_eq!(r.beyond, [range(2, 2)]);
+    assert_eq!(report(&mut s), live);
 }
 
 #[test]
@@ -2979,13 +2986,14 @@ mod removal;
 mod schedules;
 mod sizes;
 mod surplus;
+mod truth;
 mod unreadable;
 
 // Five boots of one store under random operations, faults, damage and
 // floors. Returns how many reports they gave, how many boots reported other
 // than the one before, and how often one gave a second for a new floor.
-fn answers_of_five_boots(seed: u64) -> [u32; 3] {
-    let [mut reports, mut changed, mut again] = [0; 3];
+fn answers_of_five_boots(seed: u64) -> [u32; 4] {
+    let [mut reports, mut changed, mut again, mut damaged] = [0; 4];
     let mut random = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let mut pick = |n: u64| {
         random ^= random << 13;
@@ -3090,8 +3098,17 @@ fn answers_of_five_boots(seed: u64) -> [u32; 3] {
                     StoreReply::Verified(receipt) => assert_eq!(receipt.holder, me),
                     StoreReply::Sealed(report) => {
                         reports += 1;
-                        let known = said.entry(report.floor);
-                        assert_eq!(*known.or_insert(report.clone()), report, "seed {seed}");
+                        let known = said.entry(report.floor).or_insert(report.clone());
+                        if *known != report {
+                            // Damage was found since, and nothing else changes.
+                            damaged += 1;
+                            let [before, now] = [&*known, &report].map(TailReport::held);
+                            assert_ne!(before, now, "seed {seed}");
+                            assert!(without(&now, &before).is_empty(), "seed {seed}");
+                            let named = without(&without(&before, &now), &report.unavailable);
+                            assert!(named.is_empty() && !report.clean, "seed {seed}");
+                            *known = report.clone();
+                        }
                         let answer = SealAnswer {
                             fence: FenceReceipt {
                                 key: member().key,
@@ -3131,23 +3148,23 @@ fn answers_of_five_boots(seed: u64) -> [u32; 3] {
         call(&mut s, StoreOp::BeginBoot(boot(21 + 20 * turn))).unwrap();
         raise(&mut s, trimmed);
     }
-    [reports, changed, again]
+    [reports, changed, again, damaged]
 }
 
 // Whoever collects the answers of a member puts them in order by the boot
 // they name, and refuses those of a banned one.
 #[test]
-fn a_boot_answers_in_its_own_name_and_reports_one_tail_for_each_floor() {
-    let add = |a: [u32; 3], b: [u32; 3]| std::array::from_fn(|i| a[i] + b[i]);
+fn a_boot_answers_in_its_own_name_and_reports_less_only_after_damage() {
+    let add = |a: [u32; 4], b: [u32; 4]| std::array::from_fn(|i| a[i] + b[i]);
     let run = |first: u64| (first..=80).step_by(4).map(answers_of_five_boots);
-    let [reports, changed, again] = std::thread::scope(|scope| {
+    let [reports, changed, again, damaged] = std::thread::scope(|scope| {
         let parts: Vec<_> = (1..=4)
-            .map(|first| scope.spawn(move || run(first).fold([0; 3], add)))
+            .map(|first| scope.spawn(move || run(first).fold([0; 4], add)))
             .collect();
         let parts = parts.into_iter().map(|part| part.join().unwrap());
-        parts.fold([0; 3], add)
+        parts.fold([0; 4], add)
     });
     // The schedules do reach repeats, and boots that differ.
-    let enough = reports > 1_000 && changed > 5 && again > 5;
-    assert!(enough, "{reports} {changed} {again}");
+    let enough = reports > 1_000 && changed > 5 && again > 5 && damaged > 0;
+    assert!(enough, "{reports} {changed} {again} {damaged}");
 }

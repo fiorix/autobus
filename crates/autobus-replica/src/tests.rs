@@ -120,6 +120,7 @@ fn view(epoch: EpochView, applied: u64) -> Arc<RegistryView> {
                             changed: Slot(n),
                             full: false,
                             up: true,
+                            binary: None,
                             boot: Some(Slot(4 + n)),
                             stopped: false,
                             suspected_by: BTreeMap::new(),

@@ -176,6 +176,36 @@ pub fn union(mut ranges: Vec<OffsetRange>) -> Vec<OffsetRange> {
     joined
 }
 
+/// `ranges` as at most `most` of them, in ascending order: where there are
+/// more, those with the fewest offsets between them are joined. So the result
+/// covers all of `ranges`, and can cover more.
+pub fn joined(ranges: Vec<OffsetRange>, most: usize) -> Vec<OffsetRange> {
+    let ranges = union(ranges);
+    let Some(surplus) = ranges.len().checked_sub(most.max(1)) else {
+        return ranges;
+    };
+    let mut between: Vec<(u64, usize)> = ranges
+        .windows(2)
+        .enumerate()
+        .map(|(at, pair)| (pair[1].first.get() - pair[0].last.get(), at))
+        .collect();
+    between.sort_unstable();
+    let mut closed = vec![false; ranges.len()];
+    for (_, at) in between.into_iter().take(surplus) {
+        closed[at] = true;
+    }
+    let mut kept: Vec<OffsetRange> = Vec::with_capacity(ranges.len() - surplus);
+    let mut goes_on = false;
+    for (range, closed) in ranges.into_iter().zip(closed) {
+        match kept.last_mut() {
+            Some(last) if goes_on => last.last = range.last,
+            _ => kept.push(range),
+        }
+        goes_on = closed;
+    }
+    kept
+}
+
 /// The parts of `ranges` outside `holes`. Both must be ascending and
 /// disjoint, and so is the result.
 pub fn without(ranges: &[OffsetRange], holes: &[OffsetRange]) -> Vec<OffsetRange> {
@@ -230,6 +260,25 @@ mod tests {
         assert_eq!(OffsetRange::after(offset(0), offset(1)), Some(range(1, 1)));
         assert_eq!(OffsetRange::after(offset(100), offset(100)), None);
         assert_eq!(OffsetRange::after(Offset::MAX, Offset::MAX), None);
+    }
+
+    #[test]
+    fn stretches_that_are_too_many_are_joined_where_the_least_lies_between() {
+        let some = vec![range(30, 31), range(1, 2), range(5, 5), range(9, 20)];
+        let ascending = [range(1, 2), range(5, 5), range(9, 20), range(30, 31)];
+        assert_eq!(joined(some.clone(), 5), ascending);
+        assert_eq!(joined(some.clone(), 4), ascending);
+        assert_eq!(
+            joined(some.clone(), 3),
+            [range(1, 5), range(9, 20), range(30, 31)]
+        );
+        assert_eq!(joined(some.clone(), 2), [range(1, 20), range(30, 31)]);
+        assert_eq!(joined(some.clone(), 1), [range(1, 31)]);
+        assert_eq!(joined(some, 0), [range(1, 31)]);
+        assert_eq!(joined(Vec::new(), 1), []);
+        // Two that are apart by as much, but not beside each other.
+        let some = vec![range(1, 1), range(3, 3), range(9, 9), range(11, 11)];
+        assert_eq!(joined(some, 2), [range(1, 3), range(9, 11)]);
     }
 
     #[test]

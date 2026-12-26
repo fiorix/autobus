@@ -574,6 +574,20 @@ fn damage_that_an_install_ran_into_is_asked_for_and_not_told_of_the_source() {
     }
 }
 
+// Of a member that has lost the third record of four.
+fn damaged_seal() -> Result<StoreReply, StoreError> {
+    Ok(StoreReply::Sealed(autobus_core::registry::TailReport {
+        clean: false,
+        floor: Offset::ZERO,
+        tail: offset(2),
+        beyond: vec![span(4, 4)],
+        unavailable: vec![span(3, 3)],
+        committed: offset(2),
+        retained_bytes: 200,
+        newest_ms: 40,
+    }))
+}
+
 #[test]
 fn only_a_matching_final_receipt_can_survive_expiry() {
     for change in 0..5 {
@@ -603,11 +617,10 @@ fn only_a_matching_final_receipt_can_survive_expiry() {
         };
         for (ticket, result) in [
             (1, Ok(StoreReply::Fenced(fence))),
-            (2, Err(StoreError::Corrupt(span(3, 3)))),
-            (3, Ok(StoreReply::Done)),
-            (4, Ok(StoreReply::Verified(receipt))),
+            (2, damaged_seal()),
+            (3, Ok(StoreReply::Verified(receipt))),
         ] {
-            let now = if ticket == 4 {
+            let now = if ticket == 3 {
                 MonoTime::from_millis(101)
             } else {
                 NOW
@@ -730,7 +743,7 @@ fn a_store_short_of_room_after_accepting_a_read_cannot_answer_busy() {
 }
 
 #[test]
-fn a_seal_that_learns_of_damage_while_on_disk_cannot_end_as_busy() {
+fn a_check_that_is_held_up_after_a_seal_cannot_end_as_busy() {
     let (mut replica, mut store) = recorder();
     let mut out = Vec::new();
     let call = decided_call(span(1, 2));
@@ -751,11 +764,10 @@ fn a_seal_that_learns_of_damage_while_on_disk_cannot_end_as_busy() {
         answered_by: call.to,
         applied: Slot(11),
     };
-    let sealed = Err(StoreError::Corrupt(span(3, 3)));
     let fenced = Ok(StoreReply::Fenced(fence));
     store.complete(&mut replica, NOW, 1, fenced, &mut out);
-    store.complete(&mut replica, NOW, 2, sealed, &mut out);
-    assert!(matches!(store.ops.last(), Some(StoreOp::Flush)));
+    store.complete(&mut replica, NOW, 2, damaged_seal(), &mut out);
+    assert!(matches!(store.ops.last(), Some(StoreOp::Verify { .. })));
     store.complete(&mut replica, NOW, 3, Err(StoreError::Busy), &mut out);
     assert!(
         matches!(out.as_slice(), [Output::Reply { reply: Reply::Range(r), .. }]
@@ -764,7 +776,7 @@ fn a_seal_that_learns_of_damage_while_on_disk_cannot_end_as_busy() {
 }
 
 #[test]
-fn a_slow_flush_leaves_time_to_verify_on_the_longer_retry() {
+fn a_slow_seal_leaves_time_to_verify_on_the_longer_retry() {
     let (mut replica, mut store) = recorder();
     let mut out = Vec::new();
     let link = origin(LinkClass::Control, 1);
@@ -788,23 +800,9 @@ fn a_slow_flush_leaves_time_to_verify_on_the_longer_retry() {
             Ok(StoreReply::Fenced(fence)),
             &mut out,
         );
-        // Damage outside this range prevents a seal of the whole epoch.
-        store.complete(
-            &mut replica,
-            now,
-            ticket + 1,
-            Err(StoreError::Corrupt(span(3, 3))),
-            &mut out,
-        );
-        assert!(matches!(store.ops.last(), Some(StoreOp::Flush)));
+        // It has to flush first. Damage outside this range is no matter.
         now = now + std::time::Duration::from_millis(10_100);
-        store.complete(
-            &mut replica,
-            now,
-            ticket + 2,
-            Ok(StoreReply::Done),
-            &mut out,
-        );
+        store.complete(&mut replica, now, ticket + 1, damaged_seal(), &mut out);
         if timeout == 10_000 {
             assert!(
                 matches!(out.pop(), Some(Output::Reply { reply: Reply::Range(r), .. })
@@ -822,7 +820,7 @@ fn a_slow_flush_leaves_time_to_verify_on_the_longer_retry() {
             store.complete(
                 &mut replica,
                 now,
-                ticket + 3,
+                ticket + 2,
                 Ok(StoreReply::Verified(receipt)),
                 &mut out,
             );

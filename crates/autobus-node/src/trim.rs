@@ -238,6 +238,7 @@ mod tests {
             decision,
             stopped: true,
             locations: Vec::new(),
+            lacking: Vec::new(),
             evidence: Arc::default(),
         }
     }

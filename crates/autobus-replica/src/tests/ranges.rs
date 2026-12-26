@@ -456,6 +456,58 @@ fn a_loss_applied_during_verification_withholds_the_old_receipt() {
 }
 
 #[test]
+fn an_open_epoch_goes_on_beside_a_damaged_record() {
+    let image = Memory::default();
+    let mut host = Host::open(&image, member().replica);
+    let link = origin(LinkClass::Data, 1);
+    for n in 1..=3 {
+        host.send(link, append(n));
+        host.flush();
+    }
+    host.send(link, commit(3));
+    let reads = |host: &mut Host, first, last| {
+        let done = host.query(Request::Fetch(fetch(call(span(first, last)))))?;
+        let RangeDone::Page(page) = done else {
+            panic!("{done:?}")
+        };
+        Ok(page.scanned_through)
+    };
+    image.corrupt("log/p-00000001.data", 4096, 1).unwrap();
+    let lost = Err(RangeError::Corrupt(span(2, 2)));
+    assert_eq!(reads(&mut host, 2, 3), lost);
+    // Nothing else changes: what is committed is served, and it takes more.
+    let key = member().key;
+    assert_eq!(host.replica.open_committed(key), offset(3));
+    assert_eq!(reads(&mut host, 1, 3), Ok(offset(1)));
+    assert_eq!(reads(&mut host, 3, 3), Ok(offset(3)));
+    host.out.clear();
+    host.send(link, append(4));
+    host.flush();
+    let durable = Output::Report {
+        to: member().sequencer.node,
+        reply: Reply::Durable {
+            member: member(),
+            through: offset(4),
+        },
+    };
+    assert!(host.out.contains(&durable), "{:?}", host.out);
+    host.send(link, commit(4));
+    assert_eq!(host.replica.open_committed(key), offset(4));
+    host.seal(origin(LinkClass::Control, 3));
+    let Some(Output::Reply {
+        reply: Reply::Sealed(answer),
+        ..
+    }) = host.out.last()
+    else {
+        panic!("{:?}", host.out)
+    };
+    let said = answer.tail.clone().unwrap();
+    assert_eq!((said.clean, said.tail), (false, offset(1)));
+    assert_eq!(said.beyond, [span(3, 4)]);
+    assert_eq!(said.unavailable, [span(2, 2)]);
+}
+
+#[test]
 fn a_hole_is_reported_exactly_and_a_damaged_seal_does_not_hide_an_intact_range() {
     let image = Memory::default();
     let mut host = Host::open(&image, member().replica);

@@ -29,6 +29,11 @@ use crate::voters::Change;
 /// commands and the state are encoded and by which rules commands apply, and
 /// each of these goes by the version that the cluster is in, not by this one.
 ///
+/// That version can go back. A cluster that is recovered after a disaster goes
+/// on from a snapshot that can be from before the switch, while its stores may
+/// have written since in the way of the later version. So whoever lets the
+/// layout of a file depend on the version has to read the later one then too.
+///
 /// With `--cfg autobus_next_version` it is one more, and nothing else differs.
 /// No release is built like that: such a binary is there to try out how the
 /// nodes of a cluster are updated one by one. Only `RUSTFLAGS` can ask for it,

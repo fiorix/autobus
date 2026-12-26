@@ -7,6 +7,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -21,6 +22,7 @@ use autobus_core::ingress::{
     ReadRequest, ReadStart,
 };
 use autobus_core::queue::QueueName;
+use autobus_core::range::OffsetRange;
 use autobus_core::registry::{
     Applied, Bootstrap, Command, HaltReason, KeyView, MAX_TOKEN_LIFE_MS, Outcome, Phase, Proposal,
     ProposalId, Reached, RegistryClient, RegistryEvent, RegistryView, Rejected, RequestId,
@@ -32,12 +34,13 @@ use autobus_core::store::{
 };
 use autobus_core::time::MonoTime;
 use autobus_core::wire::Digest;
-use autobus_registry::{Registry, SCHEMA_VERSION};
+use autobus_registry::{OpenError, Registry, SCHEMA_VERSION};
 use autobus_shard::sequencer::Limits;
 use autobus_storage::{Memory, Store, Worker};
 use bytes::Bytes;
 
 use crate::core::{Errand, Start};
+use crate::daemon::not_opened;
 use crate::host::admitted;
 use crate::{Alert, Clock, Config, Core, ReadId, Status, starts};
 
@@ -435,6 +438,10 @@ impl LocalStore for Stepped {
             }
         }
         Ok(started)
+    }
+
+    fn lacks(&self, key: EpochKey, ranges: &[OffsetRange]) -> Vec<OffsetRange> {
+        self.store.lacks(key, ranges)
     }
 
     fn poll(&mut self) -> Option<StoreEvent> {
@@ -2228,6 +2235,19 @@ fn a_binary_that_is_too_old_for_the_cluster_says_so_and_ends() {
     let ended = Status::Halted(HaltReason::UnsupportedVersion { needed: 2 });
     assert_eq!(machine.core().status(), ended);
     assert!(machine.unsettled.0.is_empty());
+}
+
+#[test]
+fn a_binary_that_is_too_old_for_its_directory_says_which_version_it_needs() {
+    let says = |error| not_opened(Path::new("/data/registry"), &error).to_string();
+    let newer = says(OpenError::Unsupported { needed: 7 });
+    let expected = "open the registry in /data/registry: the cluster runs with version 7, and";
+    assert!(newer.starts_with(expected), "{newer}");
+    assert!(
+        newer.ends_with("start the node with a newer one"),
+        "{newer}"
+    );
+    assert!(says(OpenError::Missing).contains("rebind-registry"));
 }
 
 // An errand is all that a node waits for while it boots, so nothing but its own

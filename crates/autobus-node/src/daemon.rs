@@ -137,6 +137,27 @@ pub(crate) fn failed(what: &str, path: &Path, error: impl fmt::Display) -> Error
     Error::new(format!("{what} {}: {error}", path.display()))
 }
 
+// What a node says that cannot follow the cluster, whether it finds that out
+// from the others or from its own directory.
+fn too_old(needed: u32) -> String {
+    format!(
+        "the cluster runs with version {needed}, and this binary supports no version after \
+         {SCHEMA_VERSION}: start the node with a newer one"
+    )
+}
+
+pub(crate) fn not_opened(dir: &Path, error: &OpenError) -> Error {
+    let why = match error {
+        OpenError::Unsupported { needed } => too_old(*needed),
+        OpenError::Missing | OpenError::Corrupt(_) => format!(
+            "{error}. autobus local rebind-registry has the node go on with another one, if it \
+             does not vote"
+        ),
+        _ => error.to_string(),
+    };
+    failed("open the registry in", dir, why)
+}
+
 /// What `init` needs to create a cluster of one node.
 #[derive(Clone, Debug)]
 pub struct InitOptions {
@@ -867,11 +888,10 @@ pub async fn join(options: &JoinOptions) -> Result<(), Error> {
              join again, here or through another node",
             options.seed
         )),
-        other => failed(
-            "create the registry in",
-            &registry_dir,
-            format!("{other:?}"),
-        ),
+        OpenError::Unsupported { needed } => {
+            failed("create the registry in", &registry_dir, too_old(needed))
+        }
+        other => failed("create the registry in", &registry_dir, other),
     })?;
     let lock = guard
         .create(admitted.node)
@@ -1113,20 +1133,7 @@ pub async fn run(
         Box::new(wire.clone()),
         wakeup.waker(),
     )
-    .map_err(|error| {
-        let help = match error {
-            OpenError::Missing | OpenError::Corrupt(_) => {
-                ". autobus local rebind-registry has the node go on with another one, if it \
-                 does not vote"
-            }
-            _ => "",
-        };
-        failed(
-            "open the registry in",
-            &registry_dir,
-            format!("{error}{help}"),
-        )
-    })?;
+    .map_err(|error| not_opened(&registry_dir, &error))?;
     let inbox = registry.inbox();
     let view = registry.view();
     // Before the store is started or anything is proposed, the registry must
@@ -1507,10 +1514,9 @@ pub async fn run(
              to another history of the cluster, and what is in it must not be served",
             data.display(),
         ))),
-        (Status::Halted(HaltReason::UnsupportedVersion { needed }), _) => Err(Error::new(format!(
-            "the cluster runs with version {needed}, and this binary supports no version \
-                 after {SCHEMA_VERSION}: start the node with a newer one"
-        ))),
+        (Status::Halted(HaltReason::UnsupportedVersion { needed }), _) => {
+            Err(Error::new(too_old(needed)))
+        }
         (Status::Halted(HaltReason::RunsElsewhere { .. }), _) => {
             let view = handle.view();
             let known = view.as_ref().and_then(|view| view.nodes.get(&node_id));
