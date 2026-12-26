@@ -132,6 +132,39 @@ fn records_age_through_a_rolling_restart() {
     }
 }
 
+// The age of a record is counted by the registry. A wall clock only stamps it.
+#[test]
+fn records_go_at_their_age_however_far_the_wall_clock_jumps() {
+    let far = 20 * RETENTION;
+    // How far it is behind before the jump and after it.
+    for (before, after) in [(far, 0), (0, far)] {
+        let mut cluster = trimming(4);
+        cluster.clock.0.2.set(before);
+        cluster.publish(1, "orders", None).expect("acknowledged");
+        let first = cluster.now();
+        for _ in 0..10 {
+            cluster.pass(500);
+        }
+        let stamped = cluster.clock.wall_ms();
+        cluster.clock.0.2.set(after);
+        assert!(cluster.clock.wall_ms().abs_diff(stamped) == far);
+        cluster.publish(1, "orders", None).expect("acknowledged");
+        let second = cluster.now();
+        // A sequencer that begins after the jump has nothing else to go by.
+        let sequencer = cluster.sequencer("orders").expect("a sequencer");
+        cluster.leave(sequencer, &mut BTreeMap::new());
+        cluster.pass(1_000);
+        cluster.start(sequencer);
+        for (offset, published) in [(1, first), (2, second)] {
+            let gone = cluster.trimmed_at("orders", cursor(1, offset)) - published;
+            assert!(
+                (RETENTION..=RETENTION + LATE).contains(&gone),
+                "{offset} is trimmed after {gone} ms, {before} to {after}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_clock_that_is_set_back_hides_nothing_that_is_trimmed() {
     let mut cluster = trimming(4);
