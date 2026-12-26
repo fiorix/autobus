@@ -173,11 +173,11 @@ impl Record {
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
     use std::thread;
     use std::time::Duration;
 
     use autobus_core::id::{GenerationId, NodeId};
+    use rustix::fs::{CWD, Mode, mkfifoat};
 
     use super::*;
     use crate::scratch::Scratch;
@@ -275,8 +275,9 @@ mod tests {
         // A disk that does not answer: what is there cannot be read before
         // somebody writes it.
         let file = place.0.join(FILE);
-        let made = Command::new("mkfifo").arg(&file).status();
-        assert!(made.expect("mkfifo runs").success());
+        // The program of that name would not do. A process that is being
+        // started has the locks of the others in here for a moment.
+        mkfifoat(CWD, &file, Mode::RUSR | Mode::WUSR).expect("a pipe");
         let record = Record::new(&place.0);
         thread::scope(|scope| {
             let writing = scope.spawn(|| record.carry_out(Errand::Note(start(1))));
