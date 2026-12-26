@@ -310,6 +310,8 @@ impl Tip {
 pub(crate) struct Log<F> {
     files: F,
     tip: Tip,
+    /// The size of the snapshot that it continues.
+    snapshot_bytes: u64,
 }
 
 impl<F: Files> Log<F> {
@@ -327,7 +329,11 @@ impl<F: Files> Log<F> {
 
     /// The log that goes on at `tip` of these files.
     pub fn at(files: F, tip: Tip) -> Self {
-        Self { files, tip }
+        Self {
+            files,
+            tip,
+            snapshot_bytes: 0,
+        }
     }
 
     /// Reads a registry without changing it.
@@ -340,7 +346,9 @@ impl<F: Files> Log<F> {
         let mut found = Found::default();
         let tip = found.read(&mut files).map_err(|refusal| refusal.error)?;
         let contents = found.contents.expect("a log goes on from a snapshot");
-        Ok((Self::at(files, tip), contents))
+        let mut log = Self::at(files, tip);
+        log.snapshot_bytes = contents.snapshot.len() as u64;
+        Ok((log, contents))
     }
 
     /// Writes and syncs one record and moves the boundary behind it. After
@@ -386,7 +394,13 @@ impl<F: Files> Log<F> {
         self.tip.mark = mark;
         self.tip.chain = mark.chain;
         self.tip.abandoned = 0;
+        self.snapshot_bytes = snapshot.len() as u64;
         Ok(())
+    }
+
+    /// The size of the log and that of the snapshot that it continues.
+    pub fn sizes(&self) -> (u64, u64) {
+        (self.tip.mark.end, self.snapshot_bytes)
     }
 
     /// Starts a boundary with two marks, of which `b` follows `a`.

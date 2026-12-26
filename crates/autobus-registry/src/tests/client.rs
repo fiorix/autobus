@@ -67,7 +67,7 @@ fn next(registry: &mut LocalRegistry) -> RegistryEvent {
 }
 
 /// Skips to the event that answers `request`.
-fn answer(registry: &mut LocalRegistry, request: RequestId) -> RegistryEvent {
+pub(super) fn answer(registry: &mut LocalRegistry, request: RequestId) -> RegistryEvent {
     loop {
         let event = next(registry);
         match &event {
@@ -96,14 +96,14 @@ fn boot(expected_prev: Option<Slot>, nonce: u8) -> Command {
     }
 }
 
-fn tick(registry: &LocalRegistry) -> Command {
+pub(super) fn tick(registry: &LocalRegistry) -> Command {
     Command::Tick {
         base_seq: registry.view().tick_seq,
         delta_ms: 10,
     }
 }
 
-fn booted(registry: &mut LocalRegistry, nonce: u8) -> Incarnation {
+pub(super) fn booted(registry: &mut LocalRegistry, nonce: u8) -> Incarnation {
     let prev = registry.view().nodes[&NodeId(1)].boot;
     let request = registry.submit(vec![boot(prev, nonce)]);
     let RegistryEvent::Completed { outcomes, .. } = answer(registry, request) else {
@@ -541,7 +541,7 @@ fn a_failed_disk_halts_the_registry_and_answers_everyone() {
     }
 }
 
-fn started(memory: &Memory) -> LocalRegistry {
+pub(super) fn started(memory: &Memory) -> LocalRegistry {
     let engine = create(memory, bootstrap(1, 1)).expect("created");
     LocalRegistry::start(engine, waker()).expect("started")
 }
@@ -561,7 +561,11 @@ fn until_halted(registry: &mut LocalRegistry) -> Vec<String> {
 
 /// Submits until the thread hangs in a sync with at least one request that
 /// it has not seen.
-fn hang(memory: &Memory, registry: &mut LocalRegistry, first: Command) -> [RequestId; 2] {
+pub(super) fn hang(
+    memory: &Memory,
+    registry: &mut LocalRegistry,
+    first: Command,
+) -> [RequestId; 2] {
     memory.pause(true);
     let written = registry.submit(vec![first]);
     memory.wait_until_hanging();

@@ -20,6 +20,7 @@ mod keys;
 mod leaving;
 mod liveness;
 mod log;
+pub(crate) mod metrics;
 mod model;
 mod moves;
 mod network;
@@ -234,6 +235,7 @@ impl Rig {
         if let Some(state) = self.registry.state() {
             state.check(slot).expect("invariants hold");
             self.compare_moves(state);
+            metrics::compare_counts(&self.registry);
             self.compare_past();
             if self.past.len() > 1 && !slot.0.is_multiple_of(PAST_INTERVAL) {
                 self.past.pop();
@@ -247,6 +249,7 @@ impl Rig {
         assert_eq!(self.restored.snapshot(), snapshot);
         self.restored = Registry::from_snapshot(&snapshot).expect("own snapshot");
         assert_eq!(self.restored.snapshot(), snapshot);
+        metrics::compare_counts(&self.restored);
         // The live view is updated in parts and the restored one is built
         // whole, so a part that was not refreshed shows up here.
         assert_eq!(
