@@ -325,13 +325,20 @@ fn whatever_was_under_way_is_over() {
 /// waits for the others.
 #[test]
 fn every_generation_waits_for_its_nodes_from_its_first_boot() {
-    // One node is enough for a shard, so nothing but the wait keeps it.
-    let rig = Rig::new(1, 1, 3);
+    // One node is enough for a shard, and the first one back had some of them in
+    // the snapshot. They can have moved since, so they wait like any other.
+    let rig = Rig::new(1, 8, 3);
+    assert!(!rig.held_by(1).is_empty());
+    let open = |rig: &Rig| {
+        let view = rig.view();
+        let open = view.shards.iter().filter(|shard| shard.current.is_some());
+        open.count()
+    };
     let (mut rig, _) = recovered(&rig, &plan(&[1, 2, 3], &[]));
     let holddown_ms = rig.view().cluster.settings.placement_holddown_ms;
     rig.boot(1);
     rig.tick(holddown_ms - 1).expect("tick");
-    assert_eq!(rig.shard().current, None);
+    assert_eq!(open(&rig), 0);
     let again = Plan {
         generation: GenerationId([0x33; 16]),
         ..plan(&[1, 2, 3], &[])
@@ -339,13 +346,13 @@ fn every_generation_waits_for_its_nodes_from_its_first_boot() {
     let (mut rig, _) = recovered(&rig, &again);
     rig.boot(1);
     rig.tick(holddown_ms - 1).expect("tick");
-    assert_eq!(rig.shard().current, None);
+    assert_eq!(open(&rig), 0);
     let mut late = rig.clone();
     late.tick(1).expect("tick");
-    assert!(late.shard().current.is_some());
+    assert_eq!(open(&late), 8);
     rig.boot(2);
     rig.boot(3);
-    assert!(rig.shard().current.is_some());
+    assert_eq!(open(&rig), 8);
 }
 
 /// No command says that a cluster was recovered. Whoever takes one that does

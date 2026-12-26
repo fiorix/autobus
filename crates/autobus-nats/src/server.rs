@@ -1885,21 +1885,26 @@ fn handle_publish_op<B: Backend>(
                 return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
             }
         };
-        let request =
-            match ReadRequestPayload::parse_and_validate(&payload, queue, &rt.shared.limits) {
-                Ok(req) => req,
-                Err(err) => {
-                    rt.shared
-                        .metrics
-                        .read_result(ReadResult::from_read_error(err));
-                    if verbose && !rt.out.send_wire(encode_ok()) {
-                        rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
-                        return DispatchResult::Fatal;
-                    }
-                    let env = ErrorEnvelope::from_read_error(err);
-                    return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+        let max_payload = rt.shared.backend.server_info().max_payload;
+        let request = match ReadRequestPayload::parse_and_validate(
+            &payload,
+            queue,
+            &rt.shared.limits,
+            max_payload,
+        ) {
+            Ok(req) => req,
+            Err(err) => {
+                rt.shared
+                    .metrics
+                    .read_result(ReadResult::from_read_error(err));
+                if verbose && !rt.out.send_wire(encode_ok()) {
+                    rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                    return DispatchResult::Fatal;
                 }
-            };
+                let env = ErrorEnvelope::from_read_error(err);
+                return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+            }
+        };
 
         // Charge the read's requested max_bytes against the connection's
         // in-flight byte budget so concurrent reads cannot materialize

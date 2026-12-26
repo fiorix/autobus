@@ -14,6 +14,7 @@ use autobus_core::wire::{Health, RegistryMessage};
 
 use super::cluster::{Cluster, LONG, cluster, cluster_of};
 use super::commands::shortest;
+use super::metrics::shown;
 use super::moves::{limits, set_config};
 use super::voters::{Lone, lone_voter};
 use super::*;
@@ -392,6 +393,7 @@ fn a_node_that_gets_to_a_slot_last_sees_all_that_differ_there() {
     network.pass(LONG);
     let mismatch = Some(HaltReason::DigestMismatch);
     assert_eq!(differences(&mut network, 4), (vec![1, 2, 3], mismatch));
+    assert_eq!(shown(&mut network, 4).get("digests_differ_total"), 3);
 }
 
 #[test]

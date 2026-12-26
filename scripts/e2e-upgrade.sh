@@ -33,6 +33,8 @@ DIR=$(mktemp -d "$PWD/target/e2eup.XXXXXX")
 BASE=${AUTOBUS_E2E_PORT:-18900}
 PIDS=""
 QUEUES="orders invoices parcels"
+PATIENCE_MS=15000
+slow=""
 
 cleanup() {
     : > "$DIR/enough"
@@ -313,9 +315,15 @@ for queue in $QUEUES; do
 done
 echo "records: $(cat "$DIR"/acked.* | wc -l)"
 for doing in "the start" "the node that dies" "node 1" "node 2" "node 3" "the switch"; do
-    awk -v doing="$doing" '{ of = $0; sub(/^[0-9]+ /, "", of) } of == doing && $1 > most { most = $1 }
-        END { printf "longest wait of a publisher, %s: %d ms\n", doing, most }' "$DIR/waits"
+    longest=$(awk -v doing="$doing" '{ of = $0; sub(/^[0-9]+ /, "", of) } of == doing && $1 > most { most = $1 }
+        END { print most + 0 }' "$DIR/waits")
+    echo "longest wait of a publisher, $doing: $longest ms"
+    # The shards of a node that is replaced beside a dead one have nowhere to
+    # go. They wait until it runs again, and not for the dead one as well,
+    # for which a cluster that starts anew has half a minute.
+    [ "$longest" -lt "$PATIENCE_MS" ] || slow="$slow $doing"
 done
+[ -z "$slow" ] || fail "a publisher waited for more than $PATIENCE_MS ms:$slow"
 for n in 1 2 3 4; do
     stop "$n" TERM 0
 done
