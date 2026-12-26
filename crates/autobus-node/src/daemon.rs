@@ -205,6 +205,12 @@ pub struct RunOptions {
     /// writes behind an epoch that is not recovered. Zero refuses such
     /// writes. Without it the disk sets the limit.
     pub max_pinned_partition_bytes: Option<u64>,
+    /// How large a file of the store gets before the next one begins.
+    /// Without it the size of the disk decides.
+    pub partition_bytes: Option<u64>,
+    /// How long a file of the store takes records before the next one
+    /// begins. Without it, an hour.
+    pub partition_span: Option<Duration>,
     /// A file of PEM certificates to trust for `wss://` links to other
     /// nodes, in place of the public roots.
     pub ca: Option<PathBuf>,
@@ -1090,11 +1096,14 @@ pub async fn run(
             "it does not hold this node under its key",
         ));
     }
+    let usual = autobus_storage::Config::default();
     let storage = autobus_storage::Config {
         shards: view.cluster.shard_count,
         max_payload: view.cluster.max_payload,
         max_pinned_partition_bytes: options.max_pinned_partition_bytes,
-        ..autobus_storage::Config::default()
+        partition_bytes: options.partition_bytes.unwrap_or(usual.partition_bytes),
+        partition_age: options.partition_span.unwrap_or(usual.partition_age),
+        ..usual
     };
     let store = lock
         .start(node_id, lock.store_id(), storage, wakeup.waker())
