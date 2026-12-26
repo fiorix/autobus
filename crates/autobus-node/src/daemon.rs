@@ -24,7 +24,7 @@ use autobus_core::ingress::{
 use autobus_core::peer::{LinkClass, PeerId, PeerMessage};
 use autobus_core::queue::QueueName;
 use autobus_core::registry::{
-    Bootstrap, Genesis, HaltReason, MAX_SHARDS, RegistryClient, RegistryView, Settings,
+    Bootstrap, Genesis, HaltReason, MAX_SHARDS, RegistryClient, RegistryView, Rejected, Settings,
 };
 use autobus_core::store::LocalStore;
 use autobus_core::wire::{JoinRefusal, JoinRequest, SeedRequest};
@@ -41,6 +41,7 @@ use autobus_storage::{ProvisionLock, StoreLock};
 
 use crate::core::{Alert, Config, Core, Status};
 use crate::disk::SILENT;
+use crate::grants::{Voucher, hand_in};
 use crate::host::{Edge, Handle, Host, Readiness, SystemClock, Wakeup};
 use crate::identity::{
     ConsensusFile, NODE_FILE, NODE_FILE_FORMAT, NODE_FILE_TMP, NODE_KEY_FILE, NodeFile,
@@ -831,6 +832,7 @@ pub async fn join(options: &JoinOptions) -> Result<(), Error> {
         replica: admitted.replica,
         genesis: admitted.genesis.clone(),
         through: admitted.through,
+        last_boot: None,
     };
     LocalRegistry::join(&registry_dir, itself, admitted.snapshot).map_err(|error| match error {
         // Nothing was written. Another snapshot may fit.
@@ -1168,6 +1170,20 @@ pub async fn run(
         node: node_id,
         boot: None,
     };
+    // What is wrong with one of these files is no reason not to run.
+    let voucher = Voucher {
+        cluster: cluster_id,
+        generation: consensus.generation,
+        node: node_id,
+        signer: &signer,
+    };
+    let (grants, wrong) = match voucher.read(&meta) {
+        Ok(found) => found,
+        Err(error) => (Vec::new(), vec![error]),
+    };
+    for error in wrong {
+        notify(Notice::KeyIgnored(error.to_string()));
+    }
     let mut links = PeerConfig::new(signer, Arc::clone(&view), local);
     links.ca_pem = ca;
     let asking = handle.clone();
@@ -1227,7 +1243,9 @@ pub async fn run(
     // A look that was missed is not made up for: the next one finds the
     // same state.
     look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    tokio::pin!(shutdown);
+    let granting = hand_in(grants, |id, key| handle.grant(id, key), &notify);
+    let mut granted = false;
+    tokio::pin!(shutdown, granting);
     let ended = loop {
         tokio::select! {
             // An end goes before anything there is to say, and what has
@@ -1237,6 +1255,7 @@ pub async fn run(
             core = &mut running => break Ended::Core(core),
             edge = &mut serving => break Ended::Edge(edge),
             _ = look.tick() => told.look(&handle, &peer, node.node_id, &notify),
+            () = &mut granting, if !granted => granted = true,
             Some(notice) = link_noticed.recv() => notify(notice),
         }
     };
@@ -1615,6 +1634,25 @@ pub enum Notice {
     /// the same slot, and this node was not stopped for it. One of the
     /// two is wrong, and nothing in the cluster can tell which.
     StateDiffers(Alert),
+    /// An admin key that an operator left with this node is on record. It
+    /// may have been before, and may have been revoked since.
+    KeyTaken {
+        /// The key.
+        key: ClientKey,
+        /// Why its file is still there. The next start removes it.
+        error: Option<String>,
+    },
+    /// An admin key that an operator left with this node does not count. It
+    /// stays where it is for the next start.
+    KeyWaits {
+        /// The key.
+        key: ClientKey,
+        /// What speaks against it.
+        reason: Rejected,
+    },
+    /// A file with an admin key was not read, or is not one that this node
+    /// wrote. It stays where it is.
+    KeyIgnored(String),
     /// The node began to admit clients, or stopped: it can no longer
     /// show that it is in contact with a majority of the voters, is
     /// full, or is on its way down.

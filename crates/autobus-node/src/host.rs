@@ -33,7 +33,7 @@ use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::position::Cursor;
 use autobus_core::queue::QueueName;
 use autobus_core::registry::{
-    Command, NodeChange, NodeState, Outcome, RegistryClient, RegistryView,
+    Command, NodeChange, NodeState, Outcome, RegistryClient, RegistryView, Rejected,
 };
 use autobus_core::store::LocalStore;
 use autobus_core::time::MonoTime;
@@ -44,6 +44,7 @@ use autobus_core::wire::{JoinRequest, RegistryMessage};
 
 use crate::core::{Alert, Answer, Clock, Core, Outbound, Probe};
 use crate::count::{About, Counted};
+use crate::grants::Fate;
 
 /// The longest the loop sleeps. The store's own timers, such as its flush
 /// interval, run on calls from the loop.
@@ -83,6 +84,8 @@ enum Call {
     // authenticated as, or this node's own.
     Propose(Option<ClientKey>, Command, OutcomeReply),
     Rehearse(ClientKey, Command, OutcomeReply),
+    // An admin key that an operator left with this node, and its ID.
+    Grant([u8; 16], ClientKey, OutcomeReply),
 }
 
 type ViewReply = oneshot::Sender<Result<Arc<RegistryView>, NotReady>>;
@@ -281,6 +284,20 @@ impl Handle {
             return Err(ReadError::Unavailable);
         }
         counted.await.unwrap_or(Err(ReadError::Unavailable))
+    }
+
+    /// Proposes an admin key on the word of this node, once.
+    pub(crate) async fn grant(&self, id: [u8; 16], key: ClientKey) -> Fate {
+        let (reply, outcome) = oneshot::channel();
+        if self.calls.send(Call::Grant(id, key, reply)).await.is_err() {
+            return Fate::Open;
+        }
+        match outcome.await.unwrap_or(Err(AdminError::UnknownOutcome)) {
+            Ok(Ok(_) | Err(Rejected::GrantUsed)) => Fate::Used,
+            Ok(Err(why)) => Fate::Refused(why),
+            // Not proposed, or without an answer.
+            Err(_) => Fate::Open,
+        }
     }
 
     /// Has this node reach others through `dial` from now on.
@@ -906,9 +923,11 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                         Some(Call::Fresh(reply)) if stopping => {
                             let _ = reply.send(Err(NotReady));
                         }
-                        Some(Call::Propose(_, _, reply) | Call::Rehearse(_, _, reply))
-                            if stopping =>
-                        {
+                        Some(
+                            Call::Propose(_, _, reply)
+                            | Call::Rehearse(_, _, reply)
+                            | Call::Grant(_, _, reply),
+                        ) if stopping => {
                             let _ = reply.send(Err(AdminError::NotReady));
                         }
                         Some(Call::Publish(publish, arrived, reply)) => {
@@ -961,6 +980,16 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                             next_id += 1;
                             asks.insert(next_id, Asker::Outcome(reply));
                             self.core.rehearse(next_id, caller, command);
+                        }
+                        Some(Call::Grant(grant, key, reply)) => {
+                            if let Some(from) = self.core.boot() {
+                                next_id += 1;
+                                asks.insert(next_id, Asker::Outcome(reply));
+                                let command = Command::NodeGrant { from, grant, key };
+                                self.core.propose(next_id, command);
+                            } else {
+                                let _ = reply.send(Err(AdminError::NotReady));
+                            }
                         }
                         // Every handle is gone: nobody is left to serve.
                         // A closed channel stays readable, so it is not
