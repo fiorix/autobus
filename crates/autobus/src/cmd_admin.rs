@@ -937,7 +937,7 @@ async fn run_config_set(global: &GlobalOpts, args: ConfigSetArgs) -> u8 {
         global,
         "config set",
         op_timeout,
-        RetryPolicy::PinnedSlot,
+        write_retry_policy(args.dry_run),
         async |c| c.config_set(&req).await,
     )
     .await
@@ -998,7 +998,7 @@ async fn run_cluster_cancel_voters(global: &GlobalOpts, args: ClusterCancelVoter
         global,
         "cluster cancel-voters",
         op_timeout,
-        RetryPolicy::PinnedSlot,
+        write_retry_policy(args.dry_run),
         async |c| c.cancel_voters(&req).await,
     )
     .await
@@ -1088,7 +1088,7 @@ async fn run_node_update(global: &GlobalOpts, args: NodeUpdateArgs) -> u8 {
         global,
         "node update",
         op_timeout,
-        RetryPolicy::PinnedSlot,
+        write_retry_policy(args.dry_run),
         async |c| c.update_node(&req).await,
     )
     .await
@@ -1147,7 +1147,7 @@ async fn run_node_roles(global: &GlobalOpts, args: NodeRolesArgs) -> u8 {
         global,
         "node roles",
         op_timeout,
-        RetryPolicy::PinnedSlot,
+        write_retry_policy(args.dry_run),
         async |c| c.set_node_roles(&req).await,
     )
     .await
@@ -1199,7 +1199,7 @@ async fn run_node_drain(global: &GlobalOpts, args: NodeDrainArgs) -> u8 {
         global,
         "node drain",
         op_timeout,
-        RetryPolicy::PinnedSlot,
+        write_retry_policy(args.dry_run),
         async |c| c.drain_node(&req).await,
     )
     .await
@@ -1270,7 +1270,7 @@ async fn run_node_undrain(global: &GlobalOpts, args: NodeUndrainArgs) -> u8 {
         global,
         "node undrain",
         op_timeout,
-        RetryPolicy::PinnedSlot,
+        write_retry_policy(args.dry_run),
         async |c| c.undrain_node(&req).await,
     )
     .await
@@ -1322,7 +1322,7 @@ async fn run_node_block(global: &GlobalOpts, args: NodeBlockArgs) -> u8 {
         global,
         "node block",
         op_timeout,
-        RetryPolicy::PinnedSlot,
+        write_retry_policy(args.dry_run),
         async |c| c.block_node(&req).await,
     )
     .await
@@ -1446,7 +1446,7 @@ async fn run_node_remove(global: &GlobalOpts, args: NodeRemoveArgs) -> u8 {
         global,
         "node remove",
         op_timeout,
-        RetryPolicy::PinnedSlot,
+        write_retry_policy(args.dry_run),
         async |c| c.remove_node(&req).await,
     )
     .await
@@ -1506,7 +1506,7 @@ async fn run_node_promote(global: &GlobalOpts, args: NodePromoteArgs) -> u8 {
         global,
         "node promote",
         op_timeout,
-        RetryPolicy::PinnedSlot,
+        write_retry_policy(args.dry_run),
         async |c| c.promote_nodes(&req).await,
     )
     .await
@@ -1553,7 +1553,7 @@ async fn run_node_demote(global: &GlobalOpts, args: NodeDemoteArgs) -> u8 {
         global,
         "node demote",
         op_timeout,
-        RetryPolicy::PinnedSlot,
+        write_retry_policy(args.dry_run),
         async |c| c.demote_node(&req).await,
     )
     .await
@@ -1691,7 +1691,7 @@ async fn run_shard_rebalance(global: &GlobalOpts, args: ShardRebalanceArgs) -> u
         global,
         "shard rebalance",
         op_timeout,
-        RetryPolicy::PinnedSlot,
+        write_retry_policy(args.dry_run),
         async |c| c.rebalance_shards(&req).await,
     )
     .await
@@ -1860,7 +1860,7 @@ async fn run_shard_confirm_stop(global: &GlobalOpts, args: ShardConfirmStopArgs)
         global,
         "shard confirm-stop",
         op_timeout,
-        RetryPolicy::Standard,
+        RetryPolicy::Mutate,
         async |c| c.confirm_stop(&req).await,
     )
     .await
@@ -2553,7 +2553,7 @@ async fn run_shard_force_end(global: &GlobalOpts, args: ShardForceEndArgs) -> u8
         global,
         "shard force-end",
         op_timeout,
-        RetryPolicy::Standard,
+        RetryPolicy::Mutate,
         async |c| c.force_end(&apply_req).await,
     )
     .await
@@ -3515,7 +3515,7 @@ async fn run_shard_abandon_epoch(global: &GlobalOpts, args: ShardAbandonEpochArg
         global,
         "shard abandon-epoch",
         op_timeout,
-        RetryPolicy::Standard,
+        RetryPolicy::Mutate,
         async |c| c.abandon_epoch(&req).await,
     )
     .await
@@ -3992,7 +3992,7 @@ async fn run_key_add(global: &GlobalOpts, args: KeyAddArgs) -> u8 {
         global,
         "key add",
         op_timeout,
-        RetryPolicy::PinnedSlot,
+        write_retry_policy(args.dry_run),
         async |c| c.add_key(&req).await,
     )
     .await
@@ -4076,7 +4076,7 @@ async fn run_key_revoke(global: &GlobalOpts, args: KeyRevokeArgs) -> u8 {
         global,
         "key revoke",
         op_timeout,
-        RetryPolicy::PinnedSlot,
+        write_retry_policy(args.dry_run),
         async |c| c.revoke_key(&req).await,
     )
     .await
@@ -4133,7 +4133,7 @@ async fn run_token_revoke(global: &GlobalOpts, args: TokenRevokeArgs) -> u8 {
         global,
         "token revoke",
         op_timeout,
-        RetryPolicy::PinnedSlot,
+        write_retry_policy(args.dry_run),
         async |c| c.revoke_token(&req).await,
     )
     .await
@@ -4404,7 +4404,7 @@ async fn run_token_create(global: &GlobalOpts, args: TokenCreateArgs) -> u8 {
         global,
         "token create",
         op_timeout,
-        RetryPolicy::Standard,
+        RetryPolicy::Mutate,
         async |c| c.create_token(&req).await,
     )
     .await
@@ -4459,11 +4459,30 @@ async fn connect_admin_client(global: &GlobalOpts, cmd: &str) -> Result<(Client,
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RetryPolicy {
-    /// Retry retryable server errors, disconnects, and timeouts.
+    /// Read-only or `--dry-run` call: retries retryable server errors,
+    /// disconnects, and timeouts without mutating cluster state.
     Standard,
-    /// Same as `Standard`, and also retry `unknown_outcome` because the
-    /// command pins its `expect` or `requested` slot across retries.
+    /// Mutating command without a pinned slot (idempotent by request/token ID):
+    /// does not retry `unknown_outcome`, but warns if every try gets no answer.
+    Mutate,
+    /// Mutating command pinning `expect` or `requested` across retries: also
+    /// retries `unknown_outcome`, warns if time runs out or no answer arrives,
+    /// and qualifies `changed` / `change_pending` after an uncertain try.
     PinnedSlot,
+}
+
+impl RetryPolicy {
+    fn is_mutating(self) -> bool {
+        matches!(self, Self::Mutate | Self::PinnedSlot)
+    }
+}
+
+fn write_retry_policy(dry_run: bool) -> RetryPolicy {
+    if dry_run {
+        RetryPolicy::Standard
+    } else {
+        RetryPolicy::PinnedSlot
+    }
 }
 
 async fn fetch_cluster_info(
@@ -4510,6 +4529,34 @@ fn finish_timeout_error(mut env: ErrorEnvelope, had_uncertain_try: bool) -> Clie
     } else {
         env.error.description = format!("timed out; last response: {}", env.error.description);
     }
+    ClientError::Server(env)
+}
+
+fn finish_no_answer_error(err: ClientError) -> ClientError {
+    let mut env =
+        ErrorEnvelope::from_admin_error(autobus_core::ingress::AdminError::UnknownOutcome);
+    env.error.description = format!(
+        "{err}; no answer arrived, so the change may have been made: look before you try again"
+    );
+    ClientError::Server(env)
+}
+
+fn finish_changed_after_uncertain(mut env: ErrorEnvelope) -> ClientError {
+    env.error.reason = "changed_after_uncertain".to_owned();
+    env.error.description = match env.error.current_slot {
+        Some(slot) => format!(
+            "state changed (current slot is {slot}); an earlier try of this command got no clear answer and may have made the change: look before you try again"
+        ),
+        None => "state changed; an earlier try of this command got no clear answer and may have made the change: look before you try again".to_owned(),
+    };
+    ClientError::Server(env)
+}
+
+fn finish_change_pending_after_uncertain(mut env: ErrorEnvelope) -> ClientError {
+    env.error.description = format!(
+        "{}; an earlier try of this command got no clear answer and may have started this voter change: look before you try again",
+        env.error.description
+    );
     ClientError::Server(env)
 }
 
@@ -4609,12 +4656,13 @@ where
                 }
             }
             Err(err @ (ClientError::Disconnected(_) | ClientError::Timeout)) => {
-                if policy == RetryPolicy::PinnedSlot {
+                if policy.is_mutating() {
                     had_uncertain_try = true;
                 }
                 if start.elapsed() >= op_timeout {
                     return Err(match last_server_err {
                         Some(env) => finish_timeout_error(env, had_uncertain_try),
+                        None if had_uncertain_try => finish_no_answer_error(err),
                         None => err,
                     });
                 }
@@ -4624,6 +4672,7 @@ where
                 if rem.is_zero() {
                     return Err(match last_server_err {
                         Some(env) => finish_timeout_error(env, had_uncertain_try),
+                        None if had_uncertain_try => finish_no_answer_error(err),
                         None => err,
                     });
                 }
@@ -4632,9 +4681,20 @@ where
                 if start.elapsed() >= op_timeout {
                     return Err(match last_server_err {
                         Some(env) => finish_timeout_error(env, had_uncertain_try),
+                        None if had_uncertain_try => finish_no_answer_error(err),
                         None => err,
                     });
                 }
+            }
+            Err(ClientError::Server(env)) if had_uncertain_try && env.error.reason == "changed" => {
+                return Err(finish_changed_after_uncertain(env));
+            }
+            Err(ClientError::Server(env))
+                if had_uncertain_try
+                    && env.error.reason == "change_pending"
+                    && matches!(cmd, "node promote" | "node demote") =>
+            {
+                return Err(finish_change_pending_after_uncertain(env));
             }
             Err(err) => return Err(err),
         }
@@ -7692,6 +7752,108 @@ mod tests {
             }
             other => panic!("expected Server(not_ready), got {other:?}"),
         }
+
+        // 7. Changing command (PinnedSlot): first try gets UnknownOutcome
+        //    (change applied, answer lost), second try gets Rejected::Changed:
+        //    must NOT say "by someone else" and must warn that an earlier try
+        //    of this command may have made the change.
+        let mut outcomes7: VecDeque<Result<(), ClientError>> = VecDeque::from([
+            Err(ClientError::Server(ErrorEnvelope::from_admin_error(
+                AdminError::UnknownOutcome,
+            ))),
+            Err(ClientError::Server(ErrorEnvelope::from_rejected(
+                autobus_core::registry::Rejected::Changed { current: Slot(42) },
+            ))),
+        ]);
+        let err7 = retry_with_policy(
+            Duration::from_secs(2),
+            RetryPolicy::PinnedSlot,
+            false,
+            "node promote",
+            async |_| outcomes7.pop_front().unwrap_or(Err(ClientError::Timeout)),
+        )
+        .await
+        .expect_err("should qualify changed after uncertain try");
+        match err7 {
+            ClientError::Server(env) => {
+                assert_eq!(env.error.reason, "changed_after_uncertain");
+                assert!(!env.error.description.contains("someone else"));
+                assert!(
+                    env.error.description.contains("current slot is 42")
+                        && env
+                            .error
+                            .description
+                            .contains("earlier try of this command")
+                        && env.error.description.contains("may have made the change")
+                        && env.error.description.contains("look before you try again"),
+                    "desc={}",
+                    env.error.description
+                );
+            }
+            other => panic!("expected Server(changed_after_uncertain), got {other:?}"),
+        }
+
+        // 8. Changing command (PinnedSlot and Mutate) with NO answer at all
+        //    (every try times out or disconnects): warns that the change may
+        //    have been made, while ReadOnly / dry-run stays bare Timeout.
+        for policy in [RetryPolicy::PinnedSlot, RetryPolicy::Mutate] {
+            let err_to: ClientError = retry_with_policy(
+                Duration::from_millis(40),
+                policy,
+                false,
+                "node drain",
+                async |_| -> Result<(), ClientError> {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    Err(ClientError::Timeout)
+                },
+            )
+            .await
+            .expect_err("should warn on no-answer timeout");
+            match err_to {
+                ClientError::Server(env) => {
+                    assert_eq!(env.error.reason, "unknown_outcome");
+                    assert!(!env.error.retryable);
+                    assert!(
+                        env.error.description.contains("request timed out")
+                            && env.error.description.contains("no answer arrived")
+                            && env.error.description.contains("may have been made")
+                            && env.error.description.contains("look before you try again"),
+                        "policy={policy:?} desc={}",
+                        env.error.description
+                    );
+                }
+                other => panic!("expected Server(unknown_outcome) for {policy:?}, got {other:?}"),
+            }
+
+            let err_dc: ClientError = retry_with_policy(
+                Duration::from_millis(40),
+                policy,
+                false,
+                "node drain",
+                async |_| -> Result<(), ClientError> {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    Err(ClientError::Disconnected("eof".into()))
+                },
+            )
+            .await
+            .expect_err("should warn on no-answer disconnect");
+            match err_dc {
+                ClientError::Server(env) => {
+                    assert_eq!(env.error.reason, "unknown_outcome");
+                    assert!(!env.error.retryable);
+                    assert!(
+                        env.error.description.contains("disconnected")
+                            && env.error.description.contains("no answer arrived")
+                            && env.error.description.contains("may have been made"),
+                        "policy={policy:?} desc={}",
+                        env.error.description
+                    );
+                }
+                other => panic!("expected Server(unknown_outcome) for {policy:?}, got {other:?}"),
+            }
+        }
+        assert_eq!(write_retry_policy(true), RetryPolicy::Standard);
+        assert_eq!(write_retry_policy(false), RetryPolicy::PinnedSlot);
     }
 
     #[test]

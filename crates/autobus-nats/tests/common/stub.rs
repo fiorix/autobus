@@ -114,6 +114,9 @@ pub struct StubBackend {
     script_notify: Notify,
     read_wait_count: AtomicUsize,
     publish_delay: Mutex<Duration>,
+    admin_delay: Mutex<Duration>,
+    rehearse_delay: Mutex<Duration>,
+    finalize_voters_on_apply: AtomicBool,
     accept_then_err: Mutex<VecDeque<PublishError>>,
     accept_then_delay: Mutex<VecDeque<Duration>>,
     admin_apply_then_err: Mutex<VecDeque<AdminError>>,
@@ -181,6 +184,9 @@ impl StubBackend {
             script_notify: Notify::new(),
             read_wait_count: AtomicUsize::new(0),
             publish_delay: Mutex::new(Duration::ZERO),
+            admin_delay: Mutex::new(Duration::ZERO),
+            rehearse_delay: Mutex::new(Duration::ZERO),
+            finalize_voters_on_apply: AtomicBool::new(false),
             accept_then_err: Mutex::new(VecDeque::new()),
             accept_then_delay: Mutex::new(VecDeque::new()),
             admin_apply_then_err: Mutex::new(VecDeque::new()),
@@ -200,6 +206,26 @@ impl StubBackend {
     /// Delays every non-scripted `publish()` call by `delay` before appending.
     pub fn set_publish_delay(&self, delay: Duration) {
         *self.publish_delay.lock().expect("delay lock") = delay;
+    }
+
+    /// Delays every `admin()` call by `delay` before answering.
+    pub fn set_admin_delay(&self, delay: Duration) {
+        *self.admin_delay.lock().expect("admin delay lock") = delay;
+    }
+
+    /// Delays every `rehearse()` call by `delay` before answering.
+    pub fn set_rehearse_delay(&self, delay: Duration) {
+        *self.rehearse_delay.lock().expect("rehearse delay lock") = delay;
+    }
+
+    /// When true, `Command::Promote`, `Command::Demote`, and
+    /// `Command::CancelVoters` immediately finalize the voter change in the
+    /// stub view after applying (advancing `elected` and clearing `change`),
+    /// mimicking consensus completing between a lost reply and the client's
+    /// retry.
+    pub fn set_finalize_voters_on_apply(&self, enabled: bool) {
+        self.finalize_voters_on_apply
+            .store(enabled, AtomicOrdering::Release);
     }
 
     /// Appends the next publish to the in-memory log and dedup table, then
@@ -1152,6 +1178,10 @@ impl Backend for StubBackend {
     }
 
     async fn admin(&self, caller: ClientKey, command: Command) -> Result<Outcome, AdminError> {
+        let delay = *self.admin_delay.lock().expect("admin delay lock");
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         let mut close_handle: Option<IngressHandle> = None;
         let mut revoke_handle: Option<IngressHandle> = None;
         let result = self.admin_sync(caller, command, &mut close_handle, &mut revoke_handle);
@@ -1167,6 +1197,10 @@ impl Backend for StubBackend {
     }
 
     async fn rehearse(&self, caller: ClientKey, command: Command) -> Result<Outcome, AdminError> {
+        let delay = *self.rehearse_delay.lock().expect("rehearse delay lock");
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         self.rehearse_sync(caller, command)
     }
 }
@@ -1748,6 +1782,19 @@ impl StubBackend {
                     };
                     let outcome = eval_ops_command(&mut s.registry_view, cmd);
                     if outcome.is_ok()
+                        && self.finalize_voters_on_apply.load(AtomicOrdering::Acquire)
+                        && let Some(ref mut view_arc) = s.registry_view
+                        && let Some(change) = view_arc.cluster.change.clone()
+                    {
+                        let view = Arc::make_mut(view_arc);
+                        let cluster = Arc::make_mut(&mut view.cluster);
+                        if !change.cancelled {
+                            cluster.voters = change.voters;
+                            cluster.elected = change.requested;
+                        }
+                        cluster.change = None;
+                    }
+                    if outcome.is_ok()
                         && let Some((key, permissions)) = set_key_sync
                     {
                         if permissions == Permissions::NONE {
@@ -1814,6 +1861,9 @@ fn eval_ops_command(view_opt: &mut Option<Arc<RegistryView>>, command: Command) 
     match command {
         Command::Promote { expect, nodes, .. } => {
             if let Some(view_arc) = view_opt {
+                if view_arc.cluster.change.is_some() {
+                    return Err(Rejected::ChangePending);
+                }
                 if expect != view_arc.cluster.elected {
                     return Err(Rejected::Changed {
                         current: view_arc.cluster.elected,
@@ -1832,12 +1882,6 @@ fn eval_ops_command(view_opt: &mut Option<Arc<RegistryView>>, command: Command) 
                     }
                 }
                 voters.sort_unstable();
-                if let Some(existing) = view_arc.cluster.change.as_ref() {
-                    if !existing.cancelled && existing.voters == voters {
-                        return Ok(Applied::Promote { voters });
-                    }
-                    return Err(Rejected::ChangePending);
-                }
                 let view = Arc::make_mut(view_arc);
                 view.applied = Slot(view.applied.0 + 1);
                 let requested = view.applied;
@@ -1855,6 +1899,9 @@ fn eval_ops_command(view_opt: &mut Option<Arc<RegistryView>>, command: Command) 
         }
         Command::Demote { expect, node, .. } => {
             if let Some(view_arc) = view_opt {
+                if view_arc.cluster.change.is_some() {
+                    return Err(Rejected::ChangePending);
+                }
                 if expect != view_arc.cluster.elected {
                     return Err(Rejected::Changed {
                         current: view_arc.cluster.elected,
@@ -1876,12 +1923,6 @@ fn eval_ops_command(view_opt: &mut Option<Arc<RegistryView>>, command: Command) 
                     .collect();
                 if voters.is_empty() {
                     return Err(Rejected::Invalid);
-                }
-                if let Some(existing) = view_arc.cluster.change.as_ref() {
-                    if !existing.cancelled && existing.voters == voters {
-                        return Ok(Applied::Demote { voters });
-                    }
-                    return Err(Rejected::ChangePending);
                 }
                 let up_left = voters
                     .iter()

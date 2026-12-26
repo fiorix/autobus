@@ -8794,6 +8794,11 @@ async fn ops_cli_commands_text_json_dry_run_concerns_force_listings_and_exit_cod
     assert_eq!(demj.expect, 30);
     assert_eq!(demj.voters, vec![1, 2]);
 
+    {
+        let mut v = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut v.cluster).change = None;
+        backend.set_registry_view(Some(Arc::new(v)));
+    }
     let demote_text = run_cli(
         &["--server", &url, "--key", admin, "node", "demote", "3"],
         None,
@@ -9182,7 +9187,11 @@ async fn ops_cli_lost_answer_retries_with_same_pinned_slot_for_every_command() {
         } if expect == drained_slot
     ));
 
-    // 4. `node promote`: first answer lost after apply -> retry names same elected_slot (30).
+    // 4. `node promote`: first answer lost after apply -> retry names same
+    //    elected_slot (30). Because the real registry rejects a duplicate
+    //    promote while the voter change is pending with `ChangePending`, the
+    //    CLI exits 1 and warns that an earlier try of this command may have
+    //    started the pending voter change.
     backend.clear_admin_commands();
     backend.script_admin_apply_then_err(AdminError::UnknownOutcome);
     let promote_retry = run_cli(
@@ -9202,9 +9211,15 @@ async fn ops_cli_lost_answer_retries_with_same_pinned_slot_for_every_command() {
     .await;
     assert_eq!(
         promote_retry.status.code(),
-        Some(0),
+        Some(1),
         "stderr={}",
         String::from_utf8_lossy(&promote_retry.stderr)
+    );
+    let promote_stderr = String::from_utf8_lossy(&promote_retry.stderr);
+    assert!(
+        promote_stderr.contains("earlier try of this command")
+            && promote_stderr.contains("may have started this voter change"),
+        "stderr={promote_stderr}"
     );
     let cmds = backend.recorded_admin_commands();
     assert_eq!(cmds.len(), 2, "cmds={cmds:?}");
@@ -9257,8 +9272,9 @@ async fn ops_cli_lost_answer_retries_with_same_pinned_slot_for_every_command() {
         RegCommand::CancelVoters { requested, .. } if requested == pending_slot
     ));
 
-    // 6. `node demote`: clear pending change, then first answer lost after apply -> retry
-    //    names same elected_slot (30).
+    // 6. `node demote`: clear pending change, then first answer lost after
+    //    apply -> retry names same elected_slot (30) and hits ChangePending,
+    //    warning that an earlier try of this command may have started it.
     {
         let mut v = (*backend.registry_view_snapshot().expect("view")).clone();
         Arc::make_mut(&mut v.cluster).change = None;
@@ -9283,9 +9299,15 @@ async fn ops_cli_lost_answer_retries_with_same_pinned_slot_for_every_command() {
     .await;
     assert_eq!(
         demote_retry.status.code(),
-        Some(0),
+        Some(1),
         "stderr={}",
         String::from_utf8_lossy(&demote_retry.stderr)
+    );
+    let demote_stderr = String::from_utf8_lossy(&demote_retry.stderr);
+    assert!(
+        demote_stderr.contains("earlier try of this command")
+            && demote_stderr.contains("may have started this voter change"),
+        "stderr={demote_stderr}"
     );
     let cmds = backend.recorded_admin_commands();
     assert_eq!(cmds.len(), 2, "cmds={cmds:?}");
@@ -11125,6 +11147,223 @@ async fn cli_queue_list_and_info_text_json_paging_uncounted_errors_and_retries()
     )
     .await;
     assert_eq!(unavail_out.status.code(), Some(3));
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn ops_cli_uncertain_retry_changed_and_no_answer_messages() {
+    use autobus_core::id::{ReplicaId, Slot};
+    use autobus_core::ingress::AdminError;
+    use autobus_core::registry::{KeyView, Rejected, VoterChange};
+
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x95; 16]);
+    let gen_id = GenerationId([0x96; 16]);
+    let admin_seed = NKeySeed::generate_user();
+    let admin_key_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
+    let admin = admin_key_path.to_str().expect("utf8");
+
+    let backend = StubBackend::new(cluster, gen_id);
+    let mut view = build_cli_ops_view(cluster, gen_id);
+    Arc::make_mut(&mut view.keys).insert(
+        admin_seed.client_key(),
+        KeyView {
+            permissions: Permissions::ALL,
+            name: Some("admin".into()),
+            by: None,
+            changed: Slot(1),
+        },
+    );
+    backend.set_registry_view(Some(Arc::new(view)));
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    backend.set_finalize_voters_on_apply(true);
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // 1. `node promote`: server applies the change, finalizes the voter set
+    //    (advancing elected_slot 30 -> 31), and loses the first answer
+    //    (UnknownOutcome). The retry sends expect=30 and gets Rejected::Changed;
+    //    the CLI must NOT say "by someone else" and MUST warn that an earlier
+    //    try of this command may have made the change.
+    backend.script_admin_apply_then_err(AdminError::UnknownOutcome);
+    let prom_changed = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "3s",
+            "node",
+            "promote",
+            "4",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(prom_changed.status.code(), Some(1));
+    let prom_err = String::from_utf8_lossy(&prom_changed.stderr);
+    assert!(
+        !prom_err.contains("someone else"),
+        "must not blame someone else: {prom_err}"
+    );
+    assert!(
+        prom_err.contains("current slot is 51")
+            && prom_err.contains("earlier try of this command")
+            && prom_err.contains("may have made the change")
+            && prom_err.contains("look before you try again"),
+        "stderr={prom_err}"
+    );
+    assert_eq!(backend.recorded_admin_commands().len(), 2);
+
+    // 2. `node demote`: server applies + finalizes voters and drops the
+    //    connection (lost answer via disconnect). Retry gets Rejected::Changed;
+    //    same honest message without blaming someone else.
+    backend.clear_admin_commands();
+    backend.script_admin_apply_then_close(handle.clone());
+    let dem_changed = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "3s",
+            "node",
+            "demote",
+            "3",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(dem_changed.status.code(), Some(1));
+    let dem_err = String::from_utf8_lossy(&dem_changed.stderr);
+    assert!(
+        !dem_err.contains("someone else"),
+        "must not blame someone else: {dem_err}"
+    );
+    assert!(
+        dem_err.contains("earlier try of this command")
+            && dem_err.contains("may have made the change"),
+        "stderr={dem_err}"
+    );
+    assert_eq!(backend.recorded_admin_commands().len(), 2);
+
+    // 3. `cluster cancel-voters`: server applies cancel, clears the pending
+    //    change, and loses the answer; retry gets Rejected::Changed and warns
+    //    about the earlier try rather than blaming someone else.
+    {
+        let mut v = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut v.cluster).change = Some(VoterChange {
+            requested: Slot(99),
+            voters: vec![ReplicaId(1), ReplicaId(2)],
+            effective: None,
+            cancelled: false,
+        });
+        backend.set_registry_view(Some(Arc::new(v)));
+    }
+    backend.clear_admin_commands();
+    backend.script_admin_apply_then_err(AdminError::UnknownOutcome);
+    let cancel_changed = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "3s",
+            "cluster",
+            "cancel-voters",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(cancel_changed.status.code(), Some(1));
+    let cancel_err = String::from_utf8_lossy(&cancel_changed.stderr);
+    assert!(
+        !cancel_err.contains("someone else"),
+        "must not blame someone else: {cancel_err}"
+    );
+    assert!(
+        cancel_err.contains("earlier try of this command")
+            && cancel_err.contains("may have made the change"),
+        "stderr={cancel_err}"
+    );
+
+    // 4. Genuine concurrent `Rejected::Changed` on the very first try (no
+    //    uncertain prior try) still reports "changed by someone else".
+    backend.script_admin(Ok(Err(Rejected::Changed { current: Slot(77) })));
+    let genuine_changed = run_cli(
+        &["--server", &url, "--key", admin, "node", "drain", "4"],
+        None,
+    )
+    .await;
+    assert_eq!(genuine_changed.status.code(), Some(1));
+    let genuine_err = String::from_utf8_lossy(&genuine_changed.stderr);
+    assert!(
+        genuine_err.contains("changed by someone else")
+            && genuine_err.contains("current slot is 77"),
+        "stderr={genuine_err}"
+    );
+
+    // 5. No answer at all on a changing command: every try times out before any
+    //    server reply -> exit 1 with warning that the change may have been made.
+    backend.set_admin_delay(Duration::from_secs(2));
+    let no_answer = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "400ms",
+            "node",
+            "drain",
+            "4",
+        ],
+        None,
+    )
+    .await;
+    backend.set_admin_delay(Duration::ZERO);
+    assert_eq!(no_answer.status.code(), Some(1));
+    let no_ans_err = String::from_utf8_lossy(&no_answer.stderr);
+    assert!(
+        no_ans_err.contains("request timed out")
+            && no_ans_err.contains("no answer arrived")
+            && no_ans_err.contains("may have been made")
+            && no_ans_err.contains("look before you try again"),
+        "stderr={no_ans_err}"
+    );
+
+    // 6. No answer at all on `--dry-run`: never mutates state, so exits 3 with
+    //    bare timeout and NO "may have been made" warning.
+    backend.set_rehearse_delay(Duration::from_secs(2));
+    let dry_no_answer = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "400ms",
+            "node",
+            "drain",
+            "4",
+            "--dry-run",
+        ],
+        None,
+    )
+    .await;
+    backend.set_rehearse_delay(Duration::ZERO);
+    assert_eq!(dry_no_answer.status.code(), Some(3));
+    let dry_err = String::from_utf8_lossy(&dry_no_answer.stderr);
+    assert!(
+        dry_err.contains("request timed out") && !dry_err.contains("may have been made"),
+        "stderr={dry_err}"
+    );
 
     handle.shutdown();
     task.await.expect("stopped");
