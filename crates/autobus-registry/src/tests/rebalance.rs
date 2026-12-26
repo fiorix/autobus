@@ -916,18 +916,20 @@ fn say(rig: &mut Rig, seq: u64, is_missed: bool) {
 }
 
 /// What happens to the third node, and a name for that.
-type Ending = (&'static str, fn(&mut Rig));
+type Ending<T> = (&'static str, fn(&mut Rig) -> T);
 
-fn times_out(rig: &mut Rig) {
+/// A reseat gives up on the third node. Returns when that was.
+fn times_out(rig: &mut Rig) -> u64 {
     let shard = rig.held_by(3)[0];
     rig.reseat_shard(shard, &[3], 0).expect("reseated");
+    rig.view().time_ms
 }
 
 /// A write times out before anybody misses the node. That is no word against
 /// its disk, and the only node of a zone would be missing there for an hour.
 #[test]
 fn a_node_that_was_ending_when_a_reseat_named_it_is_like_the_others_once_it_is_back() {
-    let ends: [Ending; 5] = [
+    let ends: [Ending<()>; 5] = [
         ("before any reseat", |rig| say(rig, 1, true)),
         ("the voters miss it", |rig| {
             times_out(rig);
@@ -945,7 +947,9 @@ fn a_node_that_was_ending_when_a_reseat_named_it_is_like_the_others_once_it_is_b
             times_out(rig);
             rig.down(3).expect("down");
         }),
-        ("the next one is there first", times_out),
+        ("the next one is there first", |rig| {
+            times_out(rig);
+        }),
     ];
     for (how, end) in ends {
         for away_ms in [0, 20 * MINUTE_MS] {
@@ -971,41 +975,41 @@ fn a_node_that_was_ending_when_a_reseat_named_it_is_like_the_others_once_it_is_b
 /// Both come back as they were.
 #[test]
 fn a_node_that_a_reseat_named_long_before_it_ended_stays_the_last_choice() {
-    let ends: [Ending; 4] = [
+    let ends: [Ending<u64>; 4] = [
         ("it is heard again", |rig| {
-            times_out(rig);
+            let named_ms = times_out(rig);
             say(rig, 1, true);
             say(rig, 2, false);
+            named_ms
         }),
         ("and ends later", |rig| {
-            times_out(rig);
+            let named_ms = times_out(rig);
             say(rig, 1, true);
             say(rig, 2, false);
             rig.elapse(MINUTE_MS);
             say(rig, 3, true);
             rig.boot(3);
+            named_ms
         }),
         ("a moment too late", |rig| {
-            times_out(rig);
+            let named_ms = times_out(rig);
             rig.elapse(10 * SECOND_MS + 1);
             say(rig, 1, true);
             rig.boot(3);
+            named_ms
         }),
         ("another reseat right before", |rig| {
             times_out(rig);
             rig.elapse(MINUTE_MS);
-            times_out(rig);
+            let named_ms = times_out(rig);
             say(rig, 1, true);
             rig.boot(3);
+            named_ms
         }),
     ];
     for (how, end) in ends {
         let mut rig = three_zones();
-        end(&mut rig);
-        let named_ms = rig.registry.state().expect("a cluster").nodes[&NodeId(3)]
-            .given_up
-            .expect(how)
-            .last_ms;
+        let named_ms = end(&mut rig);
         rig.finish_all();
         rig.elapse(named_ms + HOUR_MS - 1 - rig.view().time_ms);
         rig.finish_all();
