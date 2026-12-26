@@ -4406,6 +4406,42 @@ fn the_last_one_asked_has_the_time_that_a_disk_needs() {
 }
 
 #[test]
+fn the_first_one_asked_has_that_time_too_if_all_are_known_to_be_slow() {
+    let (mut cluster, members, outsider) = with_records_on_disk();
+    let held = |cluster: &mut Cluster, hold: bool| {
+        for member in &members {
+            cluster.core(*member).store_mut().hold = hold;
+        }
+    };
+    let ask = |cluster: &mut Cluster| {
+        cluster
+            .core(outsider)
+            .read(8, orders_from(ReadStart::Oldest, 0));
+        cluster.settle();
+    };
+    held(&mut cluster, true);
+    ask(&mut cluster);
+    for _ in 0..10 {
+        cluster.pass(1_000);
+    }
+    let (_, result) = cluster.core(outsider).take_reads().remove(0);
+    assert_eq!(result, Err(ReadError::Unavailable));
+    // Now nobody is better than another, and whoever is asked first gets on
+    // with it. If the read went elsewhere, each of them would do it over.
+    ask(&mut cluster);
+    let first = cluster.core(outsider).asked_page().expect("a request");
+    for _ in 0..4 {
+        cluster.pass(1_000);
+        assert_eq!(cluster.core(outsider).asked_page(), Some(first));
+    }
+    held(&mut cluster, false);
+    cluster.pass(100);
+    let (_, result) = cluster.core(outsider).take_reads().remove(0);
+    let batch = result.expect("the first one has it");
+    assert_eq!(delivered(&batch), ["1:1", "1:2", "1:3"]);
+}
+
+#[test]
 fn a_link_that_goes_down_says_nothing_about_the_disk_behind_it() {
     let (mut cluster, members, outsider) = with_records_on_disk();
     for member in &members {
