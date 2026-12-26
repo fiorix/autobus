@@ -7,7 +7,7 @@ use autobus_core::registry::{
 };
 
 use super::*;
-use crate::{ApplyError, SCHEMA_VERSION, SlotEntries, SnapshotError};
+use crate::{ApplyError, SlotEntries, SnapshotError, decode_proposal};
 
 fn proposal(from: Option<Incarnation>, command: Command) -> Proposal {
     Proposal {
@@ -1078,7 +1078,7 @@ fn deadlines_beyond_the_end_of_the_clock_do_not_expire() {
 fn the_last_slot_is_never_applied() {
     let mut rig = Rig::new(1, 1, 1);
     let at = |slot: u64| {
-        let mut snapshot = SCHEMA_VERSION.to_bytes();
+        let mut snapshot = FIRST_VERSION.to_bytes();
         Some(Slot(slot)).encode(&mut snapshot);
         snapshot.extend(rig.state_bytes());
         snapshot
@@ -1105,12 +1105,13 @@ fn typed_and_encoded_input_agree_on_versions() {
         base_seq: 0,
         delta_ms: 5,
     };
+    let needed = SCHEMA_VERSION + 1;
     for (version, typed, encoded) in [
         (0, ApplyError::Malformed, HaltReason::Corrupt { slot }),
         (
-            2,
-            ApplyError::Unsupported { needed: 2 },
-            HaltReason::UnsupportedVersion { needed: 2 },
+            needed,
+            ApplyError::Unsupported { needed },
+            HaltReason::UnsupportedVersion { needed },
         ),
     ] {
         let good = proposal(Some(from), tick.clone());
@@ -1128,9 +1129,10 @@ fn typed_and_encoded_input_agree_on_versions() {
 #[test]
 fn a_snapshot_of_a_newer_cluster_is_not_served() {
     let mut rig = Rig::new(1, 1, 1);
-    rig.registry.edit(|state| state.cluster.version = 2);
+    let needed = SCHEMA_VERSION + 1;
+    rig.registry.edit(|state| state.cluster.version = needed);
     assert_eq!(
         Registry::from_snapshot(&rig.registry.snapshot()).err(),
-        Some(SnapshotError::Unsupported { needed: 2 })
+        Some(SnapshotError::Unsupported { needed })
     );
 }

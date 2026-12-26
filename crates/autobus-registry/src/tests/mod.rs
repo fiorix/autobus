@@ -37,6 +37,7 @@ mod scripted;
 mod shut_out;
 mod tick;
 mod transfer;
+mod upgrade;
 mod voters;
 
 use std::sync::Arc;
@@ -54,10 +55,11 @@ use autobus_core::registry::{
 };
 
 use crate::apply::Changes;
+use crate::machine::read_proposal;
 use crate::placement::can_place;
 use crate::record::Record;
-use crate::state::{Generation, State};
-use crate::{Entry, Registry, TestNode, decode_proposal};
+use crate::state::{FIRST_VERSION, Generation, SCHEMA_VERSION, State};
+use crate::{Entry, Registry, TestNode};
 
 pub(crate) const GENERATION: GenerationId = GenerationId([0x11; 16]);
 pub(crate) const ADMIN: ClientKey = ClientKey([0xad; 32]);
@@ -81,7 +83,7 @@ pub(crate) fn bootstrap(replication: u8, shard_count: u32) -> Bootstrap {
     Bootstrap {
         cluster_id: ClusterId([0xc1; 16]),
         generation: GENERATION,
-        cluster_version: 1,
+        cluster_version: FIRST_VERSION,
         shard_count,
         max_payload: 1 << 20,
         max_dedup_window_ms: 120_000,
@@ -180,6 +182,18 @@ impl Rig {
         }
     }
 
+    /// The same cluster in a binary that can follow it up to the version
+    /// `latest`.
+    pub fn in_binary(self, latest: u32) -> Self {
+        Self::of(self.registry.in_binary(latest))
+    }
+
+    /// The version that the cluster is in, or begins in.
+    fn version(&self) -> u32 {
+        let view = self.registry.view();
+        view.map_or(FIRST_VERSION, |view| view.cluster.cluster_version)
+    }
+
     /// Goes on with `registry`, which a recovery made out of this one.
     pub fn followed_by(&self, registry: Registry) -> Self {
         let mut next = Self::of(registry);
@@ -221,13 +235,14 @@ impl Rig {
         let slot = self.registry.next_slot();
         self.look_back();
         let payload = Proposal {
-            version: 1,
+            version: self.version(),
             id: ProposalId { seq: slot.0, ..ID },
             from,
             commands,
         }
         .to_bytes();
-        let proposal = decode_proposal(slot, &payload).expect("canonical proposal");
+        let latest = self.registry.latest();
+        let proposal = read_proposal(slot, &payload, latest).expect("canonical proposal");
         let entry = self.registry.apply(slot, &proposal).expect("next slot");
         if entry.outcomes.iter().all(Result::is_err) {
             assert_eq!(self.state_bytes(), before, "a rejection left a trace");
@@ -247,7 +262,7 @@ impl Rig {
         assert_eq!(again, entry, "a restored registry decides differently");
         let snapshot = self.registry.snapshot();
         assert_eq!(self.restored.snapshot(), snapshot);
-        self.restored = Registry::from_snapshot(&snapshot).expect("own snapshot");
+        self.restored = Registry::read(&snapshot, latest).expect("own snapshot");
         assert_eq!(self.restored.snapshot(), snapshot);
         metrics::compare_counts(&self.restored);
         // The live view is updated in parts and the restored one is built

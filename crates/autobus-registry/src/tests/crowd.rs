@@ -25,7 +25,7 @@ use super::*;
 use crate::Plan;
 use crate::state::Left;
 
-mod stores;
+pub(super) mod stores;
 
 const SECOND_MS: u64 = 1_000;
 const MINUTE_MS: u64 = 60 * SECOND_MS;

@@ -14,6 +14,7 @@ repository = "https://github.com/fiorix/autobus"
 publish = false
 
 [workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(autobus_next_version)'] }
 unsafe_code = "deny"
 
 [workspace.lints.clippy]

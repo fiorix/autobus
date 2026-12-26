@@ -1432,8 +1432,9 @@ fn a_registry_that_halts_in_mid_turn_shows_only_what_it_still_has() {
     let known = behind.registry().applied();
     let mut others = [(NODES[0], Some(leader)), (NODES[2], Some(third))];
     let mut mail = Vec::new();
+    let needed = SCHEMA_VERSION + 1;
     let newer = Proposal {
-        version: 2,
+        version: needed,
         ..proposal_of(300, 2)
     };
     for (seq, proposal) in [(1, proposal_of(300, 1)), (2, newer)] {
@@ -1444,7 +1445,7 @@ fn a_registry_that_halts_in_mid_turn_shows_only_what_it_still_has() {
             for (node, engine) in &mut others {
                 let result = engine.as_mut().map(|e| e.run(now, &mut Vec::new()));
                 if let Some(Err(reason)) = result {
-                    assert_eq!(reason, HaltReason::UnsupportedVersion { needed: 2 });
+                    assert_eq!(reason, HaltReason::UnsupportedVersion { needed });
                     *engine = None;
                 }
                 let posted = std::mem::take(&mut *sent.0.lock().expect("sent"));
@@ -1470,7 +1471,7 @@ fn a_registry_that_halts_in_mid_turn_shows_only_what_it_still_has() {
     }
     let mut events = Vec::new();
     let result = behind.run(now, &mut events);
-    assert_eq!(result, Err(HaltReason::UnsupportedVersion { needed: 2 }));
+    assert_eq!(result, Err(HaltReason::UnsupportedVersion { needed }));
     assert!(behind.registry().applied() > known, "nothing was at stake");
     assert!(events.is_empty(), "{events:?}");
     drop(behind);

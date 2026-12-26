@@ -8,7 +8,7 @@ use autobus_core::codec::{Decode, Encode, Reader};
 use autobus_core::hash::xxh64;
 
 use crate::OpenError;
-use crate::log::{Log, MAX_RECORD};
+use crate::log::{FORMAT, Log, MAX_RECORD};
 use crate::testing::disk::{Disk, Inode, Memory, Unsynced, aftermaths};
 
 /// A log whose snapshot lists every record before it. So whatever a
@@ -726,6 +726,18 @@ fn a_first_log_that_went_missing_is_not_a_fresh_start() {
     }
 }
 
+/// Whether `opened` was refused for the layout of its files, with the number of
+/// that and of those that can be read.
+fn names_both(opened: Result<Journal, OpenError>, theirs: u32) -> bool {
+    let Err(error) = opened else {
+        return false;
+    };
+    let both = format!("in format {theirs}, and this binary reads {FORMAT}");
+    let is_so = matches!(&error, OpenError::Format { found, readable }
+        if *found == theirs && *readable == (FORMAT..=FORMAT));
+    is_so && error.to_string().ends_with(&both)
+}
+
 #[test]
 fn a_log_of_another_format_is_refused_as_such() {
     // What came right behind the format has changed more than once.
@@ -735,25 +747,39 @@ fn a_log_of_another_format_is_refused_as_such() {
         frame.extend_from_slice(content);
         frame
     };
-    let first = [&1_u32.to_bytes()[..], &1_u64.to_bytes(), &[0; 10]].concat();
-    let second = [&2_u32.to_bytes()[..], &1_u64.to_bytes(), &[0; 40]].concat();
-    // This one looked the same and stood for another state.
-    let third = [&3_u32.to_bytes()[..], &1_u64.to_bytes(), &[0; 32]].concat();
-    for header in [&first, &second, &third] {
-        let whole = three_records().with_file("log", &frame(header));
+    let header = |format: u32, rest: usize| {
+        let mut header = [format.to_bytes(), 1_u64.to_bytes()].concat();
+        header.resize(header.len() + rest, 0);
+        header
+    };
+    let later = FORMAT + 1;
+    for (format, rest) in [(1, 10), (2, 40), (3, 32), (FORMAT - 1, 52), (later, 0)] {
+        let header = frame(&header(format, rest));
+        let whole = three_records().with_file("log", &header);
         let mut alone = whole.clone();
         alone.names.retain(|name, _| *name == "log");
         for disk in [whole, alone] {
-            let opened = Journal::open(Memory::new(disk.clone())).err();
-            assert!(
-                matches!(
-                    opened,
-                    Some(OpenError::Corrupt("another version wrote the log"))
-                ),
-                "{opened:?}"
-            );
+            let opened = Journal::open(Memory::new(disk.clone()));
+            assert!(names_both(opened, format), "{format}");
+            let created = Journal::create(Memory::new(disk));
+            assert!(matches!(created, Err(OpenError::Exists)));
+        }
+
+        // A binary with that format stopped once its snapshot was in place,
+        // and the log was still the one from before, or there was none yet.
+        let started = three_records().with_file("snapshot", &header);
+        let mut created = started.clone();
+        created.names.retain(|name, _| *name != "log");
+        for disk in [started, created] {
+            let opened = Journal::open(Memory::new(disk.clone()));
+            assert!(names_both(opened, format), "{format}");
             let created = Journal::create(Memory::new(disk));
             assert!(matches!(created, Err(OpenError::Exists)));
         }
     }
+    // A header that verifies and holds nothing is damage of another kind.
+    refused(
+        three_records().with_file("log", &frame(&[7, 0])),
+        "no format",
+    );
 }

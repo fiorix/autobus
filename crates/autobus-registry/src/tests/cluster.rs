@@ -271,7 +271,7 @@ impl Cluster {
             expected_prev: self.view(node).nodes[&node].boot,
             nonce: bytes,
             binary_version: "0.1.0".to_owned(),
-            max_cluster_version: 1,
+            max_cluster_version: self.network.binary(node),
         }
     }
 

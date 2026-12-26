@@ -646,7 +646,7 @@ fn what_the_thread_finds_last_can_be_polled_once_it_has_ended() {
         let digest = Digest {
             generation: GENERATION,
             through: Slot(1_023),
-            schema: crate::state::SCHEMA_VERSION,
+            schema: FIRST_VERSION,
             sha256,
         };
         let health = Health {

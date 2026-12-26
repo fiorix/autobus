@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use autobus_core::id::{ClientKey, GenerationId, Incarnation, NodeId, ShardId, Slot, TokenId};
 use autobus_core::registry::{
-    Abandoned, Changed, ClusterView, Decision, EpochEvidence, EpochView, ForcedLoss, IdHold,
-    KeyView, Location, NodeView, Rebalance, RegistryView, RepairReceipt, ShardView, Suspicion,
-    TokenView, VoterChange, WriteCap,
+    Abandoned, BinaryVersion, Changed, ClusterView, Decision, EpochEvidence, EpochView, ForcedLoss,
+    IdHold, KeyView, Location, NodeView, Rebalance, RegistryView, RepairReceipt, ShardView,
+    Suspicion, TokenView, VoterChange, WriteCap,
 };
 
 use crate::apply::Changes;
@@ -194,6 +194,10 @@ fn node_view(generation: GenerationId, node: &Node) -> NodeView {
         full: node.full,
         up: node.up,
         boot: node.boot_slot(),
+        binary: node.boot.as_ref().map(|boot| BinaryVersion {
+            name: boot.binary_version.clone(),
+            max_cluster: boot.max_cluster_version,
+        }),
         stopped: node.stopped,
         suspected_by: standing.map(suspicion).collect(),
         banned: node.banned.iter().copied().collect(),
