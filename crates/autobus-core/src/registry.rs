@@ -1174,6 +1174,21 @@ pub enum Command {
         /// The generation that was looked at: the active one.
         generation: GenerationId,
     },
+    /// Has the cluster go on in a later version: with the commands, rules and
+    /// formats that every node can follow by now. There is no way back, and
+    /// a binary that cannot follow stops.
+    ///
+    /// Every node counts that is neither removed nor blocked, whether it is up
+    /// or not. One that is down for good is blocked or removed first.
+    ///
+    /// All versions know this command, so that each can be left.
+    UpgradeFinalize {
+        /// The admin who asks.
+        by: ClientKey,
+        /// The version to go on in. Where the cluster is in it already
+        /// nothing changes.
+        target: u32,
+    },
 }
 
 impl Command {
@@ -1199,6 +1214,7 @@ impl Command {
             | Self::Rebalance { by, .. }
             | Self::SetConfig { by, .. }
             | Self::AdmitClients { by, .. }
+            | Self::UpgradeFinalize { by, .. }
             | Self::AbandonEpoch { by, .. } => Some(*by),
             // A stop that an operator confirms is the operator's command,
             // and the key that confirmed it is its author. A stop that the
@@ -1269,6 +1285,7 @@ codec_enum!(Command {
     33 => NodeGrant { from, grant, key, seen },
     34 => Rebind { generation, node, expect, operation, last_boot },
     35 => AdmitClients { by, generation },
+    36 => UpgradeFinalize { by, target },
 });
 
 /// Names one submission across its retries and across the voters it is
@@ -1496,6 +1513,11 @@ pub enum Applied {
     },
     /// Clients are let in.
     AdmitClients,
+    /// The cluster is in the version that was asked for.
+    UpgradeFinalize {
+        /// Whether this command brought it there.
+        is_new: bool,
+    },
 }
 
 codec_enum!(Applied {
@@ -1535,6 +1557,7 @@ codec_enum!(Applied {
     33 => NodeGrant { changed },
     34 => Rebind { replica },
     35 => AdmitClients,
+    36 => UpgradeFinalize { is_new },
 });
 
 /// Why a command changed nothing. A rejected command leaves the registry
@@ -1694,6 +1717,18 @@ pub enum Rejected {
     /// The node counts as up. Either it runs, or it has just stopped and the
     /// voters have yet to notice.
     StillRuns,
+    /// Some nodes cannot follow into the version that the cluster is asked to
+    /// go on in, or have never said that they can.
+    NodesTooOld {
+        /// Each of them, with the latest version that its last boot can
+        /// follow, or `None` for a node that has not booted yet.
+        nodes: Vec<(NodeId, Option<u32>)>,
+    },
+    /// The cluster has left the version that it is asked to go on in.
+    VersionOver {
+        /// The one that it is in.
+        now: u32,
+    },
 }
 
 /// What speaks against a command of an operator.
@@ -1826,6 +1861,8 @@ codec_enum!(Rejected {
     32 => NotVoter,
     33 => Rebound { replica, operation },
     34 => StillRuns,
+    35 => NodesTooOld { nodes },
+    36 => VersionOver { now },
 });
 
 /// The result of applying one command.
@@ -2167,6 +2204,15 @@ codec_struct!(Rebind {
     previous
 });
 
+/// What a boot of a node said that its binary is and can do.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BinaryVersion {
+    /// The version of the binary.
+    pub name: String,
+    /// The latest cluster version that it can follow.
+    pub max_cluster: u32,
+}
+
 /// One node as the registry sees it.
 #[derive(Clone, Debug)]
 pub struct NodeView {
@@ -2196,6 +2242,8 @@ pub struct NodeView {
     pub up: bool,
     /// The slot of its current boot, or `None` before its first.
     pub boot: Option<Slot>,
+    /// What that boot said of its binary.
+    pub binary: Option<BinaryVersion>,
     /// Whether its current boot reported its own shutdown. Such a node
     /// stays down until it boots again, whatever voters report.
     pub stopped: bool,
@@ -3254,6 +3302,10 @@ mod tests {
                 by: ClientKey([9; 32]),
                 generation: generation(),
             },
+            Command::UpgradeFinalize {
+                by: ClientKey([9; 32]),
+                target: 2,
+            },
         ]
     }
 
@@ -3263,8 +3315,8 @@ mod tests {
             .iter()
             .map(|command| command.admin_key().is_some())
             .collect();
-        let expected: Vec<bool> = (0..36)
-            .map(|tag| matches!(tag, 11 | 12 | 16 | 17 | 20..=22 | 24..=32 | 35))
+        let expected: Vec<bool> = (0..37)
+            .map(|tag| matches!(tag, 11 | 12 | 16 | 17 | 20..=22 | 24..=32 | 35 | 36))
             .collect();
         assert_eq!(authors, expected);
     }
@@ -3365,10 +3417,10 @@ mod tests {
             assert_eq!(Command::from_slice(&encoded), Ok(command));
         }
         assert_eq!(
-            Command::from_slice(&[36]),
+            Command::from_slice(&[37]),
             Err(DecodeError::InvalidTag {
                 type_name: "Command",
-                tag: 36
+                tag: 37
             })
         );
     }
@@ -3505,6 +3557,7 @@ mod tests {
                 replica: ReplicaId(6),
             },
             Applied::AdmitClients,
+            Applied::UpgradeFinalize { is_new: true },
         ];
         for (tag, value) in applied.into_iter().enumerate() {
             let encoded = value.to_bytes();
@@ -3604,6 +3657,10 @@ mod tests {
                 operation: Some([0x78; 16]),
             },
             Rejected::StillRuns,
+            Rejected::NodesTooOld {
+                nodes: vec![(NodeId(2), Some(1)), (NodeId(4), None)],
+            },
+            Rejected::VersionOver { now: 3 },
         ];
         for (tag, value) in rejected.into_iter().enumerate() {
             let encoded = value.to_bytes();
@@ -3699,6 +3756,7 @@ mod tests {
             full: false,
             up: true,
             boot: Some(Slot(5)),
+            binary: None,
             stopped: false,
             suspected_by: BTreeMap::new(),
             banned: Vec::new(),

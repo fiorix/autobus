@@ -2505,6 +2505,7 @@ mod tests {
             state: NodeState::Active,
             up,
             boot: Some(Slot(boot)),
+            binary: None,
             stopped: false,
             suspected_by: std::collections::BTreeMap::new(),
             banned: Vec::new(),

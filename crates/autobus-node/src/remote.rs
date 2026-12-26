@@ -187,6 +187,7 @@ mod tests {
                 state: NodeState::Active,
                 up: true,
                 boot: Some(boot(id).boot_slot),
+                binary: None,
                 stopped: false,
                 suspected_by: BTreeMap::new(),
                 banned: Vec::new(),
