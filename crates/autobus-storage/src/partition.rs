@@ -472,10 +472,14 @@ pub(crate) struct Verified {
     /// The size of the records in each span.
     pub sizes: Vec<u64>,
     pub commit: Offset,
+    /// The latest time that any record is stamped with.
+    pub newest_ms: u64,
 }
 
 impl Verified {
-    fn add(&mut self, offset: Offset, bytes: usize) -> io::Result<()> {
+    fn add(&mut self, record: &Record) -> io::Result<()> {
+        let (offset, bytes) = (record.position().offset(), record.encoded_len());
+        self.newest_ms = self.newest_ms.max(record.timestamp_ms());
         if let Some(last) = self.spans.last_mut() {
             if offset <= last.last() {
                 return Err(invalid("overlapping block ranges"));
@@ -922,7 +926,7 @@ pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::
                 }
                 let mut good = Verified::default();
                 for (_, record) in &decoded.records {
-                    good.add(record.position().offset(), record.encoded_len())?;
+                    good.add(record)?;
                 }
                 high = high.max(stamp.required_slot);
                 copies.extend(good.spans.iter().map(|&range| CopyRange {
@@ -937,7 +941,7 @@ pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::
                     let v = coverage
                         .get_mut(key)
                         .ok_or_else(|| invalid(format!("{path}: missing open for {key}")))?;
-                    v.add(record.position().offset(), record.encoded_len())
+                    v.add(record)
                         .map_err(|e| crate::io::context("scan", &path, e))?;
                     v.commit = v.commit.max(head.ranges[key].1);
                 }

@@ -20,7 +20,7 @@ const SNAP: &str = "meta.checkpoint";
 // Ends in the number of the format. It counts up with every change of `State`
 // or of an `Entry` that was there before, down to the types in them: their
 // bytes do not say which fields they have, and can be read as others.
-pub(crate) const MAGIC: [u8; 8] = *b"ABMETA02";
+pub(crate) const MAGIC: [u8; 8] = *b"ABMETA03";
 const HEADER: usize = 28;
 
 #[derive(Clone, Debug)]

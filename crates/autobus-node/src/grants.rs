@@ -3,8 +3,11 @@
 //! An operator who has lost every admin key writes one into the metadata
 //! directory of a voter that does not run. Whoever can do that could as well
 //! take the key of the node. The voter proposes it on its next start, and
-//! removes the file once the registry has it on record: the key can be
-//! revoked later, and must not come back with a start after that.
+//! removes the file once the registry has answered: the key can be revoked
+//! later, and must not come back with a start after that. A grant says up to
+//! where the voter knew the registry when the key was left, and the registry
+//! takes none for a key that was changed after that. So another voter that
+//! got the same key brings it back no more than a copy of the file does.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -13,7 +16,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use autobus_core::id::{ClientKey, ClusterId, GenerationId, NodeId};
+use autobus_core::id::{ClientKey, ClusterId, GenerationId, NodeId, Slot};
 use autobus_core::registry::Rejected;
 use autobus_nats::nkey::{decode_user_public_key, encode_user_public_key};
 use autobus_nats::peer::{NodeSigner, verify_node_signature};
@@ -25,8 +28,8 @@ const GRANTS_DIR: &str = "grants";
 const SUFFIX: &str = "json";
 // Not a grant yet: nobody reads it.
 const STAGED: &str = "grant.tmp";
-const FORMAT: u32 = 1;
-const DOMAIN: &[u8] = b"autobus-grant-v1\0";
+const FORMAT: u32 = 2;
+const DOMAIN: &[u8] = b"autobus-grant-v2\0";
 
 // How soon a grant is tried again, and how slowly in the end: a cluster can
 // take long to have its majority back.
@@ -38,6 +41,8 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(5);
 pub(crate) struct Grant {
     pub(crate) id: [u8; 16],
     pub(crate) key: ClientKey,
+    /// What the node knew of the registry when the key was left.
+    pub(crate) seen: Slot,
     pub(crate) path: PathBuf,
 }
 
@@ -48,16 +53,17 @@ pub(crate) enum Fate {
     Used,
     /// Nobody knows yet. It is safe to try again.
     Open,
-    /// It does not count as things are, for this reason.
+    /// It does not count, for this reason.
     Refused(Rejected),
 }
 
-/// Proposes each grant until there is an answer. The file goes once its grant
-/// is on record and not before: a node that ends in between proposes it again,
-/// and the registry takes none twice.
+/// Proposes each grant until there is an answer. The file goes with the answer
+/// and not before: a node that ends in between proposes it again, and the
+/// registry takes none twice. One that is refused goes as well. Whoever left it
+/// has given up on it long before the node votes again, say.
 pub(crate) async fn hand_in<W>(
     grants: Vec<Grant>,
-    propose: impl Fn([u8; 16], ClientKey) -> W,
+    propose: impl Fn(Grant) -> W,
     tell: impl Fn(Notice),
 ) where
     W: Future<Output = Fate>,
@@ -66,23 +72,22 @@ pub(crate) async fn hand_in<W>(
         let key = grant.key;
         let mut pause = FIRST_PAUSE;
         let fate = loop {
-            match propose(grant.id, key).await {
+            match propose(grant.clone()).await {
                 Fate::Open => tokio::time::sleep(pause).await,
                 fate => break fate,
             }
             pause = (2 * pause).min(LONGEST_PAUSE);
         };
-        if let Fate::Refused(reason) = fate {
-            tell(Notice::KeyWaits { key, reason });
-            continue;
-        }
         // A disk that hangs holds up this and nothing else.
         let removed = tokio::task::spawn_blocking(move || grant.remove()).await;
         let error = match removed {
             Ok(removed) => removed.err().map(|error| error.to_string()),
             Err(error) => Some(error.to_string()),
         };
-        tell(Notice::KeyTaken { key, error });
+        tell(match fate {
+            Fate::Refused(reason) => Notice::KeyRefused { key, reason, error },
+            _ => Notice::KeyTaken { key, error },
+        });
     }
 }
 
@@ -111,6 +116,7 @@ struct GrantFile {
     format: u32,
     grant_id: String,
     pubkey: String,
+    seen: u64,
     signature: String,
 }
 
@@ -118,17 +124,22 @@ impl Voucher<'_> {
     // What the node signs. A file that is copied to another node, or kept
     // from another cluster, does not fit there. Neither does one from before
     // a recovery of the cluster, which may not know that it was used.
-    fn message(&self, id: &[u8; 16], key: ClientKey) -> Vec<u8> {
+    fn message(&self, id: &[u8; 16], key: ClientKey, seen: Slot) -> Vec<u8> {
         let node = self.node.0.to_be_bytes();
         let place = [DOMAIN, &self.cluster.0, &self.generation.0, &node].concat();
-        [&place, &id[..], &key.0].concat()
+        [&place, &id[..], &key.0, &seen.0.to_be_bytes()].concat()
     }
 
-    /// Puts `key` into the metadata directory `meta` for the next start. A
-    /// key that waits there already is left as it is.
-    pub(crate) fn write(&self, meta: &Path, key: ClientKey) -> Result<Grant, Error> {
+    /// Puts `key` into the metadata directory `meta` for the next start of the
+    /// node, which knows the registry up to `seen`. A key that waits there
+    /// already is left as it is, unless the node has learned something since.
+    pub(crate) fn write(&self, meta: &Path, key: ClientKey, seen: Slot) -> Result<Grant, Error> {
         let (waiting, _) = self.read(meta)?;
-        if let Some(grant) = waiting.into_iter().find(|grant| grant.key == key) {
+        let (same, older): (Vec<_>, Vec<_>) = waiting
+            .into_iter()
+            .filter(|grant| grant.key == key)
+            .partition(|grant| grant.seen == seen);
+        if let Some(grant) = same.into_iter().next() {
             return Ok(grant);
         }
         let dir = meta.join(GRANTS_DIR);
@@ -139,19 +150,26 @@ impl Voucher<'_> {
             _ => sync_dir(meta)?,
         }
         let id = random()?;
-        let signature = self.signer.sign(&self.message(&id, key));
+        let signature = self.signer.sign(&self.message(&id, key, seen));
         let signature = signature.map_err(|error| failed("sign a grant in", &dir, error))?;
         let file = GrantFile {
             format: FORMAT,
             grant_id: hex(&id),
             pubkey: encode_user_public_key(key),
+            seen: seen.0,
             signature: hex(&signature),
         };
         let path = dir.join(&file.grant_id).with_extension(SUFFIX);
         let text = serde_json::to_vec_pretty(&file);
         let text = text.map_err(|error| failed("write", &path, error))?;
         replace(&dir.join(STAGED), &path, &text)?;
-        Ok(Grant { id, key, path })
+        older.iter().try_for_each(Grant::remove)?;
+        Ok(Grant {
+            id,
+            key,
+            seen,
+            path,
+        })
     }
 
     /// The keys that wait below `meta`, and what is wrong with files that
@@ -169,7 +187,7 @@ impl Voucher<'_> {
                 continue;
             }
             match self.read_one(&path) {
-                Ok((id, key)) => grants.push(Grant { id, key, path }),
+                Ok(grant) => grants.push(grant),
                 Err(why) => wrong.push(failed("use the grant in", &path, why)),
             }
         }
@@ -177,7 +195,7 @@ impl Voucher<'_> {
         Ok((grants, wrong))
     }
 
-    fn read_one(&self, path: &Path) -> Result<([u8; 16], ClientKey), String> {
+    fn read_one(&self, path: &Path) -> Result<Grant, String> {
         let bytes = fs::read(path).map_err(|error| error.to_string())?;
         let file: GrantFile = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
         if file.format != FORMAT {
@@ -190,9 +208,16 @@ impl Voucher<'_> {
         }
         let key = decode_user_public_key(&file.pubkey).map_err(|error| error.to_string())?;
         let signature = unhex(&file.signature).ok_or("its signature is not one")?;
-        verify_node_signature(self.signer.node_key(), &self.message(&id, key), &signature)
+        let seen = Slot(file.seen);
+        let message = self.message(&id, key, seen);
+        verify_node_signature(self.signer.node_key(), &message, &signature)
             .map_err(|_| "this node did not sign it")?;
-        Ok((id, key))
+        Ok(Grant {
+            id,
+            key,
+            seen,
+            path: path.to_path_buf(),
+        })
     }
 }
 
@@ -240,9 +265,10 @@ mod tests {
         };
         assert!(voucher.read(&meta.0).expect("read").0.is_empty());
         let (one, two) = (some_key(), some_key());
-        let first = voucher.write(&meta.0, one).expect("written");
-        assert_eq!(voucher.write(&meta.0, one).expect("there"), first);
-        let second = voucher.write(&meta.0, two).expect("written");
+        let first = voucher.write(&meta.0, one, Slot(5)).expect("written");
+        let again = voucher.write(&meta.0, one, Slot(5));
+        assert_eq!(again.expect("there"), first);
+        let second = voucher.write(&meta.0, two, Slot(5)).expect("written");
         assert_ne!(first.id, second.id);
 
         let (mut waiting, wrong) = voucher.read(&meta.0).expect("read");
@@ -250,10 +276,19 @@ mod tests {
         waiting.sort_by_key(|grant| grant.key != one);
         assert_eq!(waiting, [first.clone(), second.clone()]);
 
-        fs::remove_file(&first.path).expect("removed");
+        // The node has learned something since, which can be about the key.
+        let later = voucher.write(&meta.0, one, Slot(9)).expect("written");
+        assert_ne!(later.id, first.id);
+        assert_eq!(later.seen, Slot(9));
+        let (mut waiting, _) = voucher.read(&meta.0).expect("read");
+        waiting.sort_by_key(|grant| grant.key != one);
+        assert_eq!(waiting, [later.clone(), second.clone()]);
+
+        fs::remove_file(&later.path).expect("removed");
         assert_eq!(voucher.read(&meta.0).expect("read").0, [second]);
         // The key can be let in once more, and that is another grant.
-        assert_ne!(voucher.write(&meta.0, one).expect("written").id, first.id);
+        let again = voucher.write(&meta.0, one, Slot(9)).expect("written");
+        assert_ne!(again.id, later.id);
     }
 
     #[test]
@@ -266,7 +301,7 @@ mod tests {
             node: NodeId(node),
             signer,
         };
-        let grant = voucher(7, 1, 3, &signer).write(&meta.0, some_key());
+        let grant = voucher(7, 1, 3, &signer).write(&meta.0, some_key(), Slot(5));
         let grant = grant.expect("written");
         let whole = fs::read_to_string(&grant.path).expect("read");
         let refused = |voucher: Voucher<'_>, why: &str| {
@@ -292,7 +327,8 @@ mod tests {
             (&*key, &*encode_user_public_key(some_key()), "did not sign"),
             (&id, &hex(&[9; 16]), "the name of its ID"),
             (&id, "9", "its ID"),
-            ("\"format\": 1", "\"format\": 2", "unsupported format 2"),
+            ("\"seen\": 5", "\"seen\": 6", "did not sign"),
+            ("\"format\": 2", "\"format\": 3", "unsupported format 3"),
             (&whole[40..], "", "EOF"),
         ] {
             let changed = whole.replacen(from, to, 1);
@@ -318,12 +354,12 @@ mod tests {
         fs::write(grant.path.with_file_name(STAGED), &whole[..40]).expect("written");
         let (waiting, wrong) = voucher(7, 1, 3, &signer).read(&meta.0).expect("read");
         assert_eq!((waiting, wrong.len()), (vec![grant], 1));
-        let next = voucher(7, 1, 3, &signer).write(&meta.0, some_key());
+        let next = voucher(7, 1, 3, &signer).write(&meta.0, some_key(), Slot(5));
         next.expect("written");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_file_goes_once_its_key_is_on_record_and_not_before() {
+    async fn a_file_goes_with_the_answer_and_not_before() {
         let meta = Scratch::new("handed");
         let signer = NodeSigner::generate();
         let voucher = Voucher {
@@ -332,7 +368,11 @@ mod tests {
             node: NodeId(3),
             signer: &signer,
         };
-        let write = || voucher.write(&meta.0, some_key()).expect("written");
+        let write = || {
+            voucher
+                .write(&meta.0, some_key(), Slot(5))
+                .expect("written")
+        };
         let grants = [write(), write(), write()];
         // The first has to be tried often, the second does not count, and
         // the file of the third is gone when it is to be removed.
@@ -341,11 +381,13 @@ mod tests {
         let answers = RefCell::new(answers.collect::<VecDeque<_>>());
         let (tried, told) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
         let started = tokio::time::Instant::now();
-        let propose = async |id, key| {
-            tried.borrow_mut().push((started.elapsed(), id, key));
+        let propose = async |grant: Grant| {
+            tried
+                .borrow_mut()
+                .push((started.elapsed(), grant.id, grant.key));
             // Nothing is removed as long as there is no answer.
             assert_eq!(grants[0].path.exists(), told.borrow().is_empty());
-            if id == grants[2].id {
+            if grant == grants[2] {
                 fs::remove_file(&grants[2].path).expect("removed");
             }
             answers.borrow_mut().pop_front().expect("no more tries")
@@ -368,11 +410,12 @@ mod tests {
             "{told:?}"
         );
         assert!(
-            matches!(&told[1], Notice::KeyWaits { key, reason } if *key == second.1 && *reason == Rejected::NotVoter),
+            matches!(&told[1], Notice::KeyRefused { key, reason, error: None } if *key == second.1 && *reason == Rejected::NotVoter),
             "{told:?}"
         );
         assert_eq!(told.len(), 3);
-        assert_eq!(voucher.read(&meta.0).expect("read").0, [grants[1].clone()]);
+        // One that was refused does not come back when the node votes again.
+        assert_eq!(voucher.read(&meta.0).expect("read").0, []);
     }
 
     #[tokio::test]
@@ -381,12 +424,13 @@ mod tests {
         let grant = Grant {
             id: [1; 16],
             key: some_key(),
+            seen: Slot(5),
             path: meta.0.join("a-directory"),
         };
         fs::create_dir(&grant.path).expect("a directory");
         let told = RefCell::new(Vec::new());
         let tell = |notice| told.borrow_mut().push(notice);
-        hand_in(vec![grant], async |_, _| Fate::Used, tell).await;
+        hand_in(vec![grant], async |_| Fate::Used, tell).await;
         let told = told.into_inner();
         let [
             Notice::KeyTaken {

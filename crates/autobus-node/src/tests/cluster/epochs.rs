@@ -2439,14 +2439,17 @@ impl Cluster {
     // `count` records of the first epoch, on the disks of all its members.
     // Returns those, the sequencer first.
     fn with_records(count: u64) -> (Self, [u64; 3]) {
-        let mut cluster = Self::strict(6);
-        let members = cluster.copies("orders");
+        Self::strict(6).and_records(count)
+    }
+
+    fn and_records(mut self, count: u64) -> (Self, [u64; 3]) {
+        let members = self.copies("orders");
         for _ in 0..count {
-            let acked = cluster.publish(members[0], "orders", None);
+            let acked = self.publish(members[0], "orders", None);
             acked.expect("acknowledged");
-            cluster.pass(1_000);
+            self.pass(1_000);
         }
-        (cluster, members)
+        (self, members)
     }
 
     // The disks of `nodes` lose the record of publish `token`.
@@ -2802,16 +2805,23 @@ enum Stuck {
 
 // Publishes a message every five seconds for a quarter of an hour, with
 // the disk of one node stuck from the start, and the first sequencer down
-// if `one_down`. The shard has to take writes again, and to go on doing so.
+// if `one_down`. The shard has to take writes again, and to go on doing so,
+// with the settings that a cluster has if nobody changes any: shards that
+// move by themselves must not go back to that disk.
 fn writes_go_on_with_a_stuck_disk(stuck: Stuck, one_down: bool) {
+    let begin = || {
+        let mut cluster = Cluster::with(6, Settings::default());
+        cluster.strict = true;
+        cluster.and_records(2)
+    };
     for ids in [false, true] {
-        let (mut cluster, [old, first, _]) = Cluster::with_records(2);
+        let (mut cluster, [old, first, _]) = begin();
         let held = match stuck {
             Stuck::Sequencer => old,
             Stuck::Member => first,
             Stuck::StandIn => {
                 // The same cluster without a stuck disk shows who it is.
-                let (mut same, members) = Cluster::with_records(2);
+                let (mut same, members) = begin();
                 same.crash(members[0]);
                 let made = listed(&same.recovered_epoch(), 2);
                 let mut made = made.into_iter().filter(|node| !members.contains(node));

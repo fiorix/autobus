@@ -11,6 +11,7 @@ use crate::state::Left;
 
 const SECOND_MS: u64 = 1_000;
 const MINUTE_MS: u64 = 60 * SECOND_MS;
+const HOUR_MS: u64 = 60 * MINUTE_MS;
 
 pub(super) fn rebalance(expect: Slot) -> Command {
     Command::Rebalance { by: ADMIN, expect }
@@ -628,15 +629,136 @@ fn a_shard_that_was_reseated_stays_where_that_put_it_for_a_while() {
         }
         assert_eq!(asked.last_rebalance().next, Some(S0));
     }
-    // Once that is forgotten nothing keeps it away. The rebalance found it a
-    // second after the reseat.
+    // Once that is forgotten nothing keeps the rebalance away. It found the
+    // shard a second after the reseat.
     asked.tick(SECOND_MS).expect("tick");
     assert_eq!(asked.unresolved(), []);
-    for rig in [&mut rig, &mut asked] {
-        rig.tick(SECOND_MS).expect("tick");
-        assert_eq!(rig.unresolved(), [S0]);
-        assert_eq!(elsewhere(rig, &target), []);
+    asked.tick(SECOND_MS).expect("tick");
+    assert_eq!(asked.unresolved(), [S0]);
+    assert_eq!(elsewhere(&asked, &target), []);
+    // Nobody asked for the other one, so it takes an hour. The first is a
+    // member all the time, and only cannot have its other seat back.
+    rig.elapse(HOUR_MS - 29 * SECOND_MS - 1);
+    assert_eq!(rig.unresolved(), []);
+    assert_eq!(elsewhere(&rig, &target), [S0]);
+    rig.tick(1).expect("tick");
+    assert_eq!(rig.unresolved(), [S0]);
+    assert_eq!(elsewhere(&rig, &target), []);
+}
+
+/// A disk that is too slow for a shard is too slow for the next one as well,
+/// and what brings the shards back there has not seen that.
+#[test]
+fn no_shard_goes_back_by_itself_to_a_node_that_was_given_up_on() {
+    let (mut rig, target) = one_was_away(24);
+    rig.trickle(1);
+    // The first one that comes back does not get on there.
+    rig.tick(SECOND_MS).expect("tick");
+    let [first] = rig.unresolved()[..] else {
+        panic!("one at a time");
+    };
+    rig.finish_all();
+    assert_eq!(rig.held_by(4), [first]);
+    rig.tick(MINUTE_MS / 2).expect("tick");
+    rig.reseat_shard(first, &[4], 0).expect("reseat");
+    let given_up_ms = rig.view().time_ms;
+    rig.finish_all();
+    let away = elsewhere(&rig, &target);
+    assert!(away.contains(&first) && away.len() > 3, "{away:?}");
+
+    // It is not for long that one lies elsewhere which has nothing to do
+    // with it.
+    let other = target.iter().zip(0..).find(|(seats, _)| {
+        let (sequencer, members) = seats.as_ref().expect("placed");
+        *sequencer != NodeId(4) && !members.contains(&NodeId(4))
+    });
+    let other = ShardId(other.expect("one of many").1);
+    rig.reseat_shard(other, &[], 0).expect("reseat");
+    rig.finish_all();
+    rig.reseat_shard(other, &[], 0).expect("reseat");
+    rig.finish_all();
+    assert!(elsewhere(&rig, &target).contains(&other));
+    let leaves = |state: &mut crate::state::State| {
+        let others = state.nodes.iter_mut().filter(|(id, _)| id.0 != 4);
+        others.for_each(|(_, node)| node.given_up_ms = None);
+    };
+    rig.edit(leaves);
+    rig.elapse(2 * MINUTE_MS);
+    rig.finish_all();
+    assert_eq!(elsewhere(&rig, &target), away);
+
+    // Whoever starts it again does not change its disk.
+    let before = rig.all_seats();
+    rig.boot(4);
+    rig.finish_all();
+    rig.elapse(given_up_ms + HOUR_MS - 1 - rig.view().time_ms);
+    assert_eq!(rig.all_seats(), before);
+    assert_eq!(rig.held_by(4), []);
+    let mut asked = rig.clone();
+    rig.tick(1).expect("tick");
+    assert_eq!(rig.unresolved().len(), 1);
+    rig.finish_all();
+    assert_eq!(rig.held_by(4).len(), 1);
+    for left in (0..away.len() - 1).rev() {
+        rig.elapse(MINUTE_MS);
+        rig.finish_all();
+        assert_eq!(elsewhere(&rig, &target).len(), left);
     }
+
+    // Somebody who asks for it knows better.
+    asked.rebalance().expect("begins");
+    asked.tick(1).expect("tick");
+    assert!(asked.unresolved().len() > 1);
+}
+
+#[test]
+fn everybody_whom_a_reseat_names_or_moves_is_given_up_on() {
+    let given_up = |rig: &Rig| -> Vec<(u64, u64)> {
+        let nodes = &rig.registry.state().expect("a cluster").nodes;
+        let nodes = nodes.iter();
+        let nodes = nodes.filter_map(|(id, node)| Some((id.0, node.given_up_ms?)));
+        nodes.collect()
+    };
+    let mut rig = Rig::new(3, 1, 6);
+    rig.trickle(0);
+    rig.tick(SECOND_MS).expect("tick");
+    // Nobody is to blame if the sequencer has reached its limit.
+    rig.reseat(&[], 0).expect("reseat");
+    assert_eq!(given_up(&rig), []);
+    rig.finish_all();
+    rig.elapse(MINUTE_MS);
+
+    let now = rig.view().time_ms;
+    let open = rig.shard().current().expect("open").clone();
+    let sequencer = open.sequencer.node;
+    let members = open.replicas.iter().map(|member| member.node);
+    let others: Vec<_> = members.filter(|node| *node != sequencer).collect();
+    let [a, b] = others[..] else {
+        panic!("it has a copy itself");
+    };
+    let mut one = rig.clone();
+    one.reseat(&[a.0], 0).expect("reseat");
+    assert_eq!(given_up(&one), [(a.0, now)]);
+    // Both the ones that it does not reach and itself, as nobody can tell.
+    rig.reseat(&[a.0, b.0], 0).expect("reseat");
+    let mut all = [a.0, b.0, sequencer.0].map(|id| (id, now));
+    all.sort_unstable();
+    assert_eq!(given_up(&rig), all);
+
+    // The last time counts.
+    one.finish_all();
+    one.elapse(MINUTE_MS);
+    let open = one.shard().current().expect("open").clone();
+    let member = open.replicas[0].node;
+    one.reseat(&[member.0], 0).expect("reseat");
+    one.finish_all();
+    let mut both = [(a.0, now), (member.0, now + MINUTE_MS)];
+    both.sort_unstable();
+    assert_eq!(given_up(&one), both);
+    one.elapse(HOUR_MS - MINUTE_MS);
+    assert_eq!(given_up(&one), [(member.0, now + MINUTE_MS)]);
+    one.elapse(MINUTE_MS);
+    assert_eq!(given_up(&one), []);
 }
 
 #[test]
@@ -696,7 +818,9 @@ fn last_is_away() -> (Rig, Seats) {
 #[test]
 fn a_shard_is_found_wherever_it_is_among_many() {
     let (mut rig, target) = last_is_away();
-    rig.elapse(MINUTE_MS);
+    rig.elapse(HOUR_MS - SECOND_MS);
+    assert_eq!(elsewhere(&rig, &target), [ShardId(599)]);
+    // From then on it can go back, and all are compared again.
     for _ in 0..3 {
         rig.tick(SECOND_MS).expect("tick");
     }

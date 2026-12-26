@@ -295,8 +295,7 @@ pub fn add_admin_key(data: &Path, key: ClientKey) -> Result<Granted, Error> {
     if !is_initialised(data) {
         return Err(refused(UNUSED.to_owned()));
     }
-    // Nobody else writes one meanwhile. With two grants for one key, the
-    // second could let it in again after it was revoked.
+    // Nobody else writes one meanwhile, and the registry stays as it is read.
     let lock = StoreLock::open(data, None, true).map_err(|error| {
         refused(match error.kind() {
             ErrorKind::WouldBlock => "a node runs there, or somebody else changes it".to_owned(),
@@ -329,7 +328,7 @@ pub fn add_admin_key(data: &Path, key: ClientKey) -> Result<Granted, Error> {
         node,
         signer: &signer,
     };
-    let grant = voucher.write(&itself.meta, key)?;
+    let grant = voucher.write(&itself.meta, key, view.applied)?;
     Ok(Granted {
         node,
         grant_id: hex(&grant.id),

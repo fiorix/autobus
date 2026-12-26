@@ -61,6 +61,7 @@ fn state(applied: u64, generations: Vec<GenerationId>, epochs: Vec<EpochView>) -
             epochs: own.cloned().map(Arc::new).collect(),
             high_water: None,
             trim: None,
+            earlier_trims: Vec::new(),
             trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
@@ -75,6 +76,7 @@ fn state(applied: u64, generations: Vec<GenerationId>, epochs: Vec<EpochView>) -
         cluster: Arc::new(ClusterView {
             cluster_id: ClusterId([1; 16]),
             cluster_version: 1,
+            begins: (0..generations.len() as u64).map(Slot).collect(),
             generations,
             shard_count: SHARDS,
             max_payload: 1 << 20,

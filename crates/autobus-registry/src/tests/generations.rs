@@ -1,0 +1,561 @@
+//! The history goes on in a new generation, and ends what the one before left.
+
+use autobus_core::position::Cursor;
+use autobus_core::registry::{ExpectedState, Phase};
+
+use super::retention::{abandon, cursor, hand_over, members, restore_with, short_lived, trim};
+use super::*;
+use crate::SnapshotError;
+use crate::testing::next_generation;
+
+/// Goes on with `rig` in another generation, of which nobody has booted.
+fn begin(rig: &mut Rig, id: u8) -> GenerationId {
+    let (slot, id) = (rig.applied(), GenerationId([id; 16]));
+    rig.edit(|state| next_generation(state, slot, id));
+    id
+}
+
+/// `rig` in its next generation, with all of its nodes up again.
+fn begun(mut rig: Rig, id: u8) -> Rig {
+    begin(&mut rig, id);
+    for node in 1..=rig.view().nodes.len() as u64 {
+        rig.boot(node);
+    }
+    rig
+}
+
+#[test]
+fn a_new_generation_counts_its_epochs_from_the_start() {
+    let mut rig = Rig::new(3, 2, 3);
+    hand_over(&mut rig, 5);
+    let before = rig.current();
+    assert!(before.epoch.get() > 1);
+    let slot = rig.applied();
+    let id = begin(&mut rig, 0x22);
+    let view = rig.view();
+    assert_eq!(view.cluster.generations, [GENERATION, id]);
+    assert_eq!(view.cluster.begins, [Slot(0), Slot(slot.0 + 1)]);
+    for (at, generation) in [(0, GENERATION), (slot.0, GENERATION), (slot.0 + 1, id)] {
+        assert_eq!(view.cluster.generation_at(Slot(at)), Some(generation));
+    }
+    assert!(view.shards.iter().all(|shard| shard.current.is_none()));
+    assert!(view.nodes.values().all(|node| !node.up));
+    assert!((1..=3).all(|node| rig.incarnation(node).generation == GENERATION));
+    for node in 1..=3 {
+        assert_eq!(rig.boot(node).generation, id);
+    }
+    let key = rig.current();
+    assert_eq!((key.generation, key.epoch.get()), (id, 1));
+    // The epochs of the generation before come first, whatever their numbers.
+    let last = rig.shard().epochs.last().expect("open").key;
+    assert_eq!(last, key);
+    assert_eq!(rig.shard().store_gate, None, "{before:?} has no end");
+}
+
+#[test]
+fn a_clean_end_of_the_generation_before_is_found_in_the_next_one() {
+    let rig = Rig::new(3, 1, 3);
+    let old = rig.current();
+    let mut rig = begun(rig, 0x22);
+    let tails = [1, 2, 3].map(|node| (node, tail(true, 9, 7)));
+    let command = rig.seal_clean(old, &tails);
+    let end = offset(9);
+    let sealed = rig.run(command);
+    let decided_at = rig.applied();
+    assert_eq!(sealed, Ok(Applied::SealClean { decided_at, end }));
+    assert_eq!(rig.epoch(old).phase, Phase::Recovered);
+    let shard = rig.shard();
+    assert_eq!(shard.store_gate, Some(decided_at));
+    // Everything that was accepted may have been lost with the snapshot.
+    let window_ms = rig.view().cluster.max_dedup_window_ms;
+    assert_eq!(shard.id_hold.map(|hold| hold.window_ms), Some(window_ms));
+}
+
+#[test]
+fn a_dirty_end_of_the_generation_before_is_repaired_in_the_next_one() {
+    let rig = Rig::new(3, 1, 4);
+    let old = rig.current();
+    let sequencer = rig.epoch(old).sequencer;
+    let nodes = members(&rig, old);
+    let mut rig = begun(rig, 0x22);
+    let fenced = |rig: &Rig, node| Command::Fenced {
+        key: old,
+        answers: rig.answers(old, &[(node, tail(false, 5, 3))]),
+    };
+    let command = fenced(&rig, nodes[0]);
+    let phase = Phase::Fenced;
+    assert_eq!(rig.run(command), Ok(Applied::Fenced { phase }));
+    // A member that starts again answers once more.
+    rig.boot(nodes[0]);
+    let command = fenced(&rig, nodes[0]);
+    assert_eq!(rig.run(command), Ok(Applied::Fenced { phase }));
+    let tails = [0, 1, 2].map(|at| (nodes[at], tail(false, [5, 9, 4][at], 3)));
+    let command = rig.decided(old, &tails);
+    rig.run(command).expect("decided");
+    let exited = Command::StopSequencer {
+        key: old,
+        sequencer,
+        evidence: StopEvidence::ProcessExited {
+            attested_by: rig.incarnation(sequencer.node.0),
+        },
+    };
+    assert_eq!(rig.run(exited), Ok(Applied::StopSequencer));
+    let whole = [range(4, 9)];
+    let holders: Vec<_> = nodes.iter().map(|node| (*node, &whole[..])).collect();
+    let command = rig.recovered(old, &holders);
+    // The member that started again had a seat in the new epoch as well.
+    let all_recovered = false;
+    assert_eq!(rig.run(command), Ok(Applied::Recovered { all_recovered }));
+}
+
+#[test]
+fn only_boots_of_the_history_answer_for_an_epoch() {
+    let mut rig = Rig::new(3, 1, 3);
+    let old = rig.current();
+    let first = rig.epoch(old).replicas[0];
+    let mut rig = {
+        rig.elapse(1_000);
+        let slot = rig.applied();
+        rig.edit(|state| state.supersede(slot, S0));
+        begun(rig, 0x22)
+    };
+    let current = rig.incarnation(first.node.0);
+    let answered_by = |generation, boot_slot| Incarnation {
+        generation,
+        boot_slot,
+        ..first
+    };
+    let begins = rig.view().cluster.begins[1];
+    let node = first.node;
+    let answer = |rig: &Rig, by| {
+        let mut answer = rig.answer(old, node.0, Some(tail(true, 5, 0)));
+        answer.fence.answered_by = by;
+        Command::Fenced {
+            key: old,
+            answers: vec![answer],
+        }
+    };
+    let no = Err(Rejected::Contradiction { node });
+    let yes = Ok(Applied::Fenced {
+        phase: Phase::Fenced,
+    });
+    for (by, outcome) in [
+        // One that only the lost part of the first generation knew of, and
+        // two under the name of the other generation.
+        (answered_by(GENERATION, begins), &no),
+        (answered_by(GENERATION, current.boot_slot), &no),
+        (answered_by(current.generation, first.boot_slot), &no),
+        (answered_by(GenerationId([9; 16]), current.boot_slot), &no),
+        // It could have synced a fence before it stopped.
+        (first, &yes),
+        (current, &yes),
+    ] {
+        let command = answer(&rig, by);
+        assert_eq!(&rig.clone().run(command), outcome, "{by:?}");
+    }
+    let command = answer(&rig, current);
+    assert_eq!(rig.run(command), yes);
+}
+
+/// It has not run since, so it says nothing any more. But its store can ask
+/// for another member ID, and an operator can give it up.
+#[test]
+fn a_boot_of_the_generation_before_is_over() {
+    let mut rig = super::voters::rig(3, 5);
+    let old = rig.current();
+    let sequencer = rig.epoch(old).sequencer;
+    let id = begin(&mut rig, 0x22);
+    // Neither the one that had the epoch comes back nor the last one.
+    let away = sequencer.node.0;
+    for node in (1..5).filter(|node| *node != away) {
+        rig.boot(node);
+    }
+    let by = (1..=3).find(|node| *node != away).expect("a voter");
+    let stale = Err(Rejected::StaleIncarnation {
+        current: Some(sequencer.boot_slot),
+    });
+    let tick = Command::Tick {
+        base_seq: rig.view().tick_seq,
+        delta_ms: 1,
+    };
+    let down = Command::Down {
+        incarnation: sequencer,
+    };
+    let unsuspect = Command::Unsuspect {
+        target: sequencer,
+        seq: 1,
+    };
+    let clean = rig.seal_clean(old, &[(away, tail(true, 5, 0))]);
+    assert_eq!(rig.incarnation(away), sequencer);
+    assert_eq!(rig.apply(Some(sequencer), tick), stale);
+    assert_eq!(rig.apply(Some(sequencer), down), stale);
+    assert_eq!(rig.by(by, unsuspect), stale);
+    assert_eq!(rig.by(by, clean), stale);
+
+    let last_boot = Some(rig.incarnation(5));
+    assert_eq!(last_boot.map(|boot| boot.generation), Some(GENERATION));
+    let rebind = |generation| Command::Rebind {
+        generation,
+        node: NodeId(5),
+        expect: ReplicaId(5),
+        operation: [7; 16],
+        last_boot,
+    };
+    assert_eq!(rig.by(by, rebind(GENERATION)), Err(Rejected::Invalid));
+    let replica = ReplicaId(6);
+    assert_eq!(rig.by(by, rebind(id)), Ok(Applied::Rebind { replica }));
+
+    let command = abandon(&rig, old);
+    let banned = vec![sequencer];
+    assert_eq!(rig.by(by, command), Ok(Applied::AbandonEpoch { banned }));
+    assert!(rig.view().is_banned(sequencer));
+    // The ban is of what ran then, and not of the node.
+    rig.boot(away);
+    assert!(rig.is_up(away) && rig.is_up(by));
+}
+
+#[test]
+fn a_destroyed_node_is_named_by_its_last_boot() {
+    let rig = Rig::new(3, 1, 3);
+    let old = rig.current();
+    let over = rig.incarnation(3);
+    let mut rig = rig;
+    begin(&mut rig, 0x22);
+    rig.boot(1);
+    rig.boot(2);
+    let command = Command::Fenced {
+        key: old,
+        answers: rig.answers(old, &[(1, tail(true, 5, 0)), (2, tail(true, 5, 0))]),
+    };
+    rig.run(command).expect("fenced");
+    let lost = |gone| Command::ForceEnd {
+        request_id: [7; 16],
+        by: ADMIN,
+        key: old,
+        expect: ExpectedState {
+            phase: Phase::Fenced,
+            version: None,
+        },
+        range: None,
+        reviewed: None,
+        gone: vec![gone],
+        answers: Vec::new(),
+        accept_loss: true,
+        reason: "destroyed".to_owned(),
+    };
+    let generation = rig.view().active_generation().expect("bootstrapped");
+    let wrong = rig.review(lost(Incarnation { generation, ..over }));
+    assert_eq!(
+        rig.run(wrong),
+        Err(Rejected::StaleIncarnation {
+            current: Some(over.boot_slot),
+        })
+    );
+    let command = rig.review(lost(over));
+    rig.run(command).expect("forced");
+    assert_eq!(rig.epoch(old).phase, Phase::Decided);
+}
+
+#[test]
+fn a_process_of_the_generation_before_does_not_boot_again() {
+    let mut rig = Rig::new(1, 1, 2);
+    let boot = rig.boot_command(2);
+    assert!(rig.apply(None, boot.clone()).is_ok());
+    assert!(rig.apply(None, boot.clone()).is_ok(), "a retry");
+    let id = begin(&mut rig, 0x22);
+    assert_eq!(rig.apply(None, boot.clone()), Err(Rejected::Invalid));
+    let Command::Boot {
+        nonce,
+        expected_prev,
+        ..
+    } = boot
+    else {
+        unreachable!("made above");
+    };
+    let again = |expected_prev| Command::Boot {
+        generation: id,
+        node: NodeId(2),
+        expected_prev,
+        nonce,
+        binary_version: "0.1.0".to_owned(),
+        max_cluster_version: 1,
+    };
+    let current = rig.view().nodes[&NodeId(2)].boot;
+    for expected_prev in [expected_prev, current] {
+        let command = again(expected_prev);
+        assert_eq!(rig.apply(None, command), Err(Rejected::NonceConflict));
+    }
+    rig.boot(2);
+    let current = rig.view().nodes[&NodeId(2)].boot;
+    let command = again(current);
+    assert_eq!(rig.apply(None, command), Err(Rejected::NonceConflict));
+}
+
+/// The end of each generation of which anything is trimmed stays on record.
+#[test]
+fn it_is_known_where_the_trimming_of_a_generation_ended() {
+    // Two epochs of the first generation, of which the second had nothing.
+    let mut rig = short_lived(3, 1, 3);
+    let first = rig.current();
+    trim(&mut rig, 3);
+    hand_over(&mut rig, 5);
+    hand_over(&mut rig, 0);
+    let last = rig.current();
+    assert_eq!(rig.shard().trim, cursor(first, 3));
+    let seal = |rig: &mut Rig, key, end| {
+        let tails = [1, 2, 3].map(|node| (node, tail(true, end, 0)));
+        let command = rig.seal_clean(key, &tails);
+        rig.run(command).expect("sealed");
+    };
+    // The second one had nothing at all, and the third one a single record.
+    let mut rig = begun(rig, 0x22);
+    seal(&mut rig, last, 0);
+    let empty = rig.current();
+    let mut rig = begun(rig, 0x33);
+    seal(&mut rig, empty, 0);
+    let third = rig.current();
+    let mut rig = begun(rig, 0x44);
+    seal(&mut rig, third, 1);
+    let fourth = rig.current();
+    assert_eq!(
+        (rig.shard().trim, &rig.shard().earlier_trims[..]),
+        (cursor(first, 3), &[][..])
+    );
+
+    let mut partly = rig.clone();
+    trim(&mut partly, 0);
+    let shard = partly.shard();
+    assert_eq!(
+        shard.floor().map(|floor| floor.generation),
+        Some(fourth.generation)
+    );
+    assert_eq!(shard.trim, cursor(third, 1));
+    assert_eq!(shard.earlier_trims, Vec::from_iter(cursor(first, 5)));
+
+    trim(&mut rig, 7);
+    let shard = rig.shard();
+    assert_eq!(shard.trim, cursor(fourth, 7));
+    let earlier = [cursor(first, 5), cursor(third, 1)];
+    assert_eq!(
+        shard.earlier_trims,
+        earlier.map(|end| end.expect("a cursor"))
+    );
+    for (key, end) in [
+        (first, cursor(first, 5)),
+        (empty, None),
+        (third, cursor(third, 1)),
+        (fourth, cursor(fourth, 7)),
+    ] {
+        assert_eq!(shard.trimmed_in(key.generation), end);
+    }
+    // They outlive whatever is trimmed later.
+    trim(&mut rig, 9);
+    let shard = rig.shard();
+    assert_eq!(
+        shard.earlier_trims,
+        earlier.map(|end| end.expect("a cursor"))
+    );
+    assert_eq!(shard.trimmed_in(fourth.generation), cursor(fourth, 9));
+}
+
+/// A lossy end is named as such, since nobody knows how far it went.
+#[test]
+fn a_lost_end_of_a_generation_is_trimmed_through_its_end() {
+    let mut rig = short_lived(3, 1, 3);
+    let old = rig.current();
+    begin(&mut rig, 0x22);
+    for node in 1..=3 {
+        rig.boot(node);
+    }
+    let command = abandon(&rig, old);
+    rig.run(command).expect("given up");
+    trim(&mut rig, 2);
+    let end = Cursor::EpochEnd {
+        generation: old.generation,
+        epoch: old.epoch,
+    };
+    assert_eq!(rig.shard().earlier_trims, [end]);
+}
+
+#[test]
+fn a_cluster_can_be_recovered_again_before_anybody_has_booted() {
+    let mut rig = Rig::new(3, 1, 3);
+    let old = rig.current();
+    let skipped = begin(&mut rig, 0x22);
+    let id = begin(&mut rig, 0x33);
+    let cluster = rig.view().cluster.clone();
+    assert_eq!(cluster.begins[1], cluster.begins[2]);
+    assert_eq!(cluster.generation_at(cluster.begins[1]), Some(id));
+    assert_eq!(cluster.generations, [GENERATION, skipped, id]);
+    for node in 1..=3 {
+        assert_eq!(rig.boot(node).generation, id);
+    }
+    let command = rig.seal_clean(old, &[1, 2, 3].map(|node| (node, tail(true, 5, 0))));
+    rig.run(command).expect("sealed");
+}
+
+#[test]
+fn an_impossible_history_is_not_restored() {
+    // Two epochs of either generation, the last one open.
+    let mut rig = Rig::new(3, 1, 3);
+    hand_over(&mut rig, 5);
+    let old = rig.current();
+    let mut rig = begun(rig, 0x22);
+    let command = abandon(&rig, old);
+    rig.run(command).expect("given up");
+    rig.reseat(&[], 0).expect("reseat");
+    let id = rig.view().active_generation().expect("bootstrapped");
+    assert_eq!(restore_with(&rig, |_| {}), Ok(()));
+    type Edit = fn(&mut State);
+    let edits: [(Edit, &str); 16] = [
+        (
+            |s| s.cluster.generations.reverse(),
+            "generations that do not follow each other",
+        ),
+        (
+            |s| s.cluster.generations[1].id = GENERATION,
+            "generations that do not follow each other",
+        ),
+        (
+            |s| s.cluster.generations[1].begins = Slot(1_000),
+            "generations that do not follow each other",
+        ),
+        (
+            |s| {
+                let begins = Slot(1_000);
+                for generation in &mut s.cluster.generations {
+                    generation.begins = begins;
+                }
+            },
+            "generations that do not follow each other",
+        ),
+        // The boots are of the generation before then, and so are the epochs.
+        (
+            |s| s.cluster.generations[1].begins.0 += 2,
+            "a boot of an earlier generation that still runs",
+        ),
+        (
+            |s| s.cluster.generations[1].begins = Slot(1),
+            "a ban of a boot that never was",
+        ),
+        (
+            |s| {
+                let node = s.nodes.values_mut().find(|node| !node.banned.is_empty());
+                let node = node.expect("banned");
+                let ban = node.banned.pop_first().expect("a ban");
+                let generation = GenerationId([0x22; 16]);
+                node.banned.insert(Incarnation { generation, ..ban });
+            },
+            "a ban of a boot that never was",
+        ),
+        (
+            |s| Arc::make_mut(&mut s.shards[0].epochs[0]).key.generation = GenerationId([0x22; 16]),
+            "epoch of another generation",
+        ),
+        (
+            |s| {
+                let epoch = Arc::make_mut(&mut s.shards[0].epochs[0]);
+                epoch.sequencer.generation = GenerationId([0x22; 16]);
+            },
+            "epoch of another generation",
+        ),
+        (
+            |s| {
+                let epoch = Arc::make_mut(&mut s.shards[0].epochs[0]);
+                epoch.members[0].replica.generation = GenerationId([0x22; 16]);
+            },
+            "epoch of another generation",
+        ),
+        // The slot has to be one of its generation as well.
+        (
+            |s| {
+                let begins = s.cluster.active().begins;
+                Arc::make_mut(&mut s.shards[0].epochs[0]).created = begins;
+            },
+            "epoch of another generation",
+        ),
+        (
+            |s| {
+                let begins = s.cluster.active().begins;
+                let epoch = Arc::make_mut(&mut s.shards[0].epochs[0]);
+                epoch.members[0].replica.boot_slot = begins;
+            },
+            "epoch of another generation",
+        ),
+        // And its members of the same one, if they were boots of any.
+        (
+            |s| {
+                let begins = s.cluster.active().begins;
+                let epoch = Arc::make_mut(&mut s.shards[0].epochs[0]);
+                epoch.members[0].replica.generation = GenerationId([0x22; 16]);
+                epoch.members[0].replica.boot_slot = begins;
+            },
+            "epoch of another generation",
+        ),
+        // Nothing is written any more in the generation before, also while the
+        // next one has no epoch.
+        (
+            |s| {
+                s.shards[0].epochs.truncate(1);
+                let epoch = Arc::make_mut(&mut s.shards[0].epochs[0]);
+                epoch.phase = Phase::Open;
+                epoch.superseded = None;
+            },
+            "open epoch in history",
+        ),
+        // In one generation, and across both.
+        (|s| s.shards[0].epochs.swap(0, 1), "epochs out of order"),
+        (|s| s.shards[0].epochs.swap(1, 2), "epochs out of order"),
+    ];
+    for (index, (edit, what)) in edits.into_iter().enumerate() {
+        let refused = Err(SnapshotError::Inconsistent(what));
+        assert_eq!(restore_with(&rig, edit), refused, "{index}");
+    }
+    assert_eq!(rig.current().generation, id);
+}
+
+#[test]
+fn an_impossible_end_of_a_generation_is_not_restored() {
+    let mut rig = short_lived(3, 1, 3);
+    let old = rig.current();
+    let mut rig = {
+        hand_over(&mut rig, 5);
+        begun(rig, 0x22)
+    };
+    let last = rig.shard().epochs[1].key;
+    let command = rig.seal_clean(last, &[1, 2, 3].map(|node| (node, tail(true, 0, 0))));
+    rig.run(command).expect("sealed");
+    trim(&mut rig, 4);
+    assert_eq!(rig.shard().earlier_trims, Vec::from_iter(cursor(old, 5)));
+    let now = rig.current();
+    let ends = |ends: &[Option<Cursor>]| {
+        let ends: Vec<_> = ends.iter().flatten().copied().collect();
+        restore_with(&rig, |state| {
+            state.shards[0].earlier_trims.clone_from(&ends)
+        })
+    };
+    assert_eq!(ends(&[cursor(old, 5)]), Ok(()));
+    assert_eq!(ends(&[]), Ok(()), "it had nothing");
+    let what = "the end of a generation that was not trimmed";
+    let refused = Err(SnapshotError::Inconsistent(what));
+    let unknown = EpochKey {
+        generation: GenerationId([9; 16]),
+        ..old
+    };
+    let start = Some(Cursor::GenerationStart(old.generation));
+    for wrong in [
+        &[cursor(old, 0)][..],
+        &[start],
+        &[cursor(unknown, 5)],
+        &[cursor(now, 3)],
+        &[cursor(old, 4), cursor(old, 5)],
+    ] {
+        assert_eq!(ends(wrong), refused, "{wrong:?}");
+    }
+    let nothing = restore_with(&rig, |state| {
+        let shard = &mut state.shards[0];
+        Arc::make_mut(&mut shard.epochs[0]).floor = Offset::ZERO;
+        (shard.trim, shard.trim_ms) = (None, 0);
+    });
+    assert_eq!(nothing, refused);
+}

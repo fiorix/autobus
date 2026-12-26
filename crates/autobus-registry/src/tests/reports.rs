@@ -285,7 +285,7 @@ fn nothing_moves_to_a_node_that_falls_in_the_same_slot() {
 #[test]
 fn the_first_node_back_does_not_take_every_shard() {
     let voter = Bootstrap {
-        roles: Roles::NONE,
+        roles: Roles::SEQUENCER,
         ..bootstrap(1, 32)
     };
     let mut rig = Rig::cold(voter, vec![plain_node(), plain_node()]);

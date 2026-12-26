@@ -9,7 +9,7 @@ use autobus_core::codec::{Decode, DecodeError, Encode};
 use autobus_core::registry::RepairReceipt;
 use crc32c::crc32c;
 
-// Written by the last build with the format before: the journal of a store
+// Written by the last build with the first format: the journal of a store
 // that never had a checkpoint, and a checkpoint with the journal beside it.
 // Builds after it added `State::left` and the copies in `Entry::Rescanned`, and
 // kept the number for a while.
@@ -72,7 +72,7 @@ fn a_store_of_another_format_is_refused_by_name() {
         for error in [start, look] {
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
             let said = error.to_string();
-            for name in [file, "ABMETA01", "ABMETA02"] {
+            for name in [file, "ABMETA01", "ABMETA03"] {
                 assert!(said.contains(name), "{said}");
             }
         }
@@ -112,6 +112,7 @@ fn samples() -> (State, Vec<Entry>) {
         unavailable: vec![range(6, 7)],
         committed: off(3),
         retained_bytes: 4,
+        newest_ms: 14,
     };
     let fence = FenceReceipt {
         key: key(10),
@@ -201,7 +202,7 @@ fn a_change_of_the_format_has_a_new_number() {
         0x216a_5c88,
         0xf936_d857,
         0x2a9d_c3ef,
-        0xda4b_d8e6,
+        0x8997_0222,
         0x4a23_8536,
         0xce46_9402,
         0x1668_85c3,
@@ -211,8 +212,8 @@ fn a_change_of_the_format_has_a_new_number() {
         0x8f24_2143,
     ];
     let sums: Vec<_> = entries.iter().map(|e| crc32c(&e.to_bytes())).collect();
-    assert_eq!(MAGIC, *b"ABMETA02");
-    assert_eq!(crc32c(&state.to_bytes()), 0xa836_41b4);
+    assert_eq!(MAGIC, *b"ABMETA03");
+    assert_eq!(crc32c(&state.to_bytes()), 0x412e_4adf);
     assert_eq!(sums, expected);
     // One of each kind, in the order of their numbers.
     let numbers = entries.iter().map(|entry| entry.to_bytes()[0]);

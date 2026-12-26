@@ -65,7 +65,7 @@ impl State {
         if node.state != NodeState::Draining {
             order.require_seen(node.changed, slot)?;
             node.require_state(&[NodeState::Active])?;
-            order.weigh(self.concerns_without(id, node.roles))?;
+            order.weigh(self.concerns_without(id, node.kept_roles()))?;
         }
         let changed = self.set_state(slot, id, NodeState::Draining, changes)?;
         Ok(Applied::Drain { changed })
@@ -107,7 +107,10 @@ impl State {
         if self.cluster.change.is_some() {
             return Err(Rejected::ChangePending);
         }
-        let mut concerns = self.concerns_without(id, node.roles);
+        // One that keeps no seats can have some all the same, until there is
+        // somewhere for them to go. It loses them at once.
+        let roles = node.kept_roles().union(self.seated_as(id));
+        let mut concerns = self.concerns_without(id, roles);
         let holdings = self.holdings(id);
         if holdings.unfinished > 0 {
             let shards = holdings.unfinished;
@@ -304,6 +307,19 @@ impl State {
         Ok(node.changed)
     }
 
+    /// The roles for which the node `id` has a seat in some open epoch.
+    fn seated_as(&self, id: NodeId) -> Roles {
+        let open = self.shards.iter().filter_map(Shard::open);
+        open.fold(Roles::NONE, |roles, epoch| {
+            let stores = epoch.member(id).map_or(Roles::NONE, |_| Roles::STORAGE);
+            let sequences = match epoch.sequencer.node == id {
+                true => Roles::SEQUENCER,
+                false => Roles::NONE,
+            };
+            roles.union(stores).union(sequences)
+        })
+    }
+
     /// What speaks against giving no more seats for `roles` to the node `id`.
     fn concerns_without(&self, id: NodeId, roles: Roles) -> Vec<Concern> {
         let left = |role| {
@@ -399,7 +415,17 @@ impl Node {
 
     /// Whether what an operator says of it is within the limits.
     pub(crate) fn is_described(&self) -> bool {
-        is_url(&self.url) && is_zone(self.zone.as_ref()) && self.weight <= MAX_WEIGHT
+        is_url(&self.url)
+            && is_zone(self.zone.as_ref())
+            && self.weight <= MAX_WEIGHT
+            && self.roles != Roles::NONE
+    }
+
+    /// The roles for which it keeps the seats that it has.
+    fn kept_roles(&self) -> Roles {
+        let roles = [Roles::STORAGE, Roles::SEQUENCER].into_iter();
+        let kept = roles.filter(|role| self.keeps_seat(*role));
+        kept.fold(Roles::NONE, Roles::union)
     }
 
     /// Requires the node to be in one of `states`.
@@ -416,6 +442,7 @@ impl Node {
         self.used_nonces = BTreeSet::new();
         self.reports.clear();
         self.full = false;
+        self.given_up_ms = None;
         self.rebind = None;
     }
 
@@ -424,6 +451,7 @@ impl Node {
         self.reports.is_empty()
             && self.used_nonces.is_empty()
             && !self.full
+            && self.given_up_ms.is_none()
             && self.rebind.is_none()
     }
 }

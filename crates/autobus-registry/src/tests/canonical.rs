@@ -86,6 +86,7 @@ fn trace(mut arrange: impl FnMut(&mut Command)) -> (Rig, Vec<Outcome>) {
     };
     run(&mut rig, epoch.sequencer.node.0, reseat).expect("reseat");
     let mut damaged = tail(false, 5, 6);
+    damaged.newest_ms = 1_800_000_000_123;
     damaged.beyond = vec![range(9, 9), range(7, 7)];
     damaged.unavailable = vec![range(8, 8), range(6, 6)];
     let answers = rig.answers(first, &[(a, damaged.clone()), (b, tail(false, 4, 5))]);
@@ -384,6 +385,7 @@ fn trace(mut arrange: impl FnMut(&mut Command)) -> (Rig, Vec<Outcome>) {
             from: rig.incarnation(node),
             grant: [1; 16],
             key,
+            seen: rig.applied(),
         };
         run(rig, node, command)
     };
@@ -570,23 +572,23 @@ fn a_fixed_snapshot_has_fixed_bytes() {
 }
 
 const SNAPSHOT: &str = "0100000001010000000000000001c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c101000000010000001111\
-    11111111111111111111111111110100000000001000c0d4010000000000010014730f00000000c0d401\
-    0000000000e803000000000000e8030000000000008813000000000000b80b0000000000003075000000\
-    000000c80000000000000060ea000000000000307500000000000001000000983a00000000000060ea00\
-    00000000001027000000000000f40100000000000008000000080000000000000400000000c027090000\
-    000000000000000000000001000000010000000000000000000000000000000000000000000000000000\
-    000000010000000100000000000000010000000001010101010101010101010101010101010101010101\
-    010101010101010101011300000068747470733a2f2f6e6f64652d312e74657374000301000000000000\
-    0000000000000001010100000000000000000100000000000000010000000000000005000000302e312e\
-    300100000000000000000000000000000000000000000000000002000000000000000200000001000000\
-    adadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadad07000000000000000000\
-    000000000000000000000000000000000000000000000100000001010000000100000011111111111111\
-    111111111111111111000000000100000011111111111111111111111111111111010000000000000001\
-    000000000000000100000011111111111111111111111111111111010000000000000001000000000000\
-    000000000000000000000000c0d401000000000001000000000000000000000000000000000000000000\
+    111111111111111111111111111100000000000000000100000000001000c0d401000000000001001473\
+    0f00000000c0d4010000000000e803000000000000e8030000000000008813000000000000b80b000000\
+    0000003075000000000000c80000000000000060ea000000000000307500000000000001000000983a00\
+    000000000060ea0000000000001027000000000000f40100000000000008000000080000000000000400\
+    000000c02709000000000000000000000000000100000001000000000000000000000000000000000000\
+    000000000000000000000001000000010000000000000001000000000101010101010101010101010101\
+    0101010101010101010101010101010101011300000068747470733a2f2f6e6f64652d312e7465737400\
+    030100000000000000000000000000000101010000000000000000010000000000000001000000000000\
+    0005000000302e312e300100000000000000000000000000000000000000000000000002000000000000\
+    000200000001000000adadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadad07\
+    000000000000000000000000000000000000000000000000000000000000000100000001010000000100\
+    000011111111111111111111111111111111000000000100000011111111111111111111111111111111\
+    010000000000000001000000000000000100000011111111111111111111111111111111010000000000\
+    000001000000000000000000000000000000000000c0d401000000000001000000000000000000000000\
     000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
-    00000000000000000000000000";
-const SNAPSHOT_DIGEST: &str = "e15fce020862f901ccaaf4a2bcd788cc3ef5e9eda11309ddbf3068f486b9389d";
+    0000000000000000000000000000000000000000000000000000";
+const SNAPSHOT_DIGEST: &str = "c5c69b31ba455d1a8e87e1ed1d780f612c749690fa26f87b231f07e3652d519e";
 
 #[test]
 fn a_fixed_record_has_fixed_bytes() {
@@ -630,9 +632,9 @@ fn a_fixed_trace_has_a_fixed_digest() {
 }
 
 const TRACE_DIGESTS: [&str; 3] = [
-    "b575156734d4693d58a8eb566ee3dc564a3558646e2d2077e54ba7490b9d9863",
-    "466f92853a291b1ce611f698713ac750fde7ed7da394e23e6fb0f3968128e4ab",
-    "9a5fd5678fd02b0ff8ea48d620194331baa59b40d63f578fb293a40dfe6115af",
+    "f1e13f2641cda40807d6245fa5900d33e2740dd4913a678a58a42c0367f5d97d",
+    "b72b0cc67c184d4633daa2df285b7b1542ea7f58b6e05cb350b99cffb1a18843",
+    "bf097872c962009cdcb51c199e6a3568ee6cbab6c05dc5d6e77d2efc07f29ae0",
 ];
 
 /// Copies that are told of after the recovery, by a member that was never
@@ -731,7 +733,7 @@ fn what_is_told_after_the_recovery_has_a_fixed_digest_in_any_order() {
     }
 }
 
-const TOLD_DIGEST: &str = "ffbe655eb3922505bdf9b36a6cb9ba71f52b965d458db6a86944739f1023763c";
+const TOLD_DIGEST: &str = "88f0a9b0d649dd31f1e4aaa2b215730e6aee6450d5aed16caaa517eb6a670f2e";
 
 fn outcomes_bytes(outcomes: &[Outcome]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -970,7 +972,7 @@ fn restore(applied: Slot, state: crate::state::State) -> Result<Registry, Snapsh
 #[test]
 fn impossible_states_are_refused() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [Edit; 82] = [
+    let edits: [Edit; 87] = [
         |s| s.cluster.shard_count += 1,
         |s| s.cluster.settings.liveness_interval_ms = s.cluster.settings.node_timeout_ms,
         |s| s.cluster.generations.clear(),
@@ -1021,6 +1023,9 @@ fn impossible_states_are_refused() {
             s.nodes.get_mut(&NodeId(5)).expect("node").rebind = None;
         },
         |s| token_of(s).uses_left = 3,
+        // Nobody has or gets no role at all.
+        |s| token_of(s).roles = Roles::NONE,
+        |s| node_of(s).roles = Roles::NONE,
         |s| token_of(s).expires_ms = s.clock.time_ms,
         |s| token_of(s).expires_ms = s.clock.time_ms + MAX_TOKEN_LIFE_MS + 1,
         |s| s.cluster.voters.clear(),
@@ -1138,6 +1143,22 @@ fn impossible_states_are_refused() {
             (left.next, left.passed, left.again_ms) = (ShardId(1), Some(ShardId(0)), Some(0));
         },
         |s| s.trickled_ms = s.clock.time_ms + 1,
+        // A reseat gave up on a node later than now, or an hour ago, or on
+        // one that is gone.
+        |s| node_of(s).given_up_ms = Some(s.clock.time_ms + 1),
+        |s| {
+            s.clock.time_ms += 3_600_000;
+            for node in s.nodes.values_mut() {
+                node.given_up_ms = None;
+            }
+            node_of(s).given_up_ms = Some(s.clock.time_ms - 3_600_000);
+        },
+        |s| {
+            let now = s.clock.time_ms;
+            let mut nodes = s.nodes.values_mut();
+            let removed = nodes.find(|node| node.state == NodeState::Removed);
+            removed.expect("one is").given_up_ms = Some(now);
+        },
         |s| s.in_place = s.cluster.shard_count + 1,
     ];
     let (rig, _) = trace(|_| {});
