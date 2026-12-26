@@ -1,5 +1,7 @@
 //! What a new generation begins with, made out of a snapshot of the last one.
 
+use std::collections::BTreeSet;
+
 use autobus_core::position::LogPoint;
 use autobus_core::registry::{Genesis, NodeView, Phase, Rebind, RegistryClient, VoterChange};
 use bytes::Bytes;
@@ -14,6 +16,7 @@ use super::voters::{ids, promote};
 use super::*;
 use crate::consensus::{Checkpoint, genesis_of};
 use crate::engine::{Engine, Seat};
+use crate::log::Log;
 use crate::testing::disk::Memory;
 use crate::testing::network::decided_through;
 use crate::transfer::Snapshot;
@@ -55,7 +58,7 @@ pub(super) fn recovered(rig: &Rig, plan: &Plan) -> (Rig, Rewritten) {
         .expect("decodes")
         .state;
     let registry = Registry::from_snapshot(&state).expect("decodes");
-    (Rig::of(registry), made)
+    (rig.followed_by(registry), made)
 }
 
 fn boot_all(rig: &mut Rig, nodes: impl IntoIterator<Item = u64>) {
@@ -226,9 +229,11 @@ fn whatever_was_under_way_is_over() {
     let given_up = |rig: &Rig| {
         let state = rig.registry.state().expect("a cluster");
         let shard = &state.shards[reseated.0 as usize];
-        (shard.exclusions.len(), shard.reseats.len())
+        let nodes = state.nodes.values();
+        let nodes = nodes.filter(|node| node.given_up_ms.is_some()).count();
+        (shard.exclusions.len(), shard.reseats.len(), nodes)
     };
-    assert_eq!(given_up(&rig), (1, 1));
+    assert_eq!(given_up(&rig), (1, 1, 1));
     rig.capacity(4, true).expect("noted");
     let silent = Command::Suspect {
         target: rig.incarnation(5),
@@ -290,7 +295,7 @@ fn whatever_was_under_way_is_over() {
         assert!(last.stopped);
     }
     // A reseat from before keeps nobody away and delays no other.
-    assert_eq!(given_up(&rig), (0, 0));
+    assert_eq!(given_up(&rig), (0, 0, 0));
     // Every shard can have accepted something since, also an idle one. So
     // its IDs come back a whole window after the last handoff.
     let window_ms = now.cluster.max_dedup_window_ms;
@@ -546,7 +551,12 @@ fn lose_two_of_three(seed: u64) -> (Cluster, Rewritten) {
     }
     let voters = ids(&[1, 2, 3]);
     let genesis = genesis_of(GENERATION, voters.clone(), voters);
-    let seen = crate::inspect::look(network.disk(NodeId(4)), &genesis, ReplicaId(4));
+    let seen = crate::inspect::look(
+        network.disk(NodeId(4)),
+        &genesis,
+        ReplicaId(4),
+        BTreeSet::new(),
+    );
     let export = seen.export().expect("exported");
     assert!(export.state.through < ahead, "it missed nothing");
     let made = rewrite(&export.bytes, &genesis, &plan(&[4, 3, 5], &[1, 2]));
@@ -607,6 +617,11 @@ fn a_recovery_leaves_a_whole_registry_or_none() {
         let expected = whole(&recover(&memory).expect("begins"));
         assert_eq!(expected.0, made.state.through);
         assert!(matches!(recover(&memory), Err(OpenError::Exists)));
+        // Consensus goes on in the new group from the first byte on.
+        let (_, contents) = Log::open(memory.clone()).expect("opens");
+        let written = Checkpoint::from_bytes(&contents.snapshot).expect("decodes");
+        assert_eq!(written.state, expected.1);
+        assert_eq!(written.core, expected.2);
         for _ in 0..2 {
             let engine = open_as_seen(&memory, seat()).expect("opens");
             assert_eq!(whole(&engine), expected);
@@ -657,6 +672,99 @@ fn nobody_begins_with_what_is_not_theirs() {
         ..made.genesis.clone()
     };
     unfit(&made.snapshot, seat(&large), "exceed a link");
+}
+
+/// A file can be put together from two, and its sum is right all the same.
+#[test]
+fn a_state_goes_only_with_its_own_genesis_and_consensus() {
+    let (made, before, old) = installable();
+    let refused = |snapshot: &Bytes, genesis: &Genesis, why: &str| {
+        let next = Plan {
+            generation: GenerationId([0x33; 16]),
+            ..plan(&[1, 4], &[])
+        };
+        let read = view_of(snapshot, genesis).err();
+        let gone_on = match rewrite(snapshot, genesis, &next) {
+            Err(RewriteError::Snapshot(error)) => Some(error),
+            _ => None,
+        };
+        for error in [read, gone_on] {
+            let is_told = matches!(error, Some(OpenError::Unfit(what)) if what.contains(why));
+            assert!(is_told, "{why}: {error:?}");
+        }
+    };
+    for (snapshot, genesis) in [(&before, &old), (&made.snapshot, &made.genesis)] {
+        view_of(snapshot, genesis).expect("its own");
+        let large = Genesis {
+            max_message_bytes: u32::MAX,
+            ..genesis.clone()
+        };
+        refused(snapshot, &large, "exceed a link");
+        for voters in [ids(&[1]), ids(&[4, 1]), ids(&[1, 2, 3, 4])] {
+            let other = Genesis {
+                leader_order: voters.clone(),
+                voters,
+                ..genesis.clone()
+            };
+            refused(snapshot, &other, "names other voters");
+        }
+    }
+
+    // Another cluster has decided as many slots.
+    let through = made.state.through;
+    let with = |snapshot: &Bytes, core: Bytes| {
+        let own = Snapshot::from_bytes(through, snapshot).expect("decodes");
+        Snapshot { core, ..own }.to_bytes()
+    };
+    let core = |generation| {
+        let genesis = Genesis {
+            generation,
+            ..old.clone()
+        };
+        decided_through(&genesis, through).expect("decided")
+    };
+    let another = core(GenerationId([0x44; 16]));
+    refused(&with(&before, another.clone()), &old, "");
+    refused(&with(&made.snapshot, another.clone()), &made.genesis, "");
+
+    // A second recovery at once finds consensus as the first one did.
+    let next = Plan {
+        generation: GenerationId([0x33; 16]),
+        ..plan(&[4], &[])
+    };
+    let again = rewrite(&made.snapshot, &made.genesis, &next).expect("made");
+    view_of(&again.snapshot, &again.genesis).expect("its own");
+    refused(&with(&again.snapshot, another), &again.genesis, "");
+    // With a slot between them, it is what the second one left.
+    view_of(&with(&again.snapshot, core(NEXT)), &again.genesis).expect("its own");
+    let state = Checkpoint::from_bytes(&made.snapshot)
+        .expect("decodes")
+        .state;
+    let mut rig = Rig::of(Registry::from_snapshot(&state).expect("decodes"));
+    rig.boot(1);
+    let (snapshot, genesis) = export(&rig);
+    let last = rewrite(&snapshot, &genesis, &next).expect("made");
+    let own = Snapshot::from_bytes(rig.applied(), &last.snapshot).expect("decodes");
+    let first = decided_through(&old, rig.applied()).expect("decided");
+    let first = Snapshot { core: first, ..own }.to_bytes();
+    refused(&first, &last.genesis, "");
+}
+
+/// The genesis stays as it is for as long as the generation lasts.
+#[test]
+fn a_genesis_names_the_first_voters_when_others_vote() {
+    let mut network = cluster(1, 2, 1, 5);
+    network.boot_all();
+    let voters = super::voters::change(&mut network, NodeId(1), &[2, 3]);
+    assert_eq!(voters, ids(&[1, 2, 3]));
+    network.crash(NodeId(1));
+    let genesis = crate::genesis(GENERATION, ReplicaId(1));
+    let disk = network.disk(NodeId(1));
+    let seen = crate::inspect::look(disk, &genesis, ReplicaId(1), BTreeSet::new());
+    let export = seen.export().expect("exported");
+    view_of(&export.bytes, &genesis).expect("its own");
+    let made = rewrite(&export.bytes, &genesis, &plan(&[2, 3], &[1])).expect("made");
+    assert_eq!(made.view.cluster.voters, ids(&[2, 3]));
 }
 
 #[test]
