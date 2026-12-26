@@ -60,6 +60,7 @@
 
 mod block;
 mod blocks;
+mod check;
 mod count;
 mod engine;
 mod index;
@@ -130,6 +131,12 @@ pub struct Config {
     /// Number of concurrent blocking readers. Each keeps one aligned
     /// buffer, grown on demand and shared between data and index reads.
     pub cold_slots: usize,
+    /// The percentage of its time that the disk may spend on reading all
+    /// files through, to find damage before somebody wants the record. A
+    /// file is read a day after something was written to it and then once a
+    /// week, a piece of 1 MiB at a time with a pause behind it. At 100 the
+    /// pauses are as short as they get, and zero turns it off.
+    pub check_pct: u8,
     /// Requested free space reserve as a percentage.
     pub reserve_pct: u8,
     /// Bytes reserved for metadata.
@@ -153,6 +160,7 @@ impl Default for Config {
             quiesce_after: Duration::from_secs(30),
             partition_age: Duration::from_secs(3600),
             cold_slots: 2,
+            check_pct: 10,
             reserve_pct: 5,
             meta_reserve: 1 << 30,
         }
@@ -210,6 +218,7 @@ impl Config {
             ),
             ("checkpoint_bytes", self.checkpoint_bytes == 0),
             ("cold_slots", self.cold_slots == 0 || self.cold_slots > 256),
+            ("check_pct", self.check_pct > 100),
             ("reserve_pct", self.reserve_pct >= 100),
             ("flush_interval", self.flush_interval.is_zero()),
             ("partition_age", self.partition_age.is_zero()),
