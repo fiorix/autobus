@@ -9,6 +9,7 @@ pub mod client;
 pub mod envelope;
 pub mod headers;
 pub mod inbox;
+pub mod metrics;
 pub mod nkey;
 pub mod peer;
 pub mod proto;

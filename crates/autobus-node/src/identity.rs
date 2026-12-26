@@ -31,6 +31,9 @@ pub(crate) struct NodeFile {
     pub(crate) generation: String,
     pub(crate) store_id: String,
     pub(crate) listen: String,
+    // Where the node shows its numbers. It shows them nowhere without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) metrics_listen: Option<String>,
     pub(crate) advertise: String,
     // The directory of the registry, below that of the metadata. It has a
     // name of its own in each generation and for each member ID, so that a

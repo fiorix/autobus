@@ -4,7 +4,7 @@ use super::removal::{append_to, parts, remove, second, two_files};
 use super::schedules::{record_of, small};
 use super::*;
 use crate::io::Device;
-use crate::journal::{Journal, State};
+use crate::journal::State;
 use autobus_core::hash::shard_of;
 use std::sync::Arc;
 
@@ -367,8 +367,7 @@ fn what_no_journal_tells_of_can_be_in_a_file_that_nobody_can_make_out() {
 
 // What the journal says once nobody writes to it.
 pub(super) fn on_record(d: &Memory) -> State {
-    let journal = Journal::recover(&Device(Arc::new(d.clone())), 1 << 20);
-    journal.unwrap().state
+    crate::journal::scan(d).unwrap().state
 }
 
 // One file goes at a time when something is missing that can be in the other.

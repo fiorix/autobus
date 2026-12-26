@@ -436,7 +436,7 @@ fn the_room_that_is_left_is_looked_up_now_and_then() {
     assert_eq!(shown(&s, "pinned_limit_bytes"), 0.0);
 }
 
-fn damage(s: &Store) -> [f64; 2] {
+pub(super) fn damage(s: &Store) -> [f64; 2] {
     ["damaged_blocks_total", "damaged_files_total"].map(|name| shown(s, name))
 }
 

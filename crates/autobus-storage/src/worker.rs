@@ -107,6 +107,7 @@ impl Installation {
             step().await;
             let bytes = slot
                 .probe(d, &path, addr.offset, addr.len as usize)
+                .and_then(|bytes| read::known(bytes, addr))
                 .map_err(|e| {
                     eprintln!("compare copy in {path}: {e}");
                     StoreError::Io

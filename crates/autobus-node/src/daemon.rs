@@ -150,6 +150,9 @@ pub struct InitOptions {
     pub admin_key_out: PathBuf,
     /// The address the node listens on.
     pub listen: SocketAddr,
+    /// The address of this machine where the node shows its numbers, if it
+    /// does.
+    pub metrics_listen: Option<SocketAddr>,
     /// Number of shards, fixed for the life of the cluster.
     pub shards: u32,
     /// Replicas per epoch: 1 or 3.
@@ -182,6 +185,9 @@ pub struct JoinOptions {
     pub token: JoinToken,
     /// The address the node listens on.
     pub listen: SocketAddr,
+    /// The address of this machine where the node shows its numbers, if it
+    /// does.
+    pub metrics_listen: Option<SocketAddr>,
     /// The zone of this node.
     pub zone: Option<String>,
     /// The roles it asks for.
@@ -203,6 +209,8 @@ pub struct RunOptions {
     pub meta: Option<PathBuf>,
     /// Overrides the listen address recorded at init.
     pub listen: Option<SocketAddr>,
+    /// Overrides the address for the numbers of the node recorded at init.
+    pub metrics_listen: Option<SocketAddr>,
     /// Accept a filesystem the store would otherwise refuse.
     pub allow_unsafe_fs: bool,
     /// The most bytes of files that the store holds, and lets grow, for
@@ -664,6 +672,7 @@ pub fn init(options: &InitOptions) -> Result<(), Error> {
         generation: generation.to_string(),
         store_id: hex(&lock.store_id()),
         listen: options.listen.to_string(),
+        metrics_listen: options.metrics_listen.map(|address| address.to_string()),
         advertise: options.advertise.clone(),
         replica: FIRST_REPLICA.0,
         consensus: ConsensusFile::of(&consensus),
@@ -875,6 +884,7 @@ pub async fn join(options: &JoinOptions) -> Result<(), Error> {
         generation: generation.to_string(),
         store_id: hex(&lock.store_id()),
         listen: options.listen.to_string(),
+        metrics_listen: options.metrics_listen.map(|address| address.to_string()),
         advertise: options.advertise.clone(),
         replica: admitted.replica.0,
         consensus: ConsensusFile::of(&admitted.genesis),
@@ -1078,6 +1088,14 @@ pub async fn run(
             .parse()
             .map_err(|error| failed("parse the listen address in", &node_path, error))?,
     };
+    let metrics_listen =
+        match (options.metrics_listen, &node.metrics_listen) {
+            (Some(address), _) => Some(address),
+            (None, Some(recorded)) => Some(recorded.parse().map_err(|error| {
+                failed("parse the address for the metrics in", &node_path, error)
+            })?),
+            (None, None) => None,
+        };
 
     let wakeup = Wakeup::default();
     let clock = SystemClock::start();
@@ -1271,12 +1289,21 @@ pub async fn run(
     });
     let edge = ServerConfig {
         peer: Some(acceptor),
+        metrics_listen,
         ..ServerConfig::default()
     };
-    let (server, ingress) = Server::bind(listen, Arc::new(handle.clone()), edge)
+    let listener = tokio::net::TcpListener::bind(listen)
         .await
         .map_err(|error| Error::new(format!("listen on {listen}: {error}")))?;
+    let (server, ingress) = Server::from_listener(listener, Arc::new(handle.clone()), edge)
+        .map_err(|error| match metrics_listen {
+            Some(address) => Error::new(format!("show the metrics on {address}: {error}")),
+            None => Error::new(format!("listen on {listen}: {error}")),
+        })?;
     let host = host.with_edge(Box::new(ingress.clone()));
+    if let Some(address) = ingress.metrics_addr() {
+        notify(Notice::Metrics(address));
+    }
     notify(Notice::Listening(ingress.local_addr()));
     let mut serving = tokio::spawn(server.run());
     let mut running = tokio::spawn(host.run());
@@ -1749,6 +1776,8 @@ impl Told {
 pub enum Notice {
     /// The client edge is bound to this address.
     Listening(SocketAddr),
+    /// The numbers of the node are shown at this address.
+    Metrics(SocketAddr),
     /// A stop was asked for. The node lets its clients go, hands over
     /// what it leads and then ends.
     Stopping,

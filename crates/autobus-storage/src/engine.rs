@@ -19,7 +19,7 @@ use crate::blocks::{Blocks, Part, Placed};
 use crate::count::{self, Count};
 use crate::inspect::check_node;
 use crate::io::{Device, finish, invalid};
-use crate::journal::{Entry, Journal, Status};
+use crate::journal::{self, Entry, Journal, Status};
 use crate::numbers::{Failed, Moment, Numbers, Shed, Timed};
 use crate::partition::{self, Batch, Flush};
 use crate::pins::{PinUsage, Pins};
@@ -267,9 +267,13 @@ impl Store {
         start: impl FnOnce(Writer) -> io::Result<Box<dyn Driver>>,
     ) -> io::Result<Self> {
         let cfg = cfg.fit(&d)?;
-        let mut journal = Journal::recover(&d, cfg.checkpoint_bytes)?;
-        check_node(&journal.state, expected_node)?;
-        let recovery = partition::recover(&d, cfg.clone(), &mut journal)?;
+        // Whatever another version wrote has to stay as it is. So all that
+        // tells of one comes before the first write.
+        let found = journal::scan(d.reads())?;
+        check_node(&found.state, expected_node)?;
+        let heads = partition::heads(d.reads(), &found.state)?;
+        let mut journal = Journal::recover(&d, found, cfg.checkpoint_bytes)?;
+        let recovery = partition::recover(&d, cfg.clone(), &mut journal, heads)?;
         let mut epochs = BTreeMap::new();
         for s in &recovery.startup.epochs {
             let saved = &journal.state.epochs[&s.key];

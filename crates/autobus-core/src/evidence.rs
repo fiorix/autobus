@@ -39,10 +39,10 @@ pub struct Word<'a> {
 /// A later process of its node says what it finds on its disk, and that can be
 /// a copy of the disk from before the last records. Such a copy is clean where
 /// the epoch had been quiet for a while, or is not known there yet. So one of
-/// these is not enough, unless the epoch had no other member. At most one is
-/// of a copy, so the lowest but one has every record. One that ends before
-/// what its member held for certain is that copy. It says no end, and the
-/// lowest of the others does, as they are none.
+/// these is not enough, unless the epoch had no other member. Where one is of
+/// a copy, the lowest but one has every record. One that ends before what its
+/// member held for certain is a copy and does not count at all: it is no
+/// reason to believe a single other one, which can be of a copy as well.
 ///
 /// Without either every member has to report, and what they hold is put
 /// together: all copies come from one sequencer, so they agree. The end is the
@@ -72,10 +72,10 @@ pub fn end_of(
         })
     };
     let own = clean(true).map(|(tail, _)| tail).min();
-    let (copies, others): (Vec<_>, Vec<_>) = clean(false).partition(|(tail, proven)| tail < proven);
-    let mut later: Vec<Offset> = others.into_iter().map(|(tail, _)| tail).collect();
+    let no_known_copy = clean(false).filter(|(tail, proven)| tail >= proven);
+    let mut later: Vec<Offset> = no_known_copy.map(|(tail, _)| tail).collect();
     later.sort_unstable();
-    let doubted = usize::from(members > 1).saturating_sub(copies.len());
+    let doubted = usize::from(members > 1);
     if let Some(end) = own.or(later.get(doubted).copied()) {
         return Ok(ReviewedEnd {
             end: end.max(floor),
@@ -222,9 +222,10 @@ impl MemberEvidence {
     /// The first fence stays: the refusal is permanent and a repeat adds
     /// nothing. Of the tails that of the latest boot stays, whichever comes
     /// first. An earlier one can say more, where a record was lost since,
-    /// and less, where one could not be read for a while. Whether the answer
-    /// counts at all is not looked at: that takes the epoch's members, their
-    /// boots and the bans.
+    /// and less, where one could not be read for a while. Of two of the same
+    /// boot the one that is not clean stays, since a boot that found damage
+    /// is never clean again. Whether the answer counts at all is not looked
+    /// at: that takes the epoch's members, their boots and the bans.
     ///
     /// A later boot can say that it is clean with less than there was, or
     /// after a dirty tail, as its disk can be a copy from before. That is what
@@ -268,7 +269,11 @@ impl MemberEvidence {
         if !is_true {
             return Err(refused);
         }
-        if self.tail.is_none() || order.is_gt() {
+        let is_later = |known: &TailReport| match order {
+            Ordering::Equal => known.clean && !said.clean,
+            _ => order.is_gt(),
+        };
+        if self.tail.as_ref().is_none_or(is_later) {
             merged.tail = Some(said);
             merged.reported_by = boot;
         }
@@ -549,7 +554,7 @@ fn can_follow(earlier: &TailReport, is_own: bool, later: &TailReport) -> bool {
     !(is_own && earlier.clean) || last_held(later) <= earlier.tail
 }
 
-// Whether one boot can have said both. Nothing says in which order it did.
+// Whether one boot can have said both, in whichever order they come.
 //
 // One that was clean has no more after that, but it can come to lack what is
 // trimmed since. Its tail is then the floor.
@@ -810,7 +815,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tail_below_what_is_proven_is_of_a_copy_and_leaves_the_other_as_none() {
+    fn a_tail_below_what_is_proven_is_of_a_copy_and_does_not_count() {
         let (clean3, clean7) = (report(true, 3), report(true, 7));
         let dirty4 = report(false, 4);
         let end = |members, proven, tails: &[Option<&TailReport>]| {
@@ -823,10 +828,14 @@ mod tests {
         };
         let two = [Some(&clean3), Some(&clean7), None];
         assert_eq!(end(3, 3, &two), Ok(kept(7)));
-        assert_eq!(end(3, 4, &two), Ok(kept(7)));
+        // The other one alone can be of a copy as well.
+        assert_eq!(end(3, 4, &two), Err(vec![NodeId(3)]));
         let three = [Some(&clean7), Some(&clean3), Some(&clean3)];
         assert_eq!(end(3, 3, &three), Ok(kept(3)));
+        assert_eq!(end(3, 4, &three), Ok(lost_after(7)));
+        let three = [Some(&clean7), Some(&clean3), Some(&clean7)];
         assert_eq!(end(3, 4, &three), Ok(kept(7)));
+        assert_eq!(end(2, 4, &two[..2]), Ok(lost_after(7)));
         // Neither has what there was, so somebody else has to say it.
         assert_eq!(end(3, 8, &two), Err(vec![NodeId(3)]));
         let all = [Some(&clean3), Some(&clean7), Some(&dirty4)];
@@ -835,8 +844,7 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_that_is_known_as_one_is_not_in_the_way_of_the_others() {
-        // It has a record that no other member got, and lacks another one.
+    fn a_copy_that_is_known_as_one_is_not_among_the_two() {
         let (copy, other) = (report(true, 6), report(true, 5));
         let more = report(true, 7);
         let end = |proven, others: &[&TailReport]| {
@@ -849,9 +857,10 @@ mod tests {
             end_of(Offset::ZERO, 3, &words)
         };
         assert_eq!(end(6, &[&other]), Ok(kept(6)));
-        assert_eq!(end(7, &[&other]), Ok(kept(5)));
+        // The third is given up. What is left is put together.
+        assert_eq!(end(7, &[&other]), Ok(lost_after(6)));
         assert_eq!(end(6, &[&other, &more]), Ok(kept(6)));
-        assert_eq!(end(7, &[&other, &more]), Ok(kept(5)));
+        assert_eq!(end(7, &[&other, &more]), Ok(kept(7)));
     }
 
     #[test]
@@ -1031,6 +1040,18 @@ mod tests {
             known.merged(Offset::ZERO, Offset::ZERO, &again),
             Ok(known.clone())
         );
+        // A boot that has found damage is never clean again, so whichever of
+        // its words comes first, that one stays.
+        let (whole, damaged) = (report(true, 8), report(false, 4));
+        for said in [[&whole, &damaged], [&damaged, &whole]] {
+            let both = said.iter().fold(MemberEvidence::default(), |known, said| {
+                let answer = answer_of(1, 5, (*said).clone());
+                let merged = known.merged(Offset::ZERO, Offset::ZERO, &answer);
+                merged.expect("no contradiction")
+            });
+            assert_eq!(both.tail.as_ref(), Some(&damaged));
+            assert_eq!(both.reported_by, Some(Slot(5)));
+        }
         // The fence of the first answer stays, and one without a tail takes
         // none away and is no report.
         let mut fence = answer(1, None);
@@ -1083,8 +1104,8 @@ mod tests {
         assert_eq!(after(known, (own, report(true, 5))), refused);
         let known = (later, report(false, 9));
         assert_eq!(after(known, (own, report(true, 8))), refused);
-        // Two reports of one boot may have been given in either order. The
-        // first that came stays, and no order makes these two true.
+        // Two reports of one boot may come in either order. The one that is
+        // not clean stays, and no order makes these two true.
         for boot in [own, later] {
             let whole = || (boot, report(true, 8));
             for said in [report(true, 9), report(true, 7), report(false, 9)] {
@@ -1092,7 +1113,7 @@ mod tests {
                 assert_eq!(after((boot, said), whole()), refused);
             }
             let damaged = || (boot, report(false, 6));
-            assert_eq!(tail(after(whole(), damaged())), report(true, 8));
+            assert_eq!(tail(after(whole(), damaged())), report(false, 6));
             assert_eq!(tail(after(damaged(), whole())), report(false, 6));
         }
         // A clean tail below what the member proved durable is none.
@@ -1155,13 +1176,17 @@ mod tests {
         heard.committed = offset(4);
         let none = BTreeSet::new();
         let active = Some(key().generation);
-        for boot in [2, 6] {
+        let third = Rejected::IncompleteEvidence {
+            missing: vec![NodeId(3)],
+        };
+        // The word of the other member itself is enough. A later process of
+        // its node is one of two, and the copy is not the second.
+        for (boot, expected) in [(2, Ok(kept(5))), (6, Err(third))] {
             let heard = answer_of(2, boot, heard.clone());
             for said in [[&short, &heard], [&heard, &short]] {
                 let epoch = fenced(&[said[0].clone()]);
                 assert_eq!(epoch.would_learn(said[1]), Ok(true));
-                let end = epoch.end_with([said[1]], &none, active);
-                assert_eq!(end, Ok(kept(5)));
+                assert_eq!(epoch.end_with(said, &none, active), expected);
             }
         }
         // One alone says no end, and the member itself cannot have said that.
@@ -1189,21 +1214,28 @@ mod tests {
         };
         let two = [clean(1, 5, 3), clean(2, 5, 5)];
         assert_eq!(end(|_| (), &two), Ok(kept(5)));
-        assert_eq!(end(|epoch| epoch.floor = offset(5), &two), Ok(kept(5)));
         let third = Err(Rejected::IncompleteEvidence {
             missing: vec![NodeId(3)],
         });
         // What is committed or trimmed was held by all of them.
         assert_eq!(end(|epoch| epoch.committed_prefix = offset(6), &two), third);
-        assert_eq!(end(|epoch| epoch.floor = offset(6), &two), third);
+        for floor in [5, 6] {
+            let edit: fn(&mut EpochView) = match floor {
+                5 => |epoch| epoch.floor = offset(5),
+                _ => |epoch| epoch.floor = offset(6),
+            };
+            assert_eq!(end(edit, &two), third);
+        }
         // What a member proved durable was held by that one, which has a copy
-        // now if it ends before that. So the other has none.
+        // now if it ends before that. The other one can have one too.
         let durable = |epoch: &mut EpochView| epoch.durable = vec![offset(0), offset(6)];
-        assert_eq!(end(durable, &two), Ok(kept(3)));
+        assert_eq!(end(durable, &two), third);
         // An earlier word of the same node proves it too.
-        let earlier = clean(2, 4, 6);
-        let three = [two[0].clone(), earlier, two[1].clone()];
-        assert_eq!(end(|_| (), &three), Ok(kept(3)));
+        let mut said = vec![two[0].clone(), clean(2, 4, 6), two[1].clone()];
+        assert_eq!(end(|_| (), &said), third);
+        // Of two that are not known to have one, one has none.
+        said.push(clean(3, 5, 4));
+        assert_eq!(end(|_| (), &said), Ok(kept(4)));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 
-use autobus_core::codec::{Decode, Encode};
+use autobus_core::codec::{Decode, DecodeError, Encode};
 use autobus_core::id::{EpochKey, GenerationId, Incarnation, Member, Offset, Slot};
 use autobus_core::range::{OffsetRange, union};
 use autobus_core::registry::{FenceReceipt, RepairReceipt, TailReport};
@@ -17,10 +17,13 @@ use crate::trim::{Floors, above};
 
 const LOG: &str = "meta.journal";
 const SNAP: &str = "meta.checkpoint";
-// Ends in the number of the format. It counts up with every change of `State`
-// or of an `Entry` that was there before, down to the types in them: their
-// bytes do not say which fields they have, and can be read as others.
-pub(crate) const MAGIC: [u8; 8] = *b"ABMETA03";
+// Ends in the number of the format, which stands for the whole store: this is
+// what a start reads first. It counts up with every change of `State` or of an
+// `Entry`, down to the types in them, as their bytes do not say which fields
+// they have, and can be read as others. It does so with a new kind of entry as
+// well, and with a new format of a block. Whoever does not know the number
+// stops here, before it takes for damaged what it only does not know.
+pub(crate) const MAGIC: [u8; 8] = *b"ABMETA04";
 const HEADER: usize = 28;
 
 #[derive(Clone, Debug)]
@@ -329,6 +332,18 @@ fn frame(seq: u64, body: &[u8]) -> Vec<u8> {
     bytes
 }
 
+// The bytes are as they were written, so if they make no sense it is not
+// because of damage.
+fn read<T: Decode>(name: &str, body: &[u8]) -> io::Result<T> {
+    T::from_slice(body).map_err(|e| {
+        let why = match e {
+            DecodeError::InvalidTag { .. } => "a newer version wrote this: ",
+            _ => "",
+        };
+        invalid(format!("decode {name}: {why}{e}"))
+    })
+}
+
 fn next(input: &mut &[u8], name: &str) -> io::Result<Option<(u64, Vec<u8>)>> {
     parse(input).map_err(|e| context("decode", name, e))
 }
@@ -418,10 +433,7 @@ pub(crate) fn scan(d: &dyn Reads) -> io::Result<Scan> {
             if !slice.is_empty() {
                 return Err(invalid("trailing meta.checkpoint bytes"));
             }
-            (
-                s,
-                State::from_slice(&b).map_err(|e| invalid(format!("decode {SNAP}: {e}")))?,
-            )
+            (s, read(SNAP, &b)?)
         }
     };
     let data = d.read_meta(LOG)?;
@@ -442,8 +454,7 @@ pub(crate) fn scan(d: &dyn Reads) -> io::Result<Scan> {
         if s <= seq {
             continue;
         }
-        let batch =
-            Vec::<Entry>::from_slice(&b).map_err(|e| invalid(format!("decode {LOG}: {e}")))?;
+        let batch: Vec<Entry> = read(LOG, &b)?;
         safe.clone_from(&state.dropped);
         for entry in batch {
             state.apply(entry)?;
@@ -480,14 +491,15 @@ impl Journal {
         d.sync_dir(false)
     }
 
-    pub fn recover(d: &Device, limit: usize) -> io::Result<Self> {
+    /// Goes on with what [`scan`] found.
+    pub fn recover(d: &Device, found: Scan, limit: usize) -> io::Result<Self> {
         let Scan {
             state,
             seq,
             kept,
             safe,
             ..
-        } = scan(d.reads())?;
+        } = found;
         // Even a complete final frame could be in cache after a failed
         // sync. Persist the verified prefix on a fresh inode before use.
         if let Err(e) = finish(replace(d, LOG, &kept)) {

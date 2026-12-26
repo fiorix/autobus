@@ -1,8 +1,8 @@
 #!/bin/sh
 # End-to-end check of one node with the real binary: init, run, publish and
-# read, a graceful restart that loses nothing, an unclean restart that
-# ends in an explicit loss gap, a cluster created and run in one step, and
-# one whose first node has a single role.
+# read, the page with its metrics, a graceful restart that loses nothing, an
+# unclean restart that ends in an explicit loss gap, a cluster created and run
+# in one step, and one whose first node has a single role.
 #
 # The data directory must be on a filesystem the store accepts, so it is
 # created under target/ and not under /tmp.
@@ -13,6 +13,7 @@ cargo build --locked -p autobus
 BIN=$PWD/target/debug/autobus
 DIR=$(mktemp -d "$PWD/target/e2e.XXXXXX")
 PORT=${AUTOBUS_E2E_PORT:-17431}
+METRICS=127.0.0.1:$((PORT + 1))
 NODE=""
 
 cleanup() {
@@ -78,7 +79,7 @@ joined() {
 
 echo "== init"
 "$BIN" init --data "$DIR/data" --advertise "ws://127.0.0.1:$PORT" \
-    --admin-key-out "$DIR/admin.nk" --listen "127.0.0.1:$PORT" \
+    --admin-key-out "$DIR/admin.nk" --listen "127.0.0.1:$PORT" --metrics-listen "$METRICS" \
     --shards 4 --replication 1 2> "$DIR/init.log" || fail "init: $(cat "$DIR/init.log")"
 expect "$(stat -c %a "$DIR/admin.nk")" 600 "admin key mode"
 "$BIN" init --data "$DIR/data" --advertise "ws://127.0.0.1:$PORT" \
@@ -99,8 +100,35 @@ expect "$(joined "$OUT")" "one two " "first read"
 OUT=$(client read invoices)
 expect "$OUT" "" "another queue"
 
+echo "== metrics"
+# The address is the one that init was given, and only that one shows them.
+PAGE=$(curl -sf --max-time 5 "http://$METRICS/metrics") || fail "no metrics: $(cat "$DIR/run.log")"
+for line in \
+    'autobus_node_answers 1' \
+    'autobus_node_ready 1' \
+    'autobus_shard_publishes_total{result="stored"} 2' \
+    'autobus_shard_commit_seconds_count 2'; do
+    echo "$PAGE" | grep -qxF "$line" || fail "not on the page: $line
+$PAGE"
+done
+for part in store registry edge; do
+    echo "$PAGE" | grep -q "^autobus_${part}_" || fail "nothing of the $part on the page"
+done
+echo "$PAGE" | grep -q orders && fail "the name of a queue is on the page"
+curl -sf --max-time 5 "http://127.0.0.1:$PORT/metrics" > /dev/null \
+    && fail "the address for clients shows the metrics"
+code=0
+"$BIN" run --data "$DIR/data" --metrics-listen 0.0.0.0:9100 2> "$DIR/public.log" || code=$?
+expect "$code" 2 "exit code of a run that shows its metrics to everybody"
+
 echo "== graceful restart"
 stop TERM 0
+# The address is the one for clients, so it is taken.
+code=0
+"$BIN" run --data "$DIR/data" --metrics-listen "127.0.0.1:$PORT" 2> "$DIR/taken.log" || code=$?
+expect "$code" 1 "exit code of a run whose address for metrics is taken"
+grep -q "show the metrics on 127.0.0.1:$PORT: " "$DIR/taken.log" \
+    || fail "not said which address is taken: $(cat "$DIR/taken.log")"
 start
 OUT=$(client read orders)
 expect "$(joined "$OUT")" "one two " "read after a graceful restart"
