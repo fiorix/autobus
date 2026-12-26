@@ -230,16 +230,17 @@ fn a_report_is_taken_back_only_when_all_three_paths_work() {
 }
 
 #[test]
-fn only_one_that_votes_can_say_that_it_reaches_nobody() {
+fn only_one_that_votes_can_say_that_it_reaches_too_few() {
     let mut post = Post::new(3, 4);
-    assert_eq!(post.liveness.reaches(), None);
+    let are_too_few = |post: &Post| post.liveness.too_few().map(|few| few.is_some());
+    assert_eq!(are_too_few(&post), None);
     post.quiet_seconds(70);
-    assert_eq!(post.liveness.reaches(), Some(true));
+    assert_eq!(are_too_few(&post), Some(false));
     for node in 1..=4 {
         post.dead.insert(node, Paths::FRESH_DIAL);
     }
     post.quiet_seconds(70);
-    assert_eq!(post.liveness.reaches(), Some(false));
+    assert_eq!(are_too_few(&post), Some(true));
     // It dials nobody any more, and that is no good news.
     let replica = post.rig.view().nodes[&NodeId(ME)].replica;
     for registry in [&mut post.rig.registry, &mut post.rig.restored] {
@@ -247,7 +248,48 @@ fn only_one_that_votes_can_say_that_it_reaches_nobody() {
     }
     post.rig.boot(4);
     post.quiet_seconds(70);
-    assert_eq!(post.liveness.reaches(), None);
+    assert_eq!(are_too_few(&post), None);
+}
+
+/// Then a dial that fails counts for nothing, and the links go on to count.
+#[test]
+fn a_silent_link_is_reported_also_while_too_few_are_reached() {
+    let mut post = Post::new(3, 5);
+    post.quiet_seconds(70);
+    let told = |post: &mut Post, seconds: u32| -> Vec<Command> {
+        let seconds = 0..seconds;
+        seconds.flat_map(|_| post.applied_second()).collect()
+    };
+    let reported = |post: &Post, node: u64| {
+        let view = post.rig.view();
+        let report = view.nodes[&NodeId(node)].suspected_by.get(&NodeId(ME));
+        report.map(|report| report.failed)
+    };
+    // Both of them fail, and a link to one of the two as well.
+    let fresh = Paths::FRESH_DIAL;
+    post.dead.insert(5, fresh);
+    told(&mut post, 70);
+    assert_eq!(reported(&post, 5), Some(fresh));
+    post.dead.insert(4, fresh);
+    told(&mut post, 70);
+    assert_eq!(reported(&post, 4), Some(fresh), "two of four are reached");
+    post.dead.insert(5, fresh.union(Paths::PROBE));
+    post.dead.insert(3, fresh);
+    told(&mut post, 70);
+    let now = [3, 4, 5].map(|node| reported(&post, node));
+    assert_eq!(now, [None, None, Some(Paths::PROBE)]);
+    // Once that link lives again it is like the others, and nobody waits for a
+    // new connection to it.
+    post.dead.insert(5, fresh);
+    assert!(matches!(
+        told(&mut post, 2)[..],
+        [Command::Unsuspect { .. }]
+    ));
+    post.quiet_seconds(200);
+    // Nor does a link that falls silent now hide behind the others.
+    post.dead.insert(4, fresh.union(Paths::HEARTBEAT));
+    told(&mut post, 6);
+    assert_eq!(reported(&post, 4), Some(Paths::HEARTBEAT));
 }
 
 #[test]
@@ -256,7 +298,7 @@ fn a_voter_that_was_in_contact_with_nobody_yet_does_not_look_at_its_dials() {
     post.connected = false;
     post.quiet_seconds(150);
     assert!(post.dials >= 6, "each was dialed twice");
-    assert_eq!(post.liveness.reaches(), None);
+    assert!(post.liveness.too_few().is_none());
 }
 
 /// The links can work again long before anybody tries a new connection.

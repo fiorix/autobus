@@ -2675,6 +2675,15 @@ pub enum SubmitError {
     },
 }
 
+/// How many nodes the new connections of a voter reach.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Reached {
+    /// Those that the last connection worked to.
+    pub nodes: u32,
+    /// How many it dials.
+    pub of: u32,
+}
+
 /// What a [`RegistryClient`] reports, in order.
 #[derive(Clone, Debug)]
 pub enum RegistryEvent {
@@ -2772,14 +2781,14 @@ pub enum RegistryEvent {
         /// What the other one reported, for the same slot.
         theirs: Digest,
     },
-    /// Whether new connections of this voter fail to every node that it
-    /// dials. `true` comes once each of them has failed twice in a row and
-    /// none was reached since the last of them began to, `false` once one is
-    /// reached after that. The fault is as likely here as there, for one
-    /// where a certificate or a name server is not in order. So this voter
-    /// holds no further node for down by such dials. One that failed while
-    /// others could still be reached stays down. Links that are up go on.
-    DialsNobody(bool),
+    /// New connections of this voter reach fewer than half of the other
+    /// nodes, or, with `None`, no longer so few. The fault is then as likely
+    /// here as there, or one that all share, such as certificates that expire
+    /// one after the other. As long as it lasts this voter holds no node for
+    /// down because of such dials, and takes back what it said for that
+    /// reason alone. Links that are up go on, and what they do counts as
+    /// before. It comes again when the number changes.
+    DialsFew(Option<Reached>),
     /// The handle stopped serving for good.
     Halted(HaltReason),
 }

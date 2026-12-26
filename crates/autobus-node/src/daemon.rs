@@ -1692,8 +1692,8 @@ struct Told {
     admins_only: bool,
     links: peers::LinkLog,
     nodes: peers::NodeLog,
-    // Whether no new connection to any node works.
-    nobody: bool,
+    // Whether new connections reach too few nodes to count against any.
+    few: bool,
 }
 
 impl Told {
@@ -1722,7 +1722,7 @@ impl Told {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            let changes = self.nodes.changes(&view, NodeId(me), &refused, self.nobody);
+            let changes = self.nodes.changes(&view, NodeId(me), &refused, self.few);
             changes.into_iter().for_each(notify);
         }
     }
@@ -1747,8 +1747,8 @@ impl Told {
 
     fn alerts(&mut self, handle: &Handle, notify: &impl Fn(Notice)) {
         for alert in handle.take_alerts() {
-            if let Alert::DialsNobody(nobody) = alert {
-                self.nobody = nobody;
+            if let Alert::DialsFew(reached) = alert {
+                self.few = reached.is_some();
             }
             notify(Notice::Alert(alert));
         }

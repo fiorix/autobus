@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use autobus_core::id::{JoinToken, NodeId, Paths};
 use autobus_core::peer::LinkClass;
-use autobus_core::registry::Rejected;
+use autobus_core::registry::{Reached, Rejected};
 use autobus_nats::nkey::encode_user_public_key;
 use autobus_nats::parse_roles;
 use autobus_node::Alert;
@@ -522,14 +522,14 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
                 hex(&theirs.sha256)
             );
         }
-        Notice::Alert(Alert::DialsNobody(true)) => eprintln!(
-            "autobus: ALERT: no new connection of this node works to any other node. \
-             Links that are up go on, and as long as this lasts no further node is \
-             held for down because of it. Look at the certificates, the name server and \
-             the network of this node first"
+        Notice::Alert(Alert::DialsFew(Some(Reached { nodes, of }))) => eprintln!(
+            "autobus: ALERT: new connections of this node reach only {nodes} of {of} other \
+             nodes. Links that are up go on, and as long as fewer than half are reached \
+             this node holds nobody for down because of it. Look at the certificates of \
+             all nodes, and at the name server and the network of this one"
         ),
-        Notice::Alert(Alert::DialsNobody(false)) => {
-            eprintln!("autobus: new connections of this node work again");
+        Notice::Alert(Alert::DialsFew(None)) => {
+            eprintln!("autobus: new connections of this node reach enough other nodes again");
         }
         Notice::KeyTaken { key, error } => {
             let key = encode_user_public_key(key);

@@ -92,8 +92,8 @@ fn brief(event: &RegistryEvent) -> (&'static str, Option<RequestId>, Option<Slot
         RegistryEvent::VotersHoldAll(true) => ("held", None, None),
         RegistryEvent::VotersHoldAll(false) => ("not held", None, None),
         RegistryEvent::ProbeNode { .. } => ("probe", None, None),
-        RegistryEvent::DialsNobody(true) => ("reaches nobody", None, None),
-        RegistryEvent::DialsNobody(false) => ("reaches somebody", None, None),
+        RegistryEvent::DialsFew(Some(_)) => ("reaches too few", None, None),
+        RegistryEvent::DialsFew(None) => ("reaches enough", None, None),
         RegistryEvent::DigestDiffers { .. } => ("differs", None, None),
         RegistryEvent::Halted(_) => ("halted", None, None),
     }
