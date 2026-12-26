@@ -86,6 +86,7 @@ fn build_view(
             cluster_id,
             cluster_version: 1,
             generations: vec![generation],
+            begins: vec![Slot(0)],
             shard_count: 16,
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,
@@ -387,6 +388,7 @@ async fn two_listeners_exchange_store_max_payload_on_data_and_seal_on_control() 
             unavailable: Vec::new(),
             committed: Offset::new(1).expect("o"),
             retained_bytes: (1 << 20) + 64,
+            newest_ms: 0,
         }),
     }));
     n2.peers
