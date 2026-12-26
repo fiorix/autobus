@@ -1,5 +1,6 @@
-//! Evidence for one verification, repair or page. Admission and completion
-//! use the same checks because a view can change while a disk is busy.
+//! Evidence for one verification, repair, page or count. Admission and
+//! completion use the same checks because a view can change while a disk is
+//! busy.
 
 mod pull;
 pub(super) use pull::Pull;
@@ -8,15 +9,20 @@ use std::time::Duration;
 
 use autobus_core::hash::shard_of;
 use autobus_core::id::{Incarnation, Member, NodeId, Offset, Roles};
-use autobus_core::peer::{LinkClass, MAX_RECORD_BYTES, Origin};
+use autobus_core::peer::{LinkClass, MAX_CHUNKED, MAX_RECORD_BYTES, Origin, PAGE_ENVELOPE};
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::{
     Decision, EpochView, Location, NodeState, Phase, RegistryView, RepairReceipt, ShardView,
     Trimmed,
 };
-use autobus_core::store::{LocalStore, ReadOp, Select, Startup, StoreError, StoreOp, StoreReply};
+use autobus_core::store::{
+    CountOf, CountOp, CountPage, LocalStore, ReadOp, Select, Startup, StoreError, StoreOp,
+    StoreReply,
+};
 use autobus_core::time::MonoTime;
-use autobus_core::wire::{DecisionRef, Fetch, RangeCall, RangeDone, RangeError, RangeReply, Reply};
+use autobus_core::wire::{
+    Count, DecisionRef, Fetch, RangeCall, RangeDone, RangeError, RangeReply, Reply,
+};
 
 use crate::{Output, Pending, Replica};
 
@@ -26,6 +32,9 @@ const SCAN_OFFSETS: u64 = 4096;
 // Seal barriers can accumulate behind one flush even when the reader
 // pool is bounded. Include those waiters and unanswered pulls.
 const MAX_RANGES: usize = 64;
+// What the answer to a count takes on a link beside the queues: as much as a
+// page, whether there is more, and what is trimmed or missing.
+const COUNT_ENVELOPE: usize = PAGE_ENVELOPE + 1 + 17 + 4 + 16 * CountPage::MAX_MISSING;
 
 #[derive(Clone, Copy, Debug)]
 enum Step {
@@ -39,6 +48,7 @@ enum Step {
         through: Offset,
         last_ms: u64,
     },
+    // A page or a count: what is released here bounds both.
     Page {
         ids: bool,
     },
@@ -244,8 +254,33 @@ impl Replica {
         self.start(store, now, StoreOp::Read(op), Pending::Range(work), out);
     }
 
+    pub(super) fn on_count(
+        &mut self,
+        store: &mut dyn LocalStore,
+        now: MonoTime,
+        origin: Origin,
+        count: Count,
+        out: &mut Vec<Output>,
+    ) {
+        let work = Work::new(origin, count.call, now, Step::Page { ids: false });
+        let through = match self.check_range(store.startup(), &work) {
+            Ok((_, through)) => through,
+            Err(error) => return work.answer(Err(error), out),
+        };
+        if let CountOf::Queue(queue) = &count.of
+            && shard_of(queue, self.view.cluster.shard_count) != count.call.key.shard
+        {
+            return work.answer(Err(RangeError::Invalid), out);
+        }
+        if self.range_count + self.pulls.len() >= MAX_RANGES {
+            return work.answer(Err(RangeError::Busy), out);
+        }
+        let op = count_request(count, through, work.deadline);
+        self.start(store, now, StoreOp::Count(op), Pending::Range(work), out);
+    }
+
     // Returns how far the stretch can be served, which is less than all of
-    // it only for a page.
+    // it only for a page or a count.
     fn check_range(
         &self,
         startup: &Startup,
@@ -489,13 +524,13 @@ impl Replica {
             // finds what is missing by now, and it is asked for that.
             (Step::Install { .. }, Err(StoreError::Corrupt(_))) => (work.verify(), Step::Verify),
             (Step::Page { .. } | Step::Copy, Ok(StoreReply::Page(page))) => {
-                // Less may be given out than when the read began.
-                let result = match beyond(call.range, through) {
-                    Some(gap) if page.scanned_through > through => {
-                        Err(RangeError::Unavailable(gap))
-                    }
-                    _ => Ok(RangeDone::Page(page)),
-                };
+                let end = page.scanned_through;
+                let result = released(call.range, through, end).map(|()| RangeDone::Page(page));
+                return self.end_range(store, now, work, result, out);
+            }
+            (Step::Page { .. }, Ok(StoreReply::Counted(page))) => {
+                let end = page.scanned_through;
+                let result = released(call.range, through, end).map(|()| RangeDone::Counted(page));
                 return self.end_range(store, now, work, result, out);
             }
             (_, Err(error)) => {
@@ -517,6 +552,14 @@ impl Replica {
 // The part of `range` that lies past `limit`.
 fn beyond(range: OffsetRange, limit: Offset) -> Option<OffsetRange> {
     OffsetRange::new(range.first().max(limit.next()?), range.last())
+}
+
+// Less may be given out than when the read of `range` through `end` began.
+fn released(range: OffsetRange, through: Offset, end: Offset) -> Result<(), RangeError> {
+    match beyond(range, through) {
+        Some(gap) if end > through => Err(RangeError::Unavailable(gap)),
+        _ => Ok(()),
+    }
 }
 
 // The first part of `range` that the decided epoch does not have.
@@ -568,10 +611,28 @@ fn missing(locations: &[Location], node: NodeId, range: OffsetRange) -> Option<O
     OffsetRange::new(next, range.last())
 }
 
+fn before_first(range: OffsetRange) -> Offset {
+    Offset::new(range.first().get() - 1).expect("the first record offset is positive")
+}
+
+// The store bounds the work for one answer, however long the stretch is.
+pub(super) fn count_request(count: Count, through: Offset, deadline: MonoTime) -> CountOp {
+    let mut of = count.of;
+    if let CountOf::Names { max_bytes, .. } = &mut of {
+        *max_bytes = (*max_bytes).min((MAX_CHUNKED - COUNT_ENVELOPE) as u64);
+    }
+    CountOp {
+        key: count.call.key,
+        after: before_first(count.call.range),
+        through,
+        of,
+        deadline,
+    }
+}
+
 pub(super) fn page_request(fetch: Fetch, deadline: MonoTime) -> ReadOp {
     let call = fetch.call;
-    let after =
-        Offset::new(call.range.first().get() - 1).expect("the first record offset is positive");
+    let after = before_first(call.range);
     let through = Offset::new(after.get() + call.range.len().min(SCAN_OFFSETS))
         .expect("the page ends within the requested range");
     ReadOp {

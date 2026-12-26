@@ -1,8 +1,8 @@
 use super::*;
 use autobus_core::range::{LossRange, OffsetRange};
 use autobus_core::registry::{Decision, Location};
-use autobus_core::store::{ReadItems, ReadPage, Select};
-use autobus_core::wire::{DecisionRef, Fetch, RangeCall, RangeDone, RangeError};
+use autobus_core::store::{CountOf, CountPage, QueueCount, ReadItems, ReadPage, Select};
+use autobus_core::wire::{Count, DecisionRef, Fetch, RangeCall, RangeDone, RangeError};
 use autobus_storage::Fault;
 
 fn span(first: u64, last: u64) -> OffsetRange {
@@ -129,6 +129,7 @@ impl Host {
         let call = match &request {
             Request::Verify(call) => *call,
             Request::Fetch(fetch) => fetch.call,
+            Request::Count(count) => count.call,
             _ => unreachable!(),
         };
         self.out.clear();
@@ -136,11 +137,58 @@ impl Host {
         self.receive(link, call)
     }
 
+    // A count of the same stretch goes as far, and is refused there for the
+    // same reason.
     fn page(&mut self, request: Fetch) -> Result<ReadPage, RangeError> {
-        let RangeDone::Page(page) = self.query(Request::Fetch(request))? else {
-            panic!("expected a page");
-        };
-        Ok(page)
+        if let Select::Queue(queue) = &request.select
+            && request.max_items > 0
+        {
+            let count = Count {
+                call: request.call,
+                of: CountOf::Queue(queue.clone()),
+            };
+            let paged = self.goes_to(Request::Fetch(request.clone()));
+            // A record can be too large for a page and still count.
+            if !matches!(paged, (_, Some(RangeError::TooLarge { .. }))) {
+                assert_eq!(self.goes_to(Request::Count(count)), paged);
+            }
+        }
+        match self.query(Request::Fetch(request))? {
+            RangeDone::Page(page) => Ok(page),
+            other => panic!("expected a page and not {other:?}"),
+        }
+    }
+
+    // Asks again behind each answer. Returns where the last one ends, and
+    // what is said behind that if it is not all of the stretch.
+    fn goes_to(&mut self, mut request: Request) -> (Option<Offset>, Option<RangeError>) {
+        let mut end = None;
+        loop {
+            let through = match self.query(request.clone()) {
+                Ok(RangeDone::Page(page)) => page.scanned_through,
+                Ok(RangeDone::Counted(page)) => page.scanned_through,
+                Ok(other) => panic!("neither a page nor a count: {other:?}"),
+                Err(error) => return (end, Some(error)),
+            };
+            end = Some(through);
+            let (Request::Fetch(Fetch { call, .. }) | Request::Count(Count { call, .. })) =
+                &mut request
+            else {
+                unreachable!()
+            };
+            let Some(rest) = OffsetRange::after(through, call.range.last()) else {
+                return (end, None);
+            };
+            assert!(rest.first() > call.range.first());
+            call.range = rest;
+        }
+    }
+
+    fn count(&mut self, request: Count) -> Result<CountPage, RangeError> {
+        match self.query(Request::Count(request))? {
+            RangeDone::Counted(page) => Ok(page),
+            other => panic!("expected a count and not {other:?}"),
+        }
     }
 
     // The page ends right in front of `gap` with nothing of it, and whoever
@@ -468,5 +516,6 @@ fn a_page_reserves_the_largest_envelope_and_bounds_empty_scans() {
 }
 
 mod checks;
+mod counts;
 mod generations;
 mod repair;

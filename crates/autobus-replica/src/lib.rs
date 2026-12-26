@@ -185,6 +185,7 @@ impl Replica {
                 self.on_verify(store, now, origin, repair.call, Some(repair.source), out)
             }
             Request::Fetch(fetch) => self.on_fetch(store, now, origin, fetch, out),
+            Request::Count(count) => self.on_count(store, now, origin, count, out),
         }
     }
 
