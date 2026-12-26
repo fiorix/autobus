@@ -1,6 +1,6 @@
 //! Records that a disk loses, up to the point where the node has them again.
 
-use autobus_core::registry::EpochView;
+use autobus_core::registry::{Concern, EpochView, Rejected};
 
 use super::*;
 
@@ -8,10 +8,14 @@ const NAME: &str = "orders";
 
 impl Cluster {
     // Three records, in an epoch that has ended since and is on record as
-    // held by all three nodes. Every node has compared what it holds. Each
+    // held by all nodes. Every node has compared what it holds. Each
     // record is in a block of its own, as damage takes a whole block.
     fn with_an_epoch_that_ended() -> Self {
-        let mut cluster = Self::new();
+        Self::of_nodes_with_records(3)
+    }
+
+    fn of_nodes_with_records(count: usize) -> Self {
+        let mut cluster = Self::of(count);
         for _ in 0..3 {
             cluster.publish(3, NAME, None).expect("acknowledged");
             cluster.pass(2_000);
@@ -21,13 +25,15 @@ impl Cluster {
     }
 
     fn end_epoch(&mut self) {
-        self.stop(2);
-        self.start(2);
+        let count = self.members.len();
+        let member = self.first_epoch().replicas[1].node.0;
+        self.leave(member, &mut BTreeMap::new());
+        self.start(member);
         self.pass_until(500, 30_000, "all copies on record", |cluster| {
             let first = cluster.first_epoch();
-            let all = [NodeId(1), NodeId(2), NodeId(3)];
-            let has = |node: &NodeId| first.locations.iter().any(|copy| copy.node == *node);
-            first.phase == Phase::Recovered && all.iter().all(has) && cluster.all_compared()
+            first.phase == Phase::Recovered
+                && cluster.holders().len() == count
+                && cluster.all_compared()
         });
     }
 
@@ -35,6 +41,12 @@ impl Cluster {
         let view = self.view();
         let shard = view.shard(shard_of(&queue(NAME), SHARDS));
         (*shard.expect("a shard").epochs[0]).clone()
+    }
+
+    fn holders(&self) -> Vec<u64> {
+        let first = self.first_epoch();
+        let holders: BTreeSet<_> = first.locations.iter().map(|copy| copy.node.0).collect();
+        holders.into_iter().collect()
     }
 
     fn all_compared(&self) -> bool {
@@ -190,6 +202,61 @@ fn what_nobody_surely_has_is_waited_for() {
     for node in 1..=3 {
         assert_eq!(cluster.read(node, NAME), ["1:1", "1:2", "1:3"]);
     }
+}
+
+/// The registry has all four nodes on record as holders. While all others lack
+/// a record one of them has the only copy, and is not taken away unasked.
+#[test]
+fn a_node_has_the_last_copy_as_long_as_the_others_lack_it() {
+    let mut cluster = Cluster::of_nodes_with_records(4);
+    let (last, others) = (1, [2, 3, 4]);
+    let block = |cluster: &mut Cluster| {
+        let command = Command::Block {
+            by: ADMIN,
+            node: NodeId(last),
+            expect: cluster.view().nodes[&NodeId(last)].changed,
+            force: false,
+        };
+        let through = cluster.core(2);
+        through.admin(900, ADMIN, command);
+        cluster.settle();
+        let mut answers = cluster.core(2).take_answers();
+        match answers.pop() {
+            Some((900, Answer::Outcome(Ok(said)))) => said.map(|_| ()),
+            other => panic!("{other:?}"),
+        }
+    };
+    cluster.crash(last);
+    for node in &others {
+        cluster.crash(*node);
+        assert!(cluster.damage_nth(*node, 1));
+    }
+    for node in &others {
+        cluster.start(*node);
+    }
+    cluster.pass_until(100, 60_000, "all others have compared", |cluster| {
+        // The one that was a spare has all three in one block.
+        let lacks = |node: &u64| {
+            let lacks = cluster.lacks(*node);
+            lacks
+                .iter()
+                .any(|(first, last)| (*first..=*last).contains(&2))
+        };
+        let view = cluster.view();
+        let mut nodes = view.nodes.iter().filter(|(id, _)| id.0 != last);
+        let shard = view.shard(shard_of(&queue(NAME), SHARDS));
+        others.iter().all(lacks)
+            && nodes.all(|(_, node)| node.compared)
+            && shard.expect("a shard").unresolved().next().is_none()
+    });
+    let concerns = vec![Concern::HidesLastCopy { shards: 1 }];
+    assert_eq!(block(&mut cluster), Err(Rejected::Unsafe { concerns }));
+    cluster.start(last);
+    // Those that ask each other in vain do not wait for long with it.
+    cluster.pass_until(100, 20_000, "all have it again", |cluster| {
+        others.iter().all(|node| cluster.lacks(*node).is_empty()) && cluster.all_compared()
+    });
+    assert_eq!(block(&mut cluster), Ok(()));
 }
 
 /// Before records are given up every node reads what it has of them. One that
