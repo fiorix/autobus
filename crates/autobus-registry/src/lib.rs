@@ -9,7 +9,8 @@
 //! reaches the others through an [`Outbox`] and is reached through its
 //! [`Inbox`]. [`TickTimer`] tells its host when to advance registry time.
 //!
-//! [`inspect`] looks into the directory of a registry that does not run.
+//! [`inspect`](inspect()) looks into the directory of a registry that does
+//! not run.
 
 #![warn(missing_docs)]
 

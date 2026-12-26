@@ -157,7 +157,7 @@ impl LocalRegistry {
     /// If this fails or the process dies, `dir` holds either the whole
     /// registry or none.
     ///
-    /// `genesis` and `snapshot` are what [`rewrite`](crate::rewrite) made,
+    /// `genesis` and `snapshot` are what [`rewrite`](crate::rewrite()) made,
     /// and `replica` is the member ID of the node in there. A snapshot of
     /// anything else, or in which the node may not take part, is
     /// [`Unfit`](OpenError::Unfit), and nothing is written. All nodes have to
