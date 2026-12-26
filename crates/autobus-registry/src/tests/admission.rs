@@ -12,6 +12,7 @@ use super::*;
 use crate::engine::{Engine, Seat};
 use crate::state::Key;
 use crate::testing::disk::{Memory, aftermaths};
+use crate::testing::next_generation;
 use crate::{Admitted, OpenError, PullError, Snapshot, Weather, token_hash};
 
 const TOKEN: TokenId = TokenId([0x70; 16]);
@@ -96,6 +97,7 @@ fn a_token_is_created_once_by_an_admin() {
     for (command, reason) in [
         (as_stranger(&good), Rejected::NotPermitted),
         (token(5_000, 0, Roles::STORAGE), Rejected::Invalid),
+        (token(5_000, 1, Roles::NONE), Rejected::Invalid),
         (token(0, 2, Roles::STORAGE), Rejected::TokenRefused),
         (token(700, 2, Roles::STORAGE), Rejected::TokenRefused),
         (
@@ -158,7 +160,7 @@ fn a_token_is_created_once_by_an_admin() {
 fn a_token_admits_as_many_nodes_as_it_says_until_it_expires() {
     let mut rig = Rig::new(1, 1, 1);
     let refused = Err(Rejected::TokenRefused);
-    assert_eq!(rig.run(admit(2, Roles::NONE)), refused, "no such token");
+    assert_eq!(rig.run(admit(2, Roles::STORAGE)), refused, "no such token");
     rig.run(token(5_000, 2, Roles::STORAGE)).expect("created");
     assert_eq!(rig.run(admit(2, Roles::ALL)), refused, "too many roles");
     assert_eq!(rig.run(admit(2, Roles::SEQUENCER)), refused, "another role");
@@ -179,7 +181,9 @@ fn a_token_admits_as_many_nodes_as_it_says_until_it_expires() {
     assert_eq!(view.tokens[&TOKEN].uses_left, 1);
 
     // Two at once share what is left, in their order.
-    let both = vec![admit(3, Roles::NONE), admit(4, Roles::STORAGE)];
+    let nothing = Err(Rejected::Invalid);
+    assert_eq!(rig.run(admit(3, Roles::NONE)), nothing, "for no role");
+    let both = vec![admit(3, Roles::STORAGE), admit(4, Roles::STORAGE)];
     let from = Some(rig.incarnation(1));
     let outcomes = rig.entry(from, both).outcomes;
     assert_eq!(outcomes, [identity(3), refused.clone()]);
@@ -645,7 +649,8 @@ fn a_node_joins_only_from_a_registry_whose_parts_agree() {
     let edits: [(&str, Edit); 8] = [
         ("another cluster", |s| s.cluster.id.0[0] ^= 1),
         ("another generation", |s| {
-            s.cluster.generations.push(GenerationId([0x22; 16]));
+            let last = s.nodes.values().map(|node| node.changed).max();
+            next_generation(s, last.expect("a node"), GenerationId([0x22; 16]));
         }),
         ("another registry", |s| {
             s.cluster.voters = vec![ReplicaId(3)];
@@ -674,6 +679,16 @@ fn a_node_joins_only_from_a_registry_whose_parts_agree() {
     for (why, edit) in edits {
         unfit(second(), state_of(edit), why);
     }
+    // Its store has run, and nobody here knows of that.
+    let ran = Admitted {
+        last_boot: Some(Incarnation {
+            generation: second().genesis.generation,
+            node: second().node,
+            boot_slot: Slot(1),
+        }),
+        ..second()
+    };
+    unfit(ran, state_of(|_| {}), "has run as another boot");
     let with = |through: Slot, state: &Bytes, core: &Bytes| Snapshot {
         through,
         state: state.clone(),

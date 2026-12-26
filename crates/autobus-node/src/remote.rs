@@ -4,6 +4,8 @@
 //! be released it knows from the registry and from the sequencer of the
 //! open epoch. Where the records are, the registry says too.
 
+use std::collections::BTreeSet;
+
 use autobus_core::id::{Incarnation, NodeId, Offset};
 use autobus_core::range::{OffsetRange, union};
 use autobus_core::registry::{EpochView, NodeState, Phase, RegistryView};
@@ -54,11 +56,10 @@ pub(crate) fn holders(
         if *id == me && !recovered {
             held = held.map(|last| saved.map_or(last, |cap| cap.min(last)));
         }
-        let boot = node.boot.map(|boot_slot| Incarnation {
-            generation,
-            node: *id,
-            boot_slot,
-        });
+        // One that has not run since the cluster was recovered cannot answer.
+        let boot = view
+            .incarnation(*id)
+            .filter(|boot| boot.generation == generation);
         let gone = matches!(node.state, NodeState::Blocked | NodeState::Removed);
         if let Some((boot, last)) = boot.zip(held)
             && last >= wanted.first()
@@ -75,6 +76,20 @@ pub(crate) fn holders(
     }
     found.sort_by_key(|(rank, holder)| (*rank, holder.boot.node));
     found.into_iter().map(|(_, holder)| holder).collect()
+}
+
+/// Where in `wanted` the next copy begins, if nobody has its first offset.
+/// Those of the nodes in `failed` do not count.
+pub(crate) fn next_copy(
+    epoch: &EpochView,
+    wanted: OffsetRange,
+    failed: &BTreeSet<NodeId>,
+) -> Option<Offset> {
+    let copies = epoch.locations.iter();
+    let copies = copies.filter(|copy| !failed.contains(&copy.node));
+    let starts = copies.map(|copy| copy.range.first());
+    let within = starts.filter(|at| *at > wanted.first() && *at <= wanted.last());
+    within.min().filter(|_| epoch.phase == Phase::Recovered)
 }
 
 /// Whether `page` can be an answer to `op`. A page of the own store is
@@ -188,6 +203,7 @@ mod tests {
                 cluster_id: ClusterId([1; 16]),
                 cluster_version: 1,
                 generations: vec![GENERATION],
+                begins: vec![Slot(0)],
                 shard_count: 1,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,

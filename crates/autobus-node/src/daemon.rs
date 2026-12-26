@@ -1093,7 +1093,20 @@ pub async fn run(
         Box::new(wire.clone()),
         wakeup.waker(),
     )
-    .map_err(|error| failed("open the registry in", &registry_dir, format!("{error:?}")))?;
+    .map_err(|error| {
+        let help = match error {
+            OpenError::Missing | OpenError::Corrupt(_) => {
+                ". autobus local rebind-registry has the node go on with another one, if it \
+                 does not vote"
+            }
+            _ => "",
+        };
+        failed(
+            "open the registry in",
+            &registry_dir,
+            format!("{error}{help}"),
+        )
+    })?;
     let inbox = registry.inbox();
     let view = registry.view();
     // Before the store is started or anything is proposed, the registry must
@@ -1133,9 +1146,8 @@ pub async fn run(
     // The store also remembers the last boot it began. A registry that
     // does not know that boot, or shows an older one, has lost it, even
     // if no marker of the store names a later slot.
-    let registered = view.nodes.get(&node_id).and_then(|known| known.boot);
     if let Some(last) = store.startup().last_boot
-        && !holds_boot(&view.cluster.generations, view.applied, registered, last)
+        && !holds_boot(&view, last)
     {
         return Err(failed(
             "open the registry in",
@@ -1259,7 +1271,7 @@ pub async fn run(
     // A look that was missed is not made up for: the next one finds the
     // same state.
     look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let granting = hand_in(grants, |id, key| handle.grant(id, key), &notify);
+    let granting = hand_in(grants, |grant| handle.grant(grant), &notify);
     let mut granted = false;
     tokio::pin!(shutdown, granting);
     let ended = loop {
@@ -1399,6 +1411,14 @@ pub async fn run(
              and a join token"
                 .to_owned(),
         )),
+        (Status::Halted(HaltReason::Rebound { replica }), _) => Err(Error::new(format!(
+            "the cluster gave this node the member ID {} in place of {}, and takes nothing from \
+             the old one. If local rebind-registry was cut off in {}, run it again to finish it. \
+             If the node goes on elsewhere, this is an old copy of it and must not run",
+            replica.0,
+            node.replica,
+            data.display(),
+        ))),
         (other, _) => Err(Error::new(
             hung(other, data, &meta).unwrap_or_else(|| format!("the node ended as {other:?}")),
         )),
@@ -1422,19 +1442,12 @@ fn teardown(status: Status) -> (Duration, Status) {
     }
 }
 
-// Whether a registry that has applied the slots through `applied`, and shows
-// `registered` as the boot of this node, can have the boot `last` in its
-// history. Slots go on from one generation to the next. Only the boot of the
-// newest generation is still shown.
-fn holds_boot(
-    generations: &[GenerationId],
-    applied: Slot,
-    registered: Option<Slot>,
-    last: Incarnation,
-) -> bool {
-    let is_shown = generations.last() != Some(&last.generation)
-        || registered.is_some_and(|slot| slot >= last.boot_slot);
-    generations.contains(&last.generation) && last.boot_slot <= applied && is_shown
+// Whether `last` is in the history of this registry. The node can have booted
+// again since: it shows the last boot of each node, whatever its generation.
+fn holds_boot(view: &RegistryView, last: Incarnation) -> bool {
+    let known = view.nodes.get(&last.node).and_then(|node| node.boot);
+    known >= Some(last.boot_slot)
+        && view.cluster.generation_at(last.boot_slot) == Some(last.generation)
 }
 
 // What an operator is told of a node that ended because a disk hangs.
@@ -1658,13 +1671,15 @@ pub enum Notice {
         /// Why its file is still there. The next start removes it.
         error: Option<String>,
     },
-    /// An admin key that an operator left with this node does not count. It
-    /// stays where it is for the next start.
-    KeyWaits {
+    /// An admin key that an operator left with this node does not count, also
+    /// not with the next start.
+    KeyRefused {
         /// The key.
         key: ClientKey,
         /// What speaks against it.
         reason: Rejected,
+        /// Why its file is still there. The next start tries it once more.
+        error: Option<String>,
     },
     /// A file with an admin key was not read, or is not one that this node
     /// wrote. It stays where it is.
@@ -1723,22 +1738,35 @@ mod tests {
             node: NodeId(1),
             boot_slot: Slot(slot),
         };
-        let holds = |registered: Option<u64>, last| {
-            holds_boot(&[old, new], Slot(40), registered.map(Slot), last)
+        // The new generation begins with slot 41.
+        let mut view = cluster(&[1], None);
+        view.cluster = Arc::new(ClusterView {
+            generations: vec![old, new],
+            begins: vec![Slot(1), Slot(41)],
+            ..(*view.cluster).clone()
+        });
+        let mut holds = |known: Option<u64>, last| {
+            let nodes = Arc::make_mut(&mut view.nodes);
+            let node = nodes.get_mut(&NodeId(1)).expect("the first node");
+            node.boot = known.map(Slot);
+            holds_boot(&view, last)
         };
-        // Of the newest generation the last boot of the node is shown. A
-        // later one can have been proposed by a start that did not get on.
-        assert!(holds(Some(30), boot(new, 30)));
-        assert!(holds(Some(35), boot(new, 30)));
-        assert!(!holds(Some(29), boot(new, 30)));
-        assert!(!holds(None, boot(new, 30)));
-        // Of the one before it nothing is shown any more, and the slot tells
-        // whether the registry can know of it.
-        assert!(holds(None, boot(old, 30)));
-        assert!(holds(Some(35), boot(old, 40)));
-        assert!(!holds(Some(35), boot(old, 41)));
+        // A later one can have been proposed by a start that did not get on.
+        assert!(holds(Some(50), boot(new, 50)));
+        assert!(holds(Some(55), boot(new, 50)));
+        assert!(!holds(Some(49), boot(new, 50)));
+        assert!(!holds(None, boot(new, 50)));
+        // The same goes for a node that has not run in the new generation,
+        // and for one that has.
+        assert!(holds(Some(30), boot(old, 30)));
+        assert!(holds(Some(50), boot(old, 30)));
+        assert!(!holds(Some(29), boot(old, 30)));
+        // The old generation had more slots, and this history does not know
+        // what was in them.
+        assert!(!holds(Some(50), boot(old, 41)));
+        assert!(!holds(Some(50), boot(new, 40)));
         // Nothing leads from a generation that the registry never had.
-        assert!(!holds(Some(35), boot(other, 30)));
+        assert!(!holds(Some(50), boot(other, 30)));
     }
 
     fn ready(gains: u64) -> Readiness {

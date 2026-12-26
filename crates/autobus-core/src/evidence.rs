@@ -347,6 +347,7 @@ mod tests {
             unavailable: Vec::new(),
             committed: Offset::ZERO,
             retained_bytes: 100 * tail,
+            newest_ms: 0,
         }
     }
 

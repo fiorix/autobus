@@ -63,10 +63,26 @@ fn bootstrap_creates_the_cluster_once() {
     assert!(view.shards.iter().all(|shard| shard.current.is_none()));
 }
 
+/// Has nobody wait for longer than is always allowed.
+pub(super) fn shortest(settings: &mut Settings) {
+    settings.liveness_interval_ms = 100;
+    settings.tick_interval_ms = 100;
+    settings.max_tick_delta_ms = 100;
+    settings.follow_interval_ms = 100;
+    settings.store_timeout_ms = 100;
+    settings.node_timeout_ms = 1_000;
+    settings.lag_reply_budget_ms = 1_000;
+    settings.recovery_takeover_timeout_ms = 1_000;
+    settings.fresh_dial_interval_ms = 1_000;
+    settings.reseat_cooldown_ms = 0;
+    settings.placement_holddown_ms = 0;
+    settings.seal_clean_wait_ms = 0;
+}
+
 #[test]
 fn bootstrap_refuses_values_outside_their_bounds() {
     type Edit = fn(&mut Bootstrap);
-    let edits: [Edit; 21] = [
+    let edits: [Edit; 30] = [
         |b| b.cluster_version = 0,
         |b| b.cluster_version = 2,
         |b| b.shard_count = 0,
@@ -76,11 +92,24 @@ fn bootstrap_refuses_values_outside_their_bounds() {
         |b| b.url = String::new(),
         |b| b.url = "u".repeat(2_049),
         |b| b.zone = Some(String::new()),
+        |b| b.roles = Roles::NONE,
         |b| b.weight = 0,
         |b| b.weight = 65,
         |b| b.settings.replication = 2,
         |b| b.settings.tick_interval_ms = 0,
         |b| b.settings.max_tick_delta_ms = 0,
+        // What would shut everybody out, or end every epoch at once.
+        |b| b.settings.liveness_interval_ms = 99,
+        |b| b.settings.tick_interval_ms = 99,
+        |b| b.settings.follow_interval_ms = 99,
+        |b| b.settings.store_timeout_ms = 99,
+        |b| b.settings.lag_reply_budget_ms = 999,
+        |b| b.settings.recovery_takeover_timeout_ms = 999,
+        |b| b.settings.fresh_dial_interval_ms = 999,
+        |b| {
+            shortest(&mut b.settings);
+            b.settings.node_timeout_ms = 999;
+        },
         // One day is the longest that anybody waits for anything.
         |b| b.settings.reseat_cooldown_ms = 86_400_001,
         |b| b.settings.store_timeout_ms = b.settings.node_timeout_ms,

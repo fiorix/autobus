@@ -725,12 +725,12 @@ struct Damage {
 
 /// Settings with which nodes are quicker or slower to give each other up.
 fn other_timing(random: &mut Random) -> SettingsChange {
-    let node_timeout_ms = [400, 1_000, 2_500][random.below(3) as usize];
+    let node_timeout_ms = [1_000, 2_500, 5_000][random.below(3) as usize];
     SettingsChange {
         node_timeout_ms: Some(node_timeout_ms),
         store_timeout_ms: Some(node_timeout_ms / 2),
         liveness_interval_ms: Some(node_timeout_ms / [3, 10][random.below(2) as usize]),
-        follow_interval_ms: Some([50, 200, 1_000][random.below(3) as usize]),
+        follow_interval_ms: Some([100, 200, 1_000][random.below(3) as usize]),
         tick_interval_ms: Some([100, 1_000][random.below(2) as usize]),
         ..SettingsChange::default()
     }
@@ -1507,7 +1507,7 @@ fn a_voter_goes_on_only_from_a_state_of_its_own_cluster() {
         ),
         (
             "another generation",
-            Some(|s| s.cluster.generations.push(GenerationId([0xee; 16]))),
+            Some(|s| s.cluster.generations[0].id = GenerationId([0xee; 16])),
             false,
         ),
     ];

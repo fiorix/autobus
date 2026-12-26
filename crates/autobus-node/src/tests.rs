@@ -314,8 +314,9 @@ struct Stepped {
     shutdown: Option<Ticket>,
     // How often a shutdown was accepted.
     shutdowns: u32,
-    // How often a read was asked for.
+    // How often a read was asked for, and by when the last one had to end.
     reads: u32,
+    read_until: MonoTime,
     // A read of message IDs is answered at once, as the store does from
     // what it still holds in memory: one ID a page, for the next offset.
     instant_ids: bool,
@@ -344,6 +345,7 @@ impl Stepped {
             shutdown: None,
             shutdowns: 0,
             reads: 0,
+            read_until: MonoTime::ZERO,
             instant_ids: false,
             instant_pages: 0,
             busy_with_counts: false,
@@ -367,8 +369,9 @@ impl LocalStore for Stepped {
         if matches!(op, StoreOp::Count(_)) && self.busy_with_counts {
             return Err(StoreError::Busy);
         }
-        if matches!(op, StoreOp::Read(_)) {
+        if let StoreOp::Read(read) = &op {
             self.reads += 1;
+            self.read_until = read.deadline;
         }
         if let StoreOp::Read(read) = &op
             && self.instant_ids
@@ -855,12 +858,12 @@ fn a_difference_the_registry_finds_while_it_is_ended_is_the_last_thing_told() {
 
 #[test]
 fn contact_is_proved_at_the_interval_the_cluster_sets() {
-    // A node timeout far below a second. Proofs asked for once a second
-    // would leave most of every second without one.
+    // The shortest node timeout there is. Proofs asked for once a second
+    // would leave the node without one now and then.
     let mut machine = Machine::created_with(Settings {
         replication: 1,
         liveness_interval_ms: 100,
-        node_timeout_ms: 300,
+        node_timeout_ms: 1_000,
         store_timeout_ms: 200,
         ..Settings::default()
     });
@@ -885,7 +888,7 @@ fn contact_is_proved_at_the_interval_the_cluster_sets() {
     // The answers stop. The last proof holds for the node timeout from
     // when it was asked for, and no longer.
     machine.durable.borrow_mut().hold_barriers = true;
-    machine.pass(199);
+    machine.pass(899);
     assert!(machine.core().is_ready());
     machine.pass(101);
     assert!(!machine.core().is_ready());

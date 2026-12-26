@@ -45,7 +45,7 @@ use autobus_shard::reader::{Reader, Step};
 use autobus_shard::replica::{self, Replica};
 use autobus_shard::sequencer::{self, IdReadiness, Limits, Sequencer, Token};
 
-use crate::count::Counted;
+use crate::count::{About, Counted};
 use crate::disk::Watch;
 use crate::holdings::{self, Holdings};
 use crate::remote::{Holder, answers, holders};
@@ -395,6 +395,9 @@ enum Question {
     Removal(AskId, Box<Command>),
     // A read from a cursor that this node knows nothing of.
     Cursor(ReadId),
+    // A count. It says that nothing is missing, so it has to know of every
+    // epoch in which something can have been acknowledged.
+    Count(CountId),
 }
 
 // A read on its way to its start.
@@ -463,6 +466,8 @@ pub struct Core<S, R, C> {
     taken_seq: u64,
     // The nodes that took too long with a page, this one among them.
     slow: Slow,
+    // Counts that wait for a proved view, and until when each may take.
+    count_next: BTreeMap<CountId, (About, MonoTime)>,
     counts: BTreeMap<CountId, Counting>,
     counted: Vec<(CountId, Result<Counted, ReadError>)>,
     // The scans of earlier message IDs, by the epoch whose sequencer they
@@ -684,6 +689,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             taken: BTreeMap::new(),
             taken_seq: 0,
             slow: Slow::default(),
+            count_next: BTreeMap::new(),
             counts: BTreeMap::new(),
             counted: Vec::new(),
             id_scans: BTreeMap::new(),
@@ -744,6 +750,19 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let reads = self.asking.values().map(|asking| asking.id);
         let counts = self.counts.values().flat_map(Counting::asked);
         reads.chain(counts).next()
+    }
+
+    // How many of those a count waits on.
+    #[cfg(test)]
+    pub(crate) fn asked_commits(&self) -> usize {
+        self.counts.values().flat_map(Counting::asked).count()
+    }
+
+    // Has this node see another registry than there is, until it hears of the
+    // next change.
+    #[cfg(test)]
+    pub(crate) fn edit_view(&mut self, edit: impl FnOnce(&mut RegistryView)) {
+        edit(Arc::make_mut(&mut self.view));
     }
 
     // Has this node vouch for its own copy of `key` only that far, as after
@@ -1223,6 +1242,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 let Some(process) = &mut self.process else {
                     return;
                 };
+                let may_commit = matches!(request, Request::Store(_) | Request::Commit(_));
                 let mut out = Vec::new();
                 process
                     .replica
@@ -1230,7 +1250,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 self.route_replica(out);
                 // A store or a commit may have moved what this member
                 // knows as committed, which a waiting read goes by.
-                self.wake_reads();
+                if may_commit {
+                    self.wake_reads();
+                }
             }
             PeerMessage::Reply(reply) => {
                 // A durability report travels on a link its sender
@@ -1713,8 +1735,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     Question::Rehearsal(ask, _) | Question::Removal(ask, _) => {
                         self.not_proposed(ask);
                     }
-                    // The read has ended with the others.
-                    Question::Cursor(_) => {}
+                    // These have ended with the others of their kind.
+                    Question::Cursor(_) | Question::Count(_) => {}
                 }
             }
             for (_, ask) in std::mem::take(&mut self.rehearsed) {
@@ -1835,6 +1857,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                         }
                     }
                 }
+                Question::Count(id) => self.begin_count(id, proved),
             }
         }
         self.prove_fresh();
@@ -1943,7 +1966,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let queue = &opening.request.queue;
         let shard = shard_of(queue, self.view.cluster.shard_count);
         if self.outside(shard).is_some() {
-            let asked = self.ask_commit(shard);
+            let asked = self.ask_commit(shard, None);
             let asking = Asking {
                 shard,
                 id: asked,
@@ -2020,12 +2043,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     // only copy here. It ends there for a reader. Of any other epoch the
     // rest is somewhere else.
     fn vouched(&self, shard: &ShardView) -> BTreeMap<EpochKey, Offset> {
-        let mut alone = self.saved_commits.clone();
-        alone.retain(|key, _| {
-            let epoch = shard.epoch(*key);
-            epoch.is_some_and(|epoch| epoch.replicas.len() == 1)
-        });
-        alone
+        let alone = shard.epochs.iter().filter(|e| e.replicas.len() == 1);
+        let saved = alone.filter_map(|e| Some((e.key, *self.saved_commits.get(&e.key)?)));
+        saved.collect()
     }
 
     // Whether a read stops at `at` because this node has the only copy of an
@@ -3029,13 +3049,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             let from = shard.and_then(|shard| {
                 let wanted = OffsetRange::after(op.after, op.through)?;
                 let found = holders(&view, shard.epoch(epoch)?, wanted, me, None);
-                let holder = self.slow.last(found, now).find(|holder| {
-                    let node = &holder.boot.node;
-                    !scan.failed.contains(node) && !scan.silent.contains(node)
-                });
-                Some((shard, holder?))
+                let is_out =
+                    |node: &NodeId| scan.failed.contains(node) || scan.silent.contains(node);
+                Some((shard, self.slow.next(found, is_out, now)?))
             });
-            let Some((shard, holder)) = from else {
+            let Some((shard, (holder, patience))) = from else {
                 scan.todo.push_front((epoch, window_ms, after, through));
                 if scan.silent.is_empty() {
                     // Nobody has it. The sequencer waits out its window.
@@ -3051,7 +3069,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 scan.todo
                     .push_front((epoch, window_ms, op.through, through));
             }
-            let patience = self.slow.patience(holder.boot.node, now);
+            op.deadline = now + patience;
             if holder.boot.node != me {
                 self.read_seq += 1;
                 let call = READ_CALLS | self.read_seq;
@@ -3252,7 +3270,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         else {
             return;
         };
-        self.heard(&from);
+        if result != Err(RangeError::Unfinished) {
+            self.heard(&from);
+        }
         let goes_on = match result {
             Ok(RangeDone::Page(page)) => self.take_ids(key, holder, &op, window_ms, page),
             Err(RangeError::Trimmed { floor }) => self.skip_trimmed(key, &op, window_ms, floor),
@@ -3562,7 +3582,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             } else if now >= asking.until {
                 self.end_read(id, Err(ReadError::Unavailable));
             } else {
-                let asked = self.ask_commit(asking.shard);
+                let asked = self.ask_commit(asking.shard, Some(asking.id));
                 let again = now + ASK_COMMIT_AGAIN;
                 self.asking.insert(
                     id,
@@ -3623,6 +3643,15 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         self.poll_counts();
     }
 
+    /// Nobody waits for this read any more.
+    pub fn drop_read(&mut self, id: ReadId) {
+        self.asking.remove(&id);
+        self.doubted.remove(&id);
+        self.reads.remove(&id);
+        #[cfg(test)]
+        self.asked.remove(&id);
+    }
+
     // Lets every parked read look again: the commit or the view moved.
     fn wake_reads(&mut self) {
         let parked: Vec<ReadId> = self
@@ -3665,10 +3694,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     let holder = shard.epoch(op.key).and_then(|epoch| {
                         let wanted = OffsetRange::after(op.after, op.through)?;
                         let found = holders(&view, epoch, wanted, me, saved);
-                        let mut found = self.slow.last(found, now);
-                        found.find(|holder| !read.failed.1.contains(&holder.boot.node))
+                        let failed = |node: &NodeId| read.failed.1.contains(node);
+                        self.slow.next(found, failed, now)
                     });
-                    let Some(holder) = holder else {
+                    let Some((holder, patience)) = holder else {
                         // Nobody serves it now. That is no end of the
                         // queue: what is owed is owed, and the client
                         // asks again.
@@ -3680,7 +3709,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                         continue;
                     };
                     op.through = holder.through;
-                    let patience = self.slow.patience(holder.boot.node, now);
+                    // Nobody takes the page after that, and the store has
+                    // others to serve.
+                    op.deadline = now + patience;
                     if holder.boot.node != me {
                         self.read_seq += 1;
                         let call = READ_CALLS | self.read_seq;
@@ -3730,8 +3761,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     match read.ask {
                         _ if !outside => read.ask = None,
                         Some((_, again)) if now < again => {}
-                        _ => {
-                            let asked = self.ask_commit(shard_id);
+                        before => {
+                            let asked = self.ask_commit(shard_id, before.map(|(id, _)| id));
                             if let Some(read) = self.reads.get_mut(&id) {
                                 read.ask = Some((asked, now + ASK_COMMIT_AGAIN));
                             }
@@ -3856,7 +3887,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let view = Arc::clone(&self.view);
         let waiting = self.reads.get_mut(&id).and_then(|read| read.waiting.take());
         if let Some((from @ Fetching::Peer { holder, .. }, op)) = waiting {
-            self.heard(&from);
+            // A link that went down says nothing about the disk behind it.
+            if result != Err(RangeError::Unfinished) {
+                self.heard(&from);
+            }
             let Some(read) = self.reads.get_mut(&id) else {
                 return;
             };
@@ -3885,31 +3919,42 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             .note(node, self.now.saturating_since(asked), self.now);
     }
 
-    // The epoch of `shard` that is open and that this node neither
-    // sequences nor holds, with its sequencer.
-    fn outside(&self, shard: ShardId) -> Option<(EpochKey, NodeId)> {
+    // The open epoch of `shard` and its sequencer, unless that is this node.
+    fn sequenced_elsewhere(&self, shard: ShardId) -> Option<(EpochKey, NodeId)> {
         let epoch = self.view.shard(shard)?.current()?;
-        let sequences = self
-            .process
-            .as_ref()
-            .is_some_and(|process| process.sequencers.contains_key(&epoch.key));
-        let holds = epoch.replica(self.config.node).is_some();
-        (!sequences && !holds).then_some((epoch.key, epoch.sequencer.node))
+        let mut processes = self.process.iter();
+        let ours = processes.any(|process| process.sequencers.contains_key(&epoch.key));
+        (!ours).then_some((epoch.key, epoch.sequencer.node))
+    }
+
+    // The same, unless this node has a copy of the epoch: then it hears what
+    // is committed without asking.
+    fn outside(&self, shard: ShardId) -> Option<(EpochKey, NodeId)> {
+        let (key, sequencer) = self.sequenced_elsewhere(shard)?;
+        let holds = self.view.epoch(key)?.replica(self.config.node).is_some();
+        (!holds).then_some((key, sequencer))
     }
 
     // Asks what is committed in the open epoch of `shard`, and returns the
-    // number of the question.
-    fn ask_commit(&mut self, shard: ShardId) -> u64 {
-        self.read_seq += 1;
-        let id = self.read_seq;
+    // number of the question. Asked again under the number it had, an answer
+    // to an earlier try counts too, however long it was on its way.
+    fn ask_commit(&mut self, shard: ShardId, before: Option<u64>) -> u64 {
+        let id = before.unwrap_or_else(|| {
+            self.read_seq += 1;
+            self.read_seq
+        });
         if let Some((key, to)) = self.outside(shard) {
-            self.outbound.push(Outbound::To {
-                to,
-                class: LinkClass::Data,
-                message: PeerMessage::AskCommit(AskCommit { id, key }),
-            });
+            self.send_ask(id, key, to);
         }
         id
+    }
+
+    fn send_ask(&mut self, id: u64, key: EpochKey, to: NodeId) {
+        self.outbound.push(Outbound::To {
+            to,
+            class: LinkClass::Data,
+            message: PeerMessage::AskCommit(AskCommit { id, key }),
+        });
     }
 
     // The sequencer of an epoch answered question `asked`.
@@ -4160,12 +4205,26 @@ impl Slow {
         self.0.get(&node).is_some_and(|until| now < *until)
     }
 
-    // How long to wait for `node`.
-    fn patience(&self, node: NodeId, now: MonoTime) -> Duration {
-        match self.has(node, now) {
+    // Whom of `holders` to ask next, if those that `failed` are out, and how
+    // long to wait. As long as there is another one this is not long. The
+    // last one gets all the time that a store can take, and so does the
+    // first if all are slow: then the next one is hardly better.
+    fn next(
+        &self,
+        holders: Vec<Holder>,
+        failed: impl Fn(&NodeId) -> bool,
+        now: MonoTime,
+    ) -> Option<(Holder, Duration)> {
+        let all = holders.len();
+        let left = self.last(holders, now);
+        let left: Vec<Holder> = left.filter(|holder| !failed(&holder.boot.node)).collect();
+        let holder = *left.first()?;
+        let are_slow = left.len() == all && self.has(holder.boot.node, now);
+        let patience = match left.len() == 1 || are_slow {
             true => STORE_READ_BUDGET,
             false => FETCH_TIMEOUT,
-        }
+        };
+        Some((holder, patience))
     }
 
     // `holders` in their order, but the slow ones last.

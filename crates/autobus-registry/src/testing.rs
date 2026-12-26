@@ -7,11 +7,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 #[cfg(test)]
 use autobus_core::hash::xxh64;
-use autobus_core::id::{NodeId, NodeKey, ReplicaId, Roles, Slot};
+use autobus_core::id::{GenerationId, NodeId, NodeKey, ReplicaId, Roles, ShardId, Slot};
 use autobus_core::registry::{Bootstrap, Rejected};
 
 use crate::machine::{Registry, founding};
-use crate::state::Node;
+use crate::record::Record;
+use crate::state::{Generation, Node, State};
 
 pub(crate) mod disk;
 pub(crate) mod network;
@@ -83,6 +84,39 @@ impl Registry {
         });
         Ok(registry)
     }
+
+    /// Goes on in the generation `id`, of which no node has booted, once all
+    /// of them are stopped. This stands in for the recovery of a cluster that
+    /// has lost its majority.
+    pub fn begin_generation(&mut self, id: GenerationId) {
+        let slot = self.applied().expect("a cluster");
+        self.edit(|state| next_generation(state, slot, id));
+    }
+}
+
+/// Goes on with `state`, which is that of `slot`, in the generation `id`.
+pub(crate) fn next_generation(state: &mut State, slot: Slot, id: GenerationId) {
+    let begins = Slot(slot.0 + 1);
+    state.cluster.generations.push(Generation { id, begins });
+    for shard in (0..state.cluster.shard_count).map(ShardId) {
+        state.supersede(slot, shard);
+    }
+    let window_ms = state.cluster.max_dedup_window_ms;
+    for shard in state.shards.iter_mut() {
+        shard.high_water = None;
+        shard.exclusions.clear();
+        shard.reseats.clear();
+        shard.owe_id_hold(window_ms);
+        shard.settle(slot);
+    }
+    for node in state.nodes.values_mut() {
+        node.stopped = node.boot.is_some();
+        node.up = false;
+        node.full = false;
+        node.reports.clear();
+        node.record = Record::default();
+    }
+    state.check(slot).expect("as it could have come to be");
 }
 
 /// What was decided in each slot and what it led to, as told by every

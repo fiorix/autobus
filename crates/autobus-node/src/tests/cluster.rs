@@ -15,7 +15,7 @@ use std::task::Waker;
 
 use autobus_core::hash::shard_of;
 use autobus_core::id::{
-    ClusterId, Epoch, EpochKey, Incarnation, Member, NodeId, NodeKey, Offset, Roles, Slot,
+    ClusterId, Epoch, EpochKey, Incarnation, Member, NodeId, NodeKey, Offset, Roles, ShardId, Slot,
 };
 use autobus_core::ingress::{
     Gap, GapKind, Publish, PublishAck, PublishError, ReadBatch, ReadError, ReadItem, ReadRequest,
@@ -32,7 +32,7 @@ use autobus_core::registry::{
 };
 use autobus_core::store::{LocalStore as _, ReadItems, ReadPage, StoreEvent};
 use autobus_core::time::MonoTime;
-use autobus_core::wire::{RangeCall, RangeDone, RangeReply, Reply, Request, Seal};
+use autobus_core::wire::{RangeCall, RangeDone, RangeError, RangeReply, Reply, Request, Seal};
 use autobus_registry::{ScriptedClient, ScriptedRegistry, TestNode};
 use autobus_shard::oracle::{Began, Oracle, hold};
 use autobus_shard::sequencer::Limits;
@@ -41,6 +41,7 @@ use bytes::Bytes;
 
 use super::{ADMIN, GENERATION, SHARDS, Stepped, TestClock, delivered, queue, storage_config};
 use crate::core::{Trace, Traced, pin_sets};
+use crate::count::{About, Counted};
 use crate::{Answer, Clock, Config, Core, Outbound, Status};
 
 mod counts;
@@ -296,9 +297,20 @@ struct Cluster {
     // and then loses on the way.
     unsent: BTreeSet<&'static str>,
     lost: BTreeSet<&'static str>,
+    // For how long what a sequencer says of its commits is on its way, and
+    // what is: when it arrives, where, and on which connection.
+    commits_take: u64,
+    on_their_way: Vec<(u64, u64, Origin, PeerMessage)>,
+    // Nodes that turn every count away, as while an epoch closes.
+    refuse_counts: BTreeSet<u64>,
     token: u64,
     // The kind of every request carried between two nodes, in order.
     carried: Vec<&'static str>,
+    // The counts that are under way, by the node that was asked and their
+    // number, with what was acknowledged before.
+    counting: BTreeMap<(u64, u64), Vec<(ShardId, Position)>>,
+    // How many of them ended and said that nothing is missing.
+    whole_counts: u64,
 }
 
 // Whether `record` is in what a file has, whole.
@@ -428,8 +440,13 @@ impl Cluster {
             full: BTreeSet::new(),
             unsent: BTreeSet::new(),
             lost: BTreeSet::new(),
+            commits_take: 0,
+            on_their_way: Vec::new(),
+            refuse_counts: BTreeSet::new(),
             token: 0,
             carried: Vec::new(),
+            counting: BTreeMap::new(),
+            whole_counts: 0,
         };
         for node in cluster.nodes() {
             cluster.start(node);
@@ -569,8 +586,19 @@ impl Cluster {
                 self.core(to).peer(origin, message);
                 self.stored(to);
             }
-            Outbound::Reply { origin, message } => {
+            Outbound::Reply {
+                origin,
+                mut message,
+            } => {
                 let to = origin.peer.node.0;
+                if let PeerMessage::Reply(Reply::Range(reply)) = &mut message
+                    && matches!(reply.result, Ok(RangeDone::Counted(_)))
+                    && self.refuse_counts.contains(&from)
+                {
+                    let one = Offset::new(1).expect("an offset");
+                    let all = OffsetRange::new(one, one).expect("a range");
+                    reply.result = Err(RangeError::Unavailable(all));
+                }
                 // An answer goes out on the connection its request came
                 // on, or not at all.
                 let live = self.links.get(&(to, from, origin.class)) == Some(&origin.link);
@@ -583,9 +611,23 @@ impl Cluster {
                     dialed: true,
                     link: origin.link,
                 };
+                if self.commits_take > 0 && matches!(message, PeerMessage::Commits(_)) {
+                    let at = self.clock.0.0.get() + self.commits_take;
+                    self.on_their_way.push((at, to, back, message));
+                    return;
+                }
                 self.core(to).peer(back, message);
                 self.stored(to);
             }
+        }
+    }
+
+    // Hands over what has been on its way for long enough.
+    fn arrive(&mut self) {
+        let now = self.clock.0.0.get();
+        let there = self.on_their_way.extract_if(.., |(at, ..)| *at <= now);
+        for (_, to, origin, message) in there.collect::<Vec<_>>() {
+            self.core(to).peer(origin, message);
         }
     }
 
@@ -712,6 +754,7 @@ impl Cluster {
         // passes, and not after it.
         self.watch();
         self.clock.0.0.set(self.clock.0.0.get() + ms);
+        self.arrive();
         self.settle();
         self.look_at_files();
     }
@@ -2321,6 +2364,71 @@ impl Cluster {
         self.nodes().filter(|node| self.running(*node)).collect()
     }
 
+    // Asks a node what "orders" has, or for all queues. What was acknowledged
+    // by now is in the answer, or the answer says that something is missing.
+    fn ask_for_a_count(&mut self, node: u64, id: u64, seen: &BTreeMap<u64, Seen>) {
+        let log = self.log.borrow();
+        let acked = seen.values().filter_map(|outcome| match outcome {
+            Seen::Acked(ack, _) => Some((ack.shard, ack.position)),
+            _ => None,
+        });
+        let name = queue("orders");
+        let is_ours = |(shard, position): &(ShardId, Position)| {
+            let record = log
+                .oracle
+                .record(position.epoch_key(*shard), position.offset());
+            record.is_some_and(|record| *record.queue() == name)
+        };
+        // One that was sent twice has one place.
+        let mut acked: Vec<_> = acked.filter(is_ours).collect();
+        acked.sort_unstable_by_key(|(_, position)| (position.epoch(), position.offset()));
+        acked.dedup();
+        drop(log);
+        self.counting.insert((node, id), acked);
+        let about = match id % 2 {
+            0 => About::Queue(name, None),
+            _ => About::Names(None, 100),
+        };
+        self.core(node).count(id, about);
+    }
+
+    fn check_count(&mut self, node: u64, id: u64, result: Result<Counted, ReadError>) {
+        let acked = self.counting.remove(&(node, id));
+        let acked = acked.expect("nothing else counts now");
+        let (records, uncounted) = match result {
+            Err(ReadError::Unavailable) => return,
+            Err(error) => panic!("node {node} does not count: {error:?}"),
+            Ok(Counted::Queue(info)) => (info.records, info.uncounted),
+            Ok(Counted::Names(page)) => {
+                assert_eq!(page.next_after, None);
+                let mut queues = page.queues.iter();
+                let orders = queues.find(|entry| entry.queue.as_str() == "orders");
+                (orders.map_or(0, |entry| entry.records), page.uncounted)
+            }
+        };
+        if uncounted > 0 {
+            return;
+        }
+        self.whole_counts += 1;
+        // Trimmed or given up since then is no reason to find fault.
+        let view = self.view();
+        let is_owed = |(shard, position): &&(ShardId, Position)| {
+            let key = position.epoch_key(*shard);
+            let shard = view.shard(*shard).expect("a shard");
+            let epoch = shard.epoch(key);
+            let lost = epoch.and_then(|epoch| epoch.decision.as_ref());
+            let mut lost = lost.into_iter().flat_map(|decision| &decision.losses);
+            let is_trimmed = shard.trim.is_some_and(|trim| position.cursor() <= trim);
+            let is_lost = lost.any(|loss| loss.contains(position.offset()));
+            epoch.is_some() && !is_trimmed && !is_lost
+        };
+        let owed = acked.iter().filter(is_owed).count() as u64;
+        assert!(
+            records >= owed,
+            "node {node} counts {records} of {owed} and says that nothing is missing"
+        );
+    }
+
     // Takes whatever outcomes the running nodes have.
     fn collect(&mut self, seen: &mut BTreeMap<u64, Seen>) {
         let now = self.clock.0.0.get();
@@ -2332,6 +2440,9 @@ impl Cluster {
                     assert_eq!(error, ReadError::Unavailable, "read {id} at node {node}");
                     self.failed_reads += 1;
                 }
+            }
+            for (id, result) in self.core(node).take_counts() {
+                self.check_count(node, id, result);
             }
             for (token, result) in self.acks(node) {
                 let outcome = match result {
@@ -2497,6 +2608,7 @@ impl Cluster {
                 *outcome = Seen::Gone;
             }
         }
+        self.counting.retain(|(asked, _), _| *asked != node);
         if lose {
             self.crash(node);
         } else {
@@ -2573,6 +2685,9 @@ struct Covered {
     removed: u64,
     // Files that were deleted since all in them was trimmed.
     files_gone: u64,
+    // Counts that ended while all this went on and said that they have
+    // everything.
+    whole_counts: u64,
 }
 
 // Where a record sits in its shard: epoch and offset.
@@ -2960,6 +3075,9 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
         let in_service = cluster.in_service();
         let whole = in_service.iter().all(|node| cluster.running(*node));
         let running = cluster.running_nodes();
+        // And somebody counts, at another node.
+        let counter = running[(step as usize + 1) % running.len()];
+        cluster.ask_for_a_count(counter, 5_000 + step, &seen);
         // Somebody reads all the while, from each node in turn. Every
         // other read waits for something to deliver. The dice have no
         // part in it, so a seed stands for the same schedule as before.
@@ -3234,6 +3352,8 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     if !damage {
         check_disks(seed, &cluster, &history);
     }
+    assert_eq!(cluster.counting, BTreeMap::new(), "seed {seed}");
+    covered.whole_counts = cluster.whole_counts;
     // And every node counts what it serves.
 
     for node in &in_service {
@@ -4342,6 +4462,101 @@ fn the_last_copy_has_more_time_if_it_is_known_to_be_slow() {
 }
 
 #[test]
+fn the_last_one_asked_has_the_time_that_a_disk_needs() {
+    let (mut cluster, members, _) = with_records_on_disk();
+    let reader = members[1];
+    for member in &members {
+        cluster.core(*member).store_mut().hold = true;
+    }
+    // The own disk is asked first, and has as long as anybody waits for it.
+    let asked = cluster.clock.now().as_nanos();
+    cluster
+        .core(reader)
+        .read(8, orders_from(ReadStart::Oldest, 0));
+    cluster.settle();
+    let until = cluster.core(reader).store_mut().read_until;
+    assert_eq!(until.as_nanos() - asked, 2_000_000_000);
+    // After two seconds the next one is asked, and after two more the last.
+    // That one takes three.
+    for _ in 0..7 {
+        assert_eq!(cluster.core(reader).take_reads(), []);
+        cluster.pass(1_000);
+    }
+    let (_, last) = cluster.core(reader).asked_page().expect("asks the last");
+    cluster.core(last.0).store_mut().hold = false;
+    cluster.pass(100);
+    let (_, result) = cluster.core(reader).take_reads().remove(0);
+    let batch = result.expect("the last one has it");
+    assert_eq!(delivered(&batch), ["1:1", "1:2", "1:3"]);
+}
+
+#[test]
+fn the_first_one_asked_has_that_time_too_if_all_are_known_to_be_slow() {
+    let (mut cluster, members, outsider) = with_records_on_disk();
+    let held = |cluster: &mut Cluster, hold: bool| {
+        for member in &members {
+            cluster.core(*member).store_mut().hold = hold;
+        }
+    };
+    let ask = |cluster: &mut Cluster| {
+        cluster
+            .core(outsider)
+            .read(8, orders_from(ReadStart::Oldest, 0));
+        cluster.settle();
+    };
+    held(&mut cluster, true);
+    ask(&mut cluster);
+    for _ in 0..10 {
+        cluster.pass(1_000);
+    }
+    let (_, result) = cluster.core(outsider).take_reads().remove(0);
+    assert_eq!(result, Err(ReadError::Unavailable));
+    // Now nobody is better than another, and whoever is asked first gets on
+    // with it. If the read went elsewhere, each of them would do it over.
+    ask(&mut cluster);
+    let first = cluster.core(outsider).asked_page().expect("a request");
+    for _ in 0..4 {
+        cluster.pass(1_000);
+        assert_eq!(cluster.core(outsider).asked_page(), Some(first));
+    }
+    held(&mut cluster, false);
+    cluster.pass(100);
+    let (_, result) = cluster.core(outsider).take_reads().remove(0);
+    let batch = result.expect("the first one has it");
+    assert_eq!(delivered(&batch), ["1:1", "1:2", "1:3"]);
+}
+
+#[test]
+fn a_link_that_goes_down_says_nothing_about_the_disk_behind_it() {
+    let (mut cluster, members, outsider) = with_records_on_disk();
+    for member in &members {
+        cluster.core(*member).store_mut().hold = true;
+    }
+    let read = |cluster: &mut Cluster| {
+        cluster
+            .core(outsider)
+            .read(8, orders_from(ReadStart::Oldest, 0));
+        cluster.settle();
+        cluster.core(outsider).asked_page().expect("a request").1
+    };
+    read(&mut cluster);
+    // The first two are slow, and three seconds after the last was asked its
+    // link breaks.
+    for _ in 0..7 {
+        cluster.pass(1_000);
+    }
+    let (_, last) = cluster.core(outsider).asked_page().expect("a request");
+    cluster.cut(outsider, last.0);
+    cluster.settle();
+    let (_, result) = cluster.core(outsider).take_reads().remove(0);
+    assert_eq!(result, Err(ReadError::Unavailable));
+    // It is the first to be asked once it is back.
+    cluster.heal(outsider, last.0);
+    cluster.pass(100);
+    assert_eq!(read(&mut cluster), last);
+}
+
+#[test]
 fn a_node_without_a_copy_serves_what_was_acknowledged_a_moment_ago() {
     let (mut cluster, members, outsider) = with_an_outsider();
     cluster
@@ -4425,12 +4640,16 @@ fn a_read_that_nobody_can_serve_is_unavailable_and_not_empty() {
         .publish(members[0], "orders", None)
         .expect("acknowledged");
     cluster.pass(25);
-    // Nobody answers a request for a page. Every holder is asked once.
+    // Nobody answers a request for a page. Every holder is asked once, the
+    // first two for two seconds each and the last one for five.
     cluster.lost.insert("Fetch");
     cluster
         .core(outsider)
         .read(8, orders_from(ReadStart::Oldest, 0));
-    for _ in 0..7 {
+    // It hears what is committed first.
+    cluster.settle();
+    for _ in 0..9 {
+        assert_eq!(cluster.core(outsider).take_reads(), []);
         cluster.pass(1_000);
     }
     let reads = cluster.core(outsider).take_reads();
@@ -4955,6 +5174,7 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
         total.damaged += covered.damaged;
         total.given_up += covered.given_up;
         total.apart += covered.apart;
+        total.whole_counts += covered.whole_counts;
         total.waited = total.waited.max(covered.waited);
         total.failed += covered.failed;
         total.trimmed += covered.trimmed;
@@ -4998,6 +5218,7 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
     let removes = setting.moves && setting.trims;
     assert!(!removes || total.removed >= runs / 20, "{total:?}");
     assert!(!setting.apart || total.apart >= runs / 4, "{total:?}");
+    assert!(total.whole_counts >= 5 * runs, "{total:?}");
 }
 
 // Names the seed of a schedule that panics, so that it can be run alone.
@@ -5863,6 +6084,39 @@ mod hosts {
         assert_eq!(started.elapsed(), Duration::from_millis(100));
         assert!(handle.enqueue(message("still full")).is_none());
         drop(host);
+    }
+
+    #[tokio::test]
+    async fn a_read_ends_with_its_caller() {
+        let local = tokio::task::LocalSet::new();
+        let done = local.run_until(async {
+            let (host, handle) = solo(|_| Vec::new());
+            let running = tokio::task::spawn_local(host.run());
+            ready(&handle).await;
+            // It could wait a minute for the first record.
+            let read = |handle: Handle| async move {
+                let request = orders_from(ReadStart::Oldest, 60_000);
+                handle.read(request).await
+            };
+            let soon = Duration::from_millis(100);
+            let given_up = tokio::time::timeout(soon, read(handle.clone()));
+            assert!(given_up.await.is_err());
+            let other = tokio::task::spawn_local(read(handle.clone()));
+            // The loop looks from time to time.
+            tokio::time::sleep(4 * soon).await;
+            assert!(!other.is_finished());
+            while handle.publish(message("the first")).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(other.await.expect("the task ends").is_ok());
+            handle.stop();
+            let mut core = running.await.expect("the loop ends");
+            // The store was asked only for the one that somebody waits for.
+            assert_eq!(core.store_mut().reads, 1);
+        });
+        tokio::time::timeout(Duration::from_secs(20), done)
+            .await
+            .expect("the loop answers");
     }
 
     #[tokio::test]

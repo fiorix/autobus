@@ -21,7 +21,8 @@ use crate::operator::Order;
 use crate::placement::{Seats, Vacancy, can_place, place};
 use crate::record::{Fate, Record, Settled};
 use crate::state::{
-    Boot, Chain, Clock, Cluster, EpochState, Key, MAX_WEIGHT, MemberState, Node, Shard, State,
+    Boot, Chain, Clock, Cluster, EpochState, Generation, Key, MAX_WEIGHT, MemberState, Node, Shard,
+    State,
 };
 
 /// Longest advertised URL, in bytes.
@@ -41,6 +42,11 @@ const MIN_DEDUP_WINDOW_MS: u64 = 4;
 /// The longest interval or timeout, one day. A longer one is a slip that
 /// would hit all nodes at once.
 const MAX_TIMER_MS: u64 = 24 * 60 * 60 * 1_000;
+
+/// The least for what repeats all the time, and for a disk to sync a record.
+const OFTEN_MS: u64 = 100;
+
+const SECOND_MS: u64 = 1_000;
 
 const FIRST_NODE: NodeId = NodeId(1);
 const FIRST_REPLICA: ReplicaId = ReplicaId(1);
@@ -337,11 +343,12 @@ pub(crate) fn apply(
             from: named,
             grant,
             key,
+            seen,
         } => {
             if from != *named {
                 return Err(Rejected::NotPermitted);
             }
-            state.node_grant(slot, from.node, *grant, *key, changes)
+            state.node_grant(slot, from.node, *grant, (*key, *seen), changes)
         }
         Command::Rebind {
             generation,
@@ -385,31 +392,48 @@ pub(crate) fn is_zone(zone: Option<&String>) -> bool {
 }
 
 /// Whether a node can be entered with these.
-pub(crate) fn describes_node(url: &str, zone: Option<&String>, weight: u32) -> bool {
-    is_url(url) && is_zone(zone) && (1..=MAX_WEIGHT).contains(&weight)
+///
+/// One without a role would take part in nothing but votes, and a weight of
+/// zero says the same of a node that has one.
+pub(crate) fn describes_node(url: &str, zone: Option<&String>, roles: Roles, weight: u32) -> bool {
+    is_url(url) && is_zone(zone) && roles != Roles::NONE && (1..=MAX_WEIGHT).contains(&weight)
 }
 
 /// Whether a cluster can run with these.
 pub(crate) fn settings_are_valid(settings: &Settings, max_dedup_window_ms: u64) -> bool {
-    let intervals = [
-        settings.liveness_interval_ms,
-        settings.tick_interval_ms,
-        settings.store_timeout_ms,
-        settings.follow_interval_ms,
-        settings.max_tick_delta_ms,
-        settings.recovery_takeover_timeout_ms,
-        settings.fresh_dial_interval_ms,
-    ];
-    let waits = [
-        settings.node_timeout_ms,
-        settings.reseat_cooldown_ms,
-        settings.placement_holddown_ms,
-        settings.lag_reply_budget_ms,
-        settings.seal_clean_wait_ms,
+    // Below these a cluster can shut out whoever could set them right, or have
+    // no time for anything else. The next start reads the same ones again.
+    let least = [
+        // A proof of contact is an answer of a majority. If it takes longer
+        // than this, no node is ready and no admin can connect.
+        (settings.node_timeout_ms, SECOND_MS),
+        // Each of these is a round of messages, and a tick a slot in every
+        // log as well.
+        (settings.liveness_interval_ms, OFTEN_MS),
+        (settings.tick_interval_ms, OFTEN_MS),
+        (settings.follow_interval_ms, OFTEN_MS),
+        // A member has to sync a record in that time, or each write costs the
+        // shard its epoch.
+        (settings.store_timeout_ms, OFTEN_MS),
+        // The members of a new epoch hear of it after its sequencer does, and
+        // are behind until then. They would end it at once.
+        (settings.lag_reply_budget_ms, SECOND_MS),
+        // Everybody would begin the same recovery, and every node open
+        // connections to every other without a pause.
+        (settings.recovery_takeover_timeout_ms, SECOND_MS),
+        (settings.fresh_dial_interval_ms, SECOND_MS),
+        // Registry time would fall behind the clock with every tick, and
+        // whatever waits by it would hardly end.
+        (settings.max_tick_delta_ms, settings.tick_interval_ms),
+        // These only put something off.
+        (settings.reseat_cooldown_ms, 0),
+        (settings.placement_holddown_ms, 0),
+        (settings.seal_clean_wait_ms, 0),
     ];
     matches!(settings.replication, 1 | 3)
-        && intervals.iter().all(|interval| *interval > 0)
-        && intervals.iter().chain(&waits).all(|ms| *ms <= MAX_TIMER_MS)
+        && least
+            .iter()
+            .all(|(ms, least)| (*least..=MAX_TIMER_MS).contains(ms))
         && settings.store_timeout_ms < settings.node_timeout_ms
         // After one that is lost the next one still comes in time, with a
         // whole interval to spare.
@@ -424,7 +448,12 @@ fn bootstrap(slot: Slot, version: u32, request: &Bootstrap) -> Result<State, Rej
         && (1..=MAX_SHARDS).contains(&request.shard_count)
         && (1..=MAX_PAYLOAD).contains(&request.max_payload)
         && settings_are_valid(&request.settings, request.max_dedup_window_ms)
-        && describes_node(&request.url, request.zone.as_ref(), request.weight);
+        && describes_node(
+            &request.url,
+            request.zone.as_ref(),
+            request.roles,
+            request.weight,
+        );
     if !valid {
         return Err(Rejected::Invalid);
     }
@@ -441,7 +470,10 @@ fn bootstrap(slot: Slot, version: u32, request: &Bootstrap) -> Result<State, Rej
         cluster: Cluster {
             id: request.cluster_id,
             version: request.cluster_version,
-            generations: vec![request.generation],
+            generations: vec![Generation {
+                id: request.generation,
+                begins: slot,
+            }],
             shard_count: request.shard_count,
             max_payload: request.max_payload,
             max_dedup_window_ms: request.max_dedup_window_ms,
@@ -471,7 +503,11 @@ impl State {
     /// part in the cluster, and not banned.
     pub(crate) fn require_current(&self, incarnation: Incarnation) -> Result<(), Rejected> {
         let node = self.require_last_boot(incarnation)?;
-        if node.is_member() && !node.is_banned() {
+        if !self.is_current(incarnation) {
+            Err(Rejected::StaleIncarnation {
+                current: node.boot_slot(),
+            })
+        } else if node.is_member() && !node.is_banned() {
             Ok(())
         } else {
             Err(Rejected::NotPermitted)
@@ -489,14 +525,15 @@ impl State {
         }
     }
 
-    /// Requires `incarnation` to be the current boot of its node, which can
-    /// have been banned, blocked or removed since.
+    /// Requires `incarnation` to be the last boot of its node, which can
+    /// have been banned, blocked or removed since. It can also be over, if
+    /// the cluster was recovered and the node has not run since.
     pub(crate) fn require_last_boot(&self, incarnation: Incarnation) -> Result<&Node, Rejected> {
         let node = self
             .nodes
             .get(&incarnation.node)
             .ok_or(Rejected::UnknownNode)?;
-        if self.is_current(incarnation) {
+        if self.incarnation(incarnation.node) == Some(incarnation) {
             Ok(node)
         } else {
             Err(Rejected::StaleIncarnation {
@@ -566,13 +603,17 @@ impl State {
                 changes.shards.insert(ShardId(id));
             }
         }
+        self.forgive();
         self.fill_unassigned(slot, changes);
         self.start_moves(slot, changes);
         Ok(Applied::Tick { time_ms, seq })
     }
 
     fn boot(&mut self, slot: Slot, id: NodeId, boot: Boot, changes: &mut Changes) -> Outcome {
-        let generation = self.generation();
+        let Generation {
+            id: generation,
+            begins,
+        } = *self.cluster.active();
         let need = self.cluster.version;
         let node = self.nodes.get_mut(&id).ok_or(Rejected::UnknownNode)?;
         if !node.is_member() {
@@ -595,7 +636,7 @@ impl State {
             return if node.is_banned() {
                 // The process must not begin what it can never take part in.
                 Err(Rejected::NotPermitted)
-            } else if *current == replay {
+            } else if *current == replay && current.slot >= begins {
                 accepted(current.slot)
             } else {
                 Err(Rejected::NonceConflict)
@@ -721,8 +762,12 @@ impl State {
         shard.reseats.push(now);
         shard
             .exclusions
-            .extend(timed_out.into_iter().map(|id| (id, now)));
+            .extend(timed_out.iter().map(|id| (*id, now)));
         shard.epochs[at.epoch] = Arc::new(epoch);
+        // Whose fault it was is a guess, so it counts for all of them.
+        for id in timed_out.into_iter().chain(leave) {
+            self.give_up(id);
+        }
         self.supersede(slot, request.key.shard);
         let successor = self.assign(slot, request.key.shard, leave);
         changes.shards.insert(request.key.shard);

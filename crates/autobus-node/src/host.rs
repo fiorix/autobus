@@ -44,11 +44,14 @@ use autobus_core::wire::{JoinRequest, RebindRequest, RegistryMessage};
 
 use crate::core::{Alert, Answer, Clock, Core, Outbound, Probe};
 use crate::count::{About, Counted};
-use crate::grants::Fate;
+use crate::grants::{Fate, Grant};
 
 /// The longest the loop sleeps. The store's own timers, such as its flush
 /// interval, run on calls from the loop.
 const IDLE_TICK: Duration = Duration::from_millis(50);
+
+/// How often the loop looks for reads that nobody waits for any more.
+const READ_CALLERS: Duration = Duration::from_millis(100);
 
 /// The most control events the loop takes in a row before it looks at
 /// everything else that waits. Control goes first, and never alone for
@@ -85,7 +88,7 @@ enum Call {
     Propose(Option<ClientKey>, Command, OutcomeReply),
     Rehearse(ClientKey, Command, OutcomeReply),
     // An admin key that an operator left with this node, and its ID.
-    Grant([u8; 16], ClientKey, OutcomeReply),
+    Grant(Grant, OutcomeReply),
 }
 
 type ViewReply = oneshot::Sender<Result<Arc<RegistryView>, NotReady>>;
@@ -306,9 +309,9 @@ impl Handle {
     }
 
     /// Proposes an admin key on the word of this node, once.
-    pub(crate) async fn grant(&self, id: [u8; 16], key: ClientKey) -> Fate {
+    pub(crate) async fn grant(&self, grant: Grant) -> Fate {
         let (reply, outcome) = oneshot::channel();
-        if self.calls.send(Call::Grant(id, key, reply)).await.is_err() {
+        if self.calls.send(Call::Grant(grant, reply)).await.is_err() {
             return Fate::Open;
         }
         match outcome.await.unwrap_or(Err(AdminError::UnknownOutcome)) {
@@ -520,18 +523,7 @@ impl Backend for Handle {
     ) -> impl Future<Output = Result<QueueInfo, ReadError>> + Send {
         let handle = self.clone();
         async move {
-            let about = About::Queue(queue, after);
-            let counted = match handle.count(about.clone()).await {
-                // A node that is up to date may have given the cursor out,
-                // and this one can be behind it.
-                Err(ReadError::InvalidCursor | ReadError::HistoryUnavailable) => {
-                    let fresh = handle.registry().await;
-                    fresh.map_err(|NotReady| ReadError::Unavailable)?;
-                    handle.count(about).await
-                }
-                counted => counted,
-            };
-            match counted? {
+            match handle.count(About::Queue(queue, after)).await? {
                 Counted::Queue(info) => Ok(info),
                 Counted::Names(_) => Err(ReadError::Unavailable),
             }
@@ -824,6 +816,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
         let mut next_id = 0_u64;
         let mut calls_open = true;
         let mut stop_passed_on = false;
+        let mut look_at_reads = self.clock.now();
         loop {
             if !stop_passed_on && self.shared.stopping.load(Ordering::Acquire) {
                 stop_passed_on = true;
@@ -857,6 +850,17 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 }
                 !reply.is_closed()
             });
+            // So does a read. One that looks for its starting time can have
+            // a long way to go, and there can be many that only wait.
+            if self.clock.now() >= look_at_reads {
+                look_at_reads = self.clock.now() + READ_CALLERS;
+                reads.retain(|id, reply| {
+                    if reply.is_closed() {
+                        self.core.drop_read(*id);
+                    }
+                    !reply.is_closed()
+                });
+            }
             for (id, answer) in self.core.take_answers() {
                 match (asks.remove(&id), answer) {
                     (Some(Asker::View(reply)), Answer::View(view)) => {
@@ -945,7 +949,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                         Some(
                             Call::Propose(_, _, reply)
                             | Call::Rehearse(_, _, reply)
-                            | Call::Grant(_, _, reply),
+                            | Call::Grant(_, reply),
                         ) if stopping => {
                             let _ = reply.send(Err(AdminError::NotReady));
                         }
@@ -1000,11 +1004,16 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                             asks.insert(next_id, Asker::Outcome(reply));
                             self.core.rehearse(next_id, caller, command);
                         }
-                        Some(Call::Grant(grant, key, reply)) => {
+                        Some(Call::Grant(grant, reply)) => {
                             if let Some(from) = self.core.boot() {
                                 next_id += 1;
                                 asks.insert(next_id, Asker::Outcome(reply));
-                                let command = Command::NodeGrant { from, grant, key };
+                                let command = Command::NodeGrant {
+                                    from,
+                                    grant: grant.id,
+                                    key: grant.key,
+                                    seen: grant.seen,
+                                };
                                 self.core.propose(next_id, command);
                             } else {
                                 let _ = reply.send(Err(AdminError::NotReady));
