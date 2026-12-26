@@ -205,6 +205,8 @@ done
 grep -q "joined cluster" "$DIR/run2.log" || fail "node 2 did not say that it joined"
 grep -q "metrics on http://127.0.0.1:$((BASE + 11))/metrics" "$DIR/run2.log" \
     || fail "node 2 did not say where its metrics are"
+grep -q "\"metrics_listen\": *\"127.0.0.1:$((BASE + 11))\"" "$DIR/n2/node.json" \
+    || fail "node 2 does not keep where its metrics are: $(cat "$DIR/n2/node.json")"
 nodes_up 1 2
 # A node that does not answer at the address it advertises is not
 # admitted, and takes no use of the token.
