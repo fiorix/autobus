@@ -45,7 +45,7 @@ use autobus_shard::reader::{Reader, Step};
 use autobus_shard::replica::{self, Replica};
 use autobus_shard::sequencer::{self, IdReadiness, Limits, Sequencer, Token};
 
-use crate::count::Counted;
+use crate::count::{About, Counted};
 use crate::disk::Watch;
 use crate::holdings::{self, Holdings};
 use crate::remote::{Holder, answers, holders};
@@ -395,6 +395,9 @@ enum Question {
     Removal(AskId, Box<Command>),
     // A read from a cursor that this node knows nothing of.
     Cursor(ReadId),
+    // A count. It says that nothing is missing, so it has to know of every
+    // epoch in which something can have been acknowledged.
+    Count(CountId),
 }
 
 // A read on its way to its start.
@@ -463,6 +466,8 @@ pub struct Core<S, R, C> {
     taken_seq: u64,
     // The nodes that took too long with a page, this one among them.
     slow: Slow,
+    // Counts that wait for a proved view, and until when each may take.
+    count_next: BTreeMap<CountId, (About, MonoTime)>,
     counts: BTreeMap<CountId, Counting>,
     counted: Vec<(CountId, Result<Counted, ReadError>)>,
     // The scans of earlier message IDs, by the epoch whose sequencer they
@@ -684,6 +689,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             taken: BTreeMap::new(),
             taken_seq: 0,
             slow: Slow::default(),
+            count_next: BTreeMap::new(),
             counts: BTreeMap::new(),
             counted: Vec::new(),
             id_scans: BTreeMap::new(),
@@ -1729,8 +1735,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     Question::Rehearsal(ask, _) | Question::Removal(ask, _) => {
                         self.not_proposed(ask);
                     }
-                    // The read has ended with the others.
-                    Question::Cursor(_) => {}
+                    // These have ended with the others of their kind.
+                    Question::Cursor(_) | Question::Count(_) => {}
                 }
             }
             for (_, ask) in std::mem::take(&mut self.rehearsed) {
@@ -1851,6 +1857,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                         }
                     }
                 }
+                Question::Count(id) => self.begin_count(id, proved),
             }
         }
         self.prove_fresh();

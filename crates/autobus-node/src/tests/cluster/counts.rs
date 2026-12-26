@@ -276,10 +276,11 @@ fn a_hole_that_nobody_can_fill_takes_only_itself() {
 #[test]
 fn one_queue_goes_before_the_rest_of_a_list() {
     let mut cluster = with_queues();
-    // It leads the shard, so it has nobody to ask, and it is alone.
+    // It leads the shard, so it has nobody to ask, and the others have no
+    // time.
     let node = cluster.sequencer("orders").expect("a sequencer");
     for other in (1..=4).filter(|other| *other != node) {
-        cluster.cut(node, other);
+        cluster.core(other).store_mut().busy_with_counts = true;
     }
     let store = cluster.core(node).store_mut();
     store.keep_back = Some(|op| matches!(op, StoreOp::Count(_)));
@@ -497,7 +498,7 @@ fn a_node_waits_for_its_own_store_if_nobody_else_can_say_it() {
     };
     // It does not hear from the sequencer whether that is all.
     assert_eq!((info.records, info.uncounted), (1, 1));
-    assert!(waited <= 1_700, "{waited} ms more");
+    assert!(waited <= 1_750, "{waited} ms more");
 }
 
 #[test]
@@ -682,6 +683,64 @@ fn a_count_says_so_while_an_epoch_before_is_not_recovered() {
 }
 
 #[test]
+fn a_node_that_is_behind_counts_what_the_next_epoch_has() {
+    for about in [About::Queue(queue("orders"), None), About::Names(None, 100)] {
+        // The sequencer hears nothing for a moment. The cluster moves its
+        // shards away, and more is acknowledged in the next epoch. It is in
+        // contact still, and for all it knows the shard is its own.
+        let mut cluster = Cluster::of(4);
+        let old = cluster.sequencer("orders").expect("an epoch");
+        for _ in 0..2 {
+            cluster.publish(old, "orders", None).expect("acknowledged");
+        }
+        let parked = cluster.members[old as usize - 1].core.take();
+        let drain = cluster.drain_of(old, true);
+        let through = (1..=4).find(|node| *node != old).expect("another node");
+        cluster.core(through).admin(901, ADMIN, drain);
+        for _ in 0..20 {
+            cluster.pass(100);
+        }
+        let next = cluster.sequencer("orders").expect("the next epoch");
+        assert_ne!(next, old);
+        for _ in 0..3 {
+            cluster.publish(next, "orders", None).expect("acknowledged");
+        }
+        cluster.members[old as usize - 1].core = parked;
+        let (records, uncounted) = match cluster.counted(old, about).0 {
+            Ok(Counted::Queue(info)) => (info.records, info.uncounted),
+            Ok(Counted::Names(page)) => {
+                let records = page.queues.iter().map(|entry| entry.records);
+                (records.sum(), page.uncounted)
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((records, uncounted), (5, 0));
+    }
+}
+
+#[test]
+fn a_node_that_nobody_can_tell_of_new_epochs_does_not_count() {
+    let (mut cluster, members, _) = with_orders(5);
+    let node = members[1];
+    for other in (1..=4).filter(|other| *other != node) {
+        cluster.cut(node, other);
+    }
+    let about = || About::Queue(queue("orders"), None);
+    let (result, waited) = cluster.counted(node, about());
+    assert_eq!(result, Err(ReadError::Unavailable));
+    assert!(waited <= 5_000, "{waited} ms");
+    // Its callers can go while it asks, and it can stop.
+    cluster.cut.clear();
+    cluster.pass(5_000);
+    let core = cluster.core(node);
+    core.count(6, about());
+    core.drop_count(6);
+    core.count(7, about());
+    core.stop();
+    assert_eq!(core.take_counts(), [(7, Err(ReadError::Unavailable))]);
+}
+
+#[test]
 fn a_shard_that_was_not_answered_for_is_missing_when_the_time_is_up() {
     let (mut cluster, _, outsider) = with_orders(5);
     cluster.commits_take = 1_000;
@@ -741,8 +800,9 @@ fn what_a_sequencer_says_counts_however_long_it_takes() {
     assert_eq!(batch.items.len(), 1);
 }
 
-#[test]
-fn what_is_trimmed_during_a_count_does_not_take_the_rest_with_it() {
+// Seven records in a recovered epoch, of which the first three are trimmed
+// soon, and nobody has time for a count.
+fn with_a_trim_ahead() -> Cluster {
     let settings = Settings {
         retention_ms: 20_000,
         dedup_window_ms: 4_000,
@@ -769,21 +829,63 @@ fn what_is_trimmed_during_a_count_does_not_take_the_rest_with_it() {
         cluster.core(node).store_mut().busy_with_counts = true;
     }
     cluster
-        .core(1)
-        .count(5, About::Queue(queue("orders"), None));
+}
+
+fn wait_for_the_trim(cluster: &mut Cluster) {
     let trim = |cluster: &Cluster| {
         let view = cluster.view();
         view.shard(shard_of(&queue("orders"), SHARDS))?.trim
     };
     let mut waited = 0;
-    while trim(&cluster).is_none() {
+    while trim(cluster).is_none() {
         cluster.pass(100);
         waited += 100;
         assert!(waited < 29_000, "nothing is trimmed");
     }
+}
+
+fn has_time_for_counts(cluster: &mut Cluster) {
     for node in 1..=4 {
         cluster.core(node).store_mut().busy_with_counts = false;
     }
+}
+
+#[test]
+fn a_holder_that_knows_of_a_trim_first_is_asked_for_the_rest() {
+    let mut cluster = with_a_trim_ahead();
+    let shard = shard_of(&queue("orders"), SHARDS).0 as usize;
+    let before = Arc::clone(&cluster.view().shards[shard]);
+    wait_for_the_trim(&mut cluster);
+    for node in 1..=4 {
+        let about = About::Queue(queue("orders"), None);
+        cluster.core(node).count(5, about);
+        cluster.settle();
+        // This node has not heard of the trim, and everybody it asks has.
+        let old = Arc::clone(&before);
+        cluster
+            .core(node)
+            .edit_view(|view| view.shards[shard] = old);
+        has_time_for_counts(&mut cluster);
+        cluster.core(node).store_mut().busy_with_counts = true;
+        let (result, _) = cluster.count_ends(node);
+        let Ok(Counted::Queue(info)) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!((info.records, info.uncounted), (4, 0), "node {node}");
+        for node in 1..=4 {
+            cluster.core(node).store_mut().busy_with_counts = true;
+        }
+    }
+}
+
+#[test]
+fn what_is_trimmed_during_a_count_does_not_take_the_rest_with_it() {
+    let mut cluster = with_a_trim_ahead();
+    cluster
+        .core(1)
+        .count(5, About::Queue(queue("orders"), None));
+    wait_for_the_trim(&mut cluster);
+    has_time_for_counts(&mut cluster);
     let (result, _) = cluster.count_ends(1);
     let Ok(Counted::Queue(info)) = result else {
         panic!("{result:?}");

@@ -24,8 +24,8 @@ use autobus_shard::reader::check_cursor;
 use autobus_shard::released::{Released, released};
 
 use super::{
-    ASK_COMMIT_AGAIN, Clock, Core, Fetching, Outbound, READ_CALLS, STORE_READ_BUDGET, Status,
-    call_of,
+    ASK_COMMIT_AGAIN, Clock, Core, Fetching, Outbound, Question, READ_CALLS, STORE_READ_BUDGET,
+    Status, call_of,
 };
 use crate::count::{About, Counted, Stretch, Tally};
 use crate::remote::{holders, next_copy};
@@ -115,15 +115,34 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     /// [`take_counts`](Self::take_counts).
     pub fn count(&mut self, id: CountId, about: About) {
         self.tick();
-        let view = Arc::clone(&self.view);
-        let shards = view.cluster.shard_count;
         let is_list = matches!(about, About::Names(..));
+        let next = self.count_next.values();
+        let next = next.filter(|(about, _)| matches!(about, About::Names(..)));
         let lists = self.counts.values().filter(|count| count.tally.is_list());
-        let is_full = self.counts.len() >= MAX_COUNTS || (is_list && lists.count() >= MAX_LISTS);
+        let lists = lists.count() + next.count();
+        let all = self.counts.len() + self.count_next.len();
+        let is_full = all >= MAX_COUNTS || (is_list && lists >= MAX_LISTS);
         if self.status != Status::Running || !self.in_contact(self.now) || is_full {
             self.counted.push((id, Err(ReadError::Unavailable)));
             return;
         }
+        self.count_next.insert(id, (about, self.now + COUNT_FOR));
+        self.fresh_next.push(Question::Count(id));
+        self.prove_fresh();
+    }
+
+    // The view has everything that was decided before the count was asked
+    // for, or nobody could prove that.
+    pub(super) fn begin_count(&mut self, id: CountId, proved: bool) {
+        let Some((about, until)) = self.count_next.remove(&id) else {
+            return;
+        };
+        if !proved {
+            self.counted.push((id, Err(ReadError::Unavailable)));
+            return;
+        }
+        let view = Arc::clone(&self.view);
+        let shards = view.cluster.shard_count;
         let open: BTreeSet<ShardId> = match &about {
             About::Queue(queue, cursor) => {
                 let shard = shard_of(queue, shards);
@@ -151,7 +170,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             out: BTreeMap::new(),
             busy: BTreeMap::new(),
             paused: Vec::new(),
-            until: self.now + COUNT_FOR,
+            until,
         };
         self.counts.insert(id, count);
         self.step_count(id);
@@ -164,6 +183,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
 
     /// Nobody waits for this count any more.
     pub fn drop_count(&mut self, id: CountId) {
+        self.count_next.remove(&id);
         self.counts.remove(&id);
     }
 
@@ -172,7 +192,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         for (_, result) in &mut self.counted {
             *result = Err(ReadError::Unavailable);
         }
-        let ended = std::mem::take(&mut self.counts).into_keys();
+        let next = std::mem::take(&mut self.count_next).into_keys();
+        let ended = std::mem::take(&mut self.counts).into_keys().chain(next);
         let ended = ended.map(|id| (id, Err(ReadError::Unavailable)));
         self.counted.extend(ended);
     }
@@ -237,6 +258,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             Err(RangeError::Busy) => {
                 count.busy.insert(node, self.now + BUSY_FOR);
                 count.tally.todo.push_front(stretch);
+            }
+            // It knows of a trim that this node has yet to hear of. What is
+            // behind that is still to be counted.
+            Err(RangeError::Trimmed { floor }) if floor >= stretch.range.first() => {
+                let rest = OffsetRange::after(floor, stretch.range.last());
+                let rest = rest.map(|rest| stretch.part(rest));
+                count.tally.todo.extend(rest);
             }
             Err(error) => {
                 let epoch = self.view.epoch(stretch.key);
@@ -427,7 +455,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     && let Some(front) = OffsetRange::new(stretch.range.first(), end)
                 {
                     count.tally.give_up(&stretch.part(front));
-                    count.tally.todo.push_front(stretch.part(rest));
+                    // Others have that, and each is new to it.
+                    let mut rest = stretch.part(rest);
+                    rest.turned.clear();
+                    rest.rounds = 0;
+                    count.tally.todo.push_front(rest);
                 } else {
                     count.tally.give_up(&stretch);
                 }
