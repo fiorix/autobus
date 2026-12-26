@@ -351,6 +351,7 @@ fn down_line(node: NodeId, is_own: bool, why: &Downtime) -> String {
     };
     let (voters, failed) = match why {
         Downtime::Stopped => return format!("{whom} has stopped"),
+        Downtime::Blocked => return format!("{whom} was blocked by an operator"),
         Downtime::Suspected { voters, failed } => (voters, *failed),
     };
     let voters: Vec<String> = voters.iter().map(|voter| voter.to_string()).collect();
@@ -617,6 +618,8 @@ mod tests {
         };
         let line = |own, why| down_line(NodeId(4), own, &why);
         assert_eq!(line(false, Downtime::Stopped), "node 4 has stopped");
+        let blocked = line(true, Downtime::Blocked);
+        assert_eq!(blocked, "this node was blocked by an operator");
         let said = line(false, why(&[1, 2, 3], Paths::FRESH_DIAL));
         assert!(
             said.starts_with(

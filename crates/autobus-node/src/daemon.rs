@@ -27,6 +27,7 @@ use autobus_core::registry::{
     Bootstrap, Genesis, HaltReason, MAX_SHARDS, RegistryClient, RegistryView, Rejected, Settings,
 };
 use autobus_core::store::LocalStore;
+use autobus_core::time::MonoTime;
 use autobus_core::wire::{JoinRefusal, JoinRequest, SeedRequest};
 use autobus_nats::peer::{
     JoinError, JoinLink, JoinOutcome, NodeSigner, PeerAcceptor, PeerConfig, PeerHandle, dial_join,
@@ -1321,7 +1322,7 @@ pub async fn run(
             core = &mut running => break Ended::Core(core),
             edge = &mut serving => break Ended::Edge(edge),
             _ = look.tick() => {
-                told.look(&handle, &peer, &refused, node.node_id, &notify);
+                told.look(&handle, &peer, &refused, node.node_id, clock.now(), &notify);
             }
             () = &mut granting, if !granted => granted = true,
             Some(notice) = link_noticed.recv() => notify(notice),
@@ -1688,6 +1689,7 @@ impl Told {
         peer: &PeerHandle,
         refused: &peers::Refused,
         me: u64,
+        now: MonoTime,
         notify: &impl Fn(Notice),
     ) {
         self.alerts(handle, notify);
@@ -1707,7 +1709,9 @@ impl Told {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            let changes = self.nodes.changes(&view, NodeId(me), &refused, self.few);
+            let changes = self
+                .nodes
+                .changes(&view, NodeId(me), &refused, self.few, now);
             changes.into_iter().for_each(notify);
         }
     }
@@ -1836,6 +1840,8 @@ pub enum Notice {
 pub enum Downtime {
     /// It said goodbye.
     Stopped,
+    /// An operator blocked it.
+    Blocked,
     /// Voters have reported it.
     Suspected {
         /// The voters. A majority of them takes a node down.

@@ -626,8 +626,25 @@ pub(crate) struct NodeLog {
     // Those of which it was said that they are down.
     down: BTreeSet<NodeId>,
     // Those of which it was said why new connections to them fail.
-    refusing: BTreeSet<NodeId>,
+    refusing: BTreeMap<NodeId, Refusing>,
+    // Whether they reached too few nodes at the last look.
+    few: bool,
 }
+
+// What was last said of new connections to a node that fail.
+struct Refusing {
+    said_at: MonoTime,
+    // Whether they did not fail at some look since.
+    is_over: bool,
+    // Whether it was said since that the node is up again, or that new
+    // connections reach enough nodes again.
+    is_told_over: bool,
+}
+
+// For how long that is not said once more, unless it was said to be over. New
+// connections that fail and succeed by turns would have a line each time
+// otherwise, for as long as it lasts.
+const QUIET: Duration = Duration::from_secs(600);
 
 impl NodeLog {
     /// What there is to say of the state in `view`, at node `me`. New
@@ -642,18 +659,24 @@ impl NodeLog {
         me: NodeId,
         refused: &BTreeMap<NodeId, ProbeError>,
         few: bool,
+        now: MonoTime,
     ) -> Vec<Notice> {
         let mut notices = Vec::new();
+        let is_enough_again = std::mem::replace(&mut self.few, few) && !few;
         for (id, node) in view.nodes.iter() {
             let (node_id, is_own) = (*id, *id == me);
+            let mut is_told_over = is_enough_again;
             if node.up {
                 self.up.insert(node_id);
                 if self.down.remove(id) {
                     notices.push(Notice::NodeUp { node_id, is_own });
+                    is_told_over = true;
                 }
             } else if self.up.remove(id) && !(is_own && node.stopped) {
                 self.down.insert(node_id);
                 let why = match node.stopped {
+                    // Whoever still reports it does so because of that.
+                    _ if node.state == NodeState::Blocked => Downtime::Blocked,
                     true => Downtime::Stopped,
                     false => Downtime::Suspected {
                         voters: node.suspected_by.keys().copied().collect(),
@@ -670,21 +693,32 @@ impl NodeLog {
             // If more than new connections failed, its links tell of it.
             let mine = node.suspected_by.get(&me);
             let is_suspected = mine.is_some_and(|mine| mine.failed == Paths::FRESH_DIAL);
-            match refused.get(id) {
-                Some(error) if is_suspected || (few && node.up) => {
-                    if self.refusing.insert(node_id) {
-                        let reason = error.to_string();
-                        notices.push(Notice::Unreachable { node_id, reason });
-                    }
+            let failing = refused.get(id);
+            let failing = failing.filter(|_| is_suspected || (few && node.up));
+            let is_due = match self.refusing.get_mut(id) {
+                None => true,
+                Some(last) => {
+                    last.is_over |= failing.is_none();
+                    last.is_told_over |= is_told_over;
+                    let is_long_ago = now.saturating_since(last.said_at) >= QUIET;
+                    last.is_over && (last.is_told_over || is_long_ago)
                 }
-                _ => {
-                    self.refusing.remove(id);
-                }
+            };
+            if let Some(error) = failing.filter(|_| is_due) {
+                let said = Refusing {
+                    said_at: now,
+                    is_over: false,
+                    is_told_over: false,
+                };
+                self.refusing.insert(node_id, said);
+                let reason = error.to_string();
+                notices.push(Notice::Unreachable { node_id, reason });
             }
         }
-        for known in [&mut self.up, &mut self.down, &mut self.refusing] {
+        for known in [&mut self.up, &mut self.down] {
             known.retain(|id| view.nodes.contains_key(id));
         }
+        self.refusing.retain(|id, _| view.nodes.contains_key(id));
         notices
     }
 }
@@ -955,34 +989,55 @@ mod tests {
             },
         };
         let (none, dials) = (BTreeMap::new(), Paths::FRESH_DIAL);
+        let start = MonoTime::from_millis(5_000);
         let mut log = NodeLog::default();
-        assert!(log.changes(&up, NodeId(1), &none, false).is_empty());
+        assert!(log.changes(&up, NodeId(1), &none, false, start).is_empty());
         // One failure says nothing yet: it dials again at once.
-        assert!(log.changes(&up, NodeId(1), &refused, false).is_empty());
+        assert!(
+            log.changes(&up, NodeId(1), &refused, false, start)
+                .is_empty()
+        );
         let one = suspected(&up, &[1], dials);
         assert_eq!(
-            log.changes(&one, NodeId(1), &refused, false),
+            log.changes(&one, NodeId(1), &refused, false, start),
             std::slice::from_ref(&unreachable)
         );
         let two = suspected(&up, &[1, 3], dials);
         assert_eq!(
-            log.changes(&two, NodeId(1), &refused, false),
+            log.changes(&two, NodeId(1), &refused, false, start),
             [down(&[1, 3], dials, false)]
         );
-        assert!(log.changes(&two, NodeId(1), &refused, false).is_empty());
+        assert!(
+            log.changes(&two, NodeId(1), &refused, false, start)
+                .is_empty()
+        );
         let back = Notice::NodeUp {
             node_id,
             is_own: false,
         };
-        assert_eq!(log.changes(&up, NodeId(1), &none, false), [back]);
+        assert_eq!(log.changes(&up, NodeId(1), &none, false, start), [back]);
         // It says so again when it happens again.
-        assert_eq!(log.changes(&two, NodeId(1), &refused, false).len(), 2);
+        let mut said = |at, view, refused| log.changes(view, NodeId(1), refused, false, at);
+        let later = |secs| start + Duration::from_secs(secs);
+        assert_eq!(said(later(1), &two, &refused).len(), 2);
+        // New connections that fail and succeed by turns are not worth a line
+        // each time.
+        for secs in 2..601 {
+            let refused = if secs % 2 == 0 { &none } else { &refused };
+            assert!(said(later(secs), &two, refused).is_empty());
+        }
+        let again = std::slice::from_ref(&unreachable);
+        assert_eq!(said(later(601), &two, &refused), again);
+        // While they always fail, once is enough.
+        for secs in [602, 1_300, 9_000] {
+            assert!(said(later(secs), &two, &refused).is_empty());
+        }
 
         // The node itself has no other way to learn of it.
         let mut log = NodeLog::default();
-        assert!(log.changes(&up, node_id, &none, false).is_empty());
+        assert!(log.changes(&up, node_id, &none, false, start).is_empty());
         assert_eq!(
-            log.changes(&two, node_id, &none, false),
+            log.changes(&two, node_id, &none, false, start),
             [down(&[1, 3], dials, true)]
         );
 
@@ -990,46 +1045,97 @@ mod tests {
         let gone = Paths::HEARTBEAT.union(Paths::PROBE).union(dials);
         let gone = suspected(&up, &[1, 2], gone);
         let mut log = NodeLog::default();
-        log.changes(&up, NodeId(1), &none, false);
-        let said = log.changes(&gone, NodeId(1), &refused, false);
+        log.changes(&up, NodeId(1), &none, false, start);
+        let said = log.changes(&gone, NodeId(1), &refused, false, start);
         assert!(matches!(&said[..], [Notice::NodeDown { .. }]), "{said:?}");
         // It was down before this node looked for the first time.
         let mut log = NodeLog::default();
-        assert!(log.changes(&gone, NodeId(1), &none, false).is_empty());
+        assert!(
+            log.changes(&gone, NodeId(1), &none, false, start)
+                .is_empty()
+        );
 
         // They reach too few, and nobody is down for it.
         let mut log = NodeLog::default();
-        assert!(log.changes(&up, NodeId(1), &refused, false).is_empty());
+        assert!(
+            log.changes(&up, NodeId(1), &refused, false, start)
+                .is_empty()
+        );
         assert_eq!(
-            log.changes(&up, NodeId(1), &refused, true),
+            log.changes(&up, NodeId(1), &refused, true, start),
             std::slice::from_ref(&unreachable)
         );
-        assert!(log.changes(&up, NodeId(1), &refused, true).is_empty());
-        assert!(log.changes(&up, NodeId(1), &none, false).is_empty());
+        assert!(
+            log.changes(&up, NodeId(1), &refused, true, start)
+                .is_empty()
+        );
+        for refused in [&none, &refused, &none, &refused] {
+            assert!(log.changes(&up, NodeId(1), refused, true, start).is_empty());
+        }
+        // Whoever runs the node has heard that they reach enough of them again.
+        assert!(log.changes(&up, NodeId(1), &none, false, start).is_empty());
+        assert_eq!(
+            log.changes(&up, NodeId(1), &refused, true, start),
+            std::slice::from_ref(&unreachable)
+        );
+        // The node is up again by that alone, and that is no news of them.
+        let mut log = NodeLog::default();
+        log.changes(&up, NodeId(1), &none, false, start);
+        assert_eq!(
+            log.changes(&two, NodeId(1), &refused, false, start).len(),
+            2
+        );
+        assert_eq!(
+            log.changes(&up, NodeId(1), &refused, true, start),
+            [Notice::NodeUp {
+                node_id,
+                is_own: false
+            }]
+        );
     }
 
     #[test]
-    fn a_node_that_stops_in_order_is_said_to_have_stopped() {
+    fn a_node_that_stops_in_order_or_is_blocked_is_said_to_have_been() {
+        let start = MonoTime::from_millis(5_000);
         let up = suspected(&three_of_five(), &[], Paths::NONE);
         let mut stopped = up.clone();
         let nodes = Arc::make_mut(&mut stopped.nodes);
         let node = nodes.get_mut(&NodeId(4)).expect("node 4");
         (node.up, node.stopped) = (false, true);
         let (mut log, none) = (NodeLog::default(), BTreeMap::new());
-        log.changes(&up, NodeId(1), &none, false);
+        log.changes(&up, NodeId(1), &none, false, start);
         let why = Downtime::Stopped;
         assert_eq!(
-            log.changes(&stopped, NodeId(1), &none, false),
+            log.changes(&stopped, NodeId(1), &none, false, start),
             [Notice::NodeDown {
                 node_id: NodeId(4),
                 is_own: false,
                 why
             }]
         );
+        // Somebody blocked it, whatever the voters make of it.
+        let mut blocked = suspected(&up, &[1, 3], Paths::FRESH_DIAL);
+        let nodes = Arc::make_mut(&mut blocked.nodes);
+        nodes.get_mut(&NodeId(4)).expect("node 4").state = NodeState::Blocked;
+        for me in [NodeId(1), NodeId(4)] {
+            let mut log = NodeLog::default();
+            log.changes(&up, me, &none, false, start);
+            assert_eq!(
+                log.changes(&blocked, me, &none, false, start),
+                [Notice::NodeDown {
+                    node_id: NodeId(4),
+                    is_own: me == NodeId(4),
+                    why: Downtime::Blocked,
+                }]
+            );
+        }
         // Whoever stopped it knows.
         let mut log = NodeLog::default();
-        log.changes(&up, NodeId(4), &none, false);
-        assert!(log.changes(&stopped, NodeId(4), &none, false).is_empty());
+        log.changes(&up, NodeId(4), &none, false, start);
+        assert!(
+            log.changes(&stopped, NodeId(4), &none, false, start)
+                .is_empty()
+        );
     }
 
     #[test]
