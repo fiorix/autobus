@@ -11,9 +11,11 @@
 #   2. Nodes 1 and 2 are killed with SIGKILL while publishers run, and their
 #      directories are removed (destroyed). Surviving nodes 3, 4, 5 and 6 lose
 #      quorum, turn clients away, and cannot decide anything.
-#   3. Nodes 3, 4, 5, 6 and 7 are stopped cleanly. `local inspect --verify-crc`
-#      runs on each, and `local snapshot-export` exports from the one with the
-#      highest applied slot.
+#   3. Nodes 3, 5, 6 and 7 are stopped cleanly with SIGTERM while node 4 (one
+#      of the three members of the [3, 4, 5] shards) is killed with SIGKILL to
+#      simulate a crash. `local inspect --verify-crc` runs on each (confirming
+#      node 4 did not stop cleanly), and `local snapshot-export` exports from
+#      the one with the highest applied slot.
 #   4. `local recover-cluster prepare` builds the new generation for voters
 #      3,4,5 with 1,2 declared destroyed. Both JSON and plain-text output are
 #      checked (`shards_losing`, `shards_doubtful`, `keys`, `revoked`, no
@@ -589,8 +591,8 @@ resolve_destroyed_nodes_for_shards() {
 
 # ---------------------------------------------------------------------------
 # All-replica epochs whose three members are all among surviving nodes 3, 4 and
-# 5 (stopped cleanly with SIGTERM) must keep every acknowledged record with
-# zero loss (`REQUIRE_ALL_REPLICA_ZERO_LOSS=1`). Any loss on epochs missing
+# 5 (including node 4 killed with SIGKILL, which counts as intact) must keep
+# every acknowledged record with zero loss (`REQUIRE_ALL_REPLICA_ZERO_LOSS=1`). Any loss on epochs missing
 # destroyed nodes must be reported in an explicit loss gap (never silent) and
 # must match `prepare`'s `shards_losing` / `shards_doubtful`.
 # ---------------------------------------------------------------------------
@@ -1075,10 +1077,11 @@ for s in 0 1 2 3; do
     echo "   shard $s ($(cat "$DIR/q.$s")): $(wc -l < "$DIR/acked.$s") acknowledged record(s) saved"
 done
 
-echo "== 3. stop nodes 3..7; local inspect each; snapshot-export from highest applied slot"
-for n in 3 4 5 6 7; do
+echo "== 3. stop nodes 3,5,6,7 (TERM) and crash node 4 (KILL); inspect each; snapshot-export"
+for n in 3 5 6 7; do
     stop_node "$n" TERM 0
 done
+stop_node 4 KILL 137
 
 # Preserve a pre-install copy of node 4 for step 7, and throwaway copies for step 4 checks.
 cp -a "$DIR/n4" "$DIR/n4-old"
@@ -1102,7 +1105,13 @@ for n in 3 4 5 6 7; do
     if grep -q '^registry_refused:' "$DIR/inspect.$n.txt"; then
         fail "node $n registry reported a refusal: $(cat "$DIR/inspect.$n.txt")"
     fi
-    echo "   node $n: registry_applied=$applied (clean inspect with --verify-crc)"
+    if [ "$n" = 4 ]; then
+        grep -q '"stopped_cleanly":false' "$DIR/inspect.4.json" \
+            || fail "crashed node 4 inspect did not report stopped_cleanly=false: $(cat "$DIR/inspect.4.json")"
+        echo "   node 4: registry_applied=$applied (crashed via SIGKILL, stopped_cleanly=false, clean --verify-crc)"
+    else
+        echo "   node $n: registry_applied=$applied (clean inspect with --verify-crc)"
+    fi
     if [ "$applied" -gt "$SNAP_SLOT" ]; then
         SNAP_SLOT=$applied
         SNAP_NODE=$n
@@ -1411,14 +1420,16 @@ echo "   ID-bearing publish waited/refused (exit 3) while id_hold active: $(tail
 if [ "$WAIT_ID_HOLD" = "1" ]; then
     echo "   waiting for shard 0 id_hold (max_dedup_window) to clear..."
     cleared=""
-    for _ in $(seq 1 1600); do
-        if ! "$BIN" --server "$(url 3)" shard info 0 2>/dev/null | grep -q "id_hold:"; then
+    for _ in $(seq 1 360); do
+        sinfo=$("$BIN" --server "$(url 3)" shard info 0 2>/dev/null || true)
+        if printf '%s\n' "$sinfo" | grep -q '^id_ready: true$' \
+            && ! printf '%s\n' "$sinfo" | grep -q '^id_hold:'; then
             cleared=yes
             break
         fi
-        sleep 0.1
+        sleep 0.5
     done
-    [ -n "$cleared" ] || fail "shard 0 id_hold did not clear within 160s"
+    [ -n "$cleared" ] || fail "shard 0 id_hold did not clear within 180s"
     idpub=$(client 3 --json pub "$Q0" "post-id-after-hold" --id "rec-after-hold-1")
     idcur=$(json_str "$idpub" cursor)
     case "$idcur" in
