@@ -281,9 +281,10 @@ mod tests {
             }
             let closing = scope.spawn(|| record.close());
             thread::sleep(Duration::from_millis(50));
-            assert!(!closing.is_finished() && !writing.is_finished());
+            let is_early = closing.is_finished() || writing.is_finished();
             fs::write(&file, "").expect("somebody reads it");
             assert!(writing.join().expect("no panic"));
+            assert!(!is_early);
         });
         assert!(!record.carry_out(Errand::Note(start(2))));
         assert_eq!(read(&place.0).expect("readable"), [start(1)]);
