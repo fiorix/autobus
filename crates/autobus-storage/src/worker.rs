@@ -7,13 +7,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 
-use autobus_core::id::Offset;
+use autobus_core::id::{EpochKey, Offset};
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::RepairReceipt;
 use autobus_core::store::{Install, StoreError, Ticket};
 
 use crate::block;
-use crate::blocks::Placed;
+use crate::blocks::{Part, Placed};
+use crate::count::{self, Count};
 use crate::io::{Device, ReadSlot, poll, step};
 use crate::journal::{Entry, Journal};
 use crate::partition::{self, Batch, Block, Flush, Partitions, data_path};
@@ -44,11 +45,41 @@ pub(crate) enum Job {
     },
 }
 
+/// What a read slot is given.
+pub(crate) enum Look {
+    Read(Box<Scan>),
+    Count(Count),
+}
+
+impl Look {
+    pub fn key(&self) -> EpochKey {
+        match self {
+            Self::Read(scan) => scan.key,
+            Self::Count(count) => count.key,
+        }
+    }
+
+    pub fn blocks(&self) -> &[Part] {
+        match self {
+            Self::Read(scan) => &scan.blocks,
+            Self::Count(count) => &count.blocks,
+        }
+    }
+
+    pub async fn run_on(self, ticket: Ticket, d: &Device, slot: &mut ReadSlot) -> Output {
+        match self {
+            Self::Read(scan) => Output::Read(ticket, scan.run_on(d, slot).await),
+            Self::Count(count) => Output::Counted(ticket, count.run_on(d, slot).await),
+        }
+    }
+}
+
 pub(crate) enum Output {
     Written(io::Result<Vec<Placed>>, bool, Update, Vec<Broken>),
     Rejected(StoreError, Vec<Broken>),
     Fatal(io::Error),
     Read(Ticket, read::Outcome),
+    Counted(Ticket, count::Outcome),
     Capacity(io::Result<bool>, Update),
     Removed(u64, io::Result<()>),
 }
@@ -204,7 +235,7 @@ impl Writer {
 
 pub(crate) trait Driver: Send {
     fn write(&mut self, job: Job);
-    fn read(&mut self, ticket: Ticket, scan: Scan) -> Result<(), StoreError>;
+    fn read(&mut self, ticket: Ticket, look: Look) -> Result<(), StoreError>;
     /// Removes a file, once the last removal has come back.
     fn remove(&mut self, part: u64);
     fn next(&mut self) -> Option<Output>;
@@ -248,7 +279,7 @@ impl Driver for Manual {
             (writer, output)
         }));
     }
-    fn read(&mut self, ticket: Ticket, scan: Scan) -> Result<(), StoreError> {
+    fn read(&mut self, ticket: Ticket, look: Look) -> Result<(), StoreError> {
         let slot = self
             .reading
             .iter()
@@ -257,7 +288,7 @@ impl Driver for Manual {
         let d = self.device.clone();
         let mut buf = std::mem::take(&mut self.slots[slot]);
         self.reading[slot] = Some(Box::pin(async move {
-            let output = Output::Read(ticket, scan.run_on(&d, &mut buf).await);
+            let output = look.run_on(ticket, &d, &mut buf).await;
             (output, buf)
         }));
         Ok(())

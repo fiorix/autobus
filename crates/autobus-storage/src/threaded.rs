@@ -11,12 +11,11 @@ use autobus_core::store::{StoreError, Ticket};
 
 use crate::io::{ReadSlot, Role, finish};
 use crate::partition;
-use crate::read::Scan;
-use crate::worker::{Driver, Job, Output, Worker, Writer};
+use crate::worker::{Driver, Job, Look, Output, Worker, Writer};
 
 pub(crate) struct Threaded {
     writer: Option<Sender<Job>>,
-    readers: Vec<Sender<(Ticket, Scan)>>,
+    readers: Vec<Sender<(Ticket, Look)>>,
     available: Vec<usize>,
     remover: Option<Sender<u64>>,
     results: Receiver<(Option<usize>, Output)>,
@@ -75,7 +74,7 @@ impl Threaded {
             threads: vec![flusher, removing],
         };
         for slot in 0..slots {
-            let (tx, rx) = mpsc::channel::<(Ticket, Scan)>();
+            let (tx, rx) = mpsc::channel::<(Ticket, Look)>();
             let send = done.clone();
             let wake = waker.clone();
             let device = device.clone();
@@ -83,15 +82,18 @@ impl Threaded {
                 .name(format!("autobus-cold-{slot}"))
                 .spawn(move || {
                     let mut slot_buf = ReadSlot::default();
-                    for (ticket, scan) in rx {
-                        let outcome = catch_unwind(AssertUnwindSafe(|| {
-                            finish(scan.run_on(&device, &mut slot_buf))
+                    for (ticket, look) in rx {
+                        let counts = matches!(look, Look::Count(_));
+                        let output = catch_unwind(AssertUnwindSafe(|| {
+                            finish(look.run_on(ticket, &device, &mut slot_buf))
                         }))
                         .unwrap_or_else(|_| {
                             slot_buf = ReadSlot::default();
-                            StoreError::Io.into()
+                            match counts {
+                                true => Output::Counted(ticket, StoreError::Io.into()),
+                                false => Output::Read(ticket, StoreError::Io.into()),
+                            }
                         });
-                        let output = Output::Read(ticket, outcome);
                         if send.send((Some(slot), output)).is_err() {
                             break;
                         }
@@ -113,10 +115,10 @@ impl Driver for Threaded {
             .send(job)
             .expect("flusher runs until sender closes");
     }
-    fn read(&mut self, ticket: Ticket, scan: Scan) -> Result<(), StoreError> {
+    fn read(&mut self, ticket: Ticket, look: Look) -> Result<(), StoreError> {
         let slot = self.available.pop().ok_or(StoreError::Busy)?;
         self.readers[slot]
-            .send((ticket, scan))
+            .send((ticket, look))
             .map_err(|_| StoreError::Io)
     }
     fn remove(&mut self, part: u64) {

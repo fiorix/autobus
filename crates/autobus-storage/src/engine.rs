@@ -8,12 +8,14 @@ use autobus_core::disk::StoreWork;
 use autobus_core::hash::shard_of;
 use autobus_core::id::{EpochKey, GenerationId, Incarnation, Member, NodeId, Offset, Slot};
 use autobus_core::ingress::MAX_MSG_ID_BYTES;
+use autobus_core::queue::QueueName;
 use autobus_core::range::{OffsetRange, intersect, union, without};
 use autobus_core::registry::{FenceReceipt, RepairReceipt, TailReport, Trimmed};
 use autobus_core::store::*;
 use autobus_core::time::MonoTime;
 
-use crate::blocks::{Blocks, Placed};
+use crate::blocks::{Blocks, Part, Placed};
+use crate::count::{self, Count};
 use crate::inspect::check_node;
 use crate::io::{Device, finish, invalid};
 use crate::journal::{Entry, Journal, Status};
@@ -22,7 +24,7 @@ use crate::pins::{PinUsage, Pins};
 use crate::read::{self, Broken, Collector, Purpose, Scan};
 use crate::recent::Recent;
 use crate::trim::{Floors, Held, above, part_above};
-use crate::worker::{Driver, Installation, Job, Manual, Output, Writer};
+use crate::worker::{Driver, Installation, Job, Look, Manual, Output, Writer};
 use crate::{Config, Memory, Worker, block};
 
 type Result<T> = std::result::Result<T, StoreError>;
@@ -31,6 +33,13 @@ type Result<T> = std::result::Result<T, StoreError>;
 // records of a queue can be anywhere in there. So it gets this many blocks,
 // and more if it comes to their end. Few, in the tests, so that they do.
 const PAGE_BLOCKS: usize = if cfg!(test) { 2 } else { 512 };
+
+// The same for one answer to a count. It ends there, and the caller goes on.
+const COUNT_BLOCKS: usize = if cfg!(test) { 3 } else { 4096 };
+
+// How many records that are not written yet are counted for one answer. That
+// is done between two appends.
+const COUNT_RECORDS: usize = if cfg!(test) { 3 } else { 4096 };
 
 struct Epoch {
     member: Member,
@@ -194,6 +203,8 @@ pub struct Store {
     active: Option<Active>,
     barriers: Vec<Barrier>,
     reads: BTreeMap<Ticket, AfterRead>,
+    // The count that is under way, and until when it is wanted.
+    counting: Option<(Ticket, MonoTime)>,
     buffer: Batch,
     spare: Option<Batch>,
     recent: Recent,
@@ -306,6 +317,7 @@ impl Store {
             active: None,
             barriers: Vec::new(),
             reads: BTreeMap::new(),
+            counting: None,
             buffer,
             spare,
             recent: Recent::default(),
@@ -600,19 +612,22 @@ impl Store {
     }
 
     fn cold(&mut self, ticket: Ticket, scan: Scan, after: AfterRead) -> Result<Started> {
-        if self.reads.len() >= self.cfg.cold_slots {
+        let started = self.look(ticket, Look::Read(Box::new(scan)))?;
+        self.reads.insert(ticket, after);
+        Ok(started)
+    }
+
+    fn look(&mut self, ticket: Ticket, look: Look) -> Result<Started> {
+        let taken = self.reads.len() + usize::from(self.counting.is_some());
+        if taken >= self.cfg.cold_slots {
             return Err(StoreError::Busy);
         }
-        self.pins.hold(
-            ticket,
-            scan.key,
-            scan.blocks.iter().map(|(b, _)| b.addr.part),
-        );
-        if let Err(error) = self.driver.read(ticket, scan) {
+        let parts = look.blocks().iter().map(|(b, _)| b.addr.part);
+        self.pins.hold(ticket, look.key(), parts);
+        if let Err(error) = self.driver.read(ticket, look) {
             self.pins.release(ticket);
             return Err(error);
         }
-        self.reads.insert(ticket, after);
         Ok(Started::Pending(ticket))
     }
 
@@ -790,6 +805,112 @@ impl Store {
             _ => Err(StoreError::Io),
         };
         self.complete(ticket, reply);
+    }
+
+    fn count(&mut self, op: CountOp, ticket: Ticket) -> Result<Started> {
+        if op.through < op.after {
+            return Err(StoreError::Invalid);
+        }
+        if let CountOf::Names {
+            max_items,
+            max_bytes,
+            ..
+        } = op.of
+        {
+            let required = QueueCount::MAX_BYTES as u64;
+            if max_items == 0 {
+                return Err(StoreError::Invalid);
+            }
+            if max_bytes < required {
+                return Err(StoreError::TooLarge { required });
+            }
+        }
+        // A long list must not take all the slots from those who read.
+        if op.deadline < self.now || self.counting.is_some() {
+            return Err(StoreError::Busy);
+        }
+        let key = op.key;
+        let floor = self.floor(key);
+        let all = OffsetRange::after(op.after, op.through);
+        let trimmed = all.and_then(|all| OffsetRange::new(all.first(), all.last().min(floor)));
+        let Some(range) = all.and_then(|all| part_above(floor, all)) else {
+            return Ok(Started::Ready(StoreReply::Counted(CountPage {
+                queues: Vec::new(),
+                more: false,
+                trimmed,
+                missing: Vec::new(),
+                scanned_through: op.through,
+            })));
+        };
+        let (blocks, unwritten, end) = self.in_reach(key, range);
+        let count = Count {
+            key,
+            of: op.of,
+            range: OffsetRange::new(range.first(), end).expect("it ends behind its first part"),
+            trimmed,
+            blocks,
+            unwritten,
+            budget: self.cfg.segment_bytes as u64,
+        };
+        if count.blocks.is_empty() {
+            let slot = &mut crate::io::ReadSlot::default();
+            let page = finish(count.run_on(&self.d, slot)).result?;
+            return Ok(Started::Ready(StoreReply::Counted(page)));
+        }
+        let started = self.look(ticket, Look::Count(count))?;
+        self.counting = Some((ticket, op.deadline));
+        Ok(started)
+    }
+
+    // What of `range` one answer to a count speaks of: the blocks, the
+    // records behind them that are not written yet, and through where.
+    fn in_reach(
+        &self,
+        key: EpochKey,
+        range: OffsetRange,
+    ) -> (Vec<Part>, Vec<(Offset, QueueName)>, Offset) {
+        let mut parts = self.blocks.parts(key, range);
+        let mut blocks: Vec<_> = parts.by_ref().take(COUNT_BLOCKS).collect();
+        let more = parts.next();
+        // A file that is there as a whole takes a few reads, however many
+        // blocks it has. So the next answer begins with one.
+        if let (Some((next, _)), Some((first, _))) = (&more, blocks.first())
+            && first.addr.part != next.addr.part
+        {
+            let of = |(block, _): &Part| block.addr.part;
+            while blocks.last().is_some_and(|last| of(last) == next.addr.part) {
+                blocks.pop();
+            }
+        }
+        let written = blocks.last().map(|(_, part)| part.last());
+        if let (Some(end), Some(_)) = (written, more) {
+            return (blocks, Vec::new(), end);
+        }
+        let behind = written.and_then(Offset::next).unwrap_or(range.first());
+        let writing = self.writing().map(|batch| batch.of(key, behind));
+        let records = writing.into_iter().flatten();
+        let records = records.chain(self.buffer.of(key, behind));
+        // As for a read, a copy is only what is on the disk.
+        let is_copy = self.copies.contains_key(&key);
+        let mut records = records
+            .map(|record| (record.position().offset(), record.queue()))
+            .take_while(|(offset, _)| !is_copy && *offset <= range.last());
+        let some = records.by_ref().take(COUNT_RECORDS);
+        let unwritten: Vec<_> = some.map(|(at, queue)| (at, queue.clone())).collect();
+        let last = unwritten.last().filter(|_| records.next().is_some());
+        let end = last.map_or(range.last(), |(at, _)| *at);
+        (blocks, unwritten, end)
+    }
+
+    fn after_count(&mut self, ticket: Ticket, outcome: count::Outcome) {
+        self.pins.release(ticket);
+        let (_, deadline) = self.counting.take().expect("one completion per count");
+        self.withdraw(&outcome.broken);
+        let result = match self.now > deadline {
+            true => Err(StoreError::Busy),
+            false => outcome.result.map(StoreReply::Counted),
+        };
+        self.complete(ticket, result);
     }
 
     // What is gone with blocks that turn out to be broken, of every epoch that
@@ -1237,7 +1358,9 @@ impl Store {
             let (Barrier::Flush(t) | Barrier::Seal(t, _) | Barrier::Shutdown(t)) = barrier;
             self.complete(t, Err(error));
         }
-        for t in std::mem::take(&mut self.reads).into_keys() {
+        let reads = std::mem::take(&mut self.reads).into_keys();
+        let counting = self.counting.take().map(|(ticket, _)| ticket);
+        for t in reads.chain(counting) {
             self.complete(t, Err(error));
         }
         for key in affected {
@@ -1559,6 +1682,7 @@ impl Store {
                 );
             }
             StoreOp::Read(op) => return self.read(op, t),
+            StoreOp::Count(op) => return self.count(op, t),
             StoreOp::Install(request) => return self.install(request, boot, t),
             StoreOp::SetPins {
                 applied,
@@ -1578,6 +1702,7 @@ impl Store {
             }
             StoreOp::Shutdown => {
                 if !self.reads.is_empty()
+                    || self.counting.is_some()
                     || self.installing.is_some()
                     || matches!(self.active, Some(Active::Install(..)))
                 {
@@ -1640,6 +1765,7 @@ impl LocalStore for Store {
                     self.withdraw(&broken);
                 }
                 Output::Read(t, result) => self.after_read(t, result),
+                Output::Counted(t, result) => self.after_count(t, result),
                 Output::Removed(part, result) => self.removed(part, result),
                 Output::Capacity(full, delta) => {
                     self.pins.update(delta);

@@ -96,6 +96,8 @@ enum Asked {
     Copy(EpochKey, OffsetRange),
     // With what has to be there of the epoch.
     Read(ReadOp, BTreeSet<u64>),
+    // Through where it was trimmed then, and what had to be there.
+    Count(CountOp, u64, BTreeSet<u64>),
     Fence(EpochKey),
     Seal(EpochKey),
     Verify(EpochKey, OffsetRange),
@@ -718,6 +720,47 @@ impl Rig {
         }
     }
 
+    fn count(&mut self) {
+        let Some(key) = self.pick(|of| !of.held.is_empty()) else {
+            return;
+        };
+        let of = &self.kept[&key];
+        let last = *of.held.last().unwrap();
+        let queue = queue_of(key.shard);
+        let op = CountOp {
+            key,
+            after: off(self.dice.roll(last)),
+            through: off(last + self.dice.roll(3)),
+            of: match self.dice.roll(3) {
+                0 => CountOf::Queue(queue),
+                _ => counts::all(),
+            },
+            deadline: self.now + Duration::from_secs(1_000_000),
+        };
+        let (floor, due) = (of.floor, of.due().collect());
+        match self.s.submit(StoreOp::Count(op.clone()), self.now) {
+            Ok(Started::Pending(ticket)) => {
+                self.asked.insert(ticket, Asked::Count(op, floor, due));
+            }
+            Ok(Started::Ready(StoreReply::Counted(page))) => {
+                self.counted(&op, floor, &due, &page);
+            }
+            Err(StoreError::Busy) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn counted(&mut self, op: &CountOp, floor: u64, due: &BTreeSet<u64>, page: &CountPage) {
+        counts::verify(op, page, floor, |_| queue_of(op.key.shard));
+        for hole in &page.missing {
+            is_missing(due, *hole);
+        }
+        self.note(match page.missing.is_empty() {
+            true => "counted",
+            false => "counted, but not all",
+        });
+    }
+
     fn fence(&mut self) {
         // Nobody sent it anything of some epochs that it was a member of.
         let earlier = match self.dice.roll(6) {
@@ -961,6 +1004,10 @@ impl Rig {
                 self.down = true;
             }
             Asked::Read(op, due) => self.served(&op, &due, result),
+            Asked::Count(op, floor, due) => match result {
+                Ok(StoreReply::Counted(page)) => self.counted(&op, floor, &due, &page),
+                other => panic!("{other:?}"),
+            },
         }
     }
 
@@ -1337,7 +1384,7 @@ fn schedule(seed: u64) -> BTreeMap<&'static str, u32> {
     let mut rig = Rig::new(seed);
     rig.append();
     for _ in 0..160 {
-        match rig.dice.roll(40) {
+        match rig.dice.roll(42) {
             0..=7 => rig.append(),
             8..=9 => rig.repeat(),
             10..=12 => rig.copy(),
@@ -1355,6 +1402,7 @@ fn schedule(seed: u64) -> BTreeMap<&'static str, u32> {
             29..=30 => rig.arm(),
             31 if !rig.full && rig.dice.roll(4) == 0 => rig.fill(),
             32..=33 if rig.full => rig.fill(),
+            34..=35 => rig.count(),
             _ => rig.step(),
         }
         rig.listen();
@@ -1384,7 +1432,7 @@ fn nothing_goes_that_is_still_needed_and_all_that_is_not_goes() {
     });
     println!("{seen:?}");
     // A run in which hardly anything went proves nothing.
-    assert_eq!(seen.len(), 39, "{seen:?}");
+    assert_eq!(seen.len(), 41, "{seen:?}");
     let least = |what: &str| match what {
         "a start met a header that ends in a torn page" => 5,
         _ if what.starts_with("a start ") => 10,

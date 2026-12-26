@@ -1,6 +1,7 @@
 //! How large files get when no size is given.
 
 use super::*;
+use autobus_core::hash::shard_of;
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
@@ -220,5 +221,79 @@ fn a_small_disk_takes_a_capped_write_with_less_free_space() {
             assert!(taken(disk, need * MIB, cfg.clone()), "{disk} {need}");
             assert!(!taken(disk, (need - 1) * MIB, cfg), "{disk} {need}");
         }
+    }
+}
+
+// The first record of an epoch of its own, with nothing in it.
+fn single(shard: u32, queue: QueueName) -> StoreOp {
+    let key = EpochKey {
+        shard: ShardId(shard),
+        ..member().key
+    };
+    let record = Record::new(RecordFields {
+        position: Position::new(key.generation, key.epoch, off(1)).unwrap(),
+        queue,
+        timestamp_ms: 0,
+        headers: Bytes::new(),
+        payload: Bytes::new(),
+        msg_id: None,
+    });
+    StoreOp::Append(Append {
+        member: Member { key, ..member() },
+        required_slot: Slot(12),
+        committed: off(0),
+        records: vec![record],
+    })
+}
+
+// The least that a record can take in a block, against the most that it can
+// take in the index: an epoch and a queue of its own for each.
+#[test]
+fn a_file_ends_before_its_index_is_larger_than_it_may_be() {
+    const SHARDS: u32 = 384;
+    let names = |len: usize| {
+        let mut names = vec![None; SHARDS as usize];
+        for n in 0.. {
+            let name = QueueName::new(&format!("{n:0len$}")).unwrap();
+            names[shard_of(&name, SHARDS).0 as usize].get_or_insert(name);
+            if n % 256 == 0 && names.iter().all(Option::is_some) {
+                break;
+            }
+        }
+        names.into_iter().flatten().collect::<Vec<_>>()
+    };
+    let names = [4, 40, 255].map(names);
+    // How many pages a segment and an index can have.
+    let sizes = [(1, 7), (1, 12), (1, 17)].into_iter();
+    let sizes = sizes.chain((16..26).map(|limit| (4, limit)));
+    for (names, (segment, limit)) in sizes.flat_map(|of| names.iter().map(move |n| (n, of))) {
+        let limit = limit * 4_096;
+        let cfg = Config {
+            shards: SHARDS,
+            segment_bytes: segment * 4_096,
+            index_bytes: limit as u64,
+            partition_bytes: 1 << 20,
+            buffer_bytes: 1 << 20,
+            ..config()
+        };
+        let d = Memory::default();
+        let mut s = d.open(cfg).unwrap();
+        call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+        for (shard, name) in names.iter().enumerate() {
+            call(&mut s, single(shard as u32, name.clone())).unwrap();
+            if shard % 64 == 63 {
+                call(&mut s, StoreOp::Flush).unwrap();
+            }
+        }
+        call(&mut s, StoreOp::Shutdown).unwrap();
+        let files = (1..).map_while(|part| d.bytes(&index::path(part)));
+        let files = files.map(|file| {
+            let is_whole = file.windows(8).any(|bytes| bytes == b"ABFILE01");
+            (file.len(), is_whole)
+        });
+        let files: Vec<_> = files.collect();
+        assert!(files.len() > 1, "{limit}: {files:?}");
+        let fits = |(size, is_whole): &(usize, bool)| *size <= limit && *is_whole;
+        assert!(files.iter().all(fits), "{segment}, {limit}: {files:?}");
     }
 }

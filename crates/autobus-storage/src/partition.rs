@@ -239,7 +239,7 @@ impl Partitions {
         step().await;
         d.sync_data(&path)?;
         if let Some(index) = &mut self.index
-            && let Err(e) = index.close(d, self.config.index_bytes).await
+            && let Err(e) = index.close(d, self.part, self.config.index_bytes).await
         {
             self.disable_index(d, e);
         }
@@ -695,7 +695,7 @@ impl OnTheWay for Repair<'_> {
         // The limit is for files that still grow. This one may date from a
         // time when it was higher.
         if let Some(index) = &mut self.index
-            && let Err(e) = finish(index.close(self.d, u64::MAX))
+            && let Err(e) = finish(index.close(self.d, file.part, u64::MAX))
         {
             self.give_up("close", path, e);
         }
