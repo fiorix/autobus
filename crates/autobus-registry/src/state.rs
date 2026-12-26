@@ -758,6 +758,9 @@ pub(crate) struct DecisionState {
     /// `None` if there is no such member: what a report says of its size
     /// ends at the first hole.
     pub retained_bytes: Option<u64>,
+    /// No record through the end is stamped later, as the members said when
+    /// it was fixed. What one of them has lost since can be there in a copy.
+    pub newest_ms: u64,
 }
 
 codec_struct!(DecisionState {
@@ -766,7 +769,8 @@ codec_struct!(DecisionState {
     end,
     losses,
     sources,
-    retained_bytes
+    retained_bytes,
+    newest_ms
 });
 
 /// A verified range on one node.

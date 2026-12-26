@@ -100,8 +100,14 @@ impl Shard {
     /// has no later timestamp than `newest_ms`.
     fn mark(&mut self, key: EpochKey, committed: Offset, newest_ms: u64) {
         // The clock of this sequencer can be behind that of an earlier one,
-        // whose records the mark covers as well.
+        // whose records the mark covers as well. Not all of them were marked
+        // before their epoch ended.
         let before = self.marks.last().map_or(self.trim_ms, |m| m.newest_ms);
+        let decisions = self
+            .epochs
+            .iter()
+            .filter_map(|epoch| epoch.decision.as_ref());
+        let before = decisions.map(|end| end.newest_ms).fold(before, u64::max);
         self.marks.push(Mark {
             through: LogPoint {
                 generation: key.generation,

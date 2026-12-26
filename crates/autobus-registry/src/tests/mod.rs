@@ -112,6 +112,7 @@ pub(crate) fn tail(clean: bool, tail: u64, committed: u64) -> TailReport {
         unavailable: Vec::new(),
         committed: offset(committed),
         retained_bytes: tail * 100,
+        newest_ms: 0,
     }
 }
 

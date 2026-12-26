@@ -86,6 +86,7 @@ fn trace(mut arrange: impl FnMut(&mut Command)) -> (Rig, Vec<Outcome>) {
     };
     run(&mut rig, epoch.sequencer.node.0, reseat).expect("reseat");
     let mut damaged = tail(false, 5, 6);
+    damaged.newest_ms = 1_800_000_000_123;
     damaged.beyond = vec![range(9, 9), range(7, 7)];
     damaged.unavailable = vec![range(8, 8), range(6, 6)];
     let answers = rig.answers(first, &[(a, damaged.clone()), (b, tail(false, 4, 5))]);
@@ -630,9 +631,9 @@ fn a_fixed_trace_has_a_fixed_digest() {
 }
 
 const TRACE_DIGESTS: [&str; 3] = [
-    "240f8cac45ce7134ec21ba07624a21dc6dbcfecb5aee485694b1a19f4bd145e1",
+    "9e003d772401ed1a050d9918305b8fde48c579a65fd212b4aedc059f53d64a2d",
     "b72b0cc67c184d4633daa2df285b7b1542ea7f58b6e05cb350b99cffb1a18843",
-    "035413297aa40d76b320708204666f57b868048cc1907a4fb9d73d2d6143dfdb",
+    "8552be4719b3dc134c1d96e7f6c1b69840c72db34d014c113237a1f0ac44c382",
 ];
 
 /// Copies that are told of after the recovery, by a member that was never
@@ -731,7 +732,7 @@ fn what_is_told_after_the_recovery_has_a_fixed_digest_in_any_order() {
     }
 }
 
-const TOLD_DIGEST: &str = "dc4a0e20c24cb4bab1eae2b6d5f4af871a392e34350da64e0f4af193dd57aff3";
+const TOLD_DIGEST: &str = "88f0a9b0d649dd31f1e4aaa2b215730e6aee6450d5aed16caaa517eb6a670f2e";
 
 fn outcomes_bytes(outcomes: &[Outcome]) -> Vec<u8> {
     let mut out = Vec::new();

@@ -692,6 +692,7 @@ impl EpochState {
             losses: found.losses,
             sources: Vec::new(),
             retained_bytes: Some(0),
+            newest_ms: 0,
         });
         self.recovered == Some(abandonment.slot)
             && decision.is_ok_and(|decision| self.decision == Some(decision))
@@ -862,6 +863,7 @@ impl EpochState {
     ) -> Vec<OffsetRange> {
         let mut sources = Vec::new();
         let mut retained_bytes = (found.end == self.floor).then_some(0);
+        let mut newest_ms = 0;
         for member in &self.members {
             let node = member.replica.node;
             let Some(tail) = member.tail.as_ref().filter(|_| !gone.contains(&node)) else {
@@ -869,6 +871,7 @@ impl EpochState {
             };
             let held = tail.held().into_iter();
             sources.extend(held.map(|range| Copies { node, range }));
+            newest_ms = tail.newest_ms.max(newest_ms);
             if tail.tail == found.end && found.end > self.floor {
                 retained_bytes = retained_bytes.max(Some(tail.retained_bytes));
             }
@@ -881,6 +884,7 @@ impl EpochState {
             losses: found.losses,
             sources: clip(&normalize(sources), &stretches),
             retained_bytes,
+            newest_ms,
         });
         self.cap_progress();
         self.repair()

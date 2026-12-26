@@ -565,6 +565,81 @@ fn a_mark_covers_the_timestamps_of_all_before_it() {
     assert_eq!(newest(&rig), [1_000]);
 }
 
+/// An epoch can end before anything of it is marked, and the clock of the next
+/// sequencer be behind.
+#[test]
+fn a_mark_covers_what_was_stamped_in_an_epoch_without_one() {
+    let said = |clean, end, newest_ms| TailReport {
+        newest_ms,
+        ..tail(clean, end, 0)
+    };
+    let newest_at = |mut rig: Rig, first: EpochKey| {
+        let key = rig.current();
+        release_at(&mut rig, key, &[(1, 10_000)]).expect("marked");
+        let marked = rig.shard().marks[0].newest_ms;
+        rig.tick(1).expect("ticks");
+        rig.elapse(AGE_MS);
+        let shard = rig.shard();
+        assert_eq!(
+            (shard.epochs.len(), shard.trim),
+            (1, cursor(key, 1)),
+            "{first:?}"
+        );
+        assert_eq!(shard.trim_ms, marked);
+        marked
+    };
+
+    let mut rig = short_lived(3, 1, 3);
+    let first = rig.current();
+    rig.reseat(&[], 0).expect("reseat");
+    let sealed = [1, 2, 3].map(|node| (node, said(true, 50, 10_050)));
+    let command = rig.seal_clean(first, &sealed);
+    rig.run(command).expect("sealed");
+    assert_eq!(newest_at(rig, first), 10_050);
+
+    // One member has the latest record, and has lost it once the others have
+    // a copy.
+    let mut rig = short_lived(3, 1, 3);
+    let first = rig.current();
+    let nodes = members(&rig, first);
+    rig.reseat(&[], 0).expect("reseat");
+    let tails = [(50, 10_050), (30, 10_030), (0, 0)];
+    let tails = tails.map(|(end, newest_ms)| said(false, end, newest_ms));
+    let tails: Vec<_> = nodes.iter().copied().zip(tails).collect();
+    let command = rig.decided(first, &tails);
+    rig.run(command).expect("decided");
+    let command = rig.stop(first, 0);
+    rig.run(command).expect("stopped");
+    let whole = [range(1, 50)];
+    let holders: Vec<_> = nodes.iter().map(|node| (*node, &whole[..])).collect();
+    let command = rig.recovered(first, &holders);
+    rig.run(command).expect("recovered");
+    assert_eq!(newest_at(rig, first), 10_050);
+
+    // Nobody can read what was given up.
+    let mut rig = short_lived(3, 1, 3);
+    let first = rig.current();
+    rig.reseat(&[], 0).expect("reseat");
+    let command = abandon(&rig, first);
+    rig.run(command).expect("given up");
+    for node in 1..=3 {
+        rig.boot(node);
+    }
+    for key in rig
+        .shard()
+        .unresolved()
+        .map(|epoch| epoch.key)
+        .collect::<Vec<_>>()
+    {
+        let tails = members(&rig, key)
+            .into_iter()
+            .map(|node| (node, tail(true, 0, 0)));
+        let command = rig.seal_clean(key, &tails.collect::<Vec<_>>());
+        rig.run(command).expect("sealed");
+    }
+    assert_eq!(newest_at(rig, first), 10_000);
+}
+
 #[test]
 fn a_time_is_told_only_of_what_is_gone() {
     let mut rig = short_lived(3, 1, 3);
