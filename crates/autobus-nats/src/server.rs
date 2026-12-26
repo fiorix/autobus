@@ -2007,29 +2007,33 @@ fn handle_publish_op<B: Backend>(
             rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
             return DispatchResult::Fatal;
         }
+        let caller = rt.auth.as_ref().expect("authenticated").key;
         let backend = Arc::clone(&rt.shared.backend);
         let max_payload = rt.shared.backend.server_info().max_payload as usize;
-        let is_admin = perms.contains(Permissions::ADMIN);
         rt.spawn_inflight(async move {
-            let body = match backend.registry().await {
-                Ok(view) => match build_shard_info(&view, shard_id, is_admin) {
-                    Ok(resp) => {
-                        let bytes = serde_json::to_vec(&resp)
-                            .expect("ShardInfoResponse serialization cannot fail");
-                        if bytes.len() > max_payload {
-                            ErrorEnvelope::too_large(
-                                "shard info reply exceeds max_payload",
-                                bytes.len() as u64,
-                            )
-                            .to_json_bytes()
-                        } else {
-                            bytes
+            let body =
+                match fresh_authorized_view(&*backend, caller, &subject, Permissions::READ).await {
+                    Ok(view) => {
+                        let is_admin = view.permissions(&caller).contains(Permissions::ADMIN);
+                        match build_shard_info(&view, shard_id, is_admin) {
+                            Ok(resp) => {
+                                let bytes = serde_json::to_vec(&resp)
+                                    .expect("ShardInfoResponse serialization cannot fail");
+                                if bytes.len() > max_payload {
+                                    ErrorEnvelope::too_large(
+                                        "shard info reply exceeds max_payload",
+                                        bytes.len() as u64,
+                                    )
+                                    .to_json_bytes()
+                                } else {
+                                    bytes
+                                }
+                            }
+                            Err(err) => admin_build_error_envelope(err).to_json_bytes(),
                         }
                     }
-                    Err(err) => admin_build_error_envelope(err).to_json_bytes(),
-                },
-                Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
-            };
+                    Err(body) => body,
+                };
             CompletedOp {
                 reply: reply_subj,
                 inflight_bytes: op_bytes,
@@ -2098,10 +2102,18 @@ fn handle_publish_op<B: Backend>(
                 rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
                 return DispatchResult::Fatal;
             }
+            let caller = rt.auth.as_ref().expect("authenticated").key;
             let backend = Arc::clone(&rt.shared.backend);
             let max_payload = rt.shared.backend.server_info().max_payload as usize;
             rt.spawn_inflight(async move {
-                let body = match backend.registry().await {
+                let body = match fresh_authorized_view(
+                    &*backend,
+                    caller,
+                    API_SHARD_FORCE_END,
+                    Permissions::ADMIN,
+                )
+                .await
+                {
                     Ok(view) => match build_force_end_plan(&view, &parsed_plan, max_payload) {
                         Ok(resp) => serde_json::to_vec(&resp)
                             .expect("ShardForceEndPlanResponse serialization cannot fail"),
@@ -2129,7 +2141,7 @@ fn handle_publish_op<B: Backend>(
                             force_end_rejected_envelope(rejected).to_json_bytes()
                         }
                     },
-                    Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+                    Err(body) => body,
                 };
                 CompletedOp {
                     reply: reply_subj,
@@ -2182,10 +2194,18 @@ fn handle_publish_op<B: Backend>(
             rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
             return DispatchResult::Fatal;
         }
+        let caller = rt.auth.as_ref().expect("authenticated").key;
         let backend = Arc::clone(&rt.shared.backend);
         if parsed.dry_run {
             rt.spawn_inflight(async move {
-                let body = match backend.registry().await {
+                let body = match fresh_authorized_view(
+                    &*backend,
+                    caller,
+                    API_SHARD_FORCE_END,
+                    Permissions::ADMIN,
+                )
+                .await
+                {
                     Ok(view) => match build_force_end_review(&view, &parsed) {
                         Ok(resp) => serde_json::to_vec(&resp)
                             .expect("ShardForceEndResponse serialization cannot fail"),
@@ -2210,7 +2230,7 @@ fn handle_publish_op<B: Backend>(
                             force_end_rejected_envelope(rejected).to_json_bytes()
                         }
                     },
-                    Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+                    Err(body) => body,
                 };
                 CompletedOp {
                     reply: reply_subj,
@@ -2240,7 +2260,6 @@ fn handle_publish_op<B: Backend>(
                 id
             }
         };
-        let caller = rt.auth.as_ref().expect("authenticated").key;
         let gone_strings: Vec<String> = parsed.gone.iter().map(ToString::to_string).collect();
         let resulting_phase = if parsed.expect.phase == Phase::Fenced {
             Phase::Decided
@@ -2660,9 +2679,30 @@ where
     DispatchResult::Continue
 }
 
-async fn handle_api_info<B: Backend>(_caller: ClientKey, backend: Arc<B>, _req: ()) -> Vec<u8> {
-    let max_payload = backend.server_info().max_payload as usize;
+async fn fresh_authorized_view<B: Backend>(
+    backend: &B,
+    caller: ClientKey,
+    subject: &str,
+    required_perm: Permissions,
+) -> Result<Arc<autobus_core::registry::RegistryView>, Vec<u8>> {
     match backend.registry().await {
+        Ok(view) => {
+            if view.permissions(&caller).contains(required_perm) {
+                Ok(view)
+            } else {
+                Err(ErrorEnvelope::permission_denied(format!(
+                    "permission denied for publish to \"{subject}\""
+                ))
+                .to_json_bytes())
+            }
+        }
+        Err(_) => Err(ErrorEnvelope::ingress_not_ready().to_json_bytes()),
+    }
+}
+
+async fn handle_api_info<B: Backend>(caller: ClientKey, backend: Arc<B>, _req: ()) -> Vec<u8> {
+    let max_payload = backend.server_info().max_payload as usize;
+    match fresh_authorized_view(&*backend, caller, API_INFO, Permissions::READ).await {
         Ok(view) => {
             let bytes = serde_json::to_vec(&build_cluster_info(&view))
                 .expect("ClusterInfoResponse serialization cannot fail");
@@ -2676,41 +2716,41 @@ async fn handle_api_info<B: Backend>(_caller: ClientKey, backend: Arc<B>, _req: 
                 bytes
             }
         }
-        Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+        Err(body) => body,
     }
 }
 
 async fn handle_api_node_list<B: Backend>(
-    _caller: ClientKey,
+    caller: ClientKey,
     backend: Arc<B>,
     req: NodeListRequest,
 ) -> Vec<u8> {
     let max_payload = backend.server_info().max_payload as usize;
-    match backend.registry().await {
+    match fresh_authorized_view(&*backend, caller, API_NODE_LIST, Permissions::READ).await {
         Ok(view) => match build_node_list(&view, &req, max_payload) {
             Ok(resp) => {
                 serde_json::to_vec(&resp).expect("NodeListResponse serialization cannot fail")
             }
             Err(err) => admin_build_error_envelope(err).to_json_bytes(),
         },
-        Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+        Err(body) => body,
     }
 }
 
 async fn handle_api_shard_list<B: Backend>(
-    _caller: ClientKey,
+    caller: ClientKey,
     backend: Arc<B>,
     req: ShardListRequest,
 ) -> Vec<u8> {
     let max_payload = backend.server_info().max_payload as usize;
-    match backend.registry().await {
+    match fresh_authorized_view(&*backend, caller, API_SHARD_LIST, Permissions::READ).await {
         Ok(view) => match build_shard_list(&view, &req, max_payload) {
             Ok(resp) => {
                 serde_json::to_vec(&resp).expect("ShardListResponse serialization cannot fail")
             }
             Err(err) => admin_build_error_envelope(err).to_json_bytes(),
         },
-        Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+        Err(body) => body,
     }
 }
 
@@ -2766,10 +2806,13 @@ async fn handle_api_config_set<B: Backend>(
 ) -> Vec<u8> {
     let expect = match req.expect {
         Some(slot) => Slot(slot),
-        None => match backend.registry().await {
-            Ok(view) => view.cluster.configured,
-            Err(_) => return ErrorEnvelope::ingress_not_ready().to_json_bytes(),
-        },
+        None => {
+            match fresh_authorized_view(&*backend, caller, API_CONFIG_SET, Permissions::ADMIN).await
+            {
+                Ok(view) => view.cluster.configured,
+                Err(body) => return body,
+            }
+        }
     };
     let change = req.to_settings_change();
     let follow_changed = change.follow_interval_ms.is_some();
@@ -2802,29 +2845,39 @@ async fn handle_api_config_set<B: Backend>(
 
 async fn resolve_node_changed_slot<B: Backend>(
     backend: &B,
+    caller: ClientKey,
+    subject: &str,
     node: NodeId,
     expect: Option<u64>,
 ) -> Result<Slot, Vec<u8>> {
     match expect {
         Some(slot) => Ok(Slot(slot)),
-        None => match backend.registry().await {
-            Ok(view) => Ok(view.nodes.get(&node).map_or(Slot(0), |n| n.changed)),
-            Err(_) => Err(ErrorEnvelope::ingress_not_ready().to_json_bytes()),
-        },
+        None => Ok(
+            fresh_authorized_view(backend, caller, subject, Permissions::ADMIN)
+                .await?
+                .nodes
+                .get(&node)
+                .map_or(Slot(0), |n| n.changed),
+        ),
     }
 }
 
 async fn resolve_key_changed_slot<B: Backend>(
     backend: &B,
+    caller: ClientKey,
+    subject: &str,
     key: ClientKey,
     expect: Option<Slot>,
 ) -> Result<Slot, Vec<u8>> {
     match expect {
         Some(slot) => Ok(slot),
-        None => match backend.registry().await {
-            Ok(view) => Ok(view.keys.get(&key).map_or(Slot(0), |k| k.changed)),
-            Err(_) => Err(ErrorEnvelope::ingress_not_ready().to_json_bytes()),
-        },
+        None => Ok(
+            fresh_authorized_view(backend, caller, subject, Permissions::ADMIN)
+                .await?
+                .keys
+                .get(&key)
+                .map_or(Slot(0), |k| k.changed),
+        ),
     }
 }
 
@@ -2834,10 +2887,12 @@ async fn handle_api_node_update<B: Backend>(
     req: NodeUpdateRequest,
 ) -> Vec<u8> {
     let node = NodeId(req.node);
-    let expect = match resolve_node_changed_slot(&*backend, node, req.expect).await {
-        Ok(slot) => slot,
-        Err(body) => return body,
-    };
+    let expect =
+        match resolve_node_changed_slot(&*backend, caller, API_NODE_UPDATE, node, req.expect).await
+        {
+            Ok(slot) => slot,
+            Err(body) => return body,
+        };
     let change = req.to_node_change();
     let url_changed = change.url.is_some();
     let dry_run = req.dry_run;
@@ -2874,7 +2929,14 @@ async fn handle_api_node_roles<B: Backend>(
     parsed: ParsedNodeRoles,
 ) -> Vec<u8> {
     let node = parsed.node;
-    let expect = match resolve_node_changed_slot(&*backend, node, parsed.expect.map(|s| s.0)).await
+    let expect = match resolve_node_changed_slot(
+        &*backend,
+        caller,
+        API_NODE_ROLES,
+        node,
+        parsed.expect.map(|s| s.0),
+    )
+    .await
     {
         Ok(slot) => slot,
         Err(body) => return body,
@@ -2913,10 +2975,13 @@ async fn handle_api_key_add<B: Backend>(
     backend: Arc<B>,
     parsed: ParsedKeyAdd,
 ) -> Vec<u8> {
-    let expect = match resolve_key_changed_slot(&*backend, parsed.key, parsed.expect).await {
-        Ok(slot) => slot,
-        Err(body) => return body,
-    };
+    let expect =
+        match resolve_key_changed_slot(&*backend, caller, API_KEY_ADD, parsed.key, parsed.expect)
+            .await
+        {
+            Ok(slot) => slot,
+            Err(body) => return body,
+        };
     let dry_run = parsed.dry_run;
     let cmd = Command::SetKey {
         by: caller,
@@ -2949,7 +3014,15 @@ async fn handle_api_key_revoke<B: Backend>(
     backend: Arc<B>,
     parsed: ParsedKeyRevoke,
 ) -> Vec<u8> {
-    let expect = match resolve_key_changed_slot(&*backend, parsed.key, parsed.expect).await {
+    let expect = match resolve_key_changed_slot(
+        &*backend,
+        caller,
+        API_KEY_REVOKE,
+        parsed.key,
+        parsed.expect,
+    )
+    .await
+    {
         Ok(slot) => slot,
         Err(body) => return body,
     };
@@ -3015,10 +3088,14 @@ async fn handle_api_shard_rebalance<B: Backend>(
 ) -> Vec<u8> {
     let expect = match req.expect {
         Some(slot) => Slot(slot),
-        None => match backend.registry().await {
-            Ok(view) => view.cluster.rebalance.map_or(Slot(0), |r| r.started),
-            Err(_) => return ErrorEnvelope::ingress_not_ready().to_json_bytes(),
-        },
+        None => {
+            match fresh_authorized_view(&*backend, caller, API_SHARD_REBALANCE, Permissions::ADMIN)
+                .await
+            {
+                Ok(view) => view.cluster.rebalance.map_or(Slot(0), |r| r.started),
+                Err(body) => return body,
+            }
+        }
     };
     let dry_run = req.dry_run;
     let cmd = Command::Rebalance { by: caller, expect };
@@ -3044,7 +3121,15 @@ async fn handle_api_node_drain<B: Backend>(
     req: NodeDrainRequest,
 ) -> Vec<u8> {
     let node = NodeId(req.node);
-    let expect = match resolve_node_changed_slot(&*backend, node, req.expect).await {
+    let expect = match resolve_node_changed_slot(
+        &*backend,
+        caller,
+        API_NODE_DRAIN,
+        node,
+        req.expect,
+    )
+    .await
+    {
         Ok(slot) => slot,
         Err(body) => return body,
     };
@@ -3078,7 +3163,15 @@ async fn handle_api_node_undrain<B: Backend>(
     req: NodeUndrainRequest,
 ) -> Vec<u8> {
     let node = NodeId(req.node);
-    let expect = match resolve_node_changed_slot(&*backend, node, req.expect).await {
+    let expect = match resolve_node_changed_slot(
+        &*backend,
+        caller,
+        API_NODE_UNDRAIN,
+        node,
+        req.expect,
+    )
+    .await
+    {
         Ok(slot) => slot,
         Err(body) => return body,
     };
@@ -3111,7 +3204,15 @@ async fn handle_api_node_block<B: Backend>(
     req: NodeBlockRequest,
 ) -> Vec<u8> {
     let node = NodeId(req.node);
-    let expect = match resolve_node_changed_slot(&*backend, node, req.expect).await {
+    let expect = match resolve_node_changed_slot(
+        &*backend,
+        caller,
+        API_NODE_BLOCK,
+        node,
+        req.expect,
+    )
+    .await
+    {
         Ok(slot) => slot,
         Err(body) => return body,
     };
@@ -3145,7 +3246,15 @@ async fn handle_api_node_unblock<B: Backend>(
     req: NodeUnblockRequest,
 ) -> Vec<u8> {
     let node = NodeId(req.node);
-    let expect = match resolve_node_changed_slot(&*backend, node, req.expect).await {
+    let expect = match resolve_node_changed_slot(
+        &*backend,
+        caller,
+        API_NODE_UNBLOCK,
+        node,
+        req.expect,
+    )
+    .await
+    {
         Ok(slot) => slot,
         Err(body) => return body,
     };
@@ -3178,10 +3287,12 @@ async fn handle_api_node_remove<B: Backend>(
     req: NodeRemoveRequest,
 ) -> Vec<u8> {
     let node = NodeId(req.node);
-    let expect = match resolve_node_changed_slot(&*backend, node, req.expect).await {
-        Ok(slot) => slot,
-        Err(body) => return body,
-    };
+    let expect =
+        match resolve_node_changed_slot(&*backend, caller, API_NODE_REMOVE, node, req.expect).await
+        {
+            Ok(slot) => slot,
+            Err(body) => return body,
+        };
     let dry_run = req.dry_run;
     let cmd = Command::Remove {
         by: caller,
@@ -3213,10 +3324,14 @@ async fn handle_api_node_promote<B: Backend>(
 ) -> Vec<u8> {
     let expect = match parsed.expect {
         Some(slot) => slot,
-        None => match backend.registry().await {
-            Ok(view) => view.cluster.elected,
-            Err(_) => return ErrorEnvelope::ingress_not_ready().to_json_bytes(),
-        },
+        None => {
+            match fresh_authorized_view(&*backend, caller, API_NODE_PROMOTE, Permissions::ADMIN)
+                .await
+            {
+                Ok(view) => view.cluster.elected,
+                Err(body) => return body,
+            }
+        }
     };
     let dry_run = parsed.dry_run;
     let cmd = Command::Promote {
@@ -3247,10 +3362,14 @@ async fn handle_api_node_demote<B: Backend>(
 ) -> Vec<u8> {
     let expect = match req.expect {
         Some(slot) => Slot(slot),
-        None => match backend.registry().await {
-            Ok(view) => view.cluster.elected,
-            Err(_) => return ErrorEnvelope::ingress_not_ready().to_json_bytes(),
-        },
+        None => {
+            match fresh_authorized_view(&*backend, caller, API_NODE_DEMOTE, Permissions::ADMIN)
+                .await
+            {
+                Ok(view) => view.cluster.elected,
+                Err(body) => return body,
+            }
+        }
     };
     let dry_run = req.dry_run;
     let node = NodeId(req.node);
@@ -3283,13 +3402,20 @@ async fn handle_api_cluster_cancel_voters<B: Backend>(
 ) -> Vec<u8> {
     let requested = match req.requested {
         Some(slot) => Slot(slot),
-        None => match backend.registry().await {
+        None => match fresh_authorized_view(
+            &*backend,
+            caller,
+            API_CLUSTER_CANCEL_VOTERS,
+            Permissions::ADMIN,
+        )
+        .await
+        {
             Ok(view) => view
                 .cluster
                 .change
                 .as_ref()
                 .map_or(Slot(0), |c| c.requested),
-            Err(_) => return ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+            Err(body) => return body,
         },
     };
     let dry_run = req.dry_run;
@@ -3344,36 +3470,36 @@ async fn handle_api_token_create<B: Backend>(
 }
 
 async fn handle_api_token_list<B: Backend>(
-    _caller: ClientKey,
+    caller: ClientKey,
     backend: Arc<B>,
     req: TokenListRequest,
 ) -> Vec<u8> {
     let max_payload = backend.server_info().max_payload as usize;
-    match backend.registry().await {
+    match fresh_authorized_view(&*backend, caller, API_TOKEN_LIST, Permissions::ADMIN).await {
         Ok(view) => match build_token_list(&view, &req, max_payload) {
             Ok(resp) => {
                 serde_json::to_vec(&resp).expect("TokenListResponse serialization cannot fail")
             }
             Err(err) => admin_build_error_envelope(err).to_json_bytes(),
         },
-        Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+        Err(body) => body,
     }
 }
 
 async fn handle_api_key_list<B: Backend>(
-    _caller: ClientKey,
+    caller: ClientKey,
     backend: Arc<B>,
     req: KeyListRequest,
 ) -> Vec<u8> {
     let max_payload = backend.server_info().max_payload as usize;
-    match backend.registry().await {
+    match fresh_authorized_view(&*backend, caller, API_KEY_LIST, Permissions::ADMIN).await {
         Ok(view) => match build_key_list(&view, &req, max_payload) {
             Ok(resp) => {
                 serde_json::to_vec(&resp).expect("KeyListResponse serialization cannot fail")
             }
             Err(err) => admin_build_error_envelope(err).to_json_bytes(),
         },
-        Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+        Err(body) => body,
     }
 }
 
@@ -3559,5 +3685,39 @@ mod tests {
         assert!(!is_fatal_listener_err(&io::Error::from_raw_os_error(12)));
         assert!(is_fatal_listener_err(&io::Error::from_raw_os_error(9)));
         assert!(is_fatal_listener_err(&io::Error::from_raw_os_error(22)));
+    }
+
+    #[test]
+    fn every_registry_read_in_server_goes_through_fresh_authorized_view() {
+        let source = include_str!("server.rs");
+        let prod_code = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("server.rs has #[cfg(test)]");
+        let calls: Vec<(usize, &str)> = prod_code
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| line.contains(".registry("))
+            .collect();
+        assert_eq!(
+            calls.len(),
+            1,
+            "every registry read barrier in server.rs must go through fresh_authorized_view; found: {calls:?}"
+        );
+        assert!(
+            calls[0].1.contains("backend.registry().await"),
+            "unexpected .registry( call site: {:?}",
+            calls[0]
+        );
+        let helper_start = prod_code
+            .find("async fn fresh_authorized_view")
+            .expect("fresh_authorized_view exists");
+        let helper_body = &prod_code[helper_start..];
+        let helper_end = helper_body
+            .find("\n}\n")
+            .expect("fresh_authorized_view closing brace");
+        let helper = &helper_body[..helper_end];
+        assert!(helper.contains("backend.registry().await"));
+        assert!(helper.contains("view.permissions(&caller).contains(required_perm)"));
     }
 }

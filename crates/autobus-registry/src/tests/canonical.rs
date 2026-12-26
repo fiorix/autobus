@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use autobus_core::id::{Paths, Permissions, ShardId, TokenId};
 use autobus_core::registry::{
-    Applied, Changed, Command, ExpectedState, NodeChange, Phase, SettingsChange, StopEvidence,
+    Applied, Changed, Command, ExpectedState, MAX_TOKEN_LIFE_MS, NodeChange, Phase, SettingsChange,
+    StopEvidence,
 };
 
 use sha2::{Digest, Sha256};
@@ -542,13 +543,13 @@ const SNAPSHOT: &str = "0100000001010000000000000001c1c1c1c1c1c1c1c1c1c1c1c1c1c1
     00000000000001010100000000000000000100000000000000010000000000000005000000302e312e30\
     01000000000000000000000000000000000000000002000000000000000200000001000000adadadadad\
     adadadadadadadadadadadadadadadadadadadadadadadadadadad070000000000000000000000000000\
-    000000000000000000000000000100000001010000000100000011111111111111111111111111111111\
-    000000000100000011111111111111111111111111111111010000000000000001000000000000000100\
-    000011111111111111111111111111111111010000000000000001000000000000000000000000000000\
-    000000c0d401000000000001000000000000000000000000000000000000000000000000000000000000\
+    000000000000000000000000000000000001000000010100000001000000111111111111111111111111\
+    111111110000000001000000111111111111111111111111111111110100000000000000010000000000\
+    000001000000111111111111111111111111111111110100000000000000010000000000000000000000\
+    00000000000000c0d4010000000000010000000000000000000000000000000000000000000000000000\
     000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
-    00000000";
-const SNAPSHOT_DIGEST: &str = "7aa3e079b067ee27a1b0eb8ad68fe766b35c5084131614be2e3d8a509c0bfc91";
+    0000000000000000";
+const SNAPSHOT_DIGEST: &str = "f1f5dca626de335000905d38817648fec0bb5bef8e81ef464dee2c7e09a3891a";
 
 #[test]
 fn a_fixed_record_has_fixed_bytes() {
@@ -594,7 +595,7 @@ fn a_fixed_trace_has_a_fixed_digest() {
 const TRACE_DIGESTS: [&str; 3] = [
     "5a04ce3c8539a1cfc552b7fa88c59907b037531fae4864b98dc6fde41ee71f2e",
     "f16507ad2511f09188d13617af64d6ca449d23fbb875a9377ee537257d421c39",
-    "e04266b3f0745004fa05e76f80842f35cafd1ea8884b9fab55f68b0bc7c3ae1d",
+    "2e6bcaab76c120d274f06741f4a7b9986679d83aec96ef308bec2e02f2f80179",
 ];
 
 /// Copies that are told of after the recovery, by a member that was never
@@ -693,7 +694,7 @@ fn what_is_told_after_the_recovery_has_a_fixed_digest_in_any_order() {
     }
 }
 
-const TOLD_DIGEST: &str = "443251645919b83691015c01a1d517c9a38600050bb544643b126a01ed82b96b";
+const TOLD_DIGEST: &str = "6fb5914fb312fb833673ac2d6499b8915f468f2cdb04c7f4d368ae710090caaf";
 
 fn outcomes_bytes(outcomes: &[Outcome]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -802,6 +803,11 @@ fn key_of(state: &mut crate::state::State, key: ClientKey) -> &mut crate::state:
 
 fn rebalance_of(state: &mut crate::state::State) -> &mut crate::state::Rebalance {
     state.cluster.rebalance.as_mut().expect("begun")
+}
+
+fn left_of(state: &mut crate::state::State) -> &mut crate::state::Left {
+    let left = &mut rebalance_of(state).left;
+    left.get_or_insert(crate::state::Left::ALL)
 }
 
 fn abandonment_of(state: &mut crate::state::State) -> &mut crate::state::Abandonment {
@@ -916,7 +922,7 @@ fn restore(applied: Slot, state: crate::state::State) -> Result<Registry, Snapsh
 #[test]
 fn impossible_states_are_refused() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [Edit; 69] = [
+    let edits: [Edit; 73] = [
         |s| s.cluster.shard_count += 1,
         |s| s.cluster.settings.liveness_interval_ms = s.cluster.settings.node_timeout_ms,
         |s| s.cluster.generations.clear(),
@@ -947,6 +953,7 @@ fn impossible_states_are_refused() {
         |s| node_of(s).replica = ReplicaId(2),
         |s| token_of(s).uses_left = 3,
         |s| token_of(s).expires_ms = s.clock.time_ms,
+        |s| token_of(s).expires_ms = s.clock.time_ms + MAX_TOKEN_LIFE_MS + 1,
         |s| s.cluster.voters.clear(),
         |s| s.cluster.voters.push(ReplicaId(1)),
         |s| s.cluster.voters.push(ReplicaId(9)),
@@ -1039,8 +1046,15 @@ fn impossible_states_are_refused() {
         |s| s.tokens.values_mut().for_each(|token| token.uses_left = 1),
         |s| rebalance_of(s).started = Slot(1_000),
         |s| rebalance_of(s).expected = rebalance_of(s).started,
-        |s| rebalance_of(s).next = Some(ShardId(s.cluster.shard_count)),
+        |s| left_of(s).next = ShardId(s.cluster.shard_count),
+        |s| left_of(s).passed = Some(left_of(s).next),
+        // It comes back once.
+        |s| {
+            let left = left_of(s);
+            (left.next, left.passed, left.again_ms) = (ShardId(1), Some(ShardId(0)), Some(0));
+        },
         |s| s.trickled_ms = s.clock.time_ms + 1,
+        |s| s.in_place = s.cluster.shard_count + 1,
     ];
     let (rig, _) = trace(|_| {});
     for (index, edit) in edits.into_iter().enumerate() {

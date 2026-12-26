@@ -578,6 +578,8 @@ impl World {
             let is_assigned = unfinished.any(|epoch| {
                 epoch.sequencer.node == NodeId(id) || epoch.replica(NodeId(id)).is_some()
             });
+            let state = rig.registry.state().expect("a cluster");
+            let fewest = state.holdings(NodeId(id)).fewest as usize;
             let outcome = rig.by(by, remove(id, node(&rig).changed, true));
             // What the node has that is still wanted, and who else has it.
             let (mut has, mut is_last, mut is_told) = (false, false, true);
@@ -596,6 +598,11 @@ impl World {
                     }
                     let told = |m: usize| epoch.known(m) | epoch.told[m];
                     is_told &= others().any(|m| holds(told(m), at));
+                    if holds(told(n), at) {
+                        let had = |m: &usize| holds(epoch.held(*m) | epoch.damaged[*m], at);
+                        let copies = others().filter(had).count();
+                        assert!(fewest <= copies, "{fewest} of {copies} copies at {at}");
+                    }
                 }
             }
             let name = match &outcome {

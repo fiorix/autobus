@@ -117,7 +117,7 @@ fn cluster_view(state: &State) -> ClusterView {
             by: last.by,
             expected: last.expected,
             started: last.started,
-            next: last.next,
+            next: last.left.map(|left| left.next),
         }),
     }
 }

@@ -55,7 +55,7 @@ impl State {
             let changed = key.changed;
             return Ok(Applied::SetKey { changed });
         }
-        order.require_seen(known.map_or(Slot(0), |key| key.changed))?;
+        order.require_seen(known.map_or(Slot(0), |key| key.changed), slot)?;
         let key = Key {
             permissions,
             name: name.or(known.and_then(|key| key.name.as_ref())).cloned(),

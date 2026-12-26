@@ -248,8 +248,9 @@ pub struct ConcernInfo {
     pub forceable: bool,
     /// Operator-readable sentence explaining the concern with its numbers.
     pub description: String,
-    /// Remaining eligible nodes, zones, or up voters (`"too_few_stores"`,
-    /// `"fewer_zones"`, `"no_majority"`).
+    /// Remaining eligible nodes, zones, up voters, or fewest copies left on up
+    /// nodes (`"too_few_stores"`, `"fewer_zones"`, `"no_majority"`,
+    /// `"has_copies"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left: Option<u32>,
     /// Required nodes, zones, or majority voters (`"too_few_stores"`,
@@ -398,21 +399,36 @@ impl From<Concern> for ConcernInfo {
                 shards: Some(shards),
                 for_ms: None,
             },
-            Concern::HasCopies { shards, for_ms } => {
+            Concern::HasCopies {
+                shards,
+                left,
+                for_ms,
+            } => {
                 let noun = if shards == 1 { "shard" } else { "shards" };
+                let copies_clause = match left {
+                    0 => {
+                        "0 copies would stay on up nodes, so at least one record would have no copy left"
+                            .to_owned()
+                    }
+                    1 => {
+                        "only 1 copy would stay of at least one record on up nodes, so one more failure loses it"
+                            .to_owned()
+                    }
+                    n => format!("at least {n} copies would stay on other up nodes"),
+                };
                 let description = match for_ms {
                     Some(ms) => format!(
-                        "this node still holds retained copies on {shards} {noun} (others have them too, and the last of them is trimmed in about {ms} ms); retry with force to override"
+                        "this node still holds retained copies on {shards} {noun} ({copies_clause}; the last of them is trimmed in about {ms} ms); retry with force to override"
                     ),
                     None => format!(
-                        "this node still holds retained copies on {shards} {noun} (others have them too); no time is known because at least one shard has no open epoch, so such records go only once the shard has one again; retry with force to override"
+                        "this node still holds retained copies on {shards} {noun} ({copies_clause}; no time is known because at least one shard has no open epoch, so such records go only once the shard has one again); retry with force to override"
                     ),
                 };
                 Self {
                     kind: "has_copies".to_owned(),
                     forceable,
                     description,
-                    left: None,
+                    left: Some(left),
                     need: None,
                     now: None,
                     now_ms: None,

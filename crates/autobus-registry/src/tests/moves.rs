@@ -6,6 +6,10 @@ use autobus_core::id::{Epoch, Permissions};
 use autobus_core::registry::{Concern, Moves, Phase, STALLED_AFTER_MS, SettingsChange};
 
 use super::canonical::Random;
+use super::keys::set_key;
+use super::nodes::{update, weight};
+use super::rebalance::rebalance;
+use super::shut_out::{block, remove, unblock};
 use super::*;
 use crate::SnapshotError;
 
@@ -645,6 +649,55 @@ pub(super) fn comes_late(rig: &mut Rig, first: &Command, undo: impl Fn(Slot) -> 
     let late = rig.run(first.clone());
     assert_eq!(late, Err(Rejected::Changed { current }));
     assert_eq!(rig.state_bytes(), before);
+}
+
+/// Nobody has seen the slot in which a command lands. One that names it was
+/// guessed, and could apply twice if a copy came behind it in the same slot.
+#[test]
+fn whoever_names_the_slot_itself_has_seen_nothing() {
+    let mut rig = Rig::new(3, 4, 6);
+    rig.hand_votes(&[1]);
+    rig.block(6, true).expect("blocked");
+    rig.finish_all();
+    let second = ClientKey([0xae; 32]);
+    let (all, some) = (Permissions::ALL, Permissions::READ);
+    let slot = rig.registry.next_slot();
+    let of = |node: u64| rig.changed(node);
+    let configured = rig.view().cluster.configured;
+    let pairs = [
+        (drain(2, of(2), true), undrain(2, slot)),
+        (update(2, of(2), weight(2), true), drain(2, slot, true)),
+        (update(2, of(2), weight(2), true), block(2, slot, true)),
+        (unblock(6, of(6)), block(6, slot, true)),
+        (update(6, of(6), weight(2), true), unblock(6, slot)),
+        (update(6, of(6), weight(2), true), remove(6, slot, true)),
+        (
+            update(2, of(2), weight(2), true),
+            update(2, slot, weight(3), true),
+        ),
+        (
+            set_config(configured, limits(1, 1), true),
+            set_config(slot, limits(2, 2), true),
+        ),
+        (
+            set_key(ADMIN, second, Slot(0), all, None),
+            set_key(ADMIN, second, slot, some, None),
+        ),
+        (rebalance(Slot(0)), rebalance(slot)),
+    ];
+    let from = Some(rig.incarnation(1));
+    for (first, second) in pairs {
+        let mut alone = rig.clone();
+        alone.apply(from, first.clone()).expect("the first");
+        let mut both = rig.clone();
+        let commands = vec![first, second.clone(), second.clone()];
+        let outcomes = both.entry(from, commands).outcomes;
+        let refused = Err(Rejected::Changed { current: slot });
+        assert_eq!(outcomes[1..], [refused.clone(), refused], "{second:?}");
+        assert_eq!(both.state_bytes(), alone.state_bytes());
+        // It is as good as any other from the next slot on.
+        both.apply(from, second).expect("now it was seen");
+    }
 }
 
 #[test]

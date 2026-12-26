@@ -5435,18 +5435,28 @@ fn write_unsafe_refusal(
             && let Some(shards) = concern.shards
         {
             let noun = if shards == 1 { "shard" } else { "shards" };
-            let scope = if has_takes_last_copy {
-                "including shards where it holds the last copy"
-            } else {
-                "other nodes have them too"
+            let copies_clause = match concern.left {
+                Some(0) => {
+                    "0 copies would stay on up nodes, so at least one record would have no copy left"
+                        .to_owned()
+                }
+                Some(1) => {
+                    "only 1 copy would stay of at least one record on up nodes, so one more failure loses it"
+                        .to_owned()
+                }
+                Some(n) => format!("at least {n} copies would stay on other up nodes"),
+                None if has_takes_last_copy => {
+                    "including shards where it holds the last copy".to_owned()
+                }
+                None => "other nodes have them too".to_owned(),
             };
             match concern.for_ms {
                 Some(ms) => format!(
-                    "this node still holds retained copies on {shards} {noun} ({scope}; the last of them is trimmed in about {})",
+                    "this node still holds retained copies on {shards} {noun} ({copies_clause}; the last of them is trimmed in about {})",
                     format_duration_ms(ms)
                 ),
                 None => format!(
-                    "this node still holds retained copies on {shards} {noun} ({scope}; no time is known because at least one shard has no open epoch, so such records go only once the shard has one again)"
+                    "this node still holds retained copies on {shards} {noun} ({copies_clause}; no time is known because at least one shard has no open epoch, so such records go only once the shard has one again)"
                 ),
             }
         } else {
@@ -6926,19 +6936,24 @@ mod tests {
     fn block_unblock_remove_text_and_copy_refusal_formatters() {
         use autobus_core::registry::Concern;
 
-        // HasCopies alone with known duration: human-readable duration + --force hint.
+        // HasCopies alone with >= 2 copies left and known duration: human-readable duration + --force hint.
         let mut buf = Vec::new();
         write_unsafe_refusal(
             &mut buf,
             "node remove",
             &[ConcernInfo::from(Concern::HasCopies {
                 shards: 2,
+                left: 2,
                 for_ms: Some(7_200_000),
             })],
         )
         .expect("render");
         let hc_timed = String::from_utf8(buf).expect("utf8");
         assert!(hc_timed.contains("2 shards"), "text={hc_timed}");
+        assert!(
+            hc_timed.contains("at least 2 copies would stay on other up nodes"),
+            "text={hc_timed}"
+        );
         assert!(hc_timed.contains("trimmed in about 2h"), "text={hc_timed}");
         assert!(
             hc_timed.contains("(--force passes over this)"),
@@ -6950,19 +6965,26 @@ mod tests {
         );
         assert!(!hc_timed.contains("shard force-end"), "text={hc_timed}");
 
-        // HasCopies alone with None duration: explains open-epoch requirement.
+        // HasCopies alone with left == 1 and None duration: warns one more failure loses it
+        // and explains open-epoch requirement.
         let mut buf = Vec::new();
         write_unsafe_refusal(
             &mut buf,
             "node remove",
             &[ConcernInfo::from(Concern::HasCopies {
                 shards: 1,
+                left: 1,
                 for_ms: None,
             })],
         )
         .expect("render");
         let hc_none = String::from_utf8(buf).expect("utf8");
         assert!(hc_none.contains("1 shard"), "text={hc_none}");
+        assert!(hc_none.contains("only 1 copy would stay"), "text={hc_none}");
+        assert!(
+            hc_none.contains("one more failure loses it"),
+            "text={hc_none}"
+        );
         assert!(hc_none.contains("no open epoch"), "text={hc_none}");
         assert!(
             hc_none.contains("once the shard has one again"),
@@ -6970,8 +6992,8 @@ mod tests {
         );
         assert!(hc_none.contains("re-run with --force"), "text={hc_none}");
 
-        // TakesLastCopy + HasCopies together: clarifies overlap, suggests `shard force-end`,
-        // and does NOT suggest re-running with `--force`.
+        // TakesLastCopy + HasCopies (left == 0) together: makes 0 copies = no copy left explicit,
+        // suggests `shard force-end`, and does NOT suggest re-running with `--force`.
         let mut buf = Vec::new();
         write_unsafe_refusal(
             &mut buf,
@@ -6980,6 +7002,7 @@ mod tests {
                 ConcernInfo::from(Concern::TakesLastCopy { shards: 1 }),
                 ConcernInfo::from(Concern::HasCopies {
                     shards: 3,
+                    left: 0,
                     for_ms: Some(122_000),
                 }),
             ],
@@ -6989,7 +7012,9 @@ mod tests {
         assert!(both.contains("(cannot be overridden)"), "text={both}");
         assert!(both.contains("(--force passes over this)"), "text={both}");
         assert!(
-            both.contains("including shards where it holds the last copy"),
+            both.contains(
+                "0 copies would stay on up nodes, so at least one record would have no copy left"
+            ),
             "text={both}"
         );
         assert!(both.contains("trimmed in about 2m2s"), "text={both}");

@@ -66,6 +66,23 @@ fn write_seed_file(dir: &Path, name: &str, seed: &NKeySeed) -> std::path::PathBu
     path
 }
 
+fn grant_in_view(backend: &StubBackend, key: autobus_core::id::ClientKey, perms: Permissions) {
+    backend.grant_key(key, perms);
+    if let Some(view) = backend.registry_view_snapshot() {
+        let mut updated = (*view).clone();
+        Arc::make_mut(&mut updated.keys).insert(
+            key,
+            autobus_core::registry::KeyView {
+                permissions: perms,
+                name: None,
+                by: None,
+                changed: autobus_core::id::Slot(1),
+            },
+        );
+        backend.set_registry_view(Some(Arc::new(updated)));
+    }
+}
+
 async fn run_cli(args: &[&str], stdin_data: Option<&[u8]>) -> Output {
     let owned_args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
     let owned_stdin = stdin_data.map(|b| b.to_vec());
@@ -3240,7 +3257,26 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
             rebalance: None,
         }),
         nodes: Arc::new(nodes),
-        keys: Arc::new(BTreeMap::new()),
+        keys: Arc::new(BTreeMap::from([
+            (
+                admin_seed.client_key(),
+                autobus_core::registry::KeyView {
+                    permissions: Permissions::ALL,
+                    name: None,
+                    by: None,
+                    changed: Slot(1),
+                },
+            ),
+            (
+                read_seed.client_key(),
+                autobus_core::registry::KeyView {
+                    permissions: Permissions::READ,
+                    name: None,
+                    by: None,
+                    changed: Slot(1),
+                },
+            ),
+        ])),
         tokens: Arc::new(BTreeMap::new()),
         shards: vec![shard0, shard1],
     })));
@@ -4332,7 +4368,26 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
             rebalance: None,
         }),
         nodes: Arc::new(nodes),
-        keys: Arc::new(BTreeMap::new()),
+        keys: Arc::new(BTreeMap::from([
+            (
+                admin_seed.client_key(),
+                autobus_core::registry::KeyView {
+                    permissions: Permissions::ALL,
+                    name: None,
+                    by: None,
+                    changed: Slot(1),
+                },
+            ),
+            (
+                read_seed.client_key(),
+                autobus_core::registry::KeyView {
+                    permissions: Permissions::READ,
+                    name: None,
+                    by: None,
+                    changed: Slot(1),
+                },
+            ),
+        ])),
         tokens: Arc::new(BTreeMap::new()),
         shards: vec![shard0, shard1],
     })));
@@ -5115,7 +5170,15 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
             id_hold: None,
         })],
         tokens: Arc::default(),
-        keys: Arc::default(),
+        keys: Arc::new(BTreeMap::from([(
+            admin_seed.client_key(),
+            autobus_core::registry::KeyView {
+                permissions: Permissions::ALL,
+                name: None,
+                by: None,
+                changed: Slot(1),
+            },
+        )])),
     })));
 
     let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
@@ -5839,7 +5902,26 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
         nodes: Arc::new(nodes),
         shards: vec![s0, s1, s2, s3, s4],
         tokens: Arc::default(),
-        keys: Arc::default(),
+        keys: Arc::new(BTreeMap::from([
+            (
+                admin_seed.client_key(),
+                autobus_core::registry::KeyView {
+                    permissions: Permissions::ALL,
+                    name: None,
+                    by: None,
+                    changed: Slot(1),
+                },
+            ),
+            (
+                read_seed.client_key(),
+                autobus_core::registry::KeyView {
+                    permissions: Permissions::READ,
+                    name: None,
+                    by: None,
+                    changed: Slot(1),
+                },
+            ),
+        ])),
     })));
 
     let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
@@ -8096,9 +8178,9 @@ async fn ops_cli_commands_text_json_dry_run_concerns_force_listings_and_exit_cod
     let admin_seed = NKeySeed::generate_user();
     let read_seed = NKeySeed::generate_user();
     let pub_seed = NKeySeed::generate_user();
-    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
-    backend.grant_key(read_seed.client_key(), Permissions::READ);
-    backend.grant_key(pub_seed.client_key(), Permissions::PUBLISH);
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+    grant_in_view(&backend, read_seed.client_key(), Permissions::READ);
+    grant_in_view(&backend, pub_seed.client_key(), Permissions::PUBLISH);
 
     let admin_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
     let read_path = write_seed_file(dir.path(), "read.nk", &read_seed);
@@ -8928,7 +9010,7 @@ async fn ops_cli_lost_answer_retries_with_same_pinned_slot_for_every_command() {
     backend.set_registry_view(Some(Arc::new(build_cli_ops_view(cluster, gen_id))));
 
     let admin_seed = NKeySeed::generate_user();
-    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
     let admin_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
     let admin = admin_path.to_str().expect("utf8");
 
@@ -9364,7 +9446,7 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
     backend.set_registry_view(Some(Arc::new(build_cli_ops_view(cluster, gen_id))));
 
     let admin_seed = NKeySeed::generate_user();
-    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
     let admin_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
     let admin = admin_path.to_str().expect("utf8");
 
@@ -9553,6 +9635,7 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
             Concern::TakesLastCopy { shards: 1 },
             Concern::HasCopies {
                 shards: 3,
+                left: 0,
                 for_ms: Some(122_000),
             },
         ],
@@ -9565,6 +9648,8 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
     assert_eq!(rem_last.status.code(), Some(1));
     let rl_err = String::from_utf8_lossy(&rem_last.stderr);
     assert!(rl_err.contains("cannot be overridden"), "stderr={rl_err}");
+    assert!(rl_err.contains("0 copies would stay"), "stderr={rl_err}");
+    assert!(rl_err.contains("no copy left"), "stderr={rl_err}");
     assert!(rl_err.contains("trimmed in about 2m2s"), "stderr={rl_err}");
     assert!(
         rl_err.contains("autobus shard force-end"),
@@ -9575,6 +9660,7 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
     backend.script_admin(Ok(Err(Rejected::Unsafe {
         concerns: vec![Concern::HasCopies {
             shards: 2,
+            left: 1,
             for_ms: None,
         }],
     })));
@@ -9585,8 +9671,34 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
     .await;
     assert_eq!(rem_none.status.code(), Some(1));
     let rn_err = String::from_utf8_lossy(&rem_none.stderr);
+    assert!(rn_err.contains("only 1 copy would stay"), "stderr={rn_err}");
+    assert!(
+        rn_err.contains("one more failure loses it"),
+        "stderr={rn_err}"
+    );
     assert!(rn_err.contains("no open epoch"), "stderr={rn_err}");
     assert!(rn_err.contains("re-run with --force"), "stderr={rn_err}");
+
+    backend.script_admin(Ok(Err(Rejected::Unsafe {
+        concerns: vec![Concern::HasCopies {
+            shards: 2,
+            left: 2,
+            for_ms: Some(600_000),
+        }],
+    })));
+    let rem_two = run_cli(
+        &["--server", &url, "--key", admin, "node", "remove", "4"],
+        None,
+    )
+    .await;
+    assert_eq!(rem_two.status.code(), Some(1));
+    let r2_err = String::from_utf8_lossy(&rem_two.stderr);
+    assert!(
+        r2_err.contains("at least 2 copies would stay on other up nodes"),
+        "stderr={r2_err}"
+    );
+    assert!(r2_err.contains("trimmed in about 10m"), "stderr={r2_err}");
+    assert!(r2_err.contains("re-run with --force"), "stderr={r2_err}");
 
     // 5. Block node 4, test `node remove --dry-run`, transient & persistent `NotReached`
     //    and `NotReady`, then real removal and `NodeIs { Removed }` on unblock.
