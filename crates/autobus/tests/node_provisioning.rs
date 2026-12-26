@@ -6,10 +6,11 @@
 //! durability.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use autobus_nats::nkey::NKeySeed;
 use autobus_node::local::Export;
 
 const BIN: &str = env!("CARGO_BIN_EXE_autobus");
@@ -478,6 +479,40 @@ fn a_registry_is_exported_whole_or_by_force() {
 }
 
 #[test]
+fn the_node_names_the_directory_of_its_registry() {
+    let dir = scratch("named");
+    let data = dir.join("data");
+    let made = init(&data, &dir.join("admin"), &[]);
+    assert!(made.status.success(), "{made:?}");
+    let node_file = data.join("node.json");
+    let whole = fs::read_to_string(&node_file).expect("readable");
+    let named = |name: &str| {
+        let changed = whole.replace(
+            "\"registry\": \"registry\"",
+            &format!("\"registry\": {name:?}"),
+        );
+        assert_ne!(changed, whole);
+        fs::write(&node_file, changed).expect("written");
+    };
+    fs::rename(data.join("registry"), data.join("registry-7")).expect("renamed");
+    named("registry-7");
+    let output = inspect(&data, &["--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("one object");
+    assert_eq!(json["registry"]["voters"], serde_json::json!(["1"]));
+
+    // A path could name what is not the node's.
+    for name in ["../data/registry-7", ""] {
+        named(name);
+        for output in [run(&data), inspect(&data, &[])] {
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+        }
+        assert!(stderr(&run(&data)).contains("no name of a registry directory"));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_registry_of_another_cluster_is_not_exported() {
     let dir = scratch("export-other");
     let (data, other) = (dir.join("data"), dir.join("other"));
@@ -493,6 +528,80 @@ fn the_registry_of_another_cluster_is_not_exported() {
     let refused = export(&data, &file, &["--force"]);
     assert_eq!(refused.status.code(), Some(1), "{refused:?}");
     assert!(!file.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn add_admin_key(data: &Path, key: &str, extra: &[&str]) -> Output {
+    Command::new(BIN)
+        .args(["local", "add-admin-key", "--pubkey", key, "--data"])
+        .arg(data)
+        .args(extra)
+        .output()
+        .expect("add-admin-key runs")
+}
+
+#[test]
+fn an_admin_key_waits_beside_a_voter_that_does_not_run() {
+    let dir = scratch("grant");
+    let (data, meta) = (dir.join("data"), dir.join("meta"));
+    let key = NKeySeed::generate_user().public_key();
+    let absent = add_admin_key(&data, &key, &[]);
+    assert_eq!(absent.status.code(), Some(1), "{absent:?}");
+    assert!(is_empty_or_absent(&data));
+
+    let meta_dir = meta.to_str().expect("a path");
+    let admin = dir.join("admin");
+    let made = init(&data, &admin, &["--meta-dir", meta_dir]);
+    assert!(made.status.success(), "{made:?}");
+    let before = [listing(&data), listing(&meta)];
+    // The seed of a key in its place, and somebody who is an admin anyway.
+    let seed = NKeySeed::from_file(&admin).expect("the admin key");
+    for (key, code, why) in [
+        (seed.seed_string(), 2, "--pubkey"),
+        (seed.public_key(), 1, "an admin already"),
+    ] {
+        let refused = add_admin_key(&data, &key, &[]);
+        assert_eq!(refused.status.code(), Some(code), "{refused:?}");
+        assert!(stderr(&refused).contains(why), "{refused:?}");
+        assert!(!stderr(&refused).contains(&seed.seed_string()));
+        assert!(refused.stdout.is_empty(), "{refused:?}");
+    }
+    assert_eq!([listing(&data), listing(&meta)], before);
+
+    let added = add_admin_key(&data, &key, &["--json"]);
+    assert_eq!(added.status.code(), Some(0), "{added:?}");
+    let json: serde_json::Value = serde_json::from_slice(&added.stdout).expect("one object");
+    assert_eq!(json["node"], 1);
+    assert_eq!(json["pubkey"], *key);
+    assert_eq!(json["state"], "pending");
+    let file = PathBuf::from(json["file"].as_str().expect("a path"));
+    assert_eq!(file.parent(), Some(&*meta.join("grants")));
+    let mode = |path: &Path| fs::metadata(path).expect("there").mode() & 0o777;
+    assert_eq!((mode(&file), mode(&meta.join("grants"))), (0o600, 0o700));
+    // Once more is the same grant. Nothing else has changed.
+    let again = add_admin_key(&data, &key, &["--json"]);
+    assert_eq!(again.stdout, added.stdout);
+    fs::remove_dir_all(meta.join("grants")).expect("removed");
+    assert_eq!([listing(&data), listing(&meta)], before);
+
+    // Two at once write one, or the second one has to wait its turn.
+    for _ in 0..6 {
+        let both: Vec<_> = (0..2)
+            .map(|_| {
+                let (data, key) = (data.clone(), key.clone());
+                std::thread::spawn(move || add_admin_key(&data, &key, &[]))
+            })
+            .collect();
+        let both = both.into_iter().map(|run| run.join().expect("it ran"));
+        let (done, refused): (Vec<_>, Vec<_>) = both.partition(|run| run.status.success());
+        assert!(!done.is_empty(), "{refused:?}");
+        for run in refused {
+            assert!(stderr(&run).contains("somebody else changes it"), "{run:?}");
+        }
+        let written = fs::read_dir(meta.join("grants")).expect("there").count();
+        assert_eq!(written, 1);
+        fs::remove_dir_all(meta.join("grants")).expect("removed");
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -4,9 +4,10 @@
 
 use autobus_core::registry::{Phase, Rebalance, STALLED_AFTER_MS};
 
-use super::moves::drain;
-use super::nodes::{weight, zone};
+use super::moves::{drain, replicas, set_config};
+use super::nodes::{roles, update, weight, zone};
 use super::*;
+use crate::state::Left;
 
 const SECOND_MS: u64 = 1_000;
 const MINUTE_MS: u64 = 60 * SECOND_MS;
@@ -27,6 +28,24 @@ impl Rig {
             Some((epoch.sequencer.node, members.collect()))
         });
         shards.collect()
+    }
+
+    fn left(&self) -> Option<Left> {
+        let state = self.registry.state().expect("a cluster");
+        state.cluster.rebalance.expect("begun").left
+    }
+
+    fn in_place(&self) -> u32 {
+        self.registry.state().expect("a cluster").in_place
+    }
+
+    /// Lets the last handoff of `shard` be one that no timeout led to.
+    fn forget_reseats(&mut self, shard: ShardId) {
+        self.edit(|state| {
+            let shard = &mut state.shards[shard.0 as usize];
+            shard.reseats.clear();
+            shard.exclusions.clear();
+        });
     }
 
     fn last_rebalance(&self) -> Rebalance {
@@ -231,6 +250,7 @@ fn a_rebalance_waits_for_a_handoff_unless_that_is_stuck() {
     let old = rig.view().shard(shard).expect("shard").current;
     let old = old.expect("open");
     rig.reseat_shard(shard, &[], 0).expect("reseat");
+    rig.forget_reseats(shard);
     rig.rebalance().expect("begins");
     rig.tick(SECOND_MS).expect("tick");
     assert_eq!(rig.unresolved(), away[..3], "two more, and no further");
@@ -260,6 +280,80 @@ fn a_rebalance_waits_for_a_handoff_unless_that_is_stuck() {
     }
     assert_eq!(stuck.last_rebalance().next, None);
     assert_eq!(elsewhere(&stuck, &target), [shard]);
+}
+
+#[test]
+fn a_shard_that_fails_again_and_again_holds_up_no_rebalance() {
+    let (rig, target) = one_was_away(8);
+    let away = elsewhere(&rig, &target);
+    let bad = away[0];
+    assert!(away.len() > 2);
+    // One whose last handoff is not done yet is no better.
+    for is_done in [true, false] {
+        let mut rig = rig.clone();
+        rig.rebalance().expect("begins");
+        // Every twenty seconds, whoever has it.
+        for _ in 0..9 {
+            rig.reseat_shard(bad, &[], 0).expect("reseated");
+            if is_done {
+                rig.finish(bad);
+            }
+            rig.tick(20 * SECOND_MS).expect("tick");
+            rig.finish_all();
+        }
+        assert_eq!(rig.last_rebalance().next, None);
+        let left = elsewhere(&rig, &target);
+        assert!(left.iter().all(|shard| *shard == bad), "{left:?}");
+    }
+}
+
+#[test]
+fn a_rebalance_comes_back_once_for_what_it_passed_over() {
+    let (mut rig, target) = one_was_away(40);
+    rig.limit(40, 0);
+    let away = elsewhere(&rig, &target);
+    let failed = [away[1], away[2], away[4]];
+    for shard in failed {
+        rig.reseat_shard(shard, &[], 0).expect("reseat");
+        rig.finish(shard);
+    }
+    rig.elapse(20 * SECOND_MS);
+    rig.rebalance().expect("begins");
+    rig.tick(SECOND_MS).expect("tick");
+    let others: Vec<_> = away.iter().filter(|id| !failed.contains(id)).collect();
+    assert_eq!(rig.unresolved().iter().collect::<Vec<_>>(), others);
+    rig.finish_all();
+    let again = Left {
+        next: failed[0],
+        passed: None,
+        again_ms: Some(rig.view().time_ms + 30 * SECOND_MS),
+    };
+    assert_eq!(rig.left(), Some(again));
+    assert_eq!(rig.last_rebalance().next, Some(failed[0]));
+
+    // The reseats are forgotten before that, and one fails again. Nobody has
+    // to wait for the other two any more, but the time is not up.
+    rig.tick(29 * SECOND_MS).expect("tick");
+    assert_eq!(rig.unresolved(), []);
+    rig.reseat_shard(failed[1], &[], 0).expect("reseat");
+    rig.finish(failed[1]);
+    assert_eq!(rig.left(), Some(again));
+    // One move at a time, so it takes a few ticks from here.
+    rig.limit(1, 0);
+    rig.tick(SECOND_MS).expect("tick");
+    assert_eq!(rig.unresolved(), [failed[0]]);
+    let next = ShardId(failed[0].0 + 1);
+    assert_eq!(rig.left(), Some(Left { next, ..again }));
+    rig.finish_all();
+    rig.tick(SECOND_MS).expect("tick");
+    assert_eq!(rig.unresolved(), [failed[2]]);
+    rig.finish_all();
+    rig.tick(SECOND_MS).expect("tick");
+    // It does not come back a second time.
+    assert_eq!(rig.left(), None);
+    rig.trickle(0);
+    rig.elapse(5 * MINUTE_MS);
+    assert_eq!(elsewhere(&rig, &target), [failed[1]]);
 }
 
 #[test]
@@ -298,6 +392,95 @@ fn a_tick_looks_at_so_many_shards_and_no_more() {
         assert_eq!(rig.last_rebalance().next, next);
     }
     assert_eq!(rig.all_seats(), target, "nothing had to move");
+
+    // It keeps in mind what it passed over, and starts from there again.
+    for shard in [3, 300].map(ShardId) {
+        rig.reseat_shard(shard, &[], 0).expect("reseat");
+        rig.finish(shard);
+    }
+    rig.rebalance().expect("begins");
+    let first = Some(ShardId(3));
+    for next in [Some(ShardId(256)), Some(ShardId(512)), first] {
+        rig.tick(SECOND_MS).expect("tick");
+        assert_eq!(rig.last_rebalance().next, next);
+    }
+    rig.tick(29 * SECOND_MS).expect("tick");
+    assert_eq!(rig.last_rebalance().next, first);
+    for next in [Some(ShardId(259)), Some(ShardId(515)), None] {
+        rig.tick(SECOND_MS).expect("tick");
+        assert_eq!(rig.last_rebalance().next, next);
+    }
+}
+
+/// The comparison is what a tick of a cluster at rest would cost most.
+#[test]
+fn a_cluster_at_rest_compares_no_shard_twice() {
+    let mut rig = Rig::new(1, 600, 3);
+    let often = 1_000_000;
+    rig.trickle(often);
+    let through = |rig: &mut Rig| {
+        let ticks = (0..5).map(|_| {
+            rig.tick(SECOND_MS).expect("tick");
+            rig.in_place()
+        });
+        ticks.collect::<Vec<_>>()
+    };
+    assert_eq!(rig.in_place(), 0);
+    assert_eq!(through(&mut rig), [256, 512, 600, 600, 600]);
+
+    // Whatever can change the place of every shard has them compared again,
+    // wherever it stands in its slot.
+    let tick = |rig: &Rig| Command::Tick {
+        base_seq: rig.view().tick_seq,
+        delta_ms: SECOND_MS,
+    };
+    let from = Some(rig.incarnation(1));
+    let configured = rig.view().cluster.configured;
+    let expect = rig.changed(3);
+    let changes = [
+        update(3, expect, weight(4), true),
+        update(3, expect, roles(Roles::SEQUENCER), true),
+        update(3, expect, zone(Some("a")), true),
+        drain(3, expect, true),
+        Command::Capacity {
+            incarnation: rig.incarnation(1),
+            full: true,
+        },
+        set_config(configured, replicas(3), true),
+    ];
+    for change in changes {
+        let mut alone = rig.clone();
+        alone.apply(from, change.clone()).expect("changes");
+        assert_eq!(alone.in_place(), 0, "{change:?}");
+        let commands = vec![tick(&rig), change.clone()];
+        let mut after = rig.clone();
+        after.entry(from, commands);
+        assert_eq!(after.in_place(), 0, "a tick, then {change:?}");
+    }
+    let mut booted = rig.clone();
+    booted.boot(3);
+    assert_eq!(booted.in_place(), 0);
+    let heavy = update(3, expect, weight(4), true);
+    let mut before = rig.clone();
+    let commands = vec![heavy, tick(&rig)];
+    before.entry(from, commands);
+    assert_eq!(before.unresolved().len(), 1, "it was compared again");
+    assert_eq!(before.in_place(), 0);
+
+    // What concerns one shard has only that one and those behind it compared.
+    rig.trickle(0);
+    rig.edit(|state| state.in_place = 600);
+    let shard = ShardId(300);
+    rig.reseat_shard(shard, &[], 0).expect("reseat");
+    assert_eq!(rig.in_place(), 300);
+    rig.finish(shard);
+    rig.edit(|state| state.in_place = 600);
+    rig.elapse(29 * SECOND_MS);
+    assert_eq!(rig.in_place(), 600, "it stays where it is for now");
+    rig.tick(SECOND_MS).expect("tick");
+    assert_eq!(rig.in_place(), 300, "and it could go back from here on");
+    rig.elapse(MINUTE_MS);
+    assert_eq!(rig.in_place(), 300);
 }
 
 /// Lets `minutes` pass in ticks of `step_ms` and ends every handoff at once.
@@ -445,7 +628,10 @@ fn a_shard_that_was_reseated_stays_where_that_put_it_for_a_while() {
         }
         assert_eq!(asked.last_rebalance().next, Some(S0));
     }
-    // Once that is forgotten nothing keeps it away.
+    // Once that is forgotten nothing keeps it away. The rebalance found it a
+    // second after the reseat.
+    asked.tick(SECOND_MS).expect("tick");
+    assert_eq!(asked.unresolved(), []);
     for rig in [&mut rig, &mut asked] {
         rig.tick(SECOND_MS).expect("tick");
         assert_eq!(rig.unresolved(), [S0]);

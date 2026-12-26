@@ -1,24 +1,25 @@
-//! What can be done with a node that does not run. Nothing in its directories
-//! changes by a look or by an export.
+//! What can be done with a node that does not run. A look or an export changes
+//! nothing in its directories.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use autobus_core::codec::{Decode, Encode};
 use autobus_core::codec_struct;
-use autobus_core::id::{NodeId, ReplicaId};
-use autobus_core::registry::Genesis;
+use autobus_core::id::{ClientKey, NodeId, Permissions, ReplicaId};
+use autobus_core::registry::{Genesis, NodeState, RegistryView};
 use autobus_core::wire::Digest;
 pub use autobus_registry::Inspection as Registry;
 use autobus_registry::Refusal;
 pub use autobus_storage::inspect;
-use autobus_storage::{Config, ReadLock};
+use autobus_storage::{Config, ReadLock, StoreLock};
 use bytes::Bytes;
 use sha2::{Digest as _, Sha256};
 
 use self::inspect::{Look, Report};
-use crate::daemon::{
-    Error, NodeFile, REGISTRY_DIR, failed, hex, is_initialised, read_node_file, write_private,
-};
+use crate::daemon::{Error, failed, hex, is_initialised, write_private};
+use crate::grants::Voucher;
+use crate::identity::{NodeFile, read_node_file, read_signer};
 
 /// Who a node is by its own record. For all else the registry counts.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -65,6 +66,7 @@ impl Inspection {
     }
 }
 
+const UNUSED: &str = "not an initialised data directory";
 const STRANGE: &str = "it belongs to another cluster or another node";
 
 fn refusal_text(refusal: &Refusal) -> String {
@@ -74,39 +76,73 @@ fn refusal_text(refusal: &Refusal) -> String {
     }
 }
 
-// The lock on a node that does not run, and what the node has on record of
-// itself. No node can start there while this is held.
+// What a node that does not run has on record of itself, and where.
+struct Itself {
+    node: NodeId,
+    store_id: String,
+    meta: PathBuf,
+    file: Result<NodeFile, Error>,
+}
+
+impl Itself {
+    fn read(node: NodeId, store_id: [u8; 16], meta: &Path) -> Self {
+        let store_id = hex(&store_id);
+        Self {
+            node,
+            file: read_node_file(meta, node, &store_id),
+            store_id,
+            meta: meta.to_path_buf(),
+        }
+    }
+
+    // What the registry of the node holds, and whether it is that of another.
+    fn look(&self, file: &NodeFile, genesis: &Genesis) -> (Registry, bool) {
+        let dir = file.registry_dir(&self.meta);
+        let found = autobus_registry::inspect(&dir, genesis, ReplicaId(file.replica));
+        let strange = found.view.as_deref().is_some_and(|view| {
+            // Without a refusal the registry is open to exactly one member. A
+            // damaged one can end before it knew of any.
+            let nobody = found.refusal.is_none();
+            found.node.map_or(nobody, |node| node != self.node) || !file.is_of(view)
+        });
+        (found, strange)
+    }
+
+    // The same for somebody who goes by nothing else. The error says why
+    // nobody can.
+    fn registry(&self) -> Result<(Registry, Genesis), String> {
+        let file = self.file.as_ref().map_err(ToString::to_string)?;
+        let genesis = file.genesis();
+        let genesis = genesis.ok_or("the generation of the node is not one")?;
+        match self.look(file, &genesis) {
+            (_, true) => Err(STRANGE.to_owned()),
+            (found, false) => Ok((found, genesis)),
+        }
+    }
+}
+
+// The lock on a node that does not run. No node can start there while this is
+// held, and others can look as well.
 struct Stopped {
     lock: ReadLock,
-    store_id: String,
-    file: Result<NodeFile, Error>,
+    itself: Itself,
 }
 
 impl Stopped {
     fn open(data: &Path) -> Result<Self, Error> {
         if !is_initialised(data) {
-            return Err(failed("inspect", data, "not an initialised data directory"));
+            return Err(failed("inspect", data, UNUSED));
         }
         let lock = ReadLock::open(data, None).map_err(|error| failed("inspect", data, error))?;
-        let store_id = hex(&lock.store_id());
-        let file = read_node_file(lock.meta_dir(), lock.node_id(), &store_id);
-        Ok(Self {
-            lock,
-            store_id,
-            file,
-        })
+        let itself = Itself::read(lock.node_id(), lock.store_id(), lock.meta_dir());
+        Ok(Self { lock, itself })
     }
 
-    // What the registry of the node holds, and whether it is that of another.
-    fn registry(&self, file: &NodeFile, genesis: &Genesis) -> (Registry, bool) {
-        let dir = self.lock.meta_dir().join(REGISTRY_DIR);
-        let found = autobus_registry::inspect(&dir, genesis, ReplicaId(file.replica));
-        let strange = found.view.as_deref().is_some_and(|view| {
-            // Without a refusal the registry is open to exactly this member.
-            let other = found.refusal.is_none() && found.node != Some(self.lock.node_id());
-            other || !file.is_of(view)
-        });
-        (found, strange)
+    // Whether nobody has changed what was read so far. A copy of a node can
+    // lack the lock files, and then nothing keeps one from starting on it.
+    fn check(&self, data: &Path) -> Result<(), Error> {
+        let whole = self.lock.check();
+        whole.map_err(|error| failed("read", data, error))
     }
 }
 
@@ -117,16 +153,19 @@ impl Stopped {
 /// that is told in its place, so that the rest can still be seen.
 pub fn inspect(data: &Path, look: Look) -> Result<Inspection, Error> {
     let stopped = Stopped::open(data)?;
-    let known = stopped.file.as_ref().ok();
+    let itself = &stopped.itself;
+    let known = itself.file.as_ref().ok();
     let genesis = known.and_then(|file| Some((file, file.genesis()?)));
-    let registry = genesis.map(|(file, genesis)| stopped.registry(file, &genesis));
+    let registry = genesis.map(|(file, genesis)| itself.look(file, &genesis));
     let (registry, is_strange) = registry.unzip();
     let store = stopped.lock.inspect(Config::default(), look);
+    stopped.check(data)?;
+    let itself = stopped.itself;
     Ok(Inspection {
-        node: stopped.lock.node_id(),
-        meta: stopped.lock.meta_dir().to_path_buf(),
-        store_id: stopped.store_id,
-        identity: stopped.file.map(|node| Identity {
+        node: itself.node,
+        meta: itself.meta,
+        store_id: itself.store_id,
+        identity: itself.file.map(|node| Identity {
             cluster: node.cluster_id,
             generation: node.generation,
             replica: node.replica,
@@ -199,16 +238,8 @@ impl Export {
 /// of it can be the best there is, but more can have been decided.
 pub fn export(data: &Path, out: &Path, force: bool) -> Result<Export, Error> {
     let stopped = Stopped::open(data)?;
-    let dir = stopped.lock.meta_dir().join(REGISTRY_DIR);
-    let refused = |why: String| failed("export the registry in", &dir, why);
-    let file = stopped.file.as_ref();
-    let file = file.map_err(|error| refused(error.to_string()))?;
-    let genesis = file.genesis();
-    let genesis = genesis.ok_or_else(|| refused("the generation of the node is not one".into()))?;
-    let (found, is_strange) = stopped.registry(file, &genesis);
-    if is_strange {
-        return Err(refused(STRANGE.to_owned()));
-    }
+    let refused = |why: String| failed("export the registry in", data, why);
+    let (found, genesis) = stopped.itself.registry().map_err(refused)?;
     if let Some(refusal) = found.refusal.as_ref().filter(|_| !force) {
         let why = refusal_text(refusal);
         return Err(refused(format!(
@@ -216,8 +247,9 @@ pub fn export(data: &Path, out: &Path, force: bool) -> Result<Export, Error> {
         )));
     }
     let taken = found.export().map_err(|error| refused(error.to_string()))?;
+    stopped.check(data)?;
     let export = Export {
-        node: stopped.lock.node_id(),
+        node: stopped.itself.node,
         genesis,
         state: taken.state,
         digests: found.digests,
@@ -226,4 +258,79 @@ pub fn export(data: &Path, out: &Path, force: bool) -> Result<Export, Error> {
     };
     write_private(out, &export.to_file())?;
     Ok(export)
+}
+
+/// An admin key that waits for the next start of a node.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Granted {
+    /// The node that lets it in.
+    pub node: NodeId,
+    /// The ID of the grant, in hex.
+    pub grant_id: String,
+    /// The file that has it until then.
+    pub file: PathBuf,
+}
+
+/// Has the node below `data` let `key` in as an admin on its next start. For
+/// a cluster of which every admin key is lost.
+///
+/// Only a voter is believed. Whether this node is one goes by the registry it
+/// has, which can be behind the cluster.
+pub fn add_admin_key(data: &Path, key: ClientKey) -> Result<Granted, Error> {
+    let refused = |why: String| failed("add an admin key to", data, why);
+    if !is_initialised(data) {
+        return Err(refused(UNUSED.to_owned()));
+    }
+    // Nobody else writes one meanwhile. With two grants for one key, the
+    // second could let it in again after it was revoked.
+    let lock = StoreLock::open(data, None, true).map_err(|error| {
+        refused(match error.kind() {
+            ErrorKind::WouldBlock => "a node runs there, or somebody else changes it".to_owned(),
+            _ => error.to_string(),
+        })
+    })?;
+    let itself = Itself::read(lock.node_id(), lock.store_id(), lock.meta_dir());
+    let (found, genesis) = itself.registry().map_err(refused)?;
+    if let Some(refusal) = &found.refusal {
+        return Err(refused(refusal_text(refusal)));
+    }
+    let node = itself.node;
+    let view = found.view.as_deref();
+    let view = view.ok_or_else(|| refused("its registry holds nothing".into()))?;
+    let signer = read_signer(&itself.meta)?;
+    if let Some(why) = no_voucher(view, node) {
+        return Err(refused(why.to_owned()));
+    }
+    if view.nodes.get(&node).map(|known| known.key) != Some(signer.node_key()) {
+        return Err(refused(
+            "its registry has the node under another key".into(),
+        ));
+    }
+    if view.permissions(&key).contains(Permissions::ADMIN) {
+        return Err(refused("the key is that of an admin already".into()));
+    }
+    let voucher = Voucher {
+        cluster: view.cluster.cluster_id,
+        generation: genesis.generation,
+        node,
+        signer: &signer,
+    };
+    let grant = voucher.write(&itself.meta, key)?;
+    Ok(Granted {
+        node,
+        grant_id: hex(&grant.id),
+        file: grant.path,
+    })
+}
+
+// Why the others would not take the word of `node` for an admin key.
+fn no_voucher(view: &RegistryView, node: NodeId) -> Option<&'static str> {
+    let Some(known) = view.nodes.get(&node) else {
+        return Some("its registry does not know the node");
+    };
+    if known.state != NodeState::Active {
+        return Some("the node is not active in the cluster");
+    }
+    let voters = &view.cluster.voters;
+    (!voters.contains(&known.replica)).then_some("the node is not a voter; ask one that is")
 }

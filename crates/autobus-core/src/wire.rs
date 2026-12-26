@@ -15,7 +15,7 @@ use crate::id::{
 use crate::range::OffsetRange;
 use crate::record::Record;
 use crate::registry::{FenceReceipt, Genesis, ProposalId, RepairReceipt, SealAnswer};
-use crate::store::{ReadPage, Select};
+use crate::store::{CountOf, CountPage, ReadPage, Select};
 use crate::{codec_enum, codec_struct};
 
 /// A sequencer asks a replica to store records.
@@ -248,6 +248,21 @@ codec_struct!(Fetch {
     max_bytes
 });
 
+/// Asks a node that holds a stretch of an epoch what it has there of one
+/// queue, or of each.
+///
+/// The answer is bound to what a [`Fetch`] is bound to, and like a page it
+/// goes no further than the node knows as released.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Count {
+    /// The stretch and what it is bound to.
+    pub call: RangeCall,
+    /// Which queues to count.
+    pub of: CountOf,
+}
+
+codec_struct!(Count { call, of });
+
 /// Asks a node to make itself a holder of a stretch of a decided epoch:
 /// to read it page by page from `source`, write and check each page, and
 /// answer with a statement that it holds the stretch.
@@ -347,11 +362,14 @@ pub enum RangeDone {
     Verified(RepairReceipt),
     /// One page of the stretch.
     Page(ReadPage),
+    /// What the stretch has of the queues that were asked for.
+    Counted(CountPage),
 }
 
 codec_enum!(RangeDone {
     0 => Verified(receipt),
     1 => Page(page),
+    2 => Counted(page),
 });
 
 /// The answer to a [`RangeCall`]. It repeats the call, the boot asked
@@ -387,6 +405,8 @@ pub enum Request {
     /// The answer is a [`RangeDone::Verified`] for what the node then
     /// holds, as for a [`Request::Verify`].
     Repair(Repair),
+    /// Reader to a holder: what a stretch has of the queues.
+    Count(Count),
 }
 
 codec_enum!(Request {
@@ -397,6 +417,7 @@ codec_enum!(Request {
     4 => Verify(call),
     5 => Fetch(fetch),
     6 => Repair(repair),
+    7 => Count(count),
 });
 
 impl Request {
@@ -406,7 +427,7 @@ impl Request {
         match self {
             Self::Store(_) | Self::Commit(_) => LinkClass::Data,
             Self::Seal(_) | Self::Stop(_) | Self::Verify(_) | Self::Repair(_) => LinkClass::Control,
-            Self::Fetch(_) => LinkClass::Bulk,
+            Self::Fetch(_) | Self::Count(_) => LinkClass::Bulk,
         }
     }
 }
@@ -692,15 +713,71 @@ impl std::fmt::Debug for JoinRequest {
     }
 }
 
-/// The seed's answer to a [`JoinRequest`].
+/// What a node of the cluster sends a seed when its registry is lost or
+/// cannot be read: it asks for a new member ID in consensus, and for the
+/// registry to start from. The link proves its key, and the registry has that
+/// key, so it needs no token.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RebindRequest {
+    /// The cluster it belongs to.
+    pub cluster: ClusterId,
+    /// The recovery generation that it ran in last.
+    pub generation: GenerationId,
+    /// The node.
+    pub node: NodeId,
+    /// The member ID that it had.
+    pub previous: ReplicaId,
+    /// Drawn once and kept until the node has its answer. Whoever asks again
+    /// with the same gets the same new ID.
+    pub operation: [u8; 16],
+    /// The last boot that its store began. The registry has to know the same
+    /// one: a store that was set back must not go on as the node.
+    pub last_boot: Option<Incarnation>,
+}
+
+codec_struct!(RebindRequest {
+    cluster,
+    generation,
+    node,
+    previous,
+    operation,
+    last_boot
+});
+
+/// What a node asks of its seed on a link that proved only its key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SeedRequest {
+    /// To become a node of the cluster.
+    Join(JoinRequest),
+    /// To go on as the node that it is, with a new registry.
+    Rebind(RebindRequest),
+}
+
+codec_enum!(SeedRequest {
+    0 => Join(request),
+    1 => Rebind(request),
+});
+
+impl SeedRequest {
+    /// The cluster that the node means.
+    pub fn cluster(&self) -> ClusterId {
+        match self {
+            Self::Join(request) => request.cluster,
+            Self::Rebind(request) => request.cluster,
+        }
+    }
+}
+
+/// The seed's answer to a [`SeedRequest`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum JoinAnswer {
     /// The node is admitted, now or by an earlier attempt whose answer
     /// was lost: a key that is pinned to a node which never booted gets
     /// that node's identity again, with no token and no further use,
-    /// because the link has proved the key. From here on the link is the
-    /// link of that node before its first boot, and the node reads a
-    /// registry snapshot over it that covers `through`.
+    /// because the link has proved the key. Or it is a node of the cluster
+    /// and has a new member ID. From here on the link is the link of that
+    /// node before a boot, and the node reads a registry snapshot over it
+    /// that covers `through`.
     Admitted {
         /// Its permanent identity.
         node: NodeId,
@@ -721,7 +798,7 @@ codec_enum!(JoinAnswer {
     1 => Refused(refusal),
 });
 
-/// Why a seed did not admit a node.
+/// Why a seed did not admit a node, or gave it no new member ID.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum JoinRefusal {
     /// The token is unknown, expired or used up, its secret is wrong, or
@@ -755,6 +832,27 @@ pub enum JoinRefusal {
         /// Its roles.
         roles: Roles,
     },
+    /// The cluster has no such node under the key of the link, or no longer.
+    Unknown,
+    /// The cluster runs in another generation than the node did. It has to be
+    /// brought into that one first.
+    OtherGeneration,
+    /// The node votes, or is about to. An admin has to take that from it
+    /// first: a voter that forgets what it promised can undo a decision.
+    StillVotes,
+    /// The node counts as up. Either it runs, here or as a copy elsewhere, or
+    /// it has just stopped and the voters have yet to notice.
+    StillRuns,
+    /// The registry has another boot of the node as the last. The store was
+    /// set back, or is a copy of an earlier state.
+    OtherBoot,
+    /// The node has got another member ID since.
+    Rebound {
+        /// The one it has.
+        replica: ReplicaId,
+        /// The operation that gave it, if one did.
+        operation: Option<[u8; 16]>,
+    },
 }
 
 codec_enum!(JoinRefusal {
@@ -765,6 +863,12 @@ codec_enum!(JoinRefusal {
     4 => Retry,
     5 => Joined,
     6 => Pinned { url, zone, roles },
+    7 => Unknown,
+    8 => OtherGeneration,
+    9 => StillVotes,
+    10 => StillRuns,
+    11 => OtherBoot,
+    12 => Rebound { replica, operation },
 });
 
 #[cfg(test)]
@@ -779,7 +883,7 @@ mod tests {
     use crate::queue::QueueName;
     use crate::record::RecordFields;
     use crate::registry::TailReport;
-    use crate::store::{IdHit, ReadItems};
+    use crate::store::{IdHit, QueueCount, ReadItems};
 
     fn generation() -> GenerationId {
         GenerationId([0x11; 16])
@@ -885,6 +989,14 @@ mod tests {
                 call: call(9),
                 source: incarnation(3, 7),
             }),
+            Request::Count(Count {
+                call: call(11),
+                of: CountOf::Names {
+                    after: Some(QueueName::new("orders").expect("valid")),
+                    max_items: 100,
+                    max_bytes: 1 << 20,
+                },
+            }),
         ];
         let classes: Vec<LinkClass> = requests.iter().map(Request::class).collect();
         assert_eq!(
@@ -896,7 +1008,8 @@ mod tests {
                 LinkClass::Control,
                 LinkClass::Control,
                 LinkClass::Bulk,
-                LinkClass::Control
+                LinkClass::Control,
+                LinkClass::Bulk
             ]
         );
         for (tag, request) in requests.into_iter().enumerate() {
@@ -933,6 +1046,17 @@ mod tests {
                 scanned_through: offset(43),
             })),
         ];
+        results.push(Ok(RangeDone::Counted(CountPage {
+            queues: vec![QueueCount {
+                queue: QueueName::new("orders").expect("valid"),
+                span: range,
+                records: 2,
+            }],
+            more: true,
+            trimmed: None,
+            missing: vec![range],
+            scanned_through: offset(43),
+        })));
         let reasons = [
             RangeError::Behind { applied: Slot(40) },
             RangeError::Busy,
@@ -1037,7 +1161,7 @@ mod tests {
     }
 
     #[test]
-    fn a_join_crosses_a_link_and_keeps_its_secret_out_of_debug_output() {
+    fn what_a_seed_is_asked_crosses_a_link_and_a_secret_stays_out_of_debug_output() {
         let request = JoinRequest {
             cluster: ClusterId([0x22; 16]),
             token: TokenId([0x77; 16]),
@@ -1046,11 +1170,22 @@ mod tests {
             zone: Some("b".to_owned()),
             roles: Roles::ALL,
         };
-        assert_eq!(
-            JoinRequest::from_slice(&request.to_bytes()),
-            Ok(request.clone())
-        );
-        let shown = format!("{request:?}");
+        let rebind = RebindRequest {
+            cluster: request.cluster,
+            generation: generation(),
+            node: NodeId(2),
+            previous: ReplicaId(3),
+            operation: [0x11; 16],
+            last_boot: Some(incarnation(2, 40)),
+        };
+        let requests = [SeedRequest::Join(request), SeedRequest::Rebind(rebind)];
+        for (tag, request) in requests.iter().enumerate() {
+            let encoded = request.to_bytes();
+            assert_eq!(usize::from(encoded[0]), tag);
+            assert_eq!(SeedRequest::from_slice(&encoded).as_ref(), Ok(request));
+            assert_eq!(request.cluster(), ClusterId([0x22; 16]));
+        }
+        let shown = format!("{:?}", requests[0]);
         assert!(shown.contains("n2.example.com"));
         assert!(!shown.contains("cd") && !shown.contains("205"), "{shown}");
 
@@ -1079,6 +1214,15 @@ mod tests {
                 url: "wss://n2.example.com".to_owned(),
                 zone: Some("b".to_owned()),
                 roles: Roles::STORAGE,
+            }),
+            JoinAnswer::Refused(JoinRefusal::Unknown),
+            JoinAnswer::Refused(JoinRefusal::OtherGeneration),
+            JoinAnswer::Refused(JoinRefusal::StillVotes),
+            JoinAnswer::Refused(JoinRefusal::StillRuns),
+            JoinAnswer::Refused(JoinRefusal::OtherBoot),
+            JoinAnswer::Refused(JoinRefusal::Rebound {
+                replica: ReplicaId(9),
+                operation: Some([0x12; 16]),
             }),
         ];
         for answer in answers {

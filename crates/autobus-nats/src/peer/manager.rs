@@ -38,8 +38,10 @@ pub(crate) struct LinkAdmission {
     pub(crate) dialed_url: Option<String>,
     /// Fresher view returned by the catch-up hook during this handshake, if any.
     pub(crate) catch_up_view: Option<Arc<RegistryView>>,
-    /// True when promoting a freshly admitted join connection directly to `Bulk`.
+    /// True when promoting an admitted join or rebind connection directly to `Bulk`.
     pub(crate) from_join: bool,
+    /// Registry slot `through` named in `JoinAnswer::Admitted`, if `from_join`.
+    pub(crate) admitted_through: Option<Slot>,
 }
 
 struct RegisteredLink {
@@ -49,6 +51,7 @@ struct RegisteredLink {
     dialed_url: Option<String>,
     generation: Option<GenerationId>,
     peer_boot_at_register: Option<Slot>,
+    admitted_through: Option<Slot>,
     announced: bool,
 }
 
@@ -408,8 +411,9 @@ impl PeerState {
     /// emits `PeerEvent::HandshakeFailed` on `events.control` when the failure
     /// kind changes for `(node, class, dialed)`.
     ///
-    /// For a verified outbound removal (`HandshakeError::Rejected(
-    /// HandshakeReject::NodeRemoved { .. })`), if `events.control` is full,
+    /// For an outbound removal or block (`dialed == true` and
+    /// `HandshakeError::Rejected(HandshakeReject::NodeRemoved { .. } |
+    /// HandshakeReject::NodeBlocked)`), if `events.control` is full,
     /// `delivered` stays `false` so subsequent refusals keep retrying
     /// `try_send` until the event is accepted into the control queue.
     pub(crate) fn record_handshake_failure(
@@ -424,13 +428,15 @@ impl PeerState {
             .lock()
             .expect("last_handshake_failures lock poisoned");
         let key = (node, class, dialed);
-        let verified_removed = dialed
+        let must_deliver = dialed
             && matches!(
                 error,
-                HandshakeError::Rejected(HandshakeReject::NodeRemoved { .. })
+                HandshakeError::Rejected(
+                    HandshakeReject::NodeRemoved { .. } | HandshakeReject::NodeBlocked
+                )
             );
         let already_reported = map.get(&key).is_some_and(|prev| {
-            same_handshake_error_kind(&prev.error, &error) && (!verified_removed || prev.delivered)
+            same_handshake_error_kind(&prev.error, &error) && (!must_deliver || prev.delivered)
         });
         let delivered = if already_reported {
             true
@@ -445,7 +451,7 @@ impl PeerState {
                     error: error.clone(),
                 })
                 .is_ok();
-            !verified_removed || sent
+            !must_deliver || sent
         };
         map.insert(key, RecordedHandshakeFailure { error, delivered });
     }
@@ -640,13 +646,10 @@ impl PeerState {
                             });
                         }
                     }
-                    if let Some(current) = node_view.boot {
-                        return Err(PeerViewReject::Other(HandshakeReject::StaleBoot {
-                            current,
-                        }));
-                    }
+                    node_view.boot
+                } else {
+                    None
                 }
-                None
             } else {
                 if current_local != admission.local {
                     return Err(PeerViewReject::Other(HandshakeReject::Protocol(
@@ -715,6 +718,7 @@ impl PeerState {
                 dialed_url: admission.dialed_url.clone(),
                 generation: admission.generation,
                 peer_boot_at_register,
+                admitted_through: admission.admitted_through,
                 announced: false,
             },
         );
@@ -807,7 +811,12 @@ impl PeerState {
                 let peer_node = reg.origin.peer.node;
                 match new_view.nodes.get(&peer_node) {
                     None => {
-                        let _ = reg.close_tx.send(Some(DisconnectReason::Blocked));
+                        if reg
+                            .admitted_through
+                            .is_none_or(|through| new_view.applied >= through)
+                        {
+                            let _ = reg.close_tx.send(Some(DisconnectReason::Blocked));
+                        }
                     }
                     Some(node_view) => {
                         if !matches!(node_view.state, NodeState::Active | NodeState::Draining) {
@@ -1373,6 +1382,7 @@ mod tests {
                 voters: vec![ReplicaId(1)],
                 elected: Slot(1),
                 change: None,
+                rebalance: None,
             }),
             nodes: Arc::new(nodes),
             keys: Arc::new(BTreeMap::new()),

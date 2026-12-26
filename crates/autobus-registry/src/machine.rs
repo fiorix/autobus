@@ -283,6 +283,9 @@ impl Registry {
             .iter()
             .map(|proposal| settle(&mut self.state, slot, proposal, &mut changes))
             .collect();
+        if let Some(state) = &mut self.state {
+            state.look_again(&changes);
+        }
         self.applied = Some(slot);
         if (slot.0 + 1).is_multiple_of(DIGEST_INTERVAL) {
             if self.digests.len() == DIGESTS_KEPT {

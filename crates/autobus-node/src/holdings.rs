@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use autobus_core::id::{EpochKey, Incarnation, Offset, Roles};
+use autobus_core::id::{EpochKey, Incarnation, Offset};
 use autobus_core::range::{OffsetRange, intersect, union, without};
 use autobus_core::registry::{Command, EpochView, Phase, RegistryView, RepairReceipt, ShardView};
 use autobus_core::time::MonoTime;
@@ -86,10 +86,8 @@ pub(crate) struct Holdings {
     calls: u64,
     // How many records it is asked about at once.
     piece: u64,
-    // Whether the registry takes this node's word now, and whether this
-    // node may hold copies of epochs it was no member of.
+    // Whether the registry takes this node's word now.
     heard: bool,
-    stores: bool,
 }
 
 impl Holdings {
@@ -112,7 +110,6 @@ impl Holdings {
             calls: 0,
             piece: FIRST_PIECE,
             heard: false,
-            stores: false,
         }
     }
 
@@ -135,12 +132,6 @@ impl Holdings {
 
     /// Takes in a new state of the registry.
     pub(crate) fn on_view(&mut self, now: MonoTime, view: &RegistryView, out: &mut Vec<Output>) {
-        let node = view.nodes.get(&self.boot.node);
-        let stores = node.is_some_and(|node| node.roles.contains(Roles::STORAGE));
-        if self.stores != stores {
-            self.stores = stores;
-            self.seen.clear();
-        }
         let mut changed = self.seen.len() != view.shards.len();
         for (at, shard) in view.shards.iter().enumerate() {
             if self
@@ -310,13 +301,14 @@ impl Holdings {
     // if the epoch is recovered and this node may hold anything of it.
     fn missing(&self, epoch: &EpochView) -> Vec<OffsetRange> {
         let node = self.boot.node;
-        let member = epoch
-            .replica(node)
-            .is_some_and(|member| member.generation == self.boot.generation);
+        // Also in an earlier generation: the store of the node goes on.
+        let member = epoch.replica(node).is_some();
         let Some(retained) = epoch.retained() else {
             return Vec::new();
         };
-        let copied = self.stores && self.copied.contains(&epoch.key);
+        // Also when it is to store nothing new: what it has can be the last
+        // copy one day.
+        let copied = self.copied.contains(&epoch.key);
         if epoch.phase != Phase::Recovered || !(member || copied) {
             return Vec::new();
         }
@@ -410,7 +402,7 @@ impl Holdings {
 #[cfg(test)]
 mod tests {
     use autobus_core::id::{
-        ClusterId, Epoch, GenerationId, NodeId, NodeKey, ReplicaId, ShardId, Slot,
+        ClusterId, Epoch, GenerationId, NodeId, NodeKey, ReplicaId, Roles, ShardId, Slot,
     };
     use autobus_core::range::LossRange;
     use autobus_core::registry::{ClusterView, Decision, Location, NodeState, NodeView, Settings};
@@ -674,6 +666,26 @@ mod tests {
     }
 
     #[test]
+    fn what_a_node_has_from_an_earlier_generation_is_looked_for_too() {
+        let before = GenerationId([9; 16]);
+        let mut epoch = recovered(1);
+        epoch.key.generation = before;
+        epoch.sequencer.generation = before;
+        for replica in &mut epoch.replicas {
+            replica.generation = before;
+        }
+        let key = epoch.key;
+        let mut view = view(vec![epoch]);
+        let cluster = Arc::make_mut(&mut view.cluster);
+        cluster.generations = vec![before, GENERATION];
+        let mut rig = Rig::new(&[], view);
+        let call = rig.call().expect("a call");
+        assert_eq!((call.to, call.key, call.range), (me(), key, range(1, 10)));
+        rig.verified(call);
+        assert_eq!(rig.told(), [(1, vec![range(1, 10)])]);
+    }
+
+    #[test]
     fn a_start_with_everything_on_record_asks_the_store_nothing() {
         let epochs = (1..=100).map(|n| listed(recovered(n), &[range(1, 10)]));
         let mut rig = Rig::new(&[key(5)], view(epochs.collect()));
@@ -714,7 +726,7 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_for_somebody_else_is_told_of_by_a_node_that_stores() {
+    fn a_copy_for_somebody_else_is_told_of_whatever_the_node_is_to_do_now() {
         let mut epoch = recovered(1);
         epoch.replicas = vec![boot(1, 1), boot(2, 2), boot(4, 4)];
         // Nothing says that the store has any of it.
@@ -723,13 +735,10 @@ mod tests {
         // It is made while this process runs.
         rig.holdings.copied(at(0), &rig.view, key(1), &mut rig.out);
         assert!(rig.call().is_some());
-        // It was there when the process started. The registry lists no
-        // copy of a node that is not to store any, until it is again.
-        let bare = with_node(vec![epoch.clone()], |node| node.roles = Roles::SEQUENCER);
-        let mut rig = Rig::new(&[key(1)], bare);
-        assert_eq!(rig.call(), None);
-        rig.show(view(vec![epoch]));
-        assert!(rig.call().is_some());
+        // It was there when the process started, and the node is to store
+        // nothing any more.
+        let bare = with_node(vec![epoch], |node| node.roles = Roles::SEQUENCER);
+        assert!(Rig::new(&[key(1)], bare).call().is_some());
     }
 
     #[test]

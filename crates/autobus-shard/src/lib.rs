@@ -10,6 +10,7 @@
 
 pub mod coordinator;
 pub mod reader;
+pub mod released;
 pub mod sequencer;
 
 /// The storage replica, which lives in a crate of its own.

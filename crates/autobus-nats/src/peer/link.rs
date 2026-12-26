@@ -10,7 +10,7 @@ use autobus_core::codec::{Decode, Encode};
 use autobus_core::id::{ClusterId, GenerationId, Incarnation, NodeId, NodeKey, ReplicaId, Slot};
 use autobus_core::peer::{FRAME_BYTES, LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::{Genesis, NodeState, RegistryView};
-use autobus_core::wire::{JoinAnswer, JoinRefusal, JoinRequest};
+use autobus_core::wire::{JoinAnswer, JoinRefusal, SeedRequest};
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -890,7 +890,7 @@ pub enum JoinOutcome {
 pub(crate) async fn run_dial_join(
     seed_url: &str,
     signer: &NodeSigner,
-    request: JoinRequest,
+    request: SeedRequest,
     tls_config: Arc<rustls::ClientConfig>,
     timeout: Duration,
 ) -> Result<JoinOutcome, JoinError> {
@@ -947,12 +947,12 @@ pub(crate) async fn run_dial_join(
                 nonce,
                 signature,
             }) => {
-                if cluster_id != request.cluster {
+                if cluster_id != request.cluster() {
                     let _ =
                         tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None)))
                             .await;
                     return Err(JoinError::WrongCluster {
-                        expected: request.cluster,
+                        expected: request.cluster(),
                         actual: cluster_id,
                     });
                 }
@@ -1236,7 +1236,7 @@ async fn run_inbound_join<S>(
 
     let write_deadline = Instant::now() + state.limits.write_timeout;
     match answer {
-        JoinAnswer::Admitted { node, .. } => {
+        JoinAnswer::Admitted { node, through, .. } => {
             let origin = Origin {
                 peer: PeerId { node, boot: None },
                 class: LinkClass::Bulk,
@@ -1249,6 +1249,7 @@ async fn run_inbound_join<S>(
                 dialed_url: None,
                 catch_up_view: None,
                 from_join: true,
+                admitted_through: Some(through),
             };
             let (max_bytes, max_msgs) = state.limits.queue_bounds(origin.class);
             let pair = LinkOutbound::create(origin.class, max_bytes, max_msgs);
@@ -1784,6 +1785,7 @@ where
             dialed_url: None,
             catch_up_view,
             from_join: false,
+            admitted_through: None,
         },
     })
 }
@@ -2016,6 +2018,7 @@ where
                 dialed_url: Some(dialed_url.to_owned()),
                 catch_up_view,
                 from_join: false,
+                admitted_through: None,
             },
         }),
         Ok(ServerAuthAck::Reject(reason)) => Err(verify_remote_reject(

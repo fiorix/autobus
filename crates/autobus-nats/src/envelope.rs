@@ -4,7 +4,7 @@
 //! All numeric `err_code` assignments and JSON field names live here so any
 //! specification adjustment is localized to one module.
 
-use autobus_core::id::Epoch;
+use autobus_core::id::{Epoch, NodeId};
 use autobus_core::ingress::{
     AdminError, InvalidPublish, PublishAck, PublishError, PublishInfo, ReadError, ReadRequest,
     ReadStart,
@@ -110,8 +110,8 @@ pub struct ErrorBody {
     /// the node in open or unrecovered epochs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shards: Option<u32>,
-    /// Present on `node_not_reached` errors to identify the node that counts as
-    /// up in the registry view but did not answer.
+    /// Present on `node_not_reached` errors to identify the node that did not
+    /// answer (either where known while counted as up, or at a new URL).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<u64>,
 }
@@ -540,6 +540,13 @@ impl ErrorEnvelope {
                 "trimmed",
                 format!("epoch is trimmed (shard floor {floor})"),
             ),
+            Rejected::LastAdmin => (
+                409,
+                ERR_CODE_CONFLICT,
+                false,
+                "last_admin",
+                "cannot revoke or remove admin permission from the last active admin key; add another admin key first (cannot be overridden with force)".to_owned(),
+            ),
         };
         Self::from_body(ErrorBody::new(
             code,
@@ -548,6 +555,22 @@ impl ErrorEnvelope {
             retryable,
             reason,
         ))
+    }
+
+    /// Builds a 503 envelope when a `NODE.UPDATE` URL dial-back check failed
+    /// because nobody holding `node`'s key answered at the new URL.
+    pub fn node_url_not_reached(node: NodeId) -> Self {
+        let mut error = ErrorBody::new(
+            503,
+            ERR_CODE_TEMPORARY_UNAVAILABLE,
+            format!(
+                "nobody with the key of node {node} answered at the new URL; nothing was proposed"
+            ),
+            true,
+            "node_not_reached",
+        );
+        error.node = Some(node.0);
+        Self::from_body(error)
     }
 
     /// Builds a non-retryable refusal envelope when a `TokenCreate` command
@@ -1022,10 +1045,17 @@ mod tests {
             Concern::TakesLastCopy { shards: 3 },
             Concern::HasCopies {
                 shards: 4,
+                left: 2,
                 for_ms: Some(7_200_000),
             },
             Concern::HasCopies {
+                shards: 2,
+                left: 1,
+                for_ms: Some(300_000),
+            },
+            Concern::HasCopies {
                 shards: 1,
+                left: 0,
                 for_ms: None,
             },
         ];
@@ -1039,7 +1069,7 @@ mod tests {
         assert!(unsafe_env.error.current_slot.is_none());
 
         let concerns = unsafe_env.error.concerns.as_ref().expect("concerns");
-        assert_eq!(concerns.len(), 10);
+        assert_eq!(concerns.len(), 11);
 
         assert_eq!(concerns[0].kind, "too_few_stores");
         assert!(concerns[0].forceable);
@@ -1095,19 +1125,38 @@ mod tests {
         assert_eq!(concerns[8].kind, "has_copies");
         assert!(concerns[8].forceable);
         assert_eq!(concerns[8].shards, Some(4));
+        assert_eq!(concerns[8].left, Some(2));
         assert_eq!(concerns[8].for_ms, Some(7_200_000));
         assert!(concerns[8].description.contains("4 shards"));
+        assert!(concerns[8].description.contains("at least 2 copies"));
         assert!(concerns[8].description.contains("7200000 ms"));
         assert!(concerns[8].description.contains("force"));
 
         assert_eq!(concerns[9].kind, "has_copies");
         assert!(concerns[9].forceable);
-        assert_eq!(concerns[9].shards, Some(1));
-        assert_eq!(concerns[9].for_ms, None);
-        assert!(concerns[9].description.contains("no time is known"));
-        assert!(concerns[9].description.contains("no open epoch"));
+        assert_eq!(concerns[9].shards, Some(2));
+        assert_eq!(concerns[9].left, Some(1));
+        assert_eq!(concerns[9].for_ms, Some(300_000));
+        assert!(concerns[9].description.contains("2 shards"));
+        assert!(concerns[9].description.contains("only 1 copy"));
         assert!(
             concerns[9]
+                .description
+                .contains("one more failure loses it")
+        );
+        assert!(concerns[9].description.contains("300000 ms"));
+
+        assert_eq!(concerns[10].kind, "has_copies");
+        assert!(concerns[10].forceable);
+        assert_eq!(concerns[10].shards, Some(1));
+        assert_eq!(concerns[10].left, Some(0));
+        assert_eq!(concerns[10].for_ms, None);
+        assert!(concerns[10].description.contains("0 copies"));
+        assert!(concerns[10].description.contains("no copy left"));
+        assert!(concerns[10].description.contains("no time is known"));
+        assert!(concerns[10].description.contains("no open epoch"));
+        assert!(
+            concerns[10]
                 .description
                 .contains("go only once the shard has one again")
         );
@@ -1186,5 +1235,27 @@ mod tests {
         let nr_json = serde_json::to_string(&not_reached).expect("node_not_reached json");
         let nr_rt: ErrorEnvelope = serde_json::from_str(&nr_json).expect("round-trip");
         assert_eq!(nr_rt, not_reached);
+
+        let url_nr = ErrorEnvelope::node_url_not_reached(autobus_core::id::NodeId(4));
+        assert_eq!(url_nr.error.code, 503);
+        assert!(url_nr.error.retryable);
+        assert_eq!(url_nr.error.reason, "node_not_reached");
+        assert_eq!(url_nr.error.node, Some(4));
+        assert!(url_nr.error.description.contains("new URL"));
+        assert!(url_nr.error.description.contains("key of node 4"));
+        assert!(!url_nr.error.description.contains("counts as up"));
+
+        let last_admin = ErrorEnvelope::from_rejected(Rejected::LastAdmin);
+        assert_eq!(last_admin.error.code, 409);
+        assert_eq!(last_admin.error.err_code, ERR_CODE_CONFLICT);
+        assert!(!last_admin.error.retryable);
+        assert_eq!(last_admin.error.reason, "last_admin");
+        assert!(last_admin.error.description.contains("last active admin"));
+        assert!(
+            last_admin
+                .error
+                .description
+                .contains("cannot be overridden with force")
+        );
     }
 }

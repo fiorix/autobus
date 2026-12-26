@@ -66,6 +66,23 @@ fn write_seed_file(dir: &Path, name: &str, seed: &NKeySeed) -> std::path::PathBu
     path
 }
 
+fn grant_in_view(backend: &StubBackend, key: autobus_core::id::ClientKey, perms: Permissions) {
+    backend.grant_key(key, perms);
+    if let Some(view) = backend.registry_view_snapshot() {
+        let mut updated = (*view).clone();
+        Arc::make_mut(&mut updated.keys).insert(
+            key,
+            autobus_core::registry::KeyView {
+                permissions: perms,
+                name: None,
+                by: None,
+                changed: autobus_core::id::Slot(1),
+            },
+        );
+        backend.set_registry_view(Some(Arc::new(updated)));
+    }
+}
+
 async fn run_cli(args: &[&str], stdin_data: Option<&[u8]>) -> Output {
     let owned_args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
     let owned_stdin = stdin_data.map(|b| b.to_vec());
@@ -1419,8 +1436,8 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
         Slot, TokenId,
     };
     use autobus_core::registry::{
-        ClusterView, Command as RegCommand, EpochView, NodeState, NodeView, Phase, RegistryView,
-        Rejected, Settings, ShardView, TokenView,
+        ClusterView, Command as RegCommand, EpochView, KeyView, NodeState, NodeView, Phase,
+        RegistryView, Rejected, Settings, ShardView, TokenView,
     };
     use autobus_nats::{
         ClusterInfoResponse, KeyListResponse, NodeListResponse, NodePromoteResponse,
@@ -1521,14 +1538,39 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
     });
 
     let mut keys = BTreeMap::new();
-    keys.insert(admin_seed.client_key(), Permissions::ALL);
-    keys.insert(read_seed.client_key(), Permissions::READ);
-    keys.insert(ClientKey([0x77; 32]), Permissions::PUBLISH);
+    keys.insert(
+        admin_seed.client_key(),
+        KeyView {
+            permissions: Permissions::ALL,
+            name: Some("admin".into()),
+            by: None,
+            changed: Slot(1),
+        },
+    );
+    keys.insert(
+        read_seed.client_key(),
+        KeyView {
+            permissions: Permissions::READ,
+            name: Some("reader".into()),
+            by: Some(admin_seed.client_key()),
+            changed: Slot(5),
+        },
+    );
+    keys.insert(
+        ClientKey([0x77; 32]),
+        KeyView {
+            permissions: Permissions::PUBLISH,
+            name: None,
+            by: Some(admin_seed.client_key()),
+            changed: Slot(6),
+        },
+    );
 
     let mut tokens = BTreeMap::new();
     tokens.insert(
         TokenId([0x12; 16]),
         TokenView {
+            by: admin_seed.client_key(),
             secret_sha256: [0xde; 32],
             expires_ms: 900_000,
             uses_left: 2,
@@ -1538,6 +1580,7 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
     tokens.insert(
         TokenId([0x34; 16]),
         TokenView {
+            by: admin_seed.client_key(),
             secret_sha256: [0xad; 32],
             expires_ms: 950_000,
             uses_left: 1,
@@ -1561,6 +1604,7 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
             voters: vec![ReplicaId(1)],
             elected: Slot(1),
             change: None,
+            rebalance: None,
         }),
         nodes: Arc::new(nodes),
         keys: Arc::new(keys),
@@ -1741,7 +1785,7 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
 
     // 6. autobus token list [--json] auto-paginates, includes the created token
     //    without exposing secrets or hashes, and requires admin permission.
-    backend.set_max_payload(340);
+    backend.set_max_payload(460);
     let tl_out = run_cli(
         &["--server", &url, "--key", key, "--json", "token", "list"],
         None,
@@ -1786,7 +1830,7 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
 
     // 7. autobus key list [--json] auto-paginates canonical U... NKeys and
     //    requires admin permission.
-    backend.set_max_payload(340);
+    backend.set_max_payload(460);
     let kl_out = run_cli(
         &["--server", &url, "--key", key, "--json", "key", "list"],
         None,
@@ -2447,6 +2491,7 @@ async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
             voters: vec![ReplicaId(1)],
             elected: Slot(1),
             change: None,
+            rebalance: None,
         }),
         nodes: Arc::new(nodes),
         keys: Arc::new(BTreeMap::new()),
@@ -3209,9 +3254,29 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
             voters: vec![ReplicaId(1)],
             elected: Slot(1),
             change: None,
+            rebalance: None,
         }),
         nodes: Arc::new(nodes),
-        keys: Arc::new(BTreeMap::new()),
+        keys: Arc::new(BTreeMap::from([
+            (
+                admin_seed.client_key(),
+                autobus_core::registry::KeyView {
+                    permissions: Permissions::ALL,
+                    name: None,
+                    by: None,
+                    changed: Slot(1),
+                },
+            ),
+            (
+                read_seed.client_key(),
+                autobus_core::registry::KeyView {
+                    permissions: Permissions::READ,
+                    name: None,
+                    by: None,
+                    changed: Slot(1),
+                },
+            ),
+        ])),
         tokens: Arc::new(BTreeMap::new()),
         shards: vec![shard0, shard1],
     })));
@@ -4300,9 +4365,29 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
             voters: vec![ReplicaId(1)],
             elected: Slot(1),
             change: None,
+            rebalance: None,
         }),
         nodes: Arc::new(nodes),
-        keys: Arc::new(BTreeMap::new()),
+        keys: Arc::new(BTreeMap::from([
+            (
+                admin_seed.client_key(),
+                autobus_core::registry::KeyView {
+                    permissions: Permissions::ALL,
+                    name: None,
+                    by: None,
+                    changed: Slot(1),
+                },
+            ),
+            (
+                read_seed.client_key(),
+                autobus_core::registry::KeyView {
+                    permissions: Permissions::READ,
+                    name: None,
+                    by: None,
+                    changed: Slot(1),
+                },
+            ),
+        ])),
         tokens: Arc::new(BTreeMap::new()),
         shards: vec![shard0, shard1],
     })));
@@ -5067,6 +5152,7 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
             voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
             elected: Slot(1),
             change: None,
+            rebalance: None,
             settings: Settings::default(),
             configured: Slot(1),
         }),
@@ -5084,7 +5170,15 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
             id_hold: None,
         })],
         tokens: Arc::default(),
-        keys: Arc::default(),
+        keys: Arc::new(BTreeMap::from([(
+            admin_seed.client_key(),
+            autobus_core::registry::KeyView {
+                permissions: Permissions::ALL,
+                name: None,
+                by: None,
+                changed: Slot(1),
+            },
+        )])),
     })));
 
     let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
@@ -5801,13 +5895,33 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
             voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
             elected: Slot(1),
             change: None,
+            rebalance: None,
             settings: Settings::default(),
             configured: Slot(1),
         }),
         nodes: Arc::new(nodes),
         shards: vec![s0, s1, s2, s3, s4],
         tokens: Arc::default(),
-        keys: Arc::default(),
+        keys: Arc::new(BTreeMap::from([
+            (
+                admin_seed.client_key(),
+                autobus_core::registry::KeyView {
+                    permissions: Permissions::ALL,
+                    name: None,
+                    by: None,
+                    changed: Slot(1),
+                },
+            ),
+            (
+                read_seed.client_key(),
+                autobus_core::registry::KeyView {
+                    permissions: Permissions::READ,
+                    name: None,
+                    by: None,
+                    changed: Slot(1),
+                },
+            ),
+        ])),
     })));
 
     let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
@@ -8036,6 +8150,7 @@ fn build_cli_ops_view(
             voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
             elected: Slot(30),
             change: None,
+            rebalance: None,
         }),
         nodes: Arc::new(nodes),
         keys: Arc::new(BTreeMap::new()),
@@ -8063,9 +8178,9 @@ async fn ops_cli_commands_text_json_dry_run_concerns_force_listings_and_exit_cod
     let admin_seed = NKeySeed::generate_user();
     let read_seed = NKeySeed::generate_user();
     let pub_seed = NKeySeed::generate_user();
-    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
-    backend.grant_key(read_seed.client_key(), Permissions::READ);
-    backend.grant_key(pub_seed.client_key(), Permissions::PUBLISH);
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+    grant_in_view(&backend, read_seed.client_key(), Permissions::READ);
+    grant_in_view(&backend, pub_seed.client_key(), Permissions::PUBLISH);
 
     let admin_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
     let read_path = write_seed_file(dir.path(), "read.nk", &read_seed);
@@ -8895,7 +9010,7 @@ async fn ops_cli_lost_answer_retries_with_same_pinned_slot_for_every_command() {
     backend.set_registry_view(Some(Arc::new(build_cli_ops_view(cluster, gen_id))));
 
     let admin_seed = NKeySeed::generate_user();
-    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
     let admin_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
     let admin = admin_path.to_str().expect("utf8");
 
@@ -9331,7 +9446,7 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
     backend.set_registry_view(Some(Arc::new(build_cli_ops_view(cluster, gen_id))));
 
     let admin_seed = NKeySeed::generate_user();
-    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
     let admin_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
     let admin = admin_path.to_str().expect("utf8");
 
@@ -9520,6 +9635,7 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
             Concern::TakesLastCopy { shards: 1 },
             Concern::HasCopies {
                 shards: 3,
+                left: 0,
                 for_ms: Some(122_000),
             },
         ],
@@ -9532,6 +9648,8 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
     assert_eq!(rem_last.status.code(), Some(1));
     let rl_err = String::from_utf8_lossy(&rem_last.stderr);
     assert!(rl_err.contains("cannot be overridden"), "stderr={rl_err}");
+    assert!(rl_err.contains("0 copies would stay"), "stderr={rl_err}");
+    assert!(rl_err.contains("no copy left"), "stderr={rl_err}");
     assert!(rl_err.contains("trimmed in about 2m2s"), "stderr={rl_err}");
     assert!(
         rl_err.contains("autobus shard force-end"),
@@ -9542,6 +9660,7 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
     backend.script_admin(Ok(Err(Rejected::Unsafe {
         concerns: vec![Concern::HasCopies {
             shards: 2,
+            left: 1,
             for_ms: None,
         }],
     })));
@@ -9552,8 +9671,34 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
     .await;
     assert_eq!(rem_none.status.code(), Some(1));
     let rn_err = String::from_utf8_lossy(&rem_none.stderr);
+    assert!(rn_err.contains("only 1 copy would stay"), "stderr={rn_err}");
+    assert!(
+        rn_err.contains("one more failure loses it"),
+        "stderr={rn_err}"
+    );
     assert!(rn_err.contains("no open epoch"), "stderr={rn_err}");
     assert!(rn_err.contains("re-run with --force"), "stderr={rn_err}");
+
+    backend.script_admin(Ok(Err(Rejected::Unsafe {
+        concerns: vec![Concern::HasCopies {
+            shards: 2,
+            left: 2,
+            for_ms: Some(600_000),
+        }],
+    })));
+    let rem_two = run_cli(
+        &["--server", &url, "--key", admin, "node", "remove", "4"],
+        None,
+    )
+    .await;
+    assert_eq!(rem_two.status.code(), Some(1));
+    let r2_err = String::from_utf8_lossy(&rem_two.stderr);
+    assert!(
+        r2_err.contains("at least 2 copies would stay on other up nodes"),
+        "stderr={r2_err}"
+    );
+    assert!(r2_err.contains("trimmed in about 10m"), "stderr={r2_err}");
+    assert!(r2_err.contains("re-run with --force"), "stderr={r2_err}");
 
     // 5. Block node 4, test `node remove --dry-run`, transient & persistent `NotReached`
     //    and `NotReady`, then real removal and `NodeIs { Removed }` on unblock.
@@ -9692,6 +9837,694 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
         "stderr={}",
         String::from_utf8_lossy(&unblock_removed.stderr)
     );
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn cli_node_update_roles_keys_tokens_rebalance_and_multipage_lists() {
+    use std::collections::BTreeMap;
+
+    use autobus_core::id::{NodeId, NodeKey, ReplicaId, Roles, Slot, TokenId};
+    use autobus_core::ingress::AdminError;
+    use autobus_core::registry::{KeyView, NodeState, NodeView, Rebalance, TokenView};
+    use autobus_nats::{
+        ClusterInfoResponse, KeyAddResponse, KeyListResponse, KeyRevokeResponse, NodeListResponse,
+        NodeRolesResponse, NodeUpdateResponse, ShardListResponse, ShardRebalanceResponse,
+        TokenListResponse, TokenRevokeResponse,
+    };
+
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x88; 16]);
+    let gen_id: GenerationId = "88888888888888888888888888888888".parse().expect("g");
+    let backend = StubBackend::new(cluster, gen_id);
+
+    // 1. `autobus key gen --out PATH [--json]` runs offline (no --server / --key),
+    //    writes mode 0600, never prints the seed, and refuses to overwrite an existing file.
+    let gen_path = dir.path().join("generated-worker.key");
+    let gen_path_str = gen_path.to_str().expect("path");
+    let gen_json_out = run_cli(&["--json", "key", "gen", "--out", gen_path_str], None).await;
+    assert_eq!(
+        gen_json_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&gen_json_out.stderr)
+    );
+    let gen_stdout = String::from_utf8_lossy(&gen_json_out.stdout);
+    let gen_stderr = String::from_utf8_lossy(&gen_json_out.stderr);
+    let gen_val: serde_json::Value = serde_json::from_slice(&gen_json_out.stdout).expect("json");
+    let gen_pub = gen_val["public_key"].as_str().expect("public_key");
+    let loaded_worker = NKeySeed::from_file(&gen_path).expect("load generated key");
+    assert_eq!(loaded_worker.public_key(), gen_pub);
+    assert!(
+        !gen_stdout.contains(&loaded_worker.seed_string()),
+        "seed leaked to stdout"
+    );
+    assert!(
+        !gen_stderr.contains(&loaded_worker.seed_string()),
+        "seed leaked to stderr"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&gen_path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "generated key must be mode 0600");
+    }
+    // Overwriting an existing key file is refused with exit 2.
+    let gen_dup = run_cli(&["key", "gen", "--out", gen_path_str], None).await;
+    assert_eq!(gen_dup.status.code(), Some(2));
+    // Text form on a fresh path also succeeds offline.
+    let gen_text_path = dir.path().join("generated-second-admin.key");
+    let gen_text_out = run_cli(
+        &["key", "gen", "--out", gen_text_path.to_str().expect("p")],
+        None,
+    )
+    .await;
+    assert_eq!(gen_text_out.status.code(), Some(0));
+    let second_admin_seed = NKeySeed::from_file(&gen_text_path).expect("load second admin");
+    let gen_text_str = String::from_utf8_lossy(&gen_text_out.stdout);
+    assert!(gen_text_str.contains(&second_admin_seed.public_key()));
+    assert!(!gen_text_str.contains(&second_admin_seed.seed_string()));
+
+    // 2. `autobus node update --help` explicitly documents `--zone ""` removes the zone.
+    let help_out = run_cli(&["node", "update", "--help"], None).await;
+    assert_eq!(help_out.status.code(), Some(0));
+    let help_str = String::from_utf8_lossy(&help_out.stdout);
+    assert!(
+        help_str.contains(r#"--zone """#),
+        "node update --help must document --zone \"\": {help_str}"
+    );
+
+    // Prepare cluster view with 5 nodes across z1/z2/z3 (node 5 removed), 2 shards,
+    // 1 bootstrap admin key, and 3 join tokens.
+    let admin_seed = NKeySeed::generate_user();
+    let read_seed = NKeySeed::generate_user();
+    let admin_path = write_seed_file(dir.path(), "admin.key", &admin_seed);
+    let read_path = write_seed_file(dir.path(), "read.key", &read_seed);
+    let admin = admin_path.to_str().expect("admin");
+    let second_admin = gen_text_path.to_str().expect("second admin");
+    let reader = read_path.to_str().expect("reader");
+
+    let mut view = build_cli_ops_view(cluster, gen_id);
+    {
+        let nodes = Arc::make_mut(&mut view.nodes);
+        nodes.get_mut(&NodeId(1)).expect("n1").zone = Some("z1".into());
+        nodes.get_mut(&NodeId(2)).expect("n2").zone = Some("z2".into());
+        nodes.get_mut(&NodeId(3)).expect("n3").zone = Some("z3".into());
+        let n4 = nodes.get_mut(&NodeId(4)).expect("n4");
+        n4.zone = Some("z3".into());
+        n4.full = false;
+        n4.roles = Roles::STORAGE;
+        nodes.insert(
+            NodeId(5),
+            NodeView {
+                replica: ReplicaId(5),
+                key: NodeKey([5; 32]),
+                url: "ws://127.0.0.1:7425".into(),
+                zone: Some("z3".into()),
+                roles: Roles::STORAGE,
+                weight: 10,
+                state: NodeState::Removed,
+                changed: Slot(15),
+                full: false,
+                up: false,
+                boot: None,
+                stopped: false,
+                suspected_by: BTreeMap::new(),
+                banned: Vec::new(),
+            },
+        );
+        let keys = Arc::make_mut(&mut view.keys);
+        keys.insert(
+            admin_seed.client_key(),
+            KeyView {
+                permissions: Permissions::ALL,
+                name: Some("root-admin".into()),
+                by: None,
+                changed: Slot(1),
+            },
+        );
+        keys.insert(
+            read_seed.client_key(),
+            KeyView {
+                permissions: Permissions::READ,
+                name: Some("readonly".into()),
+                by: Some(admin_seed.client_key()),
+                changed: Slot(2),
+            },
+        );
+        let tokens = Arc::make_mut(&mut view.tokens);
+        for (idx, uses_left) in [(0x11u8, 2), (0x22, 3), (0x33, 1)] {
+            tokens.insert(
+                TokenId([idx; 16]),
+                TokenView {
+                    by: admin_seed.client_key(),
+                    secret_sha256: [idx; 32],
+                    expires_ms: 900_000,
+                    uses_left,
+                    roles: Roles::ALL,
+                },
+            );
+        }
+    }
+    backend.set_registry_view(Some(Arc::new(view)));
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    backend.grant_key(read_seed.client_key(), Permissions::READ);
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // 3. `autobus node update`: empty flags -> exit 2, FewerZones -> exit 1 with --force hint,
+    //    `--weight` leaves zone untouched, lost-answer retry succeeds (pinned expect!),
+    //    `--zone ""` removes zone, URL `NotReached` prints distinct new-URL text.
+    let empty_upd = run_cli(
+        &["--server", &url, "--key", admin, "node", "update", "1"],
+        None,
+    )
+    .await;
+    assert_eq!(empty_upd.status.code(), Some(2));
+
+    let fz_refusal = run_cli(
+        &[
+            "--server", &url, "--key", admin, "node", "update", "1", "--zone", "z2",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(fz_refusal.status.code(), Some(1));
+    let fz_err = String::from_utf8_lossy(&fz_refusal.stderr);
+    assert!(fz_err.contains("placement"), "stderr={fz_err}");
+    assert!(fz_err.contains("--force"), "stderr={fz_err}");
+
+    // Update weight only with lost-answer UnknownOutcome on first try -> retry succeeds via pinned slot!
+    backend.script_admin_apply_then_err(AdminError::UnknownOutcome);
+    let upd_w = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "3s",
+            "--json",
+            "node",
+            "update",
+            "1",
+            "--weight",
+            "20",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        upd_w.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&upd_w.stderr)
+    );
+    let upd_w_resp: NodeUpdateResponse = serde_json::from_slice(&upd_w.stdout).expect("json");
+    assert_eq!(upd_w_resp.node, 1);
+    assert_eq!(upd_w_resp.expect, 11);
+    assert!(upd_w_resp.changed_slot.is_some());
+    let n1_after_w = backend
+        .registry_view_snapshot()
+        .expect("v")
+        .nodes
+        .get(&NodeId(1))
+        .expect("n1")
+        .clone();
+    assert_eq!(n1_after_w.weight, 20);
+    assert_eq!(
+        n1_after_w.zone.as_deref(),
+        Some("z1"),
+        "omitting --zone must leave zone unchanged"
+    );
+
+    // `--zone ""` removes the zone.
+    let clear_zone = run_cli(
+        &[
+            "--server", &url, "--key", admin, "node", "update", "1", "--zone", "",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        clear_zone.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&clear_zone.stderr)
+    );
+    assert_eq!(
+        backend
+            .registry_view_snapshot()
+            .expect("v")
+            .nodes
+            .get(&NodeId(1))
+            .expect("n1")
+            .zone,
+        None
+    );
+
+    // Restore z1, then verify URL NotReached prints the new-URL text (distinct from remove NotReached).
+    let restore_zone = run_cli(
+        &[
+            "--server", &url, "--key", admin, "node", "update", "1", "--zone", "z1",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(restore_zone.status.code(), Some(0));
+
+    for _ in 0..16 {
+        backend.script_admin(Err(AdminError::NotReached { node: NodeId(1) }));
+    }
+    let url_nr = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "350ms",
+            "node",
+            "update",
+            "1",
+            "--advertise",
+            "ws://127.0.0.1:9999",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(url_nr.status.code(), Some(3));
+    let url_nr_err = String::from_utf8_lossy(&url_nr.stderr);
+    assert!(url_nr_err.contains("new URL"), "stderr={url_nr_err}");
+    assert!(url_nr_err.contains("key of node 1"), "stderr={url_nr_err}");
+    backend.clear_scripts();
+
+    // 4. `autobus node roles`: dry-run, real update with lost-answer retry, and FewerZones + --force.
+    let roles_dry = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "node",
+            "roles",
+            "4",
+            "--roles",
+            "storage,sequencer",
+            "--dry-run",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(roles_dry.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&roles_dry.stdout).contains("dry run: nothing was changed"));
+
+    backend.script_admin_apply_then_err(AdminError::UnknownOutcome);
+    let roles_real = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "3s",
+            "--json",
+            "node",
+            "roles",
+            "4",
+            "--roles",
+            "storage,sequencer",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        roles_real.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&roles_real.stderr)
+    );
+    let roles_resp: NodeRolesResponse = serde_json::from_slice(&roles_real.stdout).expect("json");
+    assert_eq!(roles_resp.roles, vec!["storage", "sequencer"]);
+
+    // 5. `autobus key add`, `key list`, `key list --all`, `key revoke` (including self-revoke warning & LastAdmin),
+    //    and re-adding a revoked key without hitting `Changed`.
+    // LastAdmin refusal when revoking the sole admin key.
+    let last_admin_out = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "key",
+            "revoke",
+            &admin_seed.public_key(),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(last_admin_out.status.code(), Some(1));
+    let la_err = String::from_utf8_lossy(&last_admin_out.stderr);
+    assert!(
+        la_err.contains("WARNING:"),
+        "self-revoke must warn before proposing: {la_err}"
+    );
+    assert!(la_err.contains("last active admin"), "stderr={la_err}");
+
+    // Add worker key with publish,read + name, then revoke it, verify default `key list` hides it
+    // while `key list --all` shows it, then RE-ADD it and verify CLI pins its revoked changed_slot!
+    backend.script_admin_apply_then_err(AdminError::UnknownOutcome);
+    let add_w = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "3s",
+            "--json",
+            "key",
+            "add",
+            &loaded_worker.public_key(),
+            "--perms",
+            "publish,read",
+            "--name",
+            "worker-a",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        add_w.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&add_w.stderr)
+    );
+    let add_w_resp: KeyAddResponse = serde_json::from_slice(&add_w.stdout).expect("json");
+    assert_eq!(add_w_resp.permissions, vec!["publish", "read"]);
+    assert_eq!(add_w_resp.name.as_deref(), Some("worker-a"));
+
+    let rev_w = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--json",
+            "key",
+            "revoke",
+            &loaded_worker.public_key(),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(rev_w.status.code(), Some(0));
+    let rev_w_resp: KeyRevokeResponse = serde_json::from_slice(&rev_w.stdout).expect("json");
+    let rev_w_slot = rev_w_resp.changed_slot.expect("rev slot");
+
+    let kl_active = run_cli(
+        &["--server", &url, "--key", admin, "--json", "key", "list"],
+        None,
+    )
+    .await;
+    assert_eq!(kl_active.status.code(), Some(0));
+    let kl_active_resp: KeyListResponse = serde_json::from_slice(&kl_active.stdout).expect("json");
+    assert!(
+        !kl_active_resp
+            .keys
+            .iter()
+            .any(|k| k.key == loaded_worker.public_key())
+    );
+
+    let kl_all = run_cli(
+        &["--server", &url, "--key", admin, "key", "list", "--all"],
+        None,
+    )
+    .await;
+    assert_eq!(kl_all.status.code(), Some(0));
+    let kl_all_str = String::from_utf8_lossy(&kl_all.stdout);
+    assert!(kl_all_str.contains("KEY\tPERMISSIONS\tNAME\tBY\tCHANGED"));
+    assert!(kl_all_str.contains(&format!(
+        "{}\trevoked\tworker-a",
+        loaded_worker.public_key()
+    )));
+
+    // Re-adding the revoked worker key via CLI must pin `expect = rev_w_slot` and succeed (NOT Changed!).
+    let readd_w = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--json",
+            "key",
+            "add",
+            &loaded_worker.public_key(),
+            "--perms",
+            "read",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        readd_w.status.code(),
+        Some(0),
+        "re-adding revoked key must not hit Changed; stderr={}",
+        String::from_utf8_lossy(&readd_w.stderr)
+    );
+    let readd_resp: KeyAddResponse = serde_json::from_slice(&readd_w.stdout).expect("json");
+    assert_eq!(readd_resp.expect, rev_w_slot);
+    assert_eq!(readd_resp.permissions, vec!["read"]);
+
+    // Add second_admin_seed as admin, then have second_admin_seed revoke ITSELF while
+    // the server immediately enforces `handle.revoke_key(caller)` on apply (closing the
+    // socket before the reply flushes): must print WARNING on stderr before executing
+    // AND succeed with exit 0!
+    let add_admin2 = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "key",
+            "add",
+            &second_admin_seed.public_key(),
+            "--perms",
+            "admin,read",
+            "--name",
+            "temp-admin",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(add_admin2.status.code(), Some(0));
+
+    backend.script_admin_apply_then_revoke(handle.clone());
+    let self_rev = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            second_admin,
+            "key",
+            "revoke",
+            &second_admin_seed.public_key(),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        self_rev.status.code(),
+        Some(0),
+        "self-revoke must succeed even when node revokes session on apply; stderr={}",
+        String::from_utf8_lossy(&self_rev.stderr)
+    );
+    let self_rev_err = String::from_utf8_lossy(&self_rev.stderr);
+    assert!(
+        self_rev_err.contains("WARNING:") && self_rev_err.contains("runs under"),
+        "expected self-revoke warning, got: {self_rev_err}"
+    );
+    assert!(
+        String::from_utf8_lossy(&self_rev.stdout)
+            .contains(&format!("key {} revoked", second_admin_seed.public_key()))
+    );
+
+    // 6. `autobus token list` shows BY, `autobus token revoke` handles lost-answer retry and unknown token.
+    let tl_text_out = run_cli(&["--server", &url, "--key", admin, "token", "list"], None).await;
+    assert_eq!(tl_text_out.status.code(), Some(0));
+    let tl_text = String::from_utf8_lossy(&tl_text_out.stdout);
+    assert!(tl_text.contains("TOKEN_ID\tUSES_LEFT\tEXPIRES_MS\tROLES\tBY"));
+    assert!(tl_text.contains(&admin_seed.public_key()));
+
+    let tok11 = TokenId([0x11; 16]).to_string();
+    backend.script_admin_apply_then_err(AdminError::UnknownOutcome);
+    let tr_ok = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "3s",
+            "--json",
+            "token",
+            "revoke",
+            &tok11,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        tr_ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&tr_ok.stderr)
+    );
+    let tr_resp: TokenRevokeResponse = serde_json::from_slice(&tr_ok.stdout).expect("json");
+    assert_eq!(tr_resp.token_id, tok11);
+
+    let tr_missing = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "token",
+            "revoke",
+            &"ee".repeat(16),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(tr_missing.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&tr_missing.stderr).contains("not found"),
+        "stderr={}",
+        String::from_utf8_lossy(&tr_missing.stderr)
+    );
+
+    // 7. `autobus shard rebalance` (dry-run + real with lost-answer retry) and `autobus info` rebalance output.
+    let rb_dry = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "shard",
+            "rebalance",
+            "--dry-run",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(rb_dry.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&rb_dry.stdout).contains("dry run: nothing was changed"));
+
+    backend.script_admin_apply_then_err(AdminError::UnknownOutcome);
+    let rb_real = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "3s",
+            "--json",
+            "shard",
+            "rebalance",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        rb_real.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&rb_real.stderr)
+    );
+    let rb_resp: ShardRebalanceResponse = serde_json::from_slice(&rb_real.stdout).expect("json");
+    let rb_slot = rb_resp.started_slot.expect("started_slot");
+
+    let info_running_text = run_cli(&["--server", &url, "--key", reader, "info"], None).await;
+    assert_eq!(info_running_text.status.code(), Some(0));
+    let info_run_str = String::from_utf8_lossy(&info_running_text.stdout);
+    assert!(
+        info_run_str.contains(&format!(
+            "rebalance: running (started_slot={rb_slot}, checked=0/2, next_shard=0)"
+        )),
+        "stdout={info_run_str}"
+    );
+
+    {
+        let mut v = (*backend.registry_view_snapshot().expect("v")).clone();
+        Arc::make_mut(&mut v.cluster).rebalance = Some(Rebalance {
+            by: admin_seed.client_key(),
+            expected: Slot(0),
+            started: Slot(rb_slot),
+            next: None,
+        });
+        backend.set_registry_view(Some(Arc::new(v)));
+    }
+    let info_done_json =
+        run_cli(&["--server", &url, "--key", reader, "--json", "info"], None).await;
+    assert_eq!(info_done_json.status.code(), Some(0));
+    let info_done: ClusterInfoResponse =
+        serde_json::from_slice(&info_done_json.stdout).expect("info json");
+    let rebal = info_done.rebalance.expect("rebalance");
+    assert!(!rebal.running);
+    assert_eq!(rebal.checked_shards, 2);
+    assert_eq!(rebal.total_shards, 2);
+
+    // 8. Multi-page CLI auto-pagination (>1 page) under tight max_payload for
+    //    `node list`, `shard list`, `token list`, `key list`, and `key list --all`.
+    backend.set_max_payload(600);
+    let nl_multi = run_cli(
+        &["--server", &url, "--key", reader, "--json", "node", "list"],
+        None,
+    )
+    .await;
+    assert_eq!(nl_multi.status.code(), Some(0));
+    let nl_resp: NodeListResponse = serde_json::from_slice(&nl_multi.stdout).expect("nl json");
+    assert_eq!(nl_resp.nodes.len(), 5);
+    assert_eq!(nl_resp.next_cursor, None);
+
+    backend.set_max_payload(750);
+    let sl_multi = run_cli(
+        &["--server", &url, "--key", reader, "--json", "shard", "list"],
+        None,
+    )
+    .await;
+    assert_eq!(sl_multi.status.code(), Some(0));
+    let sl_resp: ShardListResponse = serde_json::from_slice(&sl_multi.stdout).expect("sl json");
+    assert_eq!(sl_resp.shards.len(), 2);
+    assert_eq!(sl_resp.next_cursor, None);
+
+    backend.set_max_payload(460);
+    let tl_multi = run_cli(
+        &["--server", &url, "--key", admin, "--json", "token", "list"],
+        None,
+    )
+    .await;
+    assert_eq!(tl_multi.status.code(), Some(0));
+    let tl_resp: TokenListResponse = serde_json::from_slice(&tl_multi.stdout).expect("tl json");
+    assert_eq!(tl_resp.tokens.len(), 3);
+    assert_eq!(tl_resp.next_cursor, None);
+
+    let kl_multi = run_cli(
+        &[
+            "--server", &url, "--key", admin, "--json", "key", "list", "--all",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(kl_multi.status.code(), Some(0));
+    let kl_resp: KeyListResponse = serde_json::from_slice(&kl_multi.stdout).expect("kl json");
+    assert_eq!(kl_resp.keys.len(), 4);
+    assert_eq!(kl_resp.next_cursor, None);
+    backend.set_max_payload(1 << 20);
 
     handle.shutdown();
     task.await.expect("stopped");

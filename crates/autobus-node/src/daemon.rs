@@ -27,7 +27,7 @@ use autobus_core::registry::{
     Bootstrap, Genesis, HaltReason, MAX_SHARDS, RegistryClient, RegistryView, Settings,
 };
 use autobus_core::store::LocalStore;
-use autobus_core::wire::{JoinRefusal, JoinRequest};
+use autobus_core::wire::{JoinRefusal, JoinRequest, SeedRequest};
 use autobus_nats::peer::{
     JoinError, JoinLink, JoinOutcome, NodeSigner, PeerAcceptor, PeerConfig, PeerHandle, dial_join,
     peer_transport,
@@ -38,15 +38,16 @@ use autobus_registry::{
 };
 use autobus_shard::sequencer::Limits;
 use autobus_storage::{ProvisionLock, StoreLock};
-use serde::{Deserialize, Serialize};
 
 use crate::core::{Alert, Config, Core, Status};
 use crate::disk::SILENT;
 use crate::host::{Edge, Handle, Host, Readiness, SystemClock, Wakeup};
+use crate::identity::{
+    ConsensusFile, NODE_FILE, NODE_FILE_FORMAT, NODE_FILE_TMP, NODE_KEY_FILE, NodeFile,
+    REGISTRY_DIR, read_node_file, read_signer, seed_line,
+};
 use crate::peers::{self, Wire};
 
-const NODE_FILE: &str = "node.json";
-const NODE_KEY_FILE: &str = "node.key";
 // The node key while it is being written. The store knows this name too.
 const NODE_KEY_TMP: &str = "node.key.tmp";
 // The first line of a node key file says what the directory was being
@@ -54,17 +55,12 @@ const NODE_KEY_TMP: &str = "node.key.tmp";
 // is finished, or cleared, only by the operation that line names.
 const KEY_FOR_CREATE: &str = "# autobus node key, made to create cluster ";
 const KEY_FOR_JOIN: &str = "# autobus node key, made to join cluster ";
-// The node file while it is being written. The store knows this name as
-// one a provisioning run may leave behind.
-const NODE_FILE_TMP: &str = "node.json.tmp";
-pub(crate) const REGISTRY_DIR: &str = "registry";
 // The registry's own bounds on what a node says of itself. A request that
 // breaks them would be refused only after files were written.
 const MAX_URL: usize = 2_048;
 const MAX_ZONE: usize = 255;
 // The store's own mark of an initialised data directory.
 const STORE_ID_FILE: &str = "store.id";
-const NODE_FILE_FORMAT: u32 = 2;
 /// The first node of a cluster. The registry gives it this identity when
 /// it applies the bootstrap.
 const FIRST_NODE: NodeId = NodeId(1);
@@ -217,79 +213,6 @@ pub struct RunOptions {
     pub verbose: bool,
 }
 
-// The node's local record of who it is. The registry is the authority for
-// everything else.
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct NodeFile {
-    format: u32,
-    node_id: u64,
-    pub(crate) cluster_id: String,
-    pub(crate) generation: String,
-    store_id: String,
-    listen: String,
-    pub(crate) advertise: String,
-    // The node's member id in consensus, and the configuration every
-    // member of the generation started from. A node that joined received
-    // both from its seed; neither can be derived later. They are absent
-    // from a file of an earlier format, which is refused by its format.
-    #[serde(default)]
-    pub(crate) replica: u32,
-    #[serde(default)]
-    consensus: ConsensusFile,
-}
-
-impl NodeFile {
-    /// What consensus started from in the generation that the node ran in
-    /// last. `None` if the file names none.
-    pub(crate) fn genesis(&self) -> Option<Genesis> {
-        let generation = self.generation.parse().ok()?;
-        Some(self.consensus.genesis(generation))
-    }
-
-    /// Whether `view` is of the cluster that this node belongs to. The
-    /// registry sits beside the store and can be swapped for another one, in
-    /// which the same node ID exists too.
-    pub(crate) fn is_of(&self, view: &RegistryView) -> bool {
-        let cluster = &view.cluster;
-        let mut generations = cluster.generations.iter();
-        cluster.cluster_id.to_string() == self.cluster_id
-            && generations.any(|generation| generation.to_string() == self.generation)
-    }
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct ConsensusFile {
-    voters: Vec<u32>,
-    leader_order: Vec<u32>,
-    max_entry_bytes: u32,
-    max_message_bytes: u32,
-}
-
-impl ConsensusFile {
-    fn of(genesis: &Genesis) -> Self {
-        Self {
-            voters: genesis.voters.iter().map(|replica| replica.0).collect(),
-            leader_order: genesis
-                .leader_order
-                .iter()
-                .map(|replica| replica.0)
-                .collect(),
-            max_entry_bytes: genesis.max_entry_bytes,
-            max_message_bytes: genesis.max_message_bytes,
-        }
-    }
-
-    fn genesis(&self, generation: GenerationId) -> Genesis {
-        Genesis {
-            generation,
-            voters: self.voters.iter().copied().map(ReplicaId).collect(),
-            leader_order: self.leader_order.iter().copied().map(ReplicaId).collect(),
-            max_entry_bytes: self.max_entry_bytes,
-            max_message_bytes: self.max_message_bytes,
-        }
-    }
-}
-
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -299,26 +222,7 @@ pub(crate) fn is_initialised(data: &Path) -> bool {
     data.join(STORE_ID_FILE).is_file()
 }
 
-/// Reads what a node has on record of itself. It must describe the same node
-/// as the store: one that was moved under another identity is refused before
-/// anything goes by it.
-pub(crate) fn read_node_file(meta: &Path, node: NodeId, store_id: &str) -> Result<NodeFile, Error> {
-    let path = meta.join(NODE_FILE);
-    let bytes = fs::read(&path).map_err(|error| failed("read", &path, error))?;
-    let file: NodeFile =
-        serde_json::from_slice(&bytes).map_err(|error| failed("parse", &path, error))?;
-    if file.format != NODE_FILE_FORMAT {
-        let why = format!("unsupported format {}", file.format);
-        return Err(failed("read", &path, why));
-    }
-    if NodeId(file.node_id) != node || file.store_id != store_id {
-        let why = "the store does not belong to this node";
-        return Err(failed("open", &path, why));
-    }
-    Ok(file)
-}
-
-fn random<const N: usize>() -> Result<[u8; N], Error> {
+pub(crate) fn random<const N: usize>() -> Result<[u8; N], Error> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).map_err(|error| Error::new(format!("no random bytes: {error}")))?;
     Ok(bytes)
@@ -380,7 +284,7 @@ fn resolved(path: &Path) -> Result<PathBuf, Error> {
     }
 }
 
-fn sync_dir(dir: &Path) -> Result<(), Error> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), Error> {
     File::open(dir)
         .and_then(|dir| dir.sync_all())
         .map_err(|error| failed("sync directory", dir, error))
@@ -404,6 +308,24 @@ pub(crate) fn write_private(path: &Path, contents: &[u8]) -> Result<(), Error> {
     {
         Some(parent) => sync_dir(parent),
         None => sync_dir(Path::new(".")),
+    }
+}
+
+// Has `path` hold `contents`, whole or not at all. A run that was cut off can
+// have left `staged` behind, and nothing went by that.
+pub(crate) fn replace(staged: &Path, path: &Path, contents: &[u8]) -> Result<(), Error> {
+    remove_staged(staged)?;
+    write_private(staged, contents)?;
+    fs::rename(staged, path).map_err(|error| failed("publish", path, error))?;
+    path.parent().map_or(Ok(()), sync_dir)
+}
+
+fn remove_staged(staged: &Path) -> Result<(), Error> {
+    match fs::remove_file(staged) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(failed("remove", staged, error))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -455,17 +377,6 @@ impl Purpose {
             _ => None,
         }
     }
-}
-
-// The seed in a node key file: its one line that is not a comment. A
-// file with none, or with more than one, is not a key this node made.
-fn seed_line(text: &str) -> Option<&str> {
-    let mut lines = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'));
-    let seed = lines.next()?;
-    lines.next().is_none().then_some(seed)
 }
 
 // What an unfinished directory holds of an earlier attempt: the purpose
@@ -541,11 +452,7 @@ fn publish_key(meta: &Path, purpose: Purpose) -> Result<String, Error> {
     let staged = meta.join(NODE_KEY_TMP);
     // A staged key is the rest of a write that was cut short. Nothing
     // was ever done under it.
-    match fs::remove_file(&staged) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(failed("remove", &staged, error)),
-    }
+    remove_staged(&staged)?;
     write_private(&staged, format!("{}\n{seed}\n", purpose.line()).as_bytes())?;
     let key_path = meta.join(NODE_KEY_FILE);
     // A link fails where a rename would replace.
@@ -728,6 +635,7 @@ pub fn init(options: &InitOptions) -> Result<(), Error> {
     let node = NodeFile {
         format: NODE_FILE_FORMAT,
         node_id: FIRST_NODE.0,
+        registry: REGISTRY_DIR.to_owned(),
         cluster_id: cluster_id.to_string(),
         generation: generation.to_string(),
         store_id: hex(&lock.store_id()),
@@ -736,14 +644,9 @@ pub fn init(options: &InitOptions) -> Result<(), Error> {
         replica: FIRST_REPLICA.0,
         consensus: ConsensusFile::of(&consensus),
     };
-    let json = serde_json::to_vec_pretty(&node).map_err(|error| Error::new(error.to_string()))?;
     // The node file is published last, whole or not at all: a directory
     // without it was never fully initialised, and init may finish it.
-    let staged = meta.join(NODE_FILE_TMP);
-    write_private(&staged, &json)?;
-    let node_path = meta.join(NODE_FILE);
-    fs::rename(&staged, &node_path).map_err(|error| failed("publish", &node_path, error))?;
-    sync_dir(&meta)
+    node.publish(&meta)
 }
 
 // What a node that is still joining tells a client that finds its
@@ -834,7 +737,6 @@ pub async fn join(options: &JoinOptions) -> Result<(), Error> {
     // anew. A key made for anything else, and files that no key
     // accounts for, are somebody else's: nothing of them is touched.
     let registry_dir = meta.join(REGISTRY_DIR);
-    let staged = meta.join(NODE_FILE_TMP);
     let key_path = meta.join(NODE_KEY_FILE);
     let cluster = options.token.cluster;
     let node_seed = match earlier_attempt(&meta)? {
@@ -943,6 +845,7 @@ pub async fn join(options: &JoinOptions) -> Result<(), Error> {
     let node = NodeFile {
         format: NODE_FILE_FORMAT,
         node_id: admitted.node.0,
+        registry: REGISTRY_DIR.to_owned(),
         cluster_id: options.token.cluster.to_string(),
         generation: generation.to_string(),
         store_id: hex(&lock.store_id()),
@@ -951,11 +854,7 @@ pub async fn join(options: &JoinOptions) -> Result<(), Error> {
         replica: admitted.replica.0,
         consensus: ConsensusFile::of(&admitted.genesis),
     };
-    let json = serde_json::to_vec_pretty(&node).map_err(|error| Error::new(error.to_string()))?;
-    write_private(&staged, &json)?;
-    let node_path = meta.join(NODE_FILE);
-    fs::rename(&staged, &node_path).map_err(|error| failed("publish", &node_path, error))?;
-    sync_dir(&meta)
+    node.publish(&meta)
 }
 
 // Asks the seed for admission and reads the registry from it.
@@ -973,7 +872,7 @@ async fn admission(
         zone: options.zone.clone(),
         roles: options.roles,
     };
-    let outcome = dial_join(seed, signer, request, ca, JOIN_WAIT)
+    let outcome = dial_join(seed, signer, SeedRequest::Join(request), ca, JOIN_WAIT)
         .await
         .map_err(|error| Error::new(format!("join through {seed}: {error}")))?;
     let (node, replica, genesis, through, link) = match outcome {
@@ -1011,6 +910,12 @@ async fn admission(
                     zone.as_deref().unwrap_or("-"),
                     autobus_nats::roles_to_strings(roles).join(",")
                 ),
+                JoinRefusal::Unknown
+                | JoinRefusal::OtherGeneration
+                | JoinRefusal::StillVotes
+                | JoinRefusal::StillRuns
+                | JoinRefusal::OtherBoot
+                | JoinRefusal::Rebound { .. } => "it answered something else".to_owned(),
             };
             return Err(Error::new(format!("{seed} refused the join: {why}")));
         }
@@ -1106,9 +1011,11 @@ fn client_address(url: &str) -> Option<String> {
     Some(format!("{host}:{port}"))
 }
 
-fn connect_urls(view: &RegistryView) -> Vec<String> {
-    view.nodes
-        .values()
+// Where clients can go. A node that is blocked or removed takes none.
+pub(crate) fn connect_urls(view: &RegistryView) -> Vec<String> {
+    let nodes = view.nodes.values();
+    nodes
+        .filter(|node| node.state.is_member())
         .filter_map(|node| client_address(&node.url))
         .collect()
 }
@@ -1148,7 +1055,7 @@ pub async fn run(
 
     let wakeup = Wakeup::default();
     let clock = SystemClock::start();
-    let registry_dir = meta.join(REGISTRY_DIR);
+    let registry_dir = node.registry_dir(&meta);
     let consensus = node
         .genesis()
         .ok_or_else(|| failed("read", &node_path, "its generation is not one"))?;
@@ -1175,13 +1082,7 @@ pub async fn run(
             "it belongs to another cluster than this node",
         ));
     }
-    let key_path = meta.join(NODE_KEY_FILE);
-    let seed = fs::read_to_string(&key_path).map_err(|error| failed("read", &key_path, error))?;
-    let signer = seed_line(&seed)
-        .ok_or_else(|| failed("parse", &key_path, "it holds no key"))
-        .and_then(|seed| {
-            NodeSigner::from_seed(seed).map_err(|error| failed("parse", &key_path, error))
-        })?;
+    let signer = read_signer(&meta)?;
     if view.nodes.get(&node_id).map(|known| known.key) != Some(signer.node_key()) {
         return Err(failed(
             "open the registry in",

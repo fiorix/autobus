@@ -324,6 +324,11 @@ async fn reach_at(
     let (Some(known), Some(url)) = (member, &change.url) else {
         return Ok(());
     };
+    // A copy of a command that is through already, or a change of something
+    // else. The node need not be up for that.
+    if known.url == *url {
+        return Ok(());
+    }
     let dial = dial.ok_or(AdminError::NotReached { node })?;
     let reached = dial.reach(url.clone(), known.key).await;
     reached.then_some(()).ok_or(AdminError::NotReached { node })
@@ -739,6 +744,9 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                     let _ = reply.send(result);
                 }
             }
+            // The edge hears whose permissions changed before anybody has the
+            // view that says so, and drops what it holds for that key.
+            self.publish_state();
             for (id, result) in self.core.take_reads() {
                 if let Some(reply) = reads.remove(&id) {
                     let _ = reply.send(result);
@@ -765,7 +773,6 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                     self.core.probed(name, None);
                 }
             }
-            self.publish_state();
             if self.core.status().is_over() {
                 return self.core;
             }

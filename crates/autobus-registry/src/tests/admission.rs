@@ -1,7 +1,7 @@
 //! Join tokens, the identities they grant and the registry of a new node.
 
 use autobus_core::id::TokenId;
-use autobus_core::registry::{NodeState, RegistryEvent, TokenView};
+use autobus_core::registry::{MAX_TOKEN_LIFE_MS, NodeState, RegistryEvent, TokenView};
 use autobus_core::time::MonoTime;
 use bytes::Bytes;
 
@@ -98,10 +98,16 @@ fn a_token_is_created_once_by_an_admin() {
         (token(5_000, 0, Roles::STORAGE), Rejected::Invalid),
         (token(0, 2, Roles::STORAGE), Rejected::TokenRefused),
         (token(700, 2, Roles::STORAGE), Rejected::TokenRefused),
+        (
+            token(701 + MAX_TOKEN_LIFE_MS, 2, Roles::STORAGE),
+            Rejected::Invalid,
+        ),
     ] {
         assert_eq!(rig.run(command), Err(reason));
     }
     assert!(rig.view().tokens.is_empty());
+    let longest = token(700 + MAX_TOKEN_LIFE_MS, 2, Roles::STORAGE);
+    assert_eq!(rig.clone().run(longest), Ok(Applied::TokenCreate));
 
     assert_eq!(rig.run(good.clone()), Ok(Applied::TokenCreate));
     let view = TokenView {

@@ -1,7 +1,7 @@
 //! Admin CLI subcommands (`info`, `config`, `cluster`, `node`, `shard`, `token`, `key`).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -14,16 +14,19 @@ use autobus_core::registry::{ReviewedEnd, SettingsChange};
 use autobus_nats::{
     Client, ClientError, ClusterCancelVotersRequest, ClusterCancelVotersResponse,
     ClusterInfoResponse, ClusterSettingsInfo, ConcernInfo, ConfigSetRequest, ConfigSetResponse,
-    ForceEndPlanEntry, ForceEndPlanExcluded, KeyInfo, KeyListRequest, KeyListResponse,
-    LossRangeInfo, MAX_OPERATOR_REASON_BYTES, NodeBlockRequest, NodeBlockResponse,
-    NodeDemoteRequest, NodeDemoteResponse, NodeDrainRequest, NodeDrainResponse, NodeInfo,
-    NodeListRequest, NodeListResponse, NodePromoteRequest, NodePromoteResponse, NodeRemoveRequest,
-    NodeRemoveResponse, NodeUnblockRequest, NodeUnblockResponse, NodeUndrainRequest,
-    NodeUndrainResponse, OffsetRangeInfo, ReviewedEndInfo, ShardAbandonEpochRequest,
+    ForceEndPlanEntry, ForceEndPlanExcluded, KeyAddRequest, KeyAddResponse, KeyInfo,
+    KeyListRequest, KeyListResponse, KeyRevokeRequest, KeyRevokeResponse, LossRangeInfo,
+    MAX_OPERATOR_REASON_BYTES, NKeySeed, NodeBlockRequest, NodeBlockResponse, NodeDemoteRequest,
+    NodeDemoteResponse, NodeDrainRequest, NodeDrainResponse, NodeInfo, NodeListRequest,
+    NodeListResponse, NodePromoteRequest, NodePromoteResponse, NodeRemoveRequest,
+    NodeRemoveResponse, NodeRolesRequest, NodeRolesResponse, NodeUnblockRequest,
+    NodeUnblockResponse, NodeUndrainRequest, NodeUndrainResponse, NodeUpdateRequest,
+    NodeUpdateResponse, OffsetRangeInfo, ReviewedEndInfo, ShardAbandonEpochRequest,
     ShardAbandonEpochResponse, ShardConfirmStopRequest, ShardConfirmStopResponse,
     ShardForceEndPlanRequest, ShardForceEndRequest, ShardForceEndResponse, ShardInfoResponse,
-    ShardListRequest, ShardListResponse, ShardSummary, TokenCreateRequest, TokenInfo,
-    TokenListRequest, TokenListResponse, decode_user_public_key, encode_lower_hex,
+    ShardListRequest, ShardListResponse, ShardRebalanceRequest, ShardRebalanceResponse,
+    ShardSummary, TokenCreateRequest, TokenInfo, TokenListRequest, TokenListResponse,
+    TokenRevokeRequest, TokenRevokeResponse, decode_user_public_key, encode_lower_hex,
     format_unheld_down_nodes_warning, parse_canonical_u32, parse_canonical_u64, parse_lower_hex,
     parse_roles, roles_to_strings,
 };
@@ -182,6 +185,10 @@ pub struct NodeArgs {
 enum NodeCommand {
     /// List registered cluster nodes and their liveness state.
     List(NodeListArgs),
+    /// Update a node's advertised URL, placement zone, or placement weight.
+    Update(NodeUpdateArgs),
+    /// Change a node's roles (`storage`, `sequencer`).
+    Roles(NodeRolesArgs),
     /// Drain a node so it stops receiving new seats and moves its shards away.
     Drain(NodeDrainArgs),
     /// Return a draining node to active seat-taking.
@@ -196,6 +203,54 @@ enum NodeCommand {
     Promote(NodePromoteArgs),
     /// Remove a node from the consensus voter set.
     Demote(NodeDemoteArgs),
+}
+
+/// Arguments for `autobus node update`.
+#[derive(Args, Debug)]
+pub struct NodeUpdateArgs {
+    /// Numeric node ID to update.
+    #[arg(value_name = "NODE")]
+    pub node: u64,
+
+    /// New advertised URL (verified by dial-back under the node's key before proposing).
+    #[arg(long, value_name = "URL")]
+    pub advertise: Option<String>,
+
+    /// New placement zone; pass `--zone ""` to remove the node's zone.
+    #[arg(long, value_name = "Z")]
+    pub zone: Option<String>,
+
+    /// New placement weight (`0..=64`; `0` stops new seats).
+    #[arg(long, value_name = "N")]
+    pub weight: Option<u32>,
+
+    /// Rehearse the update against the registry without proposing anything.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Pass over forceable safety concerns.
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// Arguments for `autobus node roles`.
+#[derive(Args, Debug)]
+pub struct NodeRolesArgs {
+    /// Numeric node ID whose roles are changing.
+    #[arg(value_name = "NODE")]
+    pub node: u64,
+
+    /// Complete comma-separated roles the node is to hold (`storage`, `sequencer`).
+    #[arg(long, required = true, value_delimiter = ',', value_name = "ROLES")]
+    pub roles: Vec<String>,
+
+    /// Rehearse the role change against the registry without proposing anything.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Pass over forceable safety concerns.
+    #[arg(long)]
+    pub force: bool,
 }
 
 /// Arguments for `autobus node drain`.
@@ -315,12 +370,22 @@ enum ShardCommand {
     List(ShardListArgs),
     /// Show detailed epoch history and recovery state for one shard.
     Info(ShardInfoArgs),
+    /// Start a paced placement rebalance across all cluster shards.
+    Rebalance(ShardRebalanceArgs),
     /// Record operator confirmation that a superseded sequencer has been fenced externally.
     ConfirmStop(ShardConfirmStopArgs),
     /// Force-end a fenced epoch or declare an explicit loss range on a decided/recovered epoch.
     ForceEnd(ShardForceEndArgs),
     /// Break-glass abandonment of an unfenced superseded epoch whose incarnations are destroyed.
     AbandonEpoch(ShardAbandonEpochArgs),
+}
+
+/// Arguments for `autobus shard rebalance`.
+#[derive(Args, Debug)]
+pub struct ShardRebalanceArgs {
+    /// Rehearse starting a rebalance against the registry without proposing anything.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// Arguments for `autobus shard list`.
@@ -494,6 +559,20 @@ enum TokenCommand {
     Create(TokenCreateArgs),
     /// List unexpired join tokens without exposing secrets or hashes.
     List(TokenListArgs),
+    /// Revoke a join token so it can admit no more nodes.
+    Revoke(TokenRevokeArgs),
+}
+
+/// Arguments for `autobus token revoke`.
+#[derive(Args, Debug)]
+pub struct TokenRevokeArgs {
+    /// Public join token identifier (32 lowercase hex digits).
+    #[arg(value_name = "TOKEN_ID")]
+    pub token_id: String,
+
+    /// Rehearse the revocation against the registry without proposing anything.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// Arguments for `autobus token list`.
@@ -517,13 +596,63 @@ pub struct KeyArgs {
 
 #[derive(Subcommand, Debug)]
 enum KeyCommand {
-    /// List active client NKeys and their permissions.
+    /// Generate a fresh client NKey seed locally and write it with mode 0600.
+    Gen(KeyGenArgs),
+    /// Add or replace the complete permission set of a client NKey.
+    Add(KeyAddArgs),
+    /// List client NKeys and their permissions.
     List(KeyListArgs),
+    /// Revoke all permissions from a client NKey.
+    Revoke(KeyRevokeArgs),
+}
+
+/// Arguments for `autobus key gen`.
+#[derive(Args, Debug)]
+pub struct KeyGenArgs {
+    /// Path to create the new NKey seed file (mode 0600; refuses to overwrite an existing file).
+    #[arg(long, value_name = "PATH")]
+    pub out: PathBuf,
+}
+
+/// Arguments for `autobus key add`.
+#[derive(Args, Debug)]
+pub struct KeyAddArgs {
+    /// Client user public NKey (`U...`).
+    #[arg(value_name = "PUBKEY")]
+    pub pubkey: String,
+
+    /// Complete comma-separated permissions the key is to hold (`publish`, `read`, `admin`).
+    #[arg(long, required = true, value_delimiter = ',', value_name = "PERMS")]
+    pub perms: Vec<String>,
+
+    /// Optional human label for the key (1..=64 bytes).
+    #[arg(long, value_name = "LABEL")]
+    pub name: Option<String>,
+
+    /// Rehearse the key update against the registry without proposing anything.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// Arguments for `autobus key revoke`.
+#[derive(Args, Debug)]
+pub struct KeyRevokeArgs {
+    /// Client user public NKey (`U...`) to revoke.
+    #[arg(value_name = "PUBKEY")]
+    pub pubkey: String,
+
+    /// Rehearse the key revocation against the registry without proposing anything.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// Arguments for `autobus key list`.
 #[derive(Args, Debug)]
 pub struct KeyListArgs {
+    /// Include revoked keys kept on record.
+    #[arg(long)]
+    pub all: bool,
+
     /// Resume strictly after a pagination cursor returned by a previous call.
     #[arg(long, value_name = "CURSOR")]
     pub after: Option<String>,
@@ -552,6 +681,12 @@ pub struct TokenCreateArgs {
         value_name = "ROLES"
     )]
     pub roles: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct KeyGenJsonOutput {
+    public_key: String,
+    out: String,
 }
 
 #[derive(Serialize)]
@@ -854,6 +989,8 @@ async fn run_cluster_cancel_voters(global: &GlobalOpts, args: ClusterCancelVoter
 pub async fn run_node(global: &GlobalOpts, args: NodeArgs) -> u8 {
     match args.command {
         NodeCommand::List(list) => run_node_list(global, list).await,
+        NodeCommand::Update(update) => run_node_update(global, update).await,
+        NodeCommand::Roles(roles) => run_node_roles(global, roles).await,
         NodeCommand::Drain(drain) => run_node_drain(global, drain).await,
         NodeCommand::Undrain(undrain) => run_node_undrain(global, undrain).await,
         NodeCommand::Block(block) => run_node_block(global, block).await,
@@ -862,6 +999,139 @@ pub async fn run_node(global: &GlobalOpts, args: NodeArgs) -> u8 {
         NodeCommand::Promote(promote) => run_node_promote(global, promote).await,
         NodeCommand::Demote(demote) => run_node_demote(global, demote).await,
     }
+}
+
+fn build_node_update_request(args: &NodeUpdateArgs) -> Result<NodeUpdateRequest, String> {
+    if args.advertise.is_none() && args.zone.is_none() && args.weight.is_none() {
+        return Err("at least one of --advertise, --zone, or --weight must be specified".into());
+    }
+    let zone = args
+        .zone
+        .as_ref()
+        .map(|z| if z.is_empty() { None } else { Some(z.clone()) });
+    Ok(NodeUpdateRequest {
+        node: args.node,
+        expect: None,
+        force: args.force,
+        dry_run: args.dry_run,
+        url: args.advertise.clone(),
+        zone,
+        weight: args.weight,
+    })
+}
+
+async fn run_node_update(global: &GlobalOpts, args: NodeUpdateArgs) -> u8 {
+    let mut req = match build_node_update_request(&args) {
+        Ok(req) => req,
+        Err(msg) => {
+            eprintln!("autobus node update: {msg}");
+            return EXIT_INVALID_ARG;
+        }
+    };
+
+    let (mut client, op_timeout) = match connect_admin_client(global, "node update").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    // Read node.changed_slot once from NODE.LIST and pin it across all retries.
+    let nodes = match fetch_all_nodes(&mut client, global, "node update", op_timeout).await {
+        Ok(nodes) => nodes,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    let expect = nodes
+        .iter()
+        .find(|n| n.node_id == args.node)
+        .map_or(0, |n| n.changed_slot);
+    req.expect = Some(expect);
+
+    let resp = match retry_admin(
+        &mut client,
+        global,
+        "node update",
+        op_timeout,
+        RetryPolicy::PinnedSlot,
+        async |c| c.update_node(&req).await,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    client.close().await;
+
+    write_stdout("node update", |out| {
+        if global.json {
+            write_json_line(out, &resp)
+        } else {
+            write_node_update_text(out, &resp)
+        }
+    })
+}
+
+async fn run_node_roles(global: &GlobalOpts, args: NodeRolesArgs) -> u8 {
+    let mut req = NodeRolesRequest {
+        node: args.node,
+        roles: args.roles,
+        expect: None,
+        force: args.force,
+        dry_run: args.dry_run,
+    };
+    if let Err(msg) = req.parse_and_validate() {
+        eprintln!("autobus node roles: {msg}");
+        return EXIT_INVALID_ARG;
+    }
+
+    let (mut client, op_timeout) = match connect_admin_client(global, "node roles").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    // Read node.changed_slot once from NODE.LIST and pin it across all retries.
+    let nodes = match fetch_all_nodes(&mut client, global, "node roles", op_timeout).await {
+        Ok(nodes) => nodes,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    let expect = nodes
+        .iter()
+        .find(|n| n.node_id == args.node)
+        .map_or(0, |n| n.changed_slot);
+    req.expect = Some(expect);
+
+    let resp = match retry_admin(
+        &mut client,
+        global,
+        "node roles",
+        op_timeout,
+        RetryPolicy::PinnedSlot,
+        async |c| c.set_node_roles(&req).await,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    client.close().await;
+
+    write_stdout("node roles", |out| {
+        if global.json {
+            write_json_line(out, &resp)
+        } else {
+            write_node_roles_text(out, &resp)
+        }
+    })
 }
 
 async fn run_node_drain(global: &GlobalOpts, args: NodeDrainArgs) -> u8 {
@@ -1354,10 +1624,58 @@ pub async fn run_shard(global: &GlobalOpts, args: ShardArgs) -> u8 {
     match args.command {
         ShardCommand::List(list) => run_shard_list(global, list).await,
         ShardCommand::Info(info) => run_shard_info(global, info).await,
+        ShardCommand::Rebalance(rebalance) => run_shard_rebalance(global, rebalance).await,
         ShardCommand::ConfirmStop(confirm) => run_shard_confirm_stop(global, confirm).await,
         ShardCommand::ForceEnd(force_end) => run_shard_force_end(global, force_end).await,
         ShardCommand::AbandonEpoch(abandon) => run_shard_abandon_epoch(global, abandon).await,
     }
+}
+
+async fn run_shard_rebalance(global: &GlobalOpts, args: ShardRebalanceArgs) -> u8 {
+    let (mut client, op_timeout) = match connect_admin_client(global, "shard rebalance").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    // Read the previous rebalance slot once from INFO and pin it across retries.
+    let info = match fetch_cluster_info(&mut client, global, "shard rebalance", op_timeout).await {
+        Ok(info) => info,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    let expect = info.rebalance.map_or(0, |r| r.started_slot);
+    let req = ShardRebalanceRequest {
+        expect: Some(expect),
+        dry_run: args.dry_run,
+    };
+
+    let resp = match retry_admin(
+        &mut client,
+        global,
+        "shard rebalance",
+        op_timeout,
+        RetryPolicy::PinnedSlot,
+        async |c| c.rebalance_shards(&req).await,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    client.close().await;
+
+    write_stdout("shard rebalance", |out| {
+        if global.json {
+            write_json_line(out, &resp)
+        } else {
+            write_shard_rebalance_text(out, &resp)
+        }
+    })
 }
 
 async fn run_shard_list(global: &GlobalOpts, args: ShardListArgs) -> u8 {
@@ -3327,14 +3645,335 @@ pub async fn run_token(global: &GlobalOpts, args: TokenArgs) -> u8 {
     match args.command {
         TokenCommand::Create(create) => run_token_create(global, create).await,
         TokenCommand::List(list) => run_token_list(global, list).await,
+        TokenCommand::Revoke(revoke) => run_token_revoke(global, revoke).await,
     }
 }
 
 /// Runs `autobus key ...` and returns the process exit code.
 pub async fn run_key(global: &GlobalOpts, args: KeyArgs) -> u8 {
     match args.command {
+        KeyCommand::Gen(gen_args) => run_key_gen(global, gen_args),
+        KeyCommand::Add(add) => run_key_add(global, add).await,
         KeyCommand::List(list) => run_key_list(global, list).await,
+        KeyCommand::Revoke(revoke) => run_key_revoke(global, revoke).await,
     }
+}
+
+fn run_key_gen(global: &GlobalOpts, args: KeyGenArgs) -> u8 {
+    let place = match prepare_new_key_path(&args.out) {
+        Ok(path) => path,
+        Err(msg) => {
+            eprintln!("autobus key gen: {msg}");
+            return EXIT_INVALID_ARG;
+        }
+    };
+
+    let seed = NKeySeed::generate_user();
+    let contents = format!("{}\n", seed.seed_string());
+    if let Err(msg) = write_private_new_file(&place, contents.as_bytes()) {
+        eprintln!("autobus key gen: {msg}");
+        return EXIT_ERR;
+    }
+
+    let public_key = seed.public_key();
+    let out_display = args.out.display().to_string();
+    write_stdout("key gen", |out| {
+        if global.json {
+            write_json_line(
+                out,
+                &KeyGenJsonOutput {
+                    public_key: public_key.clone(),
+                    out: out_display.clone(),
+                },
+            )
+        } else {
+            writeln!(out, "public_key: {public_key}")?;
+            writeln!(out, "seed_file: {out_display}")
+        }
+    })
+}
+
+fn prepare_new_key_path(path: &Path) -> Result<PathBuf, String> {
+    let abs = std::path::absolute(path)
+        .map_err(|err| format!("failed to resolve {}: {err}", path.display()))?;
+    let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) else {
+        return Err(format!("{} does not name a file", path.display()));
+    };
+    let parent = match parent.canonicalize() {
+        Ok(real) if real.is_dir() => real,
+        _ => {
+            return Err(format!("{} is not an existing directory", parent.display()));
+        }
+    };
+    let place = parent.join(name);
+    if fs::symlink_metadata(&place).is_ok() {
+        return Err(format!(
+            "{} already exists; refusing to overwrite an existing key file",
+            path.display()
+        ));
+    }
+    Ok(place)
+}
+
+fn write_private_new_file(path: &Path, contents: &[u8]) -> Result<(), String> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|err| format!("failed to create {}: {err}", path.display()))?;
+    if let Err(err) = file.write_all(contents).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(path);
+        return Err(format!("failed to write {}: {err}", path.display()));
+    }
+    drop(file);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(dir) = File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+async fn fetch_all_keys(
+    client: &mut Client,
+    global: &GlobalOpts,
+    cmd: &str,
+    op_timeout: Duration,
+    include_revoked: bool,
+) -> Result<Vec<KeyInfo>, u8> {
+    let mut after: Option<String> = None;
+    let mut all_keys: Vec<KeyInfo> = Vec::new();
+    loop {
+        let req = KeyListRequest {
+            after: after.clone(),
+            limit: None,
+            include_revoked,
+        };
+        let page = retry_admin(
+            client,
+            global,
+            cmd,
+            op_timeout,
+            RetryPolicy::Standard,
+            async |c| c.key_list(&req).await,
+        )
+        .await?;
+        all_keys.extend(page.keys);
+        if page.next_cursor.is_none() || page.next_cursor == after {
+            break;
+        }
+        after = page.next_cursor;
+    }
+    Ok(all_keys)
+}
+
+async fn run_key_add(global: &GlobalOpts, args: KeyAddArgs) -> u8 {
+    let mut req = KeyAddRequest {
+        key: args.pubkey,
+        permissions: args.perms,
+        name: args.name,
+        expect: None,
+        dry_run: args.dry_run,
+    };
+    let parsed = match req.parse_and_validate() {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            eprintln!("autobus key add: {msg}");
+            return EXIT_INVALID_ARG;
+        }
+    };
+
+    let (mut client, op_timeout) = match connect_admin_client(global, "key add").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    // Include revoked keys when reading the key's last changed_slot so re-adding
+    // a previously revoked key pins its real slot instead of hitting Changed.
+    let keys = match fetch_all_keys(&mut client, global, "key add", op_timeout, true).await {
+        Ok(keys) => keys,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    let expect = keys
+        .iter()
+        .find(|k| k.key == parsed.encoded_key)
+        .map_or(0, |k| k.changed_slot);
+    req.expect = Some(expect);
+
+    let resp = match retry_admin(
+        &mut client,
+        global,
+        "key add",
+        op_timeout,
+        RetryPolicy::PinnedSlot,
+        async |c| c.add_key(&req).await,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    client.close().await;
+
+    write_stdout("key add", |out| {
+        if global.json {
+            write_json_line(out, &resp)
+        } else {
+            write_key_add_text(out, &resp)
+        }
+    })
+}
+
+async fn run_key_revoke(global: &GlobalOpts, args: KeyRevokeArgs) -> u8 {
+    let mut req = KeyRevokeRequest {
+        key: args.pubkey,
+        expect: None,
+        dry_run: args.dry_run,
+    };
+    let parsed = match req.parse_and_validate() {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            eprintln!("autobus key revoke: {msg}");
+            return EXIT_INVALID_ARG;
+        }
+    };
+
+    let client_config = match build_client_config(global) {
+        Ok(cfg) => cfg,
+        Err((code, msg)) => {
+            eprintln!("autobus key revoke: {msg}");
+            return code;
+        }
+    };
+    let caller_key = client_config.seed.client_key();
+    let op_timeout = client_config.request_timeout;
+
+    let is_self_revoke = parsed.key == caller_key;
+    if is_self_revoke {
+        if args.dry_run {
+            eprintln!(
+                "autobus key revoke: WARNING: {} is the key this command runs under; without --dry-run, revoking it will close this session and remove your access",
+                parsed.encoded_key
+            );
+        } else {
+            eprintln!(
+                "autobus key revoke: WARNING: revoking {} which is the key this command runs under; this session will be closed once the change applies",
+                parsed.encoded_key
+            );
+        }
+    }
+
+    let mut client = match Client::connect(client_config).await {
+        Ok(client) => client,
+        Err(err) => return report_client_error("key revoke", err),
+    };
+
+    let keys = match fetch_all_keys(&mut client, global, "key revoke", op_timeout, true).await {
+        Ok(keys) => keys,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    let expect = keys
+        .iter()
+        .find(|k| k.key == parsed.encoded_key)
+        .map_or(0, |k| k.changed_slot);
+    req.expect = Some(expect);
+
+    let (resp, closed_by_self_revoke) = match retry_admin_raw(
+        &mut client,
+        global,
+        "key revoke",
+        op_timeout,
+        RetryPolicy::PinnedSlot,
+        async |c| c.revoke_key(&req).await,
+    )
+    .await
+    {
+        Ok(resp) => (resp, false),
+        Err(ClientError::Auth(_)) if is_self_revoke && !args.dry_run => (
+            KeyRevokeResponse {
+                dry_run: false,
+                key: parsed.encoded_key,
+                expect,
+                changed_slot: None,
+            },
+            true,
+        ),
+        Err(err) => {
+            client.close().await;
+            return report_client_error("key revoke", err);
+        }
+    };
+    client.close().await;
+
+    write_stdout("key revoke", |out| {
+        if global.json {
+            write_json_line(out, &resp)
+        } else if closed_by_self_revoke {
+            writeln!(
+                out,
+                "key {} revoked (session closed by server; expect_slot={})",
+                resp.key, resp.expect
+            )
+        } else {
+            write_key_revoke_text(out, &resp)
+        }
+    })
+}
+
+async fn run_token_revoke(global: &GlobalOpts, args: TokenRevokeArgs) -> u8 {
+    let req = TokenRevokeRequest {
+        token_id: args.token_id,
+        dry_run: args.dry_run,
+    };
+    if let Err(msg) = req.parse_and_validate() {
+        eprintln!("autobus token revoke: {msg}");
+        return EXIT_INVALID_ARG;
+    }
+
+    let (mut client, op_timeout) = match connect_admin_client(global, "token revoke").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    let resp = match retry_admin(
+        &mut client,
+        global,
+        "token revoke",
+        op_timeout,
+        RetryPolicy::PinnedSlot,
+        async |c| c.revoke_token(&req).await,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    client.close().await;
+
+    write_stdout("token revoke", |out| {
+        if global.json {
+            write_json_line(out, &resp)
+        } else {
+            write_token_revoke_text(out, &resp)
+        }
+    })
 }
 
 async fn run_token_list(global: &GlobalOpts, args: TokenListArgs) -> u8 {
@@ -3446,6 +4085,7 @@ async fn run_key_list(global: &GlobalOpts, args: KeyListArgs) -> u8 {
         let req = KeyListRequest {
             after: after.clone(),
             limit: remaining,
+            include_revoked: args.all,
         };
         let page = match retry_admin(
             &mut client,
@@ -3708,15 +4348,19 @@ where
                         );
                     }
                 }
-                if attempt >= 2 {
-                    let _ = client.reconnect().await;
+                if attempt >= 2
+                    && let Err(err @ ClientError::Auth(_)) = client.reconnect().await
+                {
+                    return Err(err);
                 }
                 tokio::time::sleep(Duration::from_millis((50u64 << attempt.min(5)).min(1_000)))
                     .await;
             }
             Err(ClientError::Disconnected(_) | ClientError::Timeout) => {
                 attempt = attempt.saturating_add(1);
-                let _ = client.reconnect().await;
+                if let Err(err @ ClientError::Auth(_)) = client.reconnect().await {
+                    return Err(err);
+                }
                 tokio::time::sleep(Duration::from_millis((50u64 << attempt.min(5)).min(1_000)))
                     .await;
             }
@@ -3870,6 +4514,135 @@ fn write_config_set_text(out: &mut impl Write, resp: &ConfigSetResponse) -> io::
         writeln!(out, "note: {note}")?;
     }
     Ok(())
+}
+
+fn write_node_update_text(out: &mut impl Write, resp: &NodeUpdateResponse) -> io::Result<()> {
+    if resp.dry_run {
+        writeln!(out, "dry run: nothing was changed")?;
+        writeln!(
+            out,
+            "node {} would be updated (expect_slot={})",
+            resp.node, resp.expect
+        )
+    } else if let Some(slot) = resp.changed_slot {
+        writeln!(
+            out,
+            "node {} updated (changed_slot={slot}, expect_slot={})",
+            resp.node, resp.expect
+        )
+    } else {
+        writeln!(
+            out,
+            "node {} updated (expect_slot={})",
+            resp.node, resp.expect
+        )
+    }
+}
+
+fn write_node_roles_text(out: &mut impl Write, resp: &NodeRolesResponse) -> io::Result<()> {
+    let roles = resp.roles.join(",");
+    if resp.dry_run {
+        writeln!(out, "dry run: nothing was changed")?;
+        writeln!(
+            out,
+            "node {} roles would become: {roles} (expect_slot={})",
+            resp.node, resp.expect
+        )
+    } else if let Some(slot) = resp.changed_slot {
+        writeln!(
+            out,
+            "node {} roles updated: {roles} (changed_slot={slot}, expect_slot={})",
+            resp.node, resp.expect
+        )
+    } else {
+        writeln!(
+            out,
+            "node {} roles updated: {roles} (expect_slot={})",
+            resp.node, resp.expect
+        )
+    }
+}
+
+fn write_key_add_text(out: &mut impl Write, resp: &KeyAddResponse) -> io::Result<()> {
+    let perms = resp.permissions.join(",");
+    let name_suffix = resp
+        .name
+        .as_deref()
+        .map_or_else(String::new, |n| format!(" name={n}"));
+    if resp.dry_run {
+        writeln!(out, "dry run: nothing was changed")?;
+        writeln!(
+            out,
+            "key {} permissions would become: {perms}{name_suffix} (expect_slot={})",
+            resp.key, resp.expect
+        )
+    } else if let Some(slot) = resp.changed_slot {
+        writeln!(
+            out,
+            "key {} updated: permissions={perms}{name_suffix} (changed_slot={slot}, expect_slot={})",
+            resp.key, resp.expect
+        )
+    } else {
+        writeln!(
+            out,
+            "key {} updated: permissions={perms}{name_suffix} (expect_slot={})",
+            resp.key, resp.expect
+        )
+    }
+}
+
+fn write_key_revoke_text(out: &mut impl Write, resp: &KeyRevokeResponse) -> io::Result<()> {
+    if resp.dry_run {
+        writeln!(out, "dry run: nothing was changed")?;
+        writeln!(
+            out,
+            "key {} would be revoked (expect_slot={})",
+            resp.key, resp.expect
+        )
+    } else if let Some(slot) = resp.changed_slot {
+        writeln!(
+            out,
+            "key {} revoked (changed_slot={slot}, expect_slot={})",
+            resp.key, resp.expect
+        )
+    } else {
+        writeln!(
+            out,
+            "key {} revoked (expect_slot={})",
+            resp.key, resp.expect
+        )
+    }
+}
+
+fn write_token_revoke_text(out: &mut impl Write, resp: &TokenRevokeResponse) -> io::Result<()> {
+    if resp.dry_run {
+        writeln!(out, "dry run: nothing was changed")?;
+        writeln!(out, "token {} would be revoked", resp.token_id)
+    } else {
+        writeln!(out, "token {} revoked", resp.token_id)
+    }
+}
+
+fn write_shard_rebalance_text(
+    out: &mut impl Write,
+    resp: &ShardRebalanceResponse,
+) -> io::Result<()> {
+    if resp.dry_run {
+        writeln!(out, "dry run: nothing was changed")?;
+        writeln!(
+            out,
+            "shard rebalance would start (expect_slot={})",
+            resp.expect
+        )
+    } else if let Some(slot) = resp.started_slot {
+        writeln!(
+            out,
+            "shard rebalance started (started_slot={slot}, expect_slot={})",
+            resp.expect
+        )
+    } else {
+        writeln!(out, "shard rebalance started (expect_slot={})", resp.expect)
+    }
 }
 
 fn write_node_drain_text(
@@ -4118,6 +4891,24 @@ fn write_cluster_info_text(out: &mut impl Write, info: &ClusterInfoResponse) -> 
         write!(out, " (no place for new epochs)")?;
     }
     writeln!(out)?;
+    if let Some(rebal) = &info.rebalance {
+        if rebal.running {
+            writeln!(
+                out,
+                "rebalance: running (started_slot={}, checked={}/{}, next_shard={})",
+                rebal.started_slot,
+                rebal.checked_shards,
+                rebal.total_shards,
+                rebal.next_shard.unwrap_or(rebal.total_shards)
+            )?;
+        } else {
+            writeln!(
+                out,
+                "rebalance: finished (started_slot={}, checked={}/{})",
+                rebal.started_slot, rebal.checked_shards, rebal.total_shards
+            )?;
+        }
+    }
     writeln!(out, "replication: {}", info.settings.replication)?;
     writeln!(out, "retention_ms: {}", info.settings.retention_ms)?;
     writeln!(out, "dedup_window_ms: {}", info.settings.dedup_window_ms)?;
@@ -4163,11 +4954,11 @@ fn write_node_list_text(out: &mut impl Write, resp: &NodeListResponse) -> io::Re
 }
 
 fn write_token_list_text(out: &mut impl Write, resp: &TokenListResponse) -> io::Result<()> {
-    writeln!(out, "TOKEN_ID\tUSES_LEFT\tEXPIRES_MS\tROLES")?;
+    writeln!(out, "TOKEN_ID\tUSES_LEFT\tEXPIRES_MS\tROLES\tBY")?;
     for t in &resp.tokens {
         writeln!(
             out,
-            "{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}",
             t.token_id,
             t.uses_left,
             t.expires_ms,
@@ -4175,7 +4966,8 @@ fn write_token_list_text(out: &mut impl Write, resp: &TokenListResponse) -> io::
                 "-".to_owned()
             } else {
                 t.roles.join(",")
-            }
+            },
+            t.by
         )?;
     }
     if let Some(cursor) = &resp.next_cursor {
@@ -4185,17 +4977,20 @@ fn write_token_list_text(out: &mut impl Write, resp: &TokenListResponse) -> io::
 }
 
 fn write_key_list_text(out: &mut impl Write, resp: &KeyListResponse) -> io::Result<()> {
-    writeln!(out, "KEY\tPERMISSIONS")?;
+    writeln!(out, "KEY\tPERMISSIONS\tNAME\tBY\tCHANGED")?;
     for k in &resp.keys {
         writeln!(
             out,
-            "{}\t{}",
+            "{}\t{}\t{}\t{}\t{}",
             k.key,
             if k.permissions.is_empty() {
-                "-".to_owned()
+                "revoked".to_owned()
             } else {
                 k.permissions.join(",")
-            }
+            },
+            k.name.as_deref().unwrap_or("-"),
+            k.by.as_deref().unwrap_or("-"),
+            k.changed_slot
         )?;
     }
     if let Some(cursor) = &resp.next_cursor {
@@ -4640,18 +5435,28 @@ fn write_unsafe_refusal(
             && let Some(shards) = concern.shards
         {
             let noun = if shards == 1 { "shard" } else { "shards" };
-            let scope = if has_takes_last_copy {
-                "including shards where it holds the last copy"
-            } else {
-                "other nodes have them too"
+            let copies_clause = match concern.left {
+                Some(0) => {
+                    "0 copies would stay on up nodes, so at least one record would have no copy left"
+                        .to_owned()
+                }
+                Some(1) => {
+                    "only 1 copy would stay of at least one record on up nodes, so one more failure loses it"
+                        .to_owned()
+                }
+                Some(n) => format!("at least {n} copies would stay on other up nodes"),
+                None if has_takes_last_copy => {
+                    "including shards where it holds the last copy".to_owned()
+                }
+                None => "other nodes have them too".to_owned(),
             };
             match concern.for_ms {
                 Some(ms) => format!(
-                    "this node still holds retained copies on {shards} {noun} ({scope}; the last of them is trimmed in about {})",
+                    "this node still holds retained copies on {shards} {noun} ({copies_clause}; the last of them is trimmed in about {})",
                     format_duration_ms(ms)
                 ),
                 None => format!(
-                    "this node still holds retained copies on {shards} {noun} ({scope}; no time is known because at least one shard has no open epoch, so such records go only once the shard has one again)"
+                    "this node still holds retained copies on {shards} {noun} ({copies_clause}; no time is known because at least one shard has no open epoch, so such records go only once the shard has one again)"
                 ),
             }
         } else {
@@ -6088,6 +6893,7 @@ mod tests {
                 may_start: 7,
                 has_place: false,
             },
+            rebalance: None,
             node_count: 4,
             active_tokens: 0,
         };
@@ -6130,19 +6936,24 @@ mod tests {
     fn block_unblock_remove_text_and_copy_refusal_formatters() {
         use autobus_core::registry::Concern;
 
-        // HasCopies alone with known duration: human-readable duration + --force hint.
+        // HasCopies alone with >= 2 copies left and known duration: human-readable duration + --force hint.
         let mut buf = Vec::new();
         write_unsafe_refusal(
             &mut buf,
             "node remove",
             &[ConcernInfo::from(Concern::HasCopies {
                 shards: 2,
+                left: 2,
                 for_ms: Some(7_200_000),
             })],
         )
         .expect("render");
         let hc_timed = String::from_utf8(buf).expect("utf8");
         assert!(hc_timed.contains("2 shards"), "text={hc_timed}");
+        assert!(
+            hc_timed.contains("at least 2 copies would stay on other up nodes"),
+            "text={hc_timed}"
+        );
         assert!(hc_timed.contains("trimmed in about 2h"), "text={hc_timed}");
         assert!(
             hc_timed.contains("(--force passes over this)"),
@@ -6154,19 +6965,26 @@ mod tests {
         );
         assert!(!hc_timed.contains("shard force-end"), "text={hc_timed}");
 
-        // HasCopies alone with None duration: explains open-epoch requirement.
+        // HasCopies alone with left == 1 and None duration: warns one more failure loses it
+        // and explains open-epoch requirement.
         let mut buf = Vec::new();
         write_unsafe_refusal(
             &mut buf,
             "node remove",
             &[ConcernInfo::from(Concern::HasCopies {
                 shards: 1,
+                left: 1,
                 for_ms: None,
             })],
         )
         .expect("render");
         let hc_none = String::from_utf8(buf).expect("utf8");
         assert!(hc_none.contains("1 shard"), "text={hc_none}");
+        assert!(hc_none.contains("only 1 copy would stay"), "text={hc_none}");
+        assert!(
+            hc_none.contains("one more failure loses it"),
+            "text={hc_none}"
+        );
         assert!(hc_none.contains("no open epoch"), "text={hc_none}");
         assert!(
             hc_none.contains("once the shard has one again"),
@@ -6174,8 +6992,8 @@ mod tests {
         );
         assert!(hc_none.contains("re-run with --force"), "text={hc_none}");
 
-        // TakesLastCopy + HasCopies together: clarifies overlap, suggests `shard force-end`,
-        // and does NOT suggest re-running with `--force`.
+        // TakesLastCopy + HasCopies (left == 0) together: makes 0 copies = no copy left explicit,
+        // suggests `shard force-end`, and does NOT suggest re-running with `--force`.
         let mut buf = Vec::new();
         write_unsafe_refusal(
             &mut buf,
@@ -6184,6 +7002,7 @@ mod tests {
                 ConcernInfo::from(Concern::TakesLastCopy { shards: 1 }),
                 ConcernInfo::from(Concern::HasCopies {
                     shards: 3,
+                    left: 0,
                     for_ms: Some(122_000),
                 }),
             ],
@@ -6193,7 +7012,9 @@ mod tests {
         assert!(both.contains("(cannot be overridden)"), "text={both}");
         assert!(both.contains("(--force passes over this)"), "text={both}");
         assert!(
-            both.contains("including shards where it holds the last copy"),
+            both.contains(
+                "0 copies would stay on up nodes, so at least one record would have no copy left"
+            ),
             "text={both}"
         );
         assert!(both.contains("trimmed in about 2m2s"), "text={both}");
@@ -6292,5 +7113,74 @@ mod tests {
             r_real.contains("node 4 removed permanently (changed_slot=60, expect_slot=56)"),
             "text={r_real}"
         );
+    }
+
+    #[test]
+    fn node_update_zone_mapping_and_new_text_formatters() {
+        // Empty node update fails locally.
+        assert!(
+            build_node_update_request(&NodeUpdateArgs {
+                node: 1,
+                advertise: None,
+                zone: None,
+                weight: None,
+                dry_run: false,
+                force: false,
+            })
+            .is_err()
+        );
+        // Omitted --zone -> None; --zone "" -> Some(None); --zone az -> Some(Some("az")).
+        let req_omitted = build_node_update_request(&NodeUpdateArgs {
+            node: 1,
+            advertise: None,
+            zone: None,
+            weight: Some(12),
+            dry_run: false,
+            force: false,
+        })
+        .expect("omitted");
+        assert_eq!(req_omitted.zone, None);
+        assert_eq!(req_omitted.weight, Some(12));
+
+        let req_clear = build_node_update_request(&NodeUpdateArgs {
+            node: 1,
+            advertise: None,
+            zone: Some(String::new()),
+            weight: None,
+            dry_run: false,
+            force: false,
+        })
+        .expect("clear");
+        assert_eq!(req_clear.zone, Some(None));
+
+        let req_set = build_node_update_request(&NodeUpdateArgs {
+            node: 1,
+            advertise: Some("wss://n1.example.com:7422".into()),
+            zone: Some("us-east-1a".into()),
+            weight: None,
+            dry_run: true,
+            force: true,
+        })
+        .expect("set");
+        assert_eq!(req_set.zone, Some(Some("us-east-1a".into())));
+        assert_eq!(req_set.url.as_deref(), Some("wss://n1.example.com:7422"));
+
+        // FewerZones renders as forceable in unsafe refusal output.
+        let mut buf = Vec::new();
+        write_unsafe_refusal(
+            &mut buf,
+            "node update",
+            &[ConcernInfo::from(
+                autobus_core::registry::Concern::FewerZones { left: 2, need: 3 },
+            )],
+        )
+        .expect("render");
+        let fz_text = String::from_utf8(buf).expect("utf8");
+        assert!(fz_text.contains("2 placement zones"), "text={fz_text}");
+        assert!(
+            fz_text.contains("(--force passes over this)"),
+            "text={fz_text}"
+        );
+        assert!(fz_text.contains("re-run with --force"), "text={fz_text}");
     }
 }

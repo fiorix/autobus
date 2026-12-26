@@ -1,5 +1,5 @@
-//! The commands for a node that does not run: `local inspect` and
-//! `local snapshot-export`.
+//! The commands for a node that does not run: `local inspect`,
+//! `local snapshot-export` and `local add-admin-key`.
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -8,12 +8,13 @@ use autobus_core::id::ReplicaId;
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::{NodeState, RegistryView, Trimmed};
 use autobus_core::store::{Marker, Survivor};
+use autobus_nats::nkey::decode_user_public_key;
 use autobus_node::local::inspect::{Checked, DataFile, EpochOnRecord, Look, Repair, Trouble};
 use autobus_node::local::{self, Inspection};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
-use crate::{EXIT_ERR, EXIT_OK, GlobalOpts};
+use crate::{EXIT_ERR, EXIT_INVALID_ARG, EXIT_OK, GlobalOpts};
 
 /// Arguments of `autobus local`.
 #[derive(Args, Debug)]
@@ -30,6 +31,9 @@ enum LocalCommand {
     /// Write the registry of a node that does not run to a file, to rebuild a
     /// cluster from that has lost its voters.
     SnapshotExport(ExportArgs),
+    /// Let in a new admin key when every one of a cluster is lost. The node
+    /// has to be a voter. The key counts once it has started again.
+    AddAdminKey(GrantArgs),
 }
 
 #[derive(Args, Debug)]
@@ -57,12 +61,69 @@ struct ExportArgs {
     force: bool,
 }
 
+#[derive(Args, Debug)]
+struct GrantArgs {
+    /// The data directory of the node.
+    #[arg(long, value_name = "DIR")]
+    data: PathBuf,
+    /// The public key of the new admin, as `autobus key gen` prints it.
+    #[arg(long, value_name = "PUBKEY")]
+    pubkey: String,
+}
+
 /// Runs one of the commands.
 pub fn run(global: &GlobalOpts, args: LocalArgs) -> u8 {
     match args.command {
         LocalCommand::Inspect(args) => run_inspect(global, args),
         LocalCommand::SnapshotExport(args) => run_export(global, args),
+        LocalCommand::AddAdminKey(args) => run_grant(global, args),
     }
+}
+
+fn run_grant(global: &GlobalOpts, args: GrantArgs) -> u8 {
+    let key = match decode_user_public_key(&args.pubkey) {
+        Ok(key) => key,
+        Err(error) => {
+            eprintln!("autobus: local add-admin-key: --pubkey: {error}");
+            return EXIT_INVALID_ARG;
+        }
+    };
+    let granted = match local::add_admin_key(&args.data, key) {
+        Ok(granted) => granted,
+        Err(error) => {
+            eprintln!("autobus: local add-admin-key: {error}");
+            return EXIT_ERR;
+        }
+    };
+    let file = granted.file.display();
+    let mut out = io::stdout().lock();
+    let written = match global.json {
+        true => writeln!(
+            out,
+            "{}",
+            json!({
+                "node": granted.node.0,
+                "pubkey": args.pubkey,
+                "grant_id": granted.grant_id,
+                "file": file.to_string(),
+                "state": "pending",
+            })
+        ),
+        false => writeln!(
+            out,
+            "node: {}\npubkey: {}\ngrant_id: {}\nfile: {file}\nstate: pending",
+            granted.node, args.pubkey, granted.grant_id,
+        ),
+    };
+    if let Err(error) = written.and_then(|()| out.flush()) {
+        eprintln!("autobus: local add-admin-key: cannot write: {error}");
+        return EXIT_ERR;
+    }
+    eprintln!(
+        "autobus: the key is an admin once node {} has started",
+        granted.node
+    );
+    EXIT_OK
 }
 
 fn run_export(global: &GlobalOpts, args: ExportArgs) -> u8 {

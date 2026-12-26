@@ -3,21 +3,23 @@
 //! Serves `/_autobus/health`, `/_autobus/ready` and binary WebSocket upgrades
 //! for the NATS client protocol on any path outside `/_autobus/`.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use autobus_core::id::{ClientKey, NodeId, Permissions, ShardId, Slot};
 use autobus_core::ingress::{AdminError, Backend, InvalidPublish, Publish, ReadError};
 use autobus_core::queue::{QueueName, QueueNameError};
-use autobus_core::registry::{Applied, Command, Outcome, Phase, Rejected, StopEvidence};
+use autobus_core::registry::{
+    Applied, Command, NodeChange, Outcome, Phase, Rejected, StopEvidence,
+};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use hyper::body::{Body, Frame, Incoming};
@@ -40,18 +42,22 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use crate::admin::{
     AdminBuildError, ClusterCancelVotersRequest, ClusterCancelVotersResponse, ConfigSetRequest,
-    ConfigSetResponse, ForceEndPlanError, ForceEndReviewError, KeyListRequest, LossRangeInfo,
-    NodeBlockRequest, NodeBlockResponse, NodeDemoteRequest, NodeDemoteResponse, NodeDrainRequest,
-    NodeDrainResponse, NodeListRequest, NodePromoteRequest, NodePromoteResponse, NodeRemoveRequest,
-    NodeRemoveResponse, NodeUnblockRequest, NodeUnblockResponse, NodeUndrainRequest,
-    NodeUndrainResponse, OffsetRangeInfo, ParsedNodePromote, ParsedShardConfirmStop,
-    ParsedTokenCreate, ShardAbandonEpochRequest, ShardAbandonEpochResponse,
-    ShardConfirmStopRequest, ShardConfirmStopResponse, ShardForceEndPlanRequest,
-    ShardForceEndRequest, ShardForceEndResponse, ShardInfoRequest, ShardListRequest,
-    TokenCreateRequest, TokenCreateResponse, TokenListRequest, build_cluster_info,
-    build_force_end_plan, build_force_end_review, build_key_list, build_node_list,
-    build_shard_info, build_shard_list, build_token_list, format_missing_gone_description,
-    parse_canonical_u32, parse_empty_json_request, parse_optional_json_request, phase_str,
+    ConfigSetResponse, ForceEndPlanError, ForceEndReviewError, KeyAddRequest, KeyAddResponse,
+    KeyListRequest, KeyRevokeRequest, KeyRevokeResponse, LossRangeInfo, NodeBlockRequest,
+    NodeBlockResponse, NodeDemoteRequest, NodeDemoteResponse, NodeDrainRequest, NodeDrainResponse,
+    NodeListRequest, NodePromoteRequest, NodePromoteResponse, NodeRemoveRequest,
+    NodeRemoveResponse, NodeRolesRequest, NodeRolesResponse, NodeUnblockRequest,
+    NodeUnblockResponse, NodeUndrainRequest, NodeUndrainResponse, NodeUpdateRequest,
+    NodeUpdateResponse, OffsetRangeInfo, ParsedKeyAdd, ParsedKeyRevoke, ParsedNodePromote,
+    ParsedNodeRoles, ParsedShardConfirmStop, ParsedTokenCreate, ParsedTokenRevoke,
+    ShardAbandonEpochRequest, ShardAbandonEpochResponse, ShardConfirmStopRequest,
+    ShardConfirmStopResponse, ShardForceEndPlanRequest, ShardForceEndRequest,
+    ShardForceEndResponse, ShardInfoRequest, ShardListRequest, ShardRebalanceRequest,
+    ShardRebalanceResponse, TokenCreateRequest, TokenCreateResponse, TokenListRequest,
+    TokenRevokeRequest, TokenRevokeResponse, build_cluster_info, build_force_end_plan,
+    build_force_end_review, build_key_list, build_node_list, build_shard_info, build_shard_list,
+    build_token_list, format_missing_gone_description, parse_canonical_u32,
+    parse_empty_json_request, parse_optional_json_request, permissions_to_strings, phase_str,
     roles_to_strings,
 };
 use crate::envelope::{
@@ -78,6 +84,8 @@ const API_READ_PREFIX: &str = "$AB.API.READ.";
 const API_INFO: &str = "$AB.API.INFO";
 const API_CONFIG_SET: &str = "$AB.API.CONFIG.SET";
 const API_NODE_LIST: &str = "$AB.API.NODE.LIST";
+const API_NODE_UPDATE: &str = "$AB.API.NODE.UPDATE";
+const API_NODE_ROLES: &str = "$AB.API.NODE.ROLES";
 const API_NODE_DRAIN: &str = "$AB.API.NODE.DRAIN";
 const API_NODE_UNDRAIN: &str = "$AB.API.NODE.UNDRAIN";
 const API_NODE_BLOCK: &str = "$AB.API.NODE.BLOCK";
@@ -92,9 +100,13 @@ const API_SHARD_INFO_PREFIX: &str = "$AB.API.SHARD.INFO.";
 const API_SHARD_CONFIRM_STOP: &str = "$AB.API.SHARD.CONFIRM_STOP";
 const API_SHARD_FORCE_END: &str = "$AB.API.SHARD.FORCE_END";
 const API_SHARD_ABANDON_EPOCH: &str = "$AB.API.SHARD.ABANDON_EPOCH";
+const API_SHARD_REBALANCE: &str = "$AB.API.SHARD.REBALANCE";
 const API_TOKEN_CREATE: &str = "$AB.API.TOKEN.CREATE";
 const API_TOKEN_LIST: &str = "$AB.API.TOKEN.LIST";
+const API_TOKEN_REVOKE: &str = "$AB.API.TOKEN.REVOKE";
 const API_KEY_LIST: &str = "$AB.API.KEY.LIST";
+const API_KEY_ADD: &str = "$AB.API.KEY.ADD";
+const API_KEY_REVOKE: &str = "$AB.API.KEY.REVOKE";
 const API_PREFIX: &str = "$AB.API.";
 
 /// Grace given to the outbound WebSocket writer task to flush final `-ERR` or
@@ -125,9 +137,37 @@ pub struct ServerConfig {
 #[derive(Clone, Debug)]
 enum ControlEvent {
     CloseAll { max_jitter: Duration },
-    RevokeKey(ClientKey),
     UpdateConnectUrls,
     Shutdown,
+}
+
+/// Per-key revocation barrier shared between active/handshaking connections and
+/// [`IngressHandle::revoke_key`].
+///
+/// Connections hold an `Arc<KeyGateEntry>` from before calling
+/// `Backend::authorize` until teardown, keeping the `Weak` entry alive in
+/// `SharedState::key_gates`. Synchronous command dispatch acquires
+/// `epoch.read()`; `revoke_key` acquires `epoch.write()`, bumps the generation,
+/// and publishes it via `watch_tx.send_replace` before returning.
+struct KeyGateEntry {
+    epoch: RwLock<u64>,
+    watch_tx: watch::Sender<u64>,
+}
+
+#[derive(Clone)]
+struct KeyGuard {
+    entry: Arc<KeyGateEntry>,
+    seen: u64,
+}
+
+impl KeyGuard {
+    fn is_revoked(&self) -> bool {
+        *self.entry.epoch.read().expect("key_gate lock poisoned") != self.seen
+    }
+
+    fn subscribe(&self) -> watch::Receiver<u64> {
+        self.entry.watch_tx.subscribe()
+    }
 }
 
 struct SharedState<B: Backend> {
@@ -141,10 +181,52 @@ struct SharedState<B: Backend> {
     server_shutdown_rx: watch::Receiver<bool>,
     shutting_down: AtomicBool,
     connect_urls_override: Mutex<Option<Vec<String>>>,
+    key_gates: Mutex<HashMap<ClientKey, Weak<KeyGateEntry>>>,
     ws_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl<B: Backend> SharedState<B> {
+    /// Registers interest in revocation events for `key` *before* calling
+    /// `Backend::authorize(key)` so any `revoke_key(key)` running concurrently
+    /// with authorization invalidates this guard.
+    fn watch_key(&self, key: ClientKey) -> KeyGuard {
+        let entry = {
+            let mut map = self.key_gates.lock().expect("key_gates lock poisoned");
+            if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                if map.len() >= 64 {
+                    map.retain(|_, w| w.strong_count() > 0);
+                }
+                let (watch_tx, _) = watch::channel(0u64);
+                let entry = Arc::new(KeyGateEntry {
+                    epoch: RwLock::new(0),
+                    watch_tx,
+                });
+                map.insert(key, Arc::downgrade(&entry));
+                entry
+            }
+        };
+        let seen = *entry.epoch.read().expect("key_gate lock poisoned");
+        KeyGuard { entry, seen }
+    }
+
+    /// Synchronously invalidates every active and mid-handshake connection for
+    /// `key`. Waits for any synchronous command dispatch holding `epoch.read()`
+    /// to finish, increments `epoch`, and notifies all `watch` receivers before
+    /// returning.
+    fn revoke_key_now(&self, key: ClientKey) {
+        let entry = {
+            let map = self.key_gates.lock().expect("key_gates lock poisoned");
+            map.get(&key).and_then(Weak::upgrade)
+        };
+        if let Some(entry) = entry {
+            let mut epoch = entry.epoch.write().expect("key_gate lock poisoned");
+            *epoch = epoch.wrapping_add(1);
+            let next = *epoch;
+            entry.watch_tx.send_replace(next);
+        }
+    }
     fn is_healthy(&self) -> bool {
         if self.shutting_down.load(Ordering::Acquire) {
             return false;
@@ -201,6 +283,7 @@ pub struct IngressHandle {
     control_tx: broadcast::Sender<ControlEvent>,
     shutdown_tx: watch::Sender<bool>,
     update_urls: Arc<dyn Fn(Vec<String>) + Send + Sync>,
+    revoke_key_barrier: Arc<dyn Fn(ClientKey) + Send + Sync>,
     mark_shutting_down: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -216,9 +299,16 @@ impl IngressHandle {
         let _ = self.control_tx.send(ControlEvent::CloseAll { max_jitter });
     }
 
-    /// Closes every authenticated client connection belonging to `key`.
+    /// Invalidates and closes every active or mid-handshake client connection
+    /// belonging to `key`.
+    ///
+    /// Once this call returns, no connection authenticated (or being
+    /// authenticated) under `key`'s prior permissions will dispatch any new
+    /// operation, start any queued backend call, or receive further replies;
+    /// in-flight reads and reply-bearing publishes are aborted and their
+    /// connections closed so clients reconnect under the new permissions.
     pub fn revoke_key(&self, key: ClientKey) {
-        let _ = self.control_tx.send(ControlEvent::RevokeKey(key));
+        (self.revoke_key_barrier)(key);
     }
 
     /// Updates advertised `connect_urls` and sends a refreshed `INFO` to all
@@ -283,6 +373,7 @@ impl<B: Backend> Server<B> {
             server_shutdown_rx: shutdown_rx.clone(),
             shutting_down: AtomicBool::new(false),
             connect_urls_override: Mutex::new(None),
+            key_gates: Mutex::new(HashMap::new()),
             ws_tasks: Mutex::new(Vec::new()),
         });
 
@@ -292,6 +383,10 @@ impl<B: Backend> Server<B> {
                 .connect_urls_override
                 .lock()
                 .expect("connect_urls lock poisoned") = Some(urls);
+        });
+        let shared_revoke = Arc::clone(&shared);
+        let revoke_key_barrier = Arc::new(move |key: ClientKey| {
+            shared_revoke.revoke_key_now(key);
         });
         let shared_shut = Arc::clone(&shared);
         let mark_shutting_down = Arc::new(move || {
@@ -303,6 +398,7 @@ impl<B: Backend> Server<B> {
             control_tx,
             shutdown_tx,
             update_urls,
+            revoke_key_barrier,
             mark_shutting_down,
         };
 
@@ -749,6 +845,7 @@ struct AuthState {
     key: ClientKey,
     perms: Permissions,
     verbose: bool,
+    key_guard: KeyGuard,
 }
 
 enum DispatchResult {
@@ -761,15 +858,60 @@ struct ConnRuntime<'a, B: Backend> {
     shared: &'a Arc<SharedState<B>>,
     out: &'a OutboundQueue,
     inboxes: &'a mut InboxTable,
-    inflight: &'a mut JoinSet<CompletedOp>,
+    inflight: &'a mut JoinSet<Option<CompletedOp>>,
     noreply_inflight: &'a mut JoinSet<usize>,
     inflight_msgs: &'a mut usize,
     inflight_bytes: &'a mut usize,
     auth: &'a mut Option<AuthState>,
+    auth_watch: &'a mut Option<(u64, watch::Receiver<u64>)>,
     nonce: &'a str,
     pings_out: &'a mut usize,
     closing: &'a mut bool,
     jitter_armed: &'a mut bool,
+}
+
+impl<B: Backend> ConnRuntime<'_, B> {
+    fn spawn_inflight<F>(&mut self, fut: F)
+    where
+        F: Future<Output = CompletedOp> + Send + 'static,
+    {
+        let guard = self.auth.as_ref().expect("authenticated").key_guard.clone();
+        let mut rx = guard.subscribe();
+        let seen = guard.seen;
+        self.inflight.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = rx.wait_for(|&cur| cur != seen) => None,
+                completed = fut => Some(completed),
+            }
+        });
+    }
+
+    fn spawn_noreply_inflight<F>(&mut self, op_bytes: usize, fut: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let guard = self.auth.as_ref().expect("authenticated").key_guard.clone();
+        let mut rx = guard.subscribe();
+        let seen = guard.seen;
+        self.noreply_inflight.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = rx.wait_for(|&cur| cur != seen) => op_bytes,
+                () = fut => op_bytes,
+            }
+        });
+    }
+}
+
+async fn wait_key_watch(watch: &mut Option<(u64, watch::Receiver<u64>)>) {
+    match watch {
+        Some((seen, rx)) => {
+            let target = *seen;
+            let _ = rx.wait_for(|&cur| cur != target).await;
+        }
+        None => std::future::pending().await,
+    }
 }
 
 async fn run_ws_connection<B: Backend>(
@@ -844,7 +986,8 @@ async fn run_ws_connection<B: Backend>(
     let mut parser = ClientParser::new(shared.limits.max_control_line, max_payload);
     let mut inboxes = InboxTable::new(shared.limits.max_subs_per_conn);
     let mut auth: Option<AuthState> = None;
-    let mut inflight: JoinSet<CompletedOp> = JoinSet::new();
+    let mut auth_watch: Option<(u64, watch::Receiver<u64>)> = None;
+    let mut inflight: JoinSet<Option<CompletedOp>> = JoinSet::new();
     let mut noreply_inflight: JoinSet<usize> = JoinSet::new();
     let mut inflight_msgs: usize = 0;
     let mut inflight_bytes: usize = 0;
@@ -866,9 +1009,17 @@ async fn run_ws_connection<B: Backend>(
     let mut jitter_armed = false;
 
     loop {
+        if auth.as_ref().is_some_and(|a| a.key_guard.is_revoked()) {
+            out.close();
+            break;
+        }
         let backpressured = pending_op.is_some();
 
         tokio::select! {
+            _ = wait_key_watch(&mut auth_watch), if auth_watch.is_some() => {
+                out.close();
+                break;
+            }
             _ = &mut auth_deadline, if auth.is_none() && !closing => {
                 out.send_fatal_err(ERR_AUTHORIZATION_TIMEOUT);
                 break;
@@ -894,13 +1045,6 @@ async fn run_ws_connection<B: Backend>(
                         refuse_pending_if_closing(&mut pending_op, &mut inboxes, &out);
                         out.close();
                         break;
-                    }
-                    Ok(ControlEvent::RevokeKey(revoked)) => {
-                        if auth.as_ref().is_some_and(|a| a.key == revoked) {
-                            refuse_pending_if_closing(&mut pending_op, &mut inboxes, &out);
-                            out.close();
-                            break;
-                        }
                     }
                     Ok(ControlEvent::CloseAll { max_jitter }) => {
                         closing = true;
@@ -931,13 +1075,24 @@ async fn run_ws_connection<B: Backend>(
                 }
             }
             Some(done) = inflight.join_next(), if !inflight.is_empty() => {
-                if let Ok(completed) = done {
-                    inflight_msgs = inflight_msgs.saturating_sub(1);
-                    inflight_bytes = inflight_bytes.saturating_sub(completed.inflight_bytes);
-                    if !deliver_replies(&mut inboxes, &completed.reply, completed.messages, &out) {
-                        out.send_fatal_err(ERR_SLOW_CONSUMER);
+                if auth.as_ref().is_some_and(|a| a.key_guard.is_revoked()) {
+                    out.close();
+                    break;
+                }
+                match done {
+                    Ok(Some(completed)) => {
+                        inflight_msgs = inflight_msgs.saturating_sub(1);
+                        inflight_bytes = inflight_bytes.saturating_sub(completed.inflight_bytes);
+                        if !deliver_replies(&mut inboxes, &completed.reply, completed.messages, &out) {
+                            out.send_fatal_err(ERR_SLOW_CONSUMER);
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        out.close();
                         break;
                     }
+                    Err(_) => {}
                 }
                 let mut rt = ConnRuntime {
                     shared: &shared,
@@ -948,6 +1103,7 @@ async fn run_ws_connection<B: Backend>(
                     inflight_msgs: &mut inflight_msgs,
                     inflight_bytes: &mut inflight_bytes,
                     auth: &mut auth,
+                    auth_watch: &mut auth_watch,
                     nonce: &nonce,
                     pings_out: &mut pings_out,
                     closing: &mut closing,
@@ -958,6 +1114,10 @@ async fn run_ws_connection<B: Backend>(
                 }
             }
             Some(done) = noreply_inflight.join_next(), if !noreply_inflight.is_empty() => {
+                if auth.as_ref().is_some_and(|a| a.key_guard.is_revoked()) {
+                    out.close();
+                    break;
+                }
                 if let Ok(bytes) = done {
                     inflight_msgs = inflight_msgs.saturating_sub(1);
                     inflight_bytes = inflight_bytes.saturating_sub(bytes);
@@ -971,6 +1131,7 @@ async fn run_ws_connection<B: Backend>(
                     inflight_msgs: &mut inflight_msgs,
                     inflight_bytes: &mut inflight_bytes,
                     auth: &mut auth,
+                    auth_watch: &mut auth_watch,
                     nonce: &nonce,
                     pings_out: &mut pings_out,
                     closing: &mut closing,
@@ -981,6 +1142,10 @@ async fn run_ws_connection<B: Backend>(
                 }
             }
             ws_item = ws_rx.next(), if !backpressured => {
+                if auth.as_ref().is_some_and(|a| a.key_guard.is_revoked()) {
+                    out.close();
+                    break;
+                }
                 let Some(frame_res) = ws_item else {
                     break;
                 };
@@ -1003,6 +1168,7 @@ async fn run_ws_connection<B: Backend>(
                             inflight_msgs: &mut inflight_msgs,
                             inflight_bytes: &mut inflight_bytes,
                             auth: &mut auth,
+                            auth_watch: &mut auth_watch,
                             nonce: &nonce,
                             pings_out: &mut pings_out,
                             closing: &mut closing,
@@ -1031,9 +1197,12 @@ async fn run_ws_connection<B: Backend>(
         }
     }
 
-    // Deliver any reply-bearing ops that already finished before aborting waits.
-    while let Some(Ok(completed)) = inflight.try_join_next() {
-        let _ = deliver_replies(&mut inboxes, &completed.reply, completed.messages, &out);
+    let revoked = auth.as_ref().is_some_and(|a| a.key_guard.is_revoked());
+    if !revoked {
+        // Deliver any reply-bearing ops that already finished before aborting waits.
+        while let Some(Ok(Some(completed))) = inflight.try_join_next() {
+            let _ = deliver_replies(&mut inboxes, &completed.reply, completed.messages, &out);
+        }
     }
     inflight.abort_all();
     while inflight.join_next().await.is_some() {}
@@ -1041,9 +1210,12 @@ async fn run_ws_connection<B: Backend>(
     // Flush and stop the outbound writer within a bounded grace.
     finish_writer(out, writer_handle).await;
 
-    // Do not abort publishes without a reply at teardown; let them finish
-    // within a bound so handoff to the backend is not lost on client close.
-    if !noreply_inflight.is_empty() {
+    // On key revocation abort noreply publishes immediately; on normal close
+    // allow a bounded drain so handoff to the backend is not lost.
+    if revoked {
+        noreply_inflight.abort_all();
+        while noreply_inflight.join_next().await.is_some() {}
+    } else if !noreply_inflight.is_empty() {
         let _ = tokio::time::timeout(shared.limits.noreply_drain_timeout, async {
             while noreply_inflight.join_next().await.is_some() {}
         })
@@ -1123,7 +1295,7 @@ async fn drain_parser_and_pending<B: Backend>(
 async fn process_op<B: Backend>(
     rt: &mut ConnRuntime<'_, B>,
     op: ClientOp,
-    mut jitter_sleep: Pin<&mut tokio::time::Sleep>,
+    jitter_sleep: Pin<&mut tokio::time::Sleep>,
 ) -> DispatchResult {
     if rt.auth.is_none() {
         if *rt.closing || !rt.shared.is_ready() {
@@ -1164,18 +1336,34 @@ async fn process_op<B: Backend>(
                     return DispatchResult::Fatal;
                 }
                 let client_key = user_pk.client_key();
-                let auth_res = tokio::time::timeout(
-                    rt.shared.limits.auth_timeout,
-                    rt.shared.backend.authorize(client_key),
-                )
-                .await;
+                let key_guard = rt.shared.watch_key(client_key);
+                let mut revoke_rx = key_guard.subscribe();
+                let seen = key_guard.seen;
+                let auth_res = tokio::select! {
+                    biased;
+                    _ = revoke_rx.wait_for(|&cur| cur != seen) => {
+                        rt.out.close();
+                        return DispatchResult::Fatal;
+                    }
+                    res = tokio::time::timeout(
+                        rt.shared.limits.auth_timeout,
+                        rt.shared.backend.authorize(client_key),
+                    ) => res,
+                };
                 match auth_res {
                     Ok(Ok(perms)) if perms != Permissions::NONE => {
-                        if !rt.shared.is_ready() {
+                        let gate = key_guard
+                            .entry
+                            .epoch
+                            .read()
+                            .expect("key_gate lock poisoned");
+                        if *gate != seen || !rt.shared.is_ready() {
+                            drop(gate);
                             rt.out.close();
                             return DispatchResult::Fatal;
                         }
                         if connect.verbose && !rt.out.send_wire(encode_ok()) {
+                            drop(gate);
                             rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
                             return DispatchResult::Fatal;
                         }
@@ -1183,7 +1371,10 @@ async fn process_op<B: Backend>(
                             key: client_key,
                             perms,
                             verbose: connect.verbose,
+                            key_guard: key_guard.clone(),
                         });
+                        *rt.auth_watch = Some((seen, revoke_rx));
+                        drop(gate);
                         DispatchResult::Continue
                     }
                     Ok(Ok(_)) => {
@@ -1201,6 +1392,32 @@ async fn process_op<B: Backend>(
                 DispatchResult::Fatal
             }
         };
+    }
+
+    process_authed_op(rt, op, jitter_sleep)
+}
+
+fn process_authed_op<B: Backend>(
+    rt: &mut ConnRuntime<'_, B>,
+    op: ClientOp,
+    mut jitter_sleep: Pin<&mut tokio::time::Sleep>,
+) -> DispatchResult {
+    let (key_entry, key_seen, perms, verbose) = {
+        let Some(auth_ref) = rt.auth.as_ref() else {
+            unreachable!("checked by caller");
+        };
+        (
+            Arc::clone(&auth_ref.key_guard.entry),
+            auth_ref.key_guard.seen,
+            auth_ref.perms,
+            auth_ref.verbose,
+        )
+    };
+    let key_gate = key_entry.epoch.read().expect("key_gate lock poisoned");
+    if *key_gate != key_seen {
+        drop(key_gate);
+        rt.out.close();
+        return DispatchResult::Fatal;
     }
 
     // Refuse new commands while closing or after ingress loses readiness,
@@ -1240,12 +1457,6 @@ async fn process_op<B: Backend>(
         }
         return DispatchResult::Continue;
     }
-
-    let Some(auth_ref) = rt.auth.as_ref() else {
-        unreachable!("checked above");
-    };
-    let perms = auth_ref.perms;
-    let verbose = auth_ref.verbose;
 
     match op {
         ClientOp::Connect(_) => {
@@ -1381,7 +1592,7 @@ fn handle_publish_op<B: Backend>(
             return DispatchResult::Fatal;
         }
         let backend = Arc::clone(&rt.shared.backend);
-        rt.inflight.spawn(async move {
+        rt.spawn_inflight(async move {
             let body = match backend.publish_info(queue).await {
                 Ok(info) => serde_json::to_vec(&PublishInfoResponse::from(info))
                     .expect("PublishInfoResponse serialization cannot fail"),
@@ -1458,7 +1669,7 @@ fn handle_publish_op<B: Backend>(
         }
         let client_max_bytes = request.max_bytes;
         let backend = Arc::clone(&rt.shared.backend);
-        rt.inflight.spawn(async move {
+        rt.spawn_inflight(async move {
             let messages = match backend.read(request).await {
                 Ok(batch) => match frame_read_batch(batch, client_max_bytes) {
                     Ok(framed) => {
@@ -1533,6 +1744,24 @@ fn handle_publish_op<B: Backend>(
                 handle_api_node_list,
             );
         }
+        API_NODE_UPDATE => {
+            return dispatch_api(
+                rt,
+                frame,
+                Permissions::ADMIN,
+                |p| decode_json_request::<NodeUpdateRequest>("node update", p),
+                handle_api_node_update,
+            );
+        }
+        API_NODE_ROLES => {
+            return dispatch_api(
+                rt,
+                frame,
+                Permissions::ADMIN,
+                |p| decode_json_request::<NodeRolesRequest>("node roles", p)?.parse_and_validate(),
+                handle_api_node_roles,
+            );
+        }
         API_SHARD_LIST => {
             return dispatch_api(
                 rt,
@@ -1552,6 +1781,15 @@ fn handle_publish_op<B: Backend>(
                         .parse_and_validate()
                 },
                 handle_api_shard_confirm_stop,
+            );
+        }
+        API_SHARD_REBALANCE => {
+            return dispatch_api(
+                rt,
+                frame,
+                Permissions::ADMIN,
+                parse_optional_json_request,
+                handle_api_shard_rebalance,
             );
         }
         API_CONFIG_SET => {
@@ -1659,6 +1897,18 @@ fn handle_publish_op<B: Backend>(
                 handle_api_token_list,
             );
         }
+        API_TOKEN_REVOKE => {
+            return dispatch_api(
+                rt,
+                frame,
+                Permissions::ADMIN,
+                |p| {
+                    decode_json_request::<TokenRevokeRequest>("token revoke", p)?
+                        .parse_and_validate()
+                },
+                handle_api_token_revoke,
+            );
+        }
         API_KEY_LIST => {
             return dispatch_api(
                 rt,
@@ -1666,6 +1916,24 @@ fn handle_publish_op<B: Backend>(
                 Permissions::ADMIN,
                 parse_optional_json_request,
                 handle_api_key_list,
+            );
+        }
+        API_KEY_ADD => {
+            return dispatch_api(
+                rt,
+                frame,
+                Permissions::ADMIN,
+                |p| decode_json_request::<KeyAddRequest>("key add", p)?.parse_and_validate(),
+                handle_api_key_add,
+            );
+        }
+        API_KEY_REVOKE => {
+            return dispatch_api(
+                rt,
+                frame,
+                Permissions::ADMIN,
+                |p| decode_json_request::<KeyRevokeRequest>("key revoke", p)?.parse_and_validate(),
+                handle_api_key_revoke,
             );
         }
         _ => {}
@@ -1739,29 +2007,33 @@ fn handle_publish_op<B: Backend>(
             rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
             return DispatchResult::Fatal;
         }
+        let caller = rt.auth.as_ref().expect("authenticated").key;
         let backend = Arc::clone(&rt.shared.backend);
         let max_payload = rt.shared.backend.server_info().max_payload as usize;
-        let is_admin = perms.contains(Permissions::ADMIN);
-        rt.inflight.spawn(async move {
-            let body = match backend.registry().await {
-                Ok(view) => match build_shard_info(&view, shard_id, is_admin) {
-                    Ok(resp) => {
-                        let bytes = serde_json::to_vec(&resp)
-                            .expect("ShardInfoResponse serialization cannot fail");
-                        if bytes.len() > max_payload {
-                            ErrorEnvelope::too_large(
-                                "shard info reply exceeds max_payload",
-                                bytes.len() as u64,
-                            )
-                            .to_json_bytes()
-                        } else {
-                            bytes
+        rt.spawn_inflight(async move {
+            let body =
+                match fresh_authorized_view(&*backend, caller, &subject, Permissions::READ).await {
+                    Ok(view) => {
+                        let is_admin = view.permissions(&caller).contains(Permissions::ADMIN);
+                        match build_shard_info(&view, shard_id, is_admin) {
+                            Ok(resp) => {
+                                let bytes = serde_json::to_vec(&resp)
+                                    .expect("ShardInfoResponse serialization cannot fail");
+                                if bytes.len() > max_payload {
+                                    ErrorEnvelope::too_large(
+                                        "shard info reply exceeds max_payload",
+                                        bytes.len() as u64,
+                                    )
+                                    .to_json_bytes()
+                                } else {
+                                    bytes
+                                }
+                            }
+                            Err(err) => admin_build_error_envelope(err).to_json_bytes(),
                         }
                     }
-                    Err(err) => admin_build_error_envelope(err).to_json_bytes(),
-                },
-                Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
-            };
+                    Err(body) => body,
+                };
             CompletedOp {
                 reply: reply_subj,
                 inflight_bytes: op_bytes,
@@ -1830,10 +2102,18 @@ fn handle_publish_op<B: Backend>(
                 rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
                 return DispatchResult::Fatal;
             }
+            let caller = rt.auth.as_ref().expect("authenticated").key;
             let backend = Arc::clone(&rt.shared.backend);
             let max_payload = rt.shared.backend.server_info().max_payload as usize;
-            rt.inflight.spawn(async move {
-                let body = match backend.registry().await {
+            rt.spawn_inflight(async move {
+                let body = match fresh_authorized_view(
+                    &*backend,
+                    caller,
+                    API_SHARD_FORCE_END,
+                    Permissions::ADMIN,
+                )
+                .await
+                {
                     Ok(view) => match build_force_end_plan(&view, &parsed_plan, max_payload) {
                         Ok(resp) => serde_json::to_vec(&resp)
                             .expect("ShardForceEndPlanResponse serialization cannot fail"),
@@ -1861,7 +2141,7 @@ fn handle_publish_op<B: Backend>(
                             force_end_rejected_envelope(rejected).to_json_bytes()
                         }
                     },
-                    Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+                    Err(body) => body,
                 };
                 CompletedOp {
                     reply: reply_subj,
@@ -1914,10 +2194,18 @@ fn handle_publish_op<B: Backend>(
             rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
             return DispatchResult::Fatal;
         }
+        let caller = rt.auth.as_ref().expect("authenticated").key;
         let backend = Arc::clone(&rt.shared.backend);
         if parsed.dry_run {
-            rt.inflight.spawn(async move {
-                let body = match backend.registry().await {
+            rt.spawn_inflight(async move {
+                let body = match fresh_authorized_view(
+                    &*backend,
+                    caller,
+                    API_SHARD_FORCE_END,
+                    Permissions::ADMIN,
+                )
+                .await
+                {
                     Ok(view) => match build_force_end_review(&view, &parsed) {
                         Ok(resp) => serde_json::to_vec(&resp)
                             .expect("ShardForceEndResponse serialization cannot fail"),
@@ -1942,7 +2230,7 @@ fn handle_publish_op<B: Backend>(
                             force_end_rejected_envelope(rejected).to_json_bytes()
                         }
                     },
-                    Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+                    Err(body) => body,
                 };
                 CompletedOp {
                     reply: reply_subj,
@@ -1960,7 +2248,7 @@ fn handle_publish_op<B: Backend>(
                 if let Err(err) = getrandom::fill(&mut id) {
                     let env =
                         ErrorEnvelope::internal(format!("failed to generate request_id: {err}"));
-                    rt.inflight.spawn(async move {
+                    rt.spawn_inflight(async move {
                         CompletedOp {
                             reply: reply_subj,
                             inflight_bytes: op_bytes,
@@ -1972,7 +2260,6 @@ fn handle_publish_op<B: Backend>(
                 id
             }
         };
-        let caller = rt.auth.as_ref().expect("authenticated").key;
         let gone_strings: Vec<String> = parsed.gone.iter().map(ToString::to_string).collect();
         let resulting_phase = if parsed.expect.phase == Phase::Fenced {
             Phase::Decided
@@ -1992,7 +2279,7 @@ fn handle_publish_op<B: Backend>(
             accept_loss: true,
             reason: parsed.reason,
         };
-        rt.inflight.spawn(async move {
+        rt.spawn_inflight(async move {
             let body = match backend.admin(caller, cmd).await {
                 Ok(Ok(Applied::ForceEnd { version, losses })) => {
                     serde_json::to_vec(&ShardForceEndResponse {
@@ -2108,7 +2395,7 @@ fn handle_publish_op<B: Backend>(
             reason: parsed.reason,
         };
         let backend = Arc::clone(&rt.shared.backend);
-        rt.inflight.spawn(async move {
+        rt.spawn_inflight(async move {
             let body = match backend.admin(caller, cmd).await {
                 Ok(Ok(Applied::AbandonEpoch { banned })) => {
                     serde_json::to_vec(&ShardAbandonEpochResponse {
@@ -2284,7 +2571,7 @@ fn handle_publish_op<B: Backend>(
 
     let backend = Arc::clone(&rt.shared.backend);
     if let Some(reply_subj) = reply {
-        rt.inflight.spawn(async move {
+        rt.spawn_inflight(async move {
             let body = match backend.publish(publish).await {
                 Ok(ack) => serde_json::to_vec(&PublishReply::from(ack))
                     .expect("PublishReply serialization cannot fail"),
@@ -2297,9 +2584,8 @@ fn handle_publish_op<B: Backend>(
             }
         });
     } else {
-        rt.noreply_inflight.spawn(async move {
+        rt.spawn_noreply_inflight(op_bytes, async move {
             let _ = backend.publish(publish).await;
-            op_bytes
         });
     }
     DispatchResult::Continue
@@ -2382,7 +2668,7 @@ where
     let backend = Arc::clone(&rt.shared.backend);
     let fut = handle(caller, backend, req);
     let inflight_bytes = frame.op_bytes;
-    rt.inflight.spawn(async move {
+    rt.spawn_inflight(async move {
         let body = fut.await;
         CompletedOp {
             reply: reply_subj,
@@ -2393,9 +2679,30 @@ where
     DispatchResult::Continue
 }
 
-async fn handle_api_info<B: Backend>(_caller: ClientKey, backend: Arc<B>, _req: ()) -> Vec<u8> {
-    let max_payload = backend.server_info().max_payload as usize;
+async fn fresh_authorized_view<B: Backend>(
+    backend: &B,
+    caller: ClientKey,
+    subject: &str,
+    required_perm: Permissions,
+) -> Result<Arc<autobus_core::registry::RegistryView>, Vec<u8>> {
     match backend.registry().await {
+        Ok(view) => {
+            if view.permissions(&caller).contains(required_perm) {
+                Ok(view)
+            } else {
+                Err(ErrorEnvelope::permission_denied(format!(
+                    "permission denied for publish to \"{subject}\""
+                ))
+                .to_json_bytes())
+            }
+        }
+        Err(_) => Err(ErrorEnvelope::ingress_not_ready().to_json_bytes()),
+    }
+}
+
+async fn handle_api_info<B: Backend>(caller: ClientKey, backend: Arc<B>, _req: ()) -> Vec<u8> {
+    let max_payload = backend.server_info().max_payload as usize;
+    match fresh_authorized_view(&*backend, caller, API_INFO, Permissions::READ).await {
         Ok(view) => {
             let bytes = serde_json::to_vec(&build_cluster_info(&view))
                 .expect("ClusterInfoResponse serialization cannot fail");
@@ -2409,41 +2716,41 @@ async fn handle_api_info<B: Backend>(_caller: ClientKey, backend: Arc<B>, _req: 
                 bytes
             }
         }
-        Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+        Err(body) => body,
     }
 }
 
 async fn handle_api_node_list<B: Backend>(
-    _caller: ClientKey,
+    caller: ClientKey,
     backend: Arc<B>,
     req: NodeListRequest,
 ) -> Vec<u8> {
     let max_payload = backend.server_info().max_payload as usize;
-    match backend.registry().await {
+    match fresh_authorized_view(&*backend, caller, API_NODE_LIST, Permissions::READ).await {
         Ok(view) => match build_node_list(&view, &req, max_payload) {
             Ok(resp) => {
                 serde_json::to_vec(&resp).expect("NodeListResponse serialization cannot fail")
             }
             Err(err) => admin_build_error_envelope(err).to_json_bytes(),
         },
-        Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+        Err(body) => body,
     }
 }
 
 async fn handle_api_shard_list<B: Backend>(
-    _caller: ClientKey,
+    caller: ClientKey,
     backend: Arc<B>,
     req: ShardListRequest,
 ) -> Vec<u8> {
     let max_payload = backend.server_info().max_payload as usize;
-    match backend.registry().await {
+    match fresh_authorized_view(&*backend, caller, API_SHARD_LIST, Permissions::READ).await {
         Ok(view) => match build_shard_list(&view, &req, max_payload) {
             Ok(resp) => {
                 serde_json::to_vec(&resp).expect("ShardListResponse serialization cannot fail")
             }
             Err(err) => admin_build_error_envelope(err).to_json_bytes(),
         },
-        Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+        Err(body) => body,
     }
 }
 
@@ -2499,10 +2806,13 @@ async fn handle_api_config_set<B: Backend>(
 ) -> Vec<u8> {
     let expect = match req.expect {
         Some(slot) => Slot(slot),
-        None => match backend.registry().await {
-            Ok(view) => view.cluster.configured,
-            Err(_) => return ErrorEnvelope::ingress_not_ready().to_json_bytes(),
-        },
+        None => {
+            match fresh_authorized_view(&*backend, caller, API_CONFIG_SET, Permissions::ADMIN).await
+            {
+                Ok(view) => view.cluster.configured,
+                Err(body) => return body,
+            }
+        }
     };
     let change = req.to_settings_change();
     let follow_changed = change.follow_interval_ms.is_some();
@@ -2535,15 +2845,273 @@ async fn handle_api_config_set<B: Backend>(
 
 async fn resolve_node_changed_slot<B: Backend>(
     backend: &B,
+    caller: ClientKey,
+    subject: &str,
     node: NodeId,
     expect: Option<u64>,
 ) -> Result<Slot, Vec<u8>> {
     match expect {
         Some(slot) => Ok(Slot(slot)),
-        None => match backend.registry().await {
-            Ok(view) => Ok(view.nodes.get(&node).map_or(Slot(0), |n| n.changed)),
-            Err(_) => Err(ErrorEnvelope::ingress_not_ready().to_json_bytes()),
-        },
+        None => Ok(
+            fresh_authorized_view(backend, caller, subject, Permissions::ADMIN)
+                .await?
+                .nodes
+                .get(&node)
+                .map_or(Slot(0), |n| n.changed),
+        ),
+    }
+}
+
+async fn resolve_key_changed_slot<B: Backend>(
+    backend: &B,
+    caller: ClientKey,
+    subject: &str,
+    key: ClientKey,
+    expect: Option<Slot>,
+) -> Result<Slot, Vec<u8>> {
+    match expect {
+        Some(slot) => Ok(slot),
+        None => Ok(
+            fresh_authorized_view(backend, caller, subject, Permissions::ADMIN)
+                .await?
+                .keys
+                .get(&key)
+                .map_or(Slot(0), |k| k.changed),
+        ),
+    }
+}
+
+async fn handle_api_node_update<B: Backend>(
+    caller: ClientKey,
+    backend: Arc<B>,
+    req: NodeUpdateRequest,
+) -> Vec<u8> {
+    let node = NodeId(req.node);
+    let expect =
+        match resolve_node_changed_slot(&*backend, caller, API_NODE_UPDATE, node, req.expect).await
+        {
+            Ok(slot) => slot,
+            Err(body) => return body,
+        };
+    let change = req.to_node_change();
+    let url_changed = change.url.is_some();
+    let dry_run = req.dry_run;
+    let cmd = Command::UpdateNode {
+        by: caller,
+        node,
+        expect,
+        change: Box::new(change),
+        force: req.force,
+    };
+    match run_admin_command(&*backend, caller, cmd, dry_run).await {
+        Ok(Ok(Applied::UpdateNode { changed })) => serde_json::to_vec(&NodeUpdateResponse {
+            dry_run,
+            node: node.0,
+            expect: expect.0,
+            changed_slot: (!dry_run).then_some(changed.0),
+        })
+        .expect("NodeUpdateResponse serialization cannot fail"),
+        Ok(Ok(other)) => ErrorEnvelope::internal(format!(
+            "unexpected registry outcome for UpdateNode: {other:?}"
+        ))
+        .to_json_bytes(),
+        Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
+        Err(AdminError::NotReached { node }) if url_changed => {
+            ErrorEnvelope::node_url_not_reached(node).to_json_bytes()
+        }
+        Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
+    }
+}
+
+async fn handle_api_node_roles<B: Backend>(
+    caller: ClientKey,
+    backend: Arc<B>,
+    parsed: ParsedNodeRoles,
+) -> Vec<u8> {
+    let node = parsed.node;
+    let expect = match resolve_node_changed_slot(
+        &*backend,
+        caller,
+        API_NODE_ROLES,
+        node,
+        parsed.expect.map(|s| s.0),
+    )
+    .await
+    {
+        Ok(slot) => slot,
+        Err(body) => return body,
+    };
+    let dry_run = parsed.dry_run;
+    let cmd = Command::UpdateNode {
+        by: caller,
+        node,
+        expect,
+        change: Box::new(NodeChange {
+            roles: Some(parsed.roles),
+            ..NodeChange::default()
+        }),
+        force: parsed.force,
+    };
+    match run_admin_command(&*backend, caller, cmd, dry_run).await {
+        Ok(Ok(Applied::UpdateNode { changed })) => serde_json::to_vec(&NodeRolesResponse {
+            dry_run,
+            node: node.0,
+            expect: expect.0,
+            roles: roles_to_strings(parsed.roles),
+            changed_slot: (!dry_run).then_some(changed.0),
+        })
+        .expect("NodeRolesResponse serialization cannot fail"),
+        Ok(Ok(other)) => ErrorEnvelope::internal(format!(
+            "unexpected registry outcome for UpdateNode(roles): {other:?}"
+        ))
+        .to_json_bytes(),
+        Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
+        Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
+    }
+}
+
+async fn handle_api_key_add<B: Backend>(
+    caller: ClientKey,
+    backend: Arc<B>,
+    parsed: ParsedKeyAdd,
+) -> Vec<u8> {
+    let expect =
+        match resolve_key_changed_slot(&*backend, caller, API_KEY_ADD, parsed.key, parsed.expect)
+            .await
+        {
+            Ok(slot) => slot,
+            Err(body) => return body,
+        };
+    let dry_run = parsed.dry_run;
+    let cmd = Command::SetKey {
+        by: caller,
+        key: parsed.key,
+        expect,
+        permissions: parsed.permissions,
+        name: parsed.name.clone(),
+    };
+    match run_admin_command(&*backend, caller, cmd, dry_run).await {
+        Ok(Ok(Applied::SetKey { changed })) => serde_json::to_vec(&KeyAddResponse {
+            dry_run,
+            key: parsed.encoded_key,
+            permissions: permissions_to_strings(parsed.permissions),
+            name: parsed.name,
+            expect: expect.0,
+            changed_slot: (!dry_run).then_some(changed.0),
+        })
+        .expect("KeyAddResponse serialization cannot fail"),
+        Ok(Ok(other)) => {
+            ErrorEnvelope::internal(format!("unexpected registry outcome for SetKey: {other:?}"))
+                .to_json_bytes()
+        }
+        Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
+        Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
+    }
+}
+
+async fn handle_api_key_revoke<B: Backend>(
+    caller: ClientKey,
+    backend: Arc<B>,
+    parsed: ParsedKeyRevoke,
+) -> Vec<u8> {
+    let expect = match resolve_key_changed_slot(
+        &*backend,
+        caller,
+        API_KEY_REVOKE,
+        parsed.key,
+        parsed.expect,
+    )
+    .await
+    {
+        Ok(slot) => slot,
+        Err(body) => return body,
+    };
+    let dry_run = parsed.dry_run;
+    let cmd = Command::SetKey {
+        by: caller,
+        key: parsed.key,
+        expect,
+        permissions: Permissions::NONE,
+        name: None,
+    };
+    match run_admin_command(&*backend, caller, cmd, dry_run).await {
+        Ok(Ok(Applied::SetKey { changed })) => serde_json::to_vec(&KeyRevokeResponse {
+            dry_run,
+            key: parsed.encoded_key,
+            expect: expect.0,
+            changed_slot: (!dry_run).then_some(changed.0),
+        })
+        .expect("KeyRevokeResponse serialization cannot fail"),
+        Ok(Ok(other)) => ErrorEnvelope::internal(format!(
+            "unexpected registry outcome for SetKey(revoke): {other:?}"
+        ))
+        .to_json_bytes(),
+        Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
+        Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
+    }
+}
+
+async fn handle_api_token_revoke<B: Backend>(
+    caller: ClientKey,
+    backend: Arc<B>,
+    parsed: ParsedTokenRevoke,
+) -> Vec<u8> {
+    let dry_run = parsed.dry_run;
+    let cmd = Command::RevokeToken {
+        by: caller,
+        token: parsed.token,
+    };
+    match run_admin_command(&*backend, caller, cmd, dry_run).await {
+        Ok(Ok(Applied::RevokeToken)) => serde_json::to_vec(&TokenRevokeResponse {
+            dry_run,
+            token_id: parsed.token.to_string(),
+        })
+        .expect("TokenRevokeResponse serialization cannot fail"),
+        Ok(Ok(other)) => ErrorEnvelope::internal(format!(
+            "unexpected registry outcome for RevokeToken: {other:?}"
+        ))
+        .to_json_bytes(),
+        Ok(Err(Rejected::TokenRefused)) => ErrorEnvelope::not_found(format!(
+            "join token {} was not found or has already expired",
+            parsed.token
+        ))
+        .to_json_bytes(),
+        Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
+        Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
+    }
+}
+
+async fn handle_api_shard_rebalance<B: Backend>(
+    caller: ClientKey,
+    backend: Arc<B>,
+    req: ShardRebalanceRequest,
+) -> Vec<u8> {
+    let expect = match req.expect {
+        Some(slot) => Slot(slot),
+        None => {
+            match fresh_authorized_view(&*backend, caller, API_SHARD_REBALANCE, Permissions::ADMIN)
+                .await
+            {
+                Ok(view) => view.cluster.rebalance.map_or(Slot(0), |r| r.started),
+                Err(body) => return body,
+            }
+        }
+    };
+    let dry_run = req.dry_run;
+    let cmd = Command::Rebalance { by: caller, expect };
+    match run_admin_command(&*backend, caller, cmd, dry_run).await {
+        Ok(Ok(Applied::Rebalance { started })) => serde_json::to_vec(&ShardRebalanceResponse {
+            dry_run,
+            expect: expect.0,
+            started_slot: (!dry_run).then_some(started.0),
+        })
+        .expect("ShardRebalanceResponse serialization cannot fail"),
+        Ok(Ok(other)) => ErrorEnvelope::internal(format!(
+            "unexpected registry outcome for Rebalance: {other:?}"
+        ))
+        .to_json_bytes(),
+        Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
+        Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
     }
 }
 
@@ -2553,7 +3121,15 @@ async fn handle_api_node_drain<B: Backend>(
     req: NodeDrainRequest,
 ) -> Vec<u8> {
     let node = NodeId(req.node);
-    let expect = match resolve_node_changed_slot(&*backend, node, req.expect).await {
+    let expect = match resolve_node_changed_slot(
+        &*backend,
+        caller,
+        API_NODE_DRAIN,
+        node,
+        req.expect,
+    )
+    .await
+    {
         Ok(slot) => slot,
         Err(body) => return body,
     };
@@ -2587,7 +3163,15 @@ async fn handle_api_node_undrain<B: Backend>(
     req: NodeUndrainRequest,
 ) -> Vec<u8> {
     let node = NodeId(req.node);
-    let expect = match resolve_node_changed_slot(&*backend, node, req.expect).await {
+    let expect = match resolve_node_changed_slot(
+        &*backend,
+        caller,
+        API_NODE_UNDRAIN,
+        node,
+        req.expect,
+    )
+    .await
+    {
         Ok(slot) => slot,
         Err(body) => return body,
     };
@@ -2620,7 +3204,15 @@ async fn handle_api_node_block<B: Backend>(
     req: NodeBlockRequest,
 ) -> Vec<u8> {
     let node = NodeId(req.node);
-    let expect = match resolve_node_changed_slot(&*backend, node, req.expect).await {
+    let expect = match resolve_node_changed_slot(
+        &*backend,
+        caller,
+        API_NODE_BLOCK,
+        node,
+        req.expect,
+    )
+    .await
+    {
         Ok(slot) => slot,
         Err(body) => return body,
     };
@@ -2654,7 +3246,15 @@ async fn handle_api_node_unblock<B: Backend>(
     req: NodeUnblockRequest,
 ) -> Vec<u8> {
     let node = NodeId(req.node);
-    let expect = match resolve_node_changed_slot(&*backend, node, req.expect).await {
+    let expect = match resolve_node_changed_slot(
+        &*backend,
+        caller,
+        API_NODE_UNBLOCK,
+        node,
+        req.expect,
+    )
+    .await
+    {
         Ok(slot) => slot,
         Err(body) => return body,
     };
@@ -2687,10 +3287,12 @@ async fn handle_api_node_remove<B: Backend>(
     req: NodeRemoveRequest,
 ) -> Vec<u8> {
     let node = NodeId(req.node);
-    let expect = match resolve_node_changed_slot(&*backend, node, req.expect).await {
-        Ok(slot) => slot,
-        Err(body) => return body,
-    };
+    let expect =
+        match resolve_node_changed_slot(&*backend, caller, API_NODE_REMOVE, node, req.expect).await
+        {
+            Ok(slot) => slot,
+            Err(body) => return body,
+        };
     let dry_run = req.dry_run;
     let cmd = Command::Remove {
         by: caller,
@@ -2722,10 +3324,14 @@ async fn handle_api_node_promote<B: Backend>(
 ) -> Vec<u8> {
     let expect = match parsed.expect {
         Some(slot) => slot,
-        None => match backend.registry().await {
-            Ok(view) => view.cluster.elected,
-            Err(_) => return ErrorEnvelope::ingress_not_ready().to_json_bytes(),
-        },
+        None => {
+            match fresh_authorized_view(&*backend, caller, API_NODE_PROMOTE, Permissions::ADMIN)
+                .await
+            {
+                Ok(view) => view.cluster.elected,
+                Err(body) => return body,
+            }
+        }
     };
     let dry_run = parsed.dry_run;
     let cmd = Command::Promote {
@@ -2756,10 +3362,14 @@ async fn handle_api_node_demote<B: Backend>(
 ) -> Vec<u8> {
     let expect = match req.expect {
         Some(slot) => Slot(slot),
-        None => match backend.registry().await {
-            Ok(view) => view.cluster.elected,
-            Err(_) => return ErrorEnvelope::ingress_not_ready().to_json_bytes(),
-        },
+        None => {
+            match fresh_authorized_view(&*backend, caller, API_NODE_DEMOTE, Permissions::ADMIN)
+                .await
+            {
+                Ok(view) => view.cluster.elected,
+                Err(body) => return body,
+            }
+        }
     };
     let dry_run = req.dry_run;
     let node = NodeId(req.node);
@@ -2792,13 +3402,20 @@ async fn handle_api_cluster_cancel_voters<B: Backend>(
 ) -> Vec<u8> {
     let requested = match req.requested {
         Some(slot) => Slot(slot),
-        None => match backend.registry().await {
+        None => match fresh_authorized_view(
+            &*backend,
+            caller,
+            API_CLUSTER_CANCEL_VOTERS,
+            Permissions::ADMIN,
+        )
+        .await
+        {
             Ok(view) => view
                 .cluster
                 .change
                 .as_ref()
                 .map_or(Slot(0), |c| c.requested),
-            Err(_) => return ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+            Err(body) => return body,
         },
     };
     let dry_run = req.dry_run;
@@ -2853,36 +3470,36 @@ async fn handle_api_token_create<B: Backend>(
 }
 
 async fn handle_api_token_list<B: Backend>(
-    _caller: ClientKey,
+    caller: ClientKey,
     backend: Arc<B>,
     req: TokenListRequest,
 ) -> Vec<u8> {
     let max_payload = backend.server_info().max_payload as usize;
-    match backend.registry().await {
+    match fresh_authorized_view(&*backend, caller, API_TOKEN_LIST, Permissions::ADMIN).await {
         Ok(view) => match build_token_list(&view, &req, max_payload) {
             Ok(resp) => {
                 serde_json::to_vec(&resp).expect("TokenListResponse serialization cannot fail")
             }
             Err(err) => admin_build_error_envelope(err).to_json_bytes(),
         },
-        Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+        Err(body) => body,
     }
 }
 
 async fn handle_api_key_list<B: Backend>(
-    _caller: ClientKey,
+    caller: ClientKey,
     backend: Arc<B>,
     req: KeyListRequest,
 ) -> Vec<u8> {
     let max_payload = backend.server_info().max_payload as usize;
-    match backend.registry().await {
+    match fresh_authorized_view(&*backend, caller, API_KEY_LIST, Permissions::ADMIN).await {
         Ok(view) => match build_key_list(&view, &req, max_payload) {
             Ok(resp) => {
                 serde_json::to_vec(&resp).expect("KeyListResponse serialization cannot fail")
             }
             Err(err) => admin_build_error_envelope(err).to_json_bytes(),
         },
-        Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+        Err(body) => body,
     }
 }
 
@@ -3068,5 +3685,39 @@ mod tests {
         assert!(!is_fatal_listener_err(&io::Error::from_raw_os_error(12)));
         assert!(is_fatal_listener_err(&io::Error::from_raw_os_error(9)));
         assert!(is_fatal_listener_err(&io::Error::from_raw_os_error(22)));
+    }
+
+    #[test]
+    fn every_registry_read_in_server_goes_through_fresh_authorized_view() {
+        let source = include_str!("server.rs");
+        let prod_code = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("server.rs has #[cfg(test)]");
+        let calls: Vec<(usize, &str)> = prod_code
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| line.contains(".registry("))
+            .collect();
+        assert_eq!(
+            calls.len(),
+            1,
+            "every registry read barrier in server.rs must go through fresh_authorized_view; found: {calls:?}"
+        );
+        assert!(
+            calls[0].1.contains("backend.registry().await"),
+            "unexpected .registry( call site: {:?}",
+            calls[0]
+        );
+        let helper_start = prod_code
+            .find("async fn fresh_authorized_view")
+            .expect("fresh_authorized_view exists");
+        let helper_body = &prod_code[helper_start..];
+        let helper_end = helper_body
+            .find("\n}\n")
+            .expect("fresh_authorized_view closing brace");
+        let helper = &helper_body[..helper_end];
+        assert!(helper.contains("backend.registry().await"));
+        assert!(helper.contains("view.permissions(&caller).contains(required_perm)"));
     }
 }

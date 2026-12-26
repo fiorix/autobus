@@ -22,8 +22,9 @@ use autobus_core::ingress::{
 };
 use autobus_core::queue::QueueName;
 use autobus_core::registry::{
-    Applied, Bootstrap, Command, HaltReason, Outcome, Phase, Proposal, ProposalId, RegistryClient,
-    RegistryEvent, RegistryView, RequestId, Settings, SettingsChange, SubmitError,
+    Applied, Bootstrap, Command, HaltReason, MAX_TOKEN_LIFE_MS, Outcome, Phase, Proposal,
+    ProposalId, RegistryClient, RegistryEvent, RegistryView, RequestId, Settings, SettingsChange,
+    SubmitError,
 };
 use autobus_core::store::{
     IdHit, LocalStore, ReadItems, ReadPage, Select, Started, Startup, StoreError, StoreEvent,
@@ -320,6 +321,10 @@ struct Stepped {
     instant_ids: bool,
     // How many such pages were handed out.
     instant_pages: u32,
+    // While set, what a read of message IDs finds is kept back.
+    hold_ids: bool,
+    ids_asked: Vec<Ticket>,
+    ids_held: Vec<StoreEvent>,
     // What the disks have done.
     disks: StoreWork,
 }
@@ -340,6 +345,9 @@ impl Stepped {
             reads: 0,
             instant_ids: false,
             instant_pages: 0,
+            hold_ids: false,
+            ids_asked: Vec::new(),
+            ids_held: Vec::new(),
             disks: Default::default(),
         }
     }
@@ -385,7 +393,14 @@ impl LocalStore for Stepped {
             self.appended
                 .extend(append.records.iter().map(|record| (key, record.clone())));
         }
+        let of_ids = matches!(&op, StoreOp::Read(read) if read.select == Select::Ids);
         let started = self.store.submit(op, now)?;
+        if let Started::Pending(ticket) = &started
+            && of_ids
+            && self.hold_ids
+        {
+            self.ids_asked.push(*ticket);
+        }
         if closing {
             self.shutdowns += 1;
             self.hold |= self.hold_at_shutdown;
@@ -402,8 +417,19 @@ impl LocalStore for Stepped {
         if let Some(event) = self.inject.take() {
             return Some(event);
         }
+        if !self.hold_ids
+            && let Some(event) = self.ids_held.pop()
+        {
+            return Some(event);
+        }
         loop {
             if let Some(event) = self.store.poll() {
+                if let StoreEvent::Complete { ticket, .. } = &event
+                    && self.ids_asked.contains(ticket)
+                {
+                    self.ids_held.push(event);
+                    continue;
+                }
                 return Some(match event {
                     StoreEvent::Complete { ticket, .. }
                         if self.fail_shutdown && self.shutdown == Some(ticket) =>
@@ -1047,7 +1073,7 @@ fn token(by: ClientKey) -> Command {
         by,
         token: TokenId([7; 16]),
         secret_sha256: [3; 32],
-        expires_ms: u64::MAX,
+        expires_ms: MAX_TOKEN_LIFE_MS,
         uses: 1,
         roles: Roles::STORAGE,
     }

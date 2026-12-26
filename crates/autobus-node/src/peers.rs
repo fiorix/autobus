@@ -13,13 +13,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use autobus_core::id::{ClusterId, NodeId, NodeKey};
+use autobus_core::id::{ClusterId, NodeId, NodeKey, Roles};
 use autobus_core::ingress::Backend;
 use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
-use autobus_core::registry::{Applied, Genesis, NodeState, RegistryView, Rejected};
+use autobus_core::registry::{Applied, Genesis, NodeState, RegistryView, Rejected, TokenView};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{
-    JoinAnswer, JoinRefusal, JoinRequest, RangeDone, RangeError, RangeReply, RegistryMessage, Reply,
+    JoinAnswer, JoinRefusal, JoinRequest, RangeDone, RangeError, RangeReply, RegistryMessage,
+    Reply, SeedRequest,
 };
 use autobus_nats::peer::{
     HandshakeError, HandshakeReject, PeerEvent, PeerHandle, PeerReceivers, PeerSendError,
@@ -221,7 +222,7 @@ impl Desk {
 
     // Takes one request. Its answer goes back on the connection it came
     // on, whenever it is ready.
-    fn take(&self, link: u64, key: NodeKey, request: JoinRequest) {
+    fn take(&self, link: u64, key: NodeKey, request: SeedRequest) {
         let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
             let busy = JoinAnswer::Refused(JoinRefusal::Retry);
             let _ = self.peer.answer_join(link, busy);
@@ -229,7 +230,7 @@ impl Desk {
         };
         let desk = self.clone();
         tokio::spawn(async move {
-            let answer = tokio::time::timeout(ADMIT_WAIT, desk.admit(key, request))
+            let answer = tokio::time::timeout(ADMIT_WAIT, desk.answer(key, request))
                 .await
                 .unwrap_or(JoinAnswer::Refused(JoinRefusal::Retry));
             // The newcomer may have gone. It asks again under the same
@@ -237,6 +238,14 @@ impl Desk {
             let _ = desk.peer.answer_join(link, answer);
             drop(permit);
         });
+    }
+
+    async fn answer(&self, key: NodeKey, request: SeedRequest) -> JoinAnswer {
+        match request {
+            SeedRequest::Join(request) => self.admit(key, request).await,
+            // The registry has no command for it.
+            SeedRequest::Rebind(_) => JoinAnswer::Refused(JoinRefusal::Retry),
+        }
     }
 
     // The link has proved `key`. Everything else is checked here, and
@@ -277,7 +286,7 @@ impl Desk {
                 0
             }
             None => match view.tokens.get(&request.token) {
-                Some(token) if token.secret_sha256 == hash => token.expires_ms,
+                Some(token) if admits(token, &hash, request.roles) => token.expires_ms,
                 _ => return refused(JoinRefusal::Token),
             },
         };
@@ -324,6 +333,13 @@ impl Desk {
             None => refused(JoinRefusal::Retry),
         }
     }
+}
+
+// Whether the registry would let a new node in with `token`. It decides, but
+// before that this node calls the address in the request, and does not do so
+// for somebody whose token is revoked or used up.
+fn admits(token: &TokenView, hash: &[u8; 32], roles: Roles) -> bool {
+    token.secret_sha256 == *hash && token.uses_left > 0 && token.roles.contains(roles)
 }
 
 // What the registry holds of a node, if it is not what a request to
@@ -648,6 +664,25 @@ mod tests {
 
     use super::*;
     use LinkClass::{Bulk, Control, Data};
+
+    #[test]
+    fn a_token_that_admits_nobody_makes_a_seed_call_nobody() {
+        let good = TokenView {
+            by: autobus_core::id::ClientKey([1; 32]),
+            secret_sha256: [2; 32],
+            expires_ms: 1_000,
+            uses_left: 1,
+            roles: Roles::STORAGE,
+        };
+        assert!(admits(&good, &[2; 32], Roles::STORAGE));
+        assert!(!admits(&good, &[3; 32], Roles::STORAGE), "another secret");
+        assert!(!admits(&good, &[2; 32], Roles::ALL), "more than it allows");
+        let used = TokenView {
+            uses_left: 0,
+            ..good
+        };
+        assert!(!admits(&used, &[2; 32], Roles::STORAGE), "used or revoked");
+    }
 
     #[test]
     fn a_node_goes_only_by_the_refusal_of_one_that_it_dialed() {

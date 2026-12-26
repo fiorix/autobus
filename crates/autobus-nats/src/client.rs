@@ -26,15 +26,18 @@ use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 
 use crate::admin::{
     ClusterCancelVotersRequest, ClusterCancelVotersResponse, ClusterInfoResponse, ConfigSetRequest,
-    ConfigSetResponse, KeyListRequest, KeyListResponse, NodeBlockRequest, NodeBlockResponse,
-    NodeDemoteRequest, NodeDemoteResponse, NodeDrainRequest, NodeDrainResponse, NodeListRequest,
-    NodeListResponse, NodePromoteRequest, NodePromoteResponse, NodeRemoveRequest,
-    NodeRemoveResponse, NodeUnblockRequest, NodeUnblockResponse, NodeUndrainRequest,
-    NodeUndrainResponse, ShardAbandonEpochRequest, ShardAbandonEpochResponse,
-    ShardConfirmStopRequest, ShardConfirmStopResponse, ShardForceEndPlanRequest,
-    ShardForceEndPlanResponse, ShardForceEndRequest, ShardForceEndResponse, ShardInfoRequest,
-    ShardInfoResponse, ShardListRequest, ShardListResponse, TokenCreateRequest,
-    TokenCreateResponse, TokenListRequest, TokenListResponse,
+    ConfigSetResponse, KeyAddRequest, KeyAddResponse, KeyListRequest, KeyListResponse,
+    KeyRevokeRequest, KeyRevokeResponse, NodeBlockRequest, NodeBlockResponse, NodeDemoteRequest,
+    NodeDemoteResponse, NodeDrainRequest, NodeDrainResponse, NodeListRequest, NodeListResponse,
+    NodePromoteRequest, NodePromoteResponse, NodeRemoveRequest, NodeRemoveResponse,
+    NodeRolesRequest, NodeRolesResponse, NodeUnblockRequest, NodeUnblockResponse,
+    NodeUndrainRequest, NodeUndrainResponse, NodeUpdateRequest, NodeUpdateResponse,
+    ShardAbandonEpochRequest, ShardAbandonEpochResponse, ShardConfirmStopRequest,
+    ShardConfirmStopResponse, ShardForceEndPlanRequest, ShardForceEndPlanResponse,
+    ShardForceEndRequest, ShardForceEndResponse, ShardInfoRequest, ShardInfoResponse,
+    ShardListRequest, ShardListResponse, ShardRebalanceRequest, ShardRebalanceResponse,
+    TokenCreateRequest, TokenCreateResponse, TokenListRequest, TokenListResponse,
+    TokenRevokeRequest, TokenRevokeResponse,
 };
 use crate::batch::{BatchVerifier, BatchVerifyError, VerifiedBatch};
 use crate::envelope::{ErrorEnvelope, PublishInfoResponse, PublishReply, ReadRequestPayload};
@@ -383,7 +386,24 @@ impl Client {
         parse_json_or_error::<TokenListResponse>(&payload)
     }
 
-    /// Fetches one page of active client keys via `$AB.API.KEY.LIST` (admin
+    /// Revokes a join token via `$AB.API.TOKEN.REVOKE` (admin permission).
+    pub async fn revoke_token(
+        &self,
+        req: &TokenRevokeRequest,
+    ) -> Result<TokenRevokeResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("TokenRevokeRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.TOKEN.REVOKE",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<TokenRevokeResponse>(&payload)
+    }
+
+    /// Fetches one page of client keys via `$AB.API.KEY.LIST` (admin
     /// permission).
     pub async fn key_list(&self, req: &KeyListRequest) -> Result<KeyListResponse, ClientError> {
         let body = serde_json::to_vec(req).expect("KeyListRequest serialization");
@@ -396,6 +416,39 @@ impl Client {
             )
             .await?;
         parse_json_or_error::<KeyListResponse>(&payload)
+    }
+
+    /// Adds or updates a client key's full permission set via `$AB.API.KEY.ADD`
+    /// (admin permission).
+    pub async fn add_key(&self, req: &KeyAddRequest) -> Result<KeyAddResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("KeyAddRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.KEY.ADD",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<KeyAddResponse>(&payload)
+    }
+
+    /// Revokes all permissions from a client key via `$AB.API.KEY.REVOKE`
+    /// (admin permission).
+    pub async fn revoke_key(
+        &self,
+        req: &KeyRevokeRequest,
+    ) -> Result<KeyRevokeResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("KeyRevokeRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.KEY.REVOKE",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<KeyRevokeResponse>(&payload)
     }
 
     /// Fetches cluster overview and settings via `$AB.API.INFO` (read permission).
@@ -423,6 +476,41 @@ impl Client {
             )
             .await?;
         parse_json_or_error::<NodeListResponse>(&payload)
+    }
+
+    /// Updates a node's URL, zone, or weight via `$AB.API.NODE.UPDATE` (admin
+    /// permission).
+    pub async fn update_node(
+        &self,
+        req: &NodeUpdateRequest,
+    ) -> Result<NodeUpdateResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("NodeUpdateRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.NODE.UPDATE",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<NodeUpdateResponse>(&payload)
+    }
+
+    /// Sets a node's roles via `$AB.API.NODE.ROLES` (admin permission).
+    pub async fn set_node_roles(
+        &self,
+        req: &NodeRolesRequest,
+    ) -> Result<NodeRolesResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("NodeRolesRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.NODE.ROLES",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<NodeRolesResponse>(&payload)
     }
 
     /// Promotes one or more nodes into the consensus voter set via
@@ -671,6 +759,24 @@ impl Client {
             )
             .await?;
         parse_json_or_error::<ShardForceEndPlanResponse>(&payload)
+    }
+
+    /// Starts a paced shard rebalance via `$AB.API.SHARD.REBALANCE` (admin
+    /// permission).
+    pub async fn rebalance_shards(
+        &self,
+        req: &ShardRebalanceRequest,
+    ) -> Result<ShardRebalanceResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("ShardRebalanceRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.SHARD.REBALANCE",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<ShardRebalanceResponse>(&payload)
     }
 
     /// Abandons an unfenced superseded epoch via `$AB.API.SHARD.ABANDON_EPOCH`

@@ -86,6 +86,7 @@ fn build_view(applied: Slot, nodes: BTreeMap<NodeId, NodeView>) -> Arc<RegistryV
             voters: vec![ReplicaId(1)],
             elected: Slot(1),
             change: None,
+            rebalance: None,
         }),
         nodes: Arc::new(nodes),
         keys: Arc::new(BTreeMap::new()),
@@ -2265,7 +2266,7 @@ async fn try_send_waits_for_up_announcement_when_event_queue_is_full() {
 /// `answer_join` must release its handshake slot so honest handshakes proceed.
 #[tokio::test]
 async fn handshake_pool_evicts_silent_upgrades_and_bounds_join_holds() {
-    use autobus_core::wire::JoinRequest;
+    use autobus_core::wire::{JoinRequest, SeedRequest};
     use autobus_nats::dial_join;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -2420,14 +2421,14 @@ async fn handshake_pool_evicts_silent_upgrades_and_bounds_join_holds() {
     .await
     .expect("control queue filled by outbound HandshakeFailed");
 
-    let req = JoinRequest {
+    let req = SeedRequest::Join(JoinRequest {
         cluster: CLUSTER,
         token: autobus_core::id::TokenId([1; 16]),
         secret: [0x11; 32],
         url: "ws://127.0.0.1:9".into(),
         zone: None,
         roles: Roles::ALL,
-    };
+    });
     // Join must fail within handshake_timeout (1s), nowhere near join_timeout (30s).
     let join_res = tokio::time::timeout(
         Duration::from_secs(10),
@@ -3088,6 +3089,7 @@ async fn handshake_error_hygiene_refuted_future_boot_ingress_drop_config_errors_
                 voters: vec![ReplicaId(1)],
                 elected: Slot(1),
                 change: None,
+                rebalance: None,
             }),
             nodes: Arc::new(nodes),
             keys: Arc::new(BTreeMap::new()),

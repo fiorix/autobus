@@ -1,7 +1,7 @@
 //! How further nodes come in: join tokens and the identities they grant.
 
 use autobus_core::id::{ClientKey, ClusterId, NodeId, NodeKey, ReplicaId, Roles, Slot, TokenId};
-use autobus_core::registry::{Applied, Genesis, Outcome, Rejected};
+use autobus_core::registry::{Applied, Genesis, MAX_TOKEN_LIFE_MS, Outcome, Rejected};
 use sha2::{Digest, Sha256};
 
 use crate::apply::{Changes, describes_node};
@@ -80,7 +80,9 @@ impl State {
     ) -> Outcome {
         self.require_admin(&request.by)?;
         if let Some(token) = self.tokens.get(&id) {
-            return if token.answers(&request) {
+            return if token.uses == 0 {
+                Err(Rejected::TokenRefused)
+            } else if token.answers(&request) {
                 Ok(Applied::TokenCreate)
             } else {
                 Err(Rejected::Invalid)
@@ -93,6 +95,9 @@ impl State {
         // of its creation from a new one.
         if request.expires_ms <= self.clock.time_ms {
             return Err(Rejected::TokenRefused);
+        }
+        if request.expires_ms > self.last_expiry_ms() {
+            return Err(Rejected::Invalid);
         }
         let token = Token {
             by: request.by,
@@ -107,8 +112,17 @@ impl State {
         Ok(Applied::TokenCreate)
     }
 
+    /// The latest registry time at which a token that is made now can expire.
+    pub(crate) fn last_expiry_ms(&self) -> u64 {
+        self.clock.time_ms.saturating_add(MAX_TOKEN_LIFE_MS)
+    }
+
     /// Leaves a token no uses. It stays until it expires, so that a late
     /// copy of its creation makes no new one.
+    ///
+    /// The creation can also be on its way still. Whoever asked for it went
+    /// by a registry time that has passed, so it has expired by the time that
+    /// one asked for now would, and until then the revocation is on record.
     pub(crate) fn revoke_token(
         &mut self,
         by: &ClientKey,
@@ -116,7 +130,11 @@ impl State {
         changes: &mut Changes,
     ) -> Outcome {
         self.require_admin(by)?;
-        let token = self.tokens.get_mut(&id).ok_or(Rejected::TokenRefused)?;
+        let revoked = Token::never_made(*by, self.last_expiry_ms());
+        let token = self.tokens.entry(id).or_insert_with(|| {
+            changes.tokens = true;
+            revoked
+        });
         changes.tokens |= token.uses_left > 0;
         token.uses_left = 0;
         Ok(Applied::RevokeToken)
@@ -188,6 +206,25 @@ impl State {
 }
 
 impl Token {
+    /// What stands for a token that was revoked before it was made. Every
+    /// other one began with a use.
+    fn never_made(by: ClientKey, expires_ms: u64) -> Self {
+        Self {
+            by,
+            secret_sha256: [0; 32],
+            uses: 0,
+            roles: Roles::NONE,
+            expires_ms,
+            uses_left: 0,
+        }
+    }
+
+    /// Whether the registry can hold it at `now_ms`, if none that is made now
+    /// can last beyond `last_ms`.
+    pub(crate) fn is_possible(&self, now_ms: u64, last_ms: u64) -> bool {
+        now_ms < self.expires_ms && self.expires_ms <= last_ms && self.uses_left <= self.uses
+    }
+
     /// Whether it is what `request` asked for, by the terms it began with.
     fn answers(&self, request: &TokenRequest) -> bool {
         self.by == request.by

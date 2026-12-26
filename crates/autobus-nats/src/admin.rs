@@ -11,9 +11,9 @@ use autobus_core::id::{
 use autobus_core::range::{LossRange, OffsetRange, retained, union, without};
 use autobus_core::registry::{
     Abandoned, Concern, Decision, EpochView, ExpectedState, FenceReceipt, ForcedLoss, IdHold,
-    Location, NodeState, NodeView, Phase, RegistryView, Rejected, RepairReceipt, ReviewedEnd,
-    Settings, SettingsChange, ShardView, StopEvidence, TailReport, TokenView, Trimmed, VoterChange,
-    WriteCap, keeps_seat,
+    KeyView, Location, MAX_KEY_NAME, NodeChange, NodeState, NodeView, Phase, Rebalance,
+    RegistryView, Rejected, RepairReceipt, ReviewedEnd, Settings, SettingsChange, ShardView,
+    StopEvidence, TailReport, TokenView, Trimmed, VoterChange, WriteCap, keeps_seat,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -240,19 +240,21 @@ impl From<&Settings> for ClusterSettingsInfo {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ConcernInfo {
     /// Machine-readable concern kind (`"too_few_stores"`, `"no_sequencer"`,
-    /// `"no_majority"`, `"replication"`, `"shorter_retention"`, `"unfinished"`,
-    /// `"hides_last_copy"`, `"takes_last_copy"`, `"has_copies"`).
+    /// `"fewer_zones"`, `"no_majority"`, `"replication"`, `"shorter_retention"`,
+    /// `"unfinished"`, `"hides_last_copy"`, `"takes_last_copy"`, `"has_copies"`).
     pub kind: String,
     /// Whether retrying the command with `force: true` passes over this
     /// concern.
     pub forceable: bool,
     /// Operator-readable sentence explaining the concern with its numbers.
     pub description: String,
-    /// Remaining eligible nodes or up voters (`"too_few_stores"`,
-    /// `"no_majority"`).
+    /// Remaining eligible nodes, zones, up voters, or fewest copies left on up
+    /// nodes (`"too_few_stores"`, `"fewer_zones"`, `"no_majority"`,
+    /// `"has_copies"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left: Option<u32>,
-    /// Required nodes or majority voters (`"too_few_stores"`, `"no_majority"`).
+    /// Required nodes, zones, or majority voters (`"too_few_stores"`,
+    /// `"fewer_zones"`, `"no_majority"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub need: Option<u32>,
     /// Current replication factor (`"replication"`).
@@ -296,6 +298,20 @@ impl From<Concern> for ConcernInfo {
                 description: "no active, up node with the sequencer role would remain to sequence shards; retry with force to override".to_owned(),
                 left: None,
                 need: None,
+                now: None,
+                now_ms: None,
+                shards: None,
+                for_ms: None,
+            },
+            Concern::FewerZones { left, need } => Self {
+                kind: "fewer_zones".to_owned(),
+                forceable,
+                description: format!(
+                    "only {left} placement {} with eligible storage nodes would remain, fewer than the {need} needed to keep replicas across zones; retry with force to override",
+                    if left == 1 { "zone" } else { "zones" }
+                ),
+                left: Some(left),
+                need: Some(need),
                 now: None,
                 now_ms: None,
                 shards: None,
@@ -383,21 +399,36 @@ impl From<Concern> for ConcernInfo {
                 shards: Some(shards),
                 for_ms: None,
             },
-            Concern::HasCopies { shards, for_ms } => {
+            Concern::HasCopies {
+                shards,
+                left,
+                for_ms,
+            } => {
                 let noun = if shards == 1 { "shard" } else { "shards" };
+                let copies_clause = match left {
+                    0 => {
+                        "0 copies would stay on up nodes, so at least one record would have no copy left"
+                            .to_owned()
+                    }
+                    1 => {
+                        "only 1 copy would stay of at least one record on up nodes, so one more failure loses it"
+                            .to_owned()
+                    }
+                    n => format!("at least {n} copies would stay on other up nodes"),
+                };
                 let description = match for_ms {
                     Some(ms) => format!(
-                        "this node still holds retained copies on {shards} {noun} (others have them too, and the last of them is trimmed in about {ms} ms); retry with force to override"
+                        "this node still holds retained copies on {shards} {noun} ({copies_clause}; the last of them is trimmed in about {ms} ms); retry with force to override"
                     ),
                     None => format!(
-                        "this node still holds retained copies on {shards} {noun} (others have them too); no time is known because at least one shard has no open epoch, so such records go only once the shard has one again; retry with force to override"
+                        "this node still holds retained copies on {shards} {noun} ({copies_clause}; no time is known because at least one shard has no open epoch, so such records go only once the shard has one again); retry with force to override"
                     ),
                 };
                 Self {
                     kind: "has_copies".to_owned(),
                     forceable,
                     description,
-                    left: None,
+                    left: Some(left),
                     need: None,
                     now: None,
                     now_ms: None,
@@ -455,6 +486,37 @@ impl From<&VoterChange> for VoterChangeInfo {
     }
 }
 
+/// Progress of the latest operator-started shard rebalance reported by
+/// `$AB.API.INFO`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RebalanceInfo {
+    /// `true` while the rebalance is still stepping through shards.
+    pub running: bool,
+    /// Registry slot that started this rebalance (`Rebalance::started`).
+    pub started_slot: u64,
+    /// Next shard index to inspect (`Rebalance::next`), omitted once finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_shard: Option<u32>,
+    /// Number of shards already checked (`0..=total_shards`).
+    pub checked_shards: u32,
+    /// Total shard count of the cluster (`ClusterView::shard_count`).
+    pub total_shards: u32,
+}
+
+impl RebalanceInfo {
+    fn from_rebalance(rebalance: Rebalance, shard_count: u32) -> Self {
+        let next_shard = rebalance.next.map(|s| s.0);
+        let checked_shards = next_shard.map_or(shard_count, |n| n.min(shard_count));
+        Self {
+            running: next_shard.is_some(),
+            started_slot: rebalance.started.0,
+            next_shard,
+            checked_shards,
+            total_shards: shard_count,
+        }
+    }
+}
+
 /// JSON reply payload for `$AB.API.INFO`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ClusterInfoResponse {
@@ -495,6 +557,9 @@ pub struct ClusterInfoResponse {
     pub settings: ClusterSettingsInfo,
     /// Summary of planned, running, and stalled shard moves.
     pub moves: MovesInfo,
+    /// Progress of the latest operator-started shard rebalance, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebalance: Option<RebalanceInfo>,
     /// Total registered nodes in the view.
     pub node_count: usize,
     /// Active join tokens still able to admit.
@@ -525,6 +590,10 @@ pub fn build_cluster_info(view: &RegistryView) -> ClusterInfoResponse {
         may_start: raw_moves.may_start(&view.cluster.settings),
         has_place: view.has_place(),
     };
+    let rebalance = view
+        .cluster
+        .rebalance
+        .map(|r| RebalanceInfo::from_rebalance(r, view.cluster.shard_count));
     ClusterInfoResponse {
         cluster_id: view.cluster.cluster_id.to_string(),
         cluster_version: view.cluster.cluster_version,
@@ -548,6 +617,7 @@ pub fn build_cluster_info(view: &RegistryView) -> ClusterInfoResponse {
         voter_change: view.cluster.change.as_ref().map(VoterChangeInfo::from),
         settings: ClusterSettingsInfo::from(&view.cluster.settings),
         moves,
+        rebalance,
         node_count: view.nodes.len(),
         active_tokens: view.tokens.len(),
     }
@@ -686,6 +756,371 @@ pub struct ConfigSetResponse {
     /// `follow_interval_ms`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+/// JSON request payload for `$AB.API.NODE.UPDATE`.
+///
+/// Only named fields (`url`, `zone`, `weight`) are changed. For `zone`, a
+/// string sets the zone, `null` removes the zone, and omitting `"zone"` leaves
+/// it unchanged.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeUpdateRequest {
+    /// Permanent node ID to update.
+    pub node: u64,
+    /// Optional expected last node-change slot (`NodeView::changed`); when
+    /// omitted, the edge reads `view.nodes[node].changed` from
+    /// `Backend::registry()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<u64>,
+    /// Whether to pass over forceable safety concerns.
+    #[serde(default)]
+    pub force: bool,
+    /// When `true`, rehearse the command via `Backend::rehearse` without
+    /// proposing any change.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// New advertised URL (dial-back verified under the node's key before
+    /// proposing). Omit to leave unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// New placement zone: `Some(Some(z))` sets the zone, `Some(None)`
+    /// (`"zone": null`) removes it, `None` (omitted) leaves it unchanged.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub zone: Option<Option<String>>,
+    /// New placement weight (`0..=64`). Omit to leave unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u32>,
+}
+
+impl NodeUpdateRequest {
+    /// Converts the requested metadata updates into a registry [`NodeChange`].
+    pub fn to_node_change(&self) -> NodeChange {
+        NodeChange {
+            url: self.url.clone(),
+            zone: self.zone.clone(),
+            weight: self.weight,
+            roles: None,
+        }
+    }
+}
+
+/// JSON reply payload for `$AB.API.NODE.UPDATE`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeUpdateResponse {
+    /// `true` when this reply came from `dry_run` (nothing was proposed or changed).
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Permanent node ID.
+    pub node: u64,
+    /// The `expect` slot used for the command (`NodeView::changed`).
+    pub expect: u64,
+    /// Resulting node-change slot (`Applied::UpdateNode::changed`), omitted on
+    /// `dry_run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_slot: Option<u64>,
+}
+
+/// JSON request payload for `$AB.API.NODE.ROLES`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeRolesRequest {
+    /// Permanent node ID whose roles are changing.
+    pub node: u64,
+    /// Complete set of roles the node is to hold (`"storage"`, `"sequencer"`).
+    pub roles: Vec<String>,
+    /// Optional expected last node-change slot (`NodeView::changed`); when
+    /// omitted, the edge reads `view.nodes[node].changed` from
+    /// `Backend::registry()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<u64>,
+    /// Whether to pass over forceable safety concerns.
+    #[serde(default)]
+    pub force: bool,
+    /// When `true`, rehearse the command via `Backend::rehearse` without
+    /// proposing any change.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Validated fields extracted from [`NodeRolesRequest`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ParsedNodeRoles {
+    /// Target permanent node ID.
+    pub node: NodeId,
+    /// Canonical non-empty role set.
+    pub roles: Roles,
+    /// Optional caller-supplied expected node-change slot.
+    pub expect: Option<Slot>,
+    /// Whether to pass over forceable safety concerns.
+    pub force: bool,
+    /// Whether to rehearse without proposing.
+    pub dry_run: bool,
+}
+
+impl NodeRolesRequest {
+    /// Parses and validates role strings into [`ParsedNodeRoles`].
+    pub fn parse_and_validate(&self) -> Result<ParsedNodeRoles, String> {
+        let roles = parse_roles(&self.roles)?;
+        Ok(ParsedNodeRoles {
+            node: NodeId(self.node),
+            roles,
+            expect: self.expect.map(Slot),
+            force: self.force,
+            dry_run: self.dry_run,
+        })
+    }
+}
+
+/// JSON reply payload for `$AB.API.NODE.ROLES`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeRolesResponse {
+    /// `true` when this reply came from `dry_run` (nothing was proposed or changed).
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Permanent node ID.
+    pub node: u64,
+    /// The `expect` slot used for the command (`NodeView::changed`).
+    pub expect: u64,
+    /// Canonical roles applied to the node.
+    pub roles: Vec<String>,
+    /// Resulting node-change slot (`Applied::UpdateNode::changed`), omitted on
+    /// `dry_run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_slot: Option<u64>,
+}
+
+/// JSON request payload for `$AB.API.KEY.ADD`.
+///
+/// Sets the complete set of permissions for `key` (not only new ones).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyAddRequest {
+    /// NATS user public NKey (`U...`).
+    pub key: String,
+    /// Complete list of permissions the key is to have (`"publish"`, `"read"`,
+    /// `"admin"`). Must be non-empty; use `$AB.API.KEY.REVOKE` to revoke.
+    pub permissions: Vec<String>,
+    /// Optional human label (`1..=64` UTF-8 bytes); omitting preserves any
+    /// existing label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional expected last key-change slot (`KeyView::changed`, or `0` for
+    /// a new key); when omitted, the edge reads `view.keys[key].changed`
+    /// (including revoked keys on record) from `Backend::registry()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<u64>,
+    /// When `true`, rehearse the command via `Backend::rehearse` without
+    /// proposing any change.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Validated fields extracted from [`KeyAddRequest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedKeyAdd {
+    /// Decoded client key.
+    pub key: ClientKey,
+    /// Canonical encoded public key (`U...`).
+    pub encoded_key: String,
+    /// Complete permission set to assign.
+    pub permissions: Permissions,
+    /// Optional validated label.
+    pub name: Option<String>,
+    /// Optional caller-supplied expected change slot.
+    pub expect: Option<Slot>,
+    /// Whether to rehearse without proposing.
+    pub dry_run: bool,
+}
+
+impl KeyAddRequest {
+    /// Parses and validates key, permissions, and optional label.
+    pub fn parse_and_validate(&self) -> Result<ParsedKeyAdd, String> {
+        let key = decode_user_public_key(&self.key).map_err(|e| e.to_string())?;
+        let permissions = parse_permissions(&self.permissions)?;
+        if let Some(ref name) = self.name
+            && (name.is_empty() || name.len() > MAX_KEY_NAME)
+        {
+            return Err(format!(
+                "key name must be between 1 and {MAX_KEY_NAME} bytes"
+            ));
+        }
+        Ok(ParsedKeyAdd {
+            key,
+            encoded_key: encode_user_public_key(key),
+            permissions,
+            name: self.name.clone(),
+            expect: self.expect.map(Slot),
+            dry_run: self.dry_run,
+        })
+    }
+}
+
+/// JSON reply payload for `$AB.API.KEY.ADD`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct KeyAddResponse {
+    /// `true` when this reply came from `dry_run` (nothing was proposed or changed).
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Canonical NATS user public NKey (`U...`).
+    pub key: String,
+    /// Complete permissions granted to the key.
+    pub permissions: Vec<String>,
+    /// Optional label passed in the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The `expect` slot used for the command (`KeyView::changed`).
+    pub expect: u64,
+    /// Resulting key-change slot (`Applied::SetKey::changed`), omitted on
+    /// `dry_run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_slot: Option<u64>,
+}
+
+/// JSON request payload for `$AB.API.KEY.REVOKE`.
+///
+/// Removes all permissions from `key` (`Permissions::NONE`). Never accepts
+/// `force`: revoking the last active admin key is always refused.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyRevokeRequest {
+    /// NATS user public NKey (`U...`) to revoke.
+    pub key: String,
+    /// Optional expected last key-change slot (`KeyView::changed`, or `0` if
+    /// never recorded); when omitted, the edge reads `view.keys[key].changed`
+    /// from `Backend::registry()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<u64>,
+    /// When `true`, rehearse the command via `Backend::rehearse` without
+    /// proposing any change.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Validated fields extracted from [`KeyRevokeRequest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedKeyRevoke {
+    /// Decoded client key.
+    pub key: ClientKey,
+    /// Canonical encoded public key (`U...`).
+    pub encoded_key: String,
+    /// Optional caller-supplied expected change slot.
+    pub expect: Option<Slot>,
+    /// Whether to rehearse without proposing.
+    pub dry_run: bool,
+}
+
+impl KeyRevokeRequest {
+    /// Parses and validates the target NKey.
+    pub fn parse_and_validate(&self) -> Result<ParsedKeyRevoke, String> {
+        let key = decode_user_public_key(&self.key).map_err(|e| e.to_string())?;
+        Ok(ParsedKeyRevoke {
+            key,
+            encoded_key: encode_user_public_key(key),
+            expect: self.expect.map(Slot),
+            dry_run: self.dry_run,
+        })
+    }
+}
+
+/// JSON reply payload for `$AB.API.KEY.REVOKE`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct KeyRevokeResponse {
+    /// `true` when this reply came from `dry_run` (nothing was proposed or changed).
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Canonical NATS user public NKey (`U...`).
+    pub key: String,
+    /// The `expect` slot used for the command (`KeyView::changed`).
+    pub expect: u64,
+    /// Resulting key-change slot (`Applied::SetKey::changed`), omitted on
+    /// `dry_run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_slot: Option<u64>,
+}
+
+/// JSON request payload for `$AB.API.TOKEN.REVOKE`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenRevokeRequest {
+    /// Public join token identifier (32 lowercase hex characters).
+    pub token_id: String,
+    /// When `true`, rehearse the command via `Backend::rehearse` without
+    /// proposing any change.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Validated fields extracted from [`TokenRevokeRequest`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ParsedTokenRevoke {
+    /// Parsed token identifier.
+    pub token: TokenId,
+    /// Whether to rehearse without proposing.
+    pub dry_run: bool,
+}
+
+impl TokenRevokeRequest {
+    /// Parses and validates `token_id`.
+    pub fn parse_and_validate(&self) -> Result<ParsedTokenRevoke, String> {
+        let bytes = parse_lower_hex::<16>(&self.token_id)
+            .ok_or_else(|| "token_id must be 32 lowercase hex digits".to_owned())?;
+        Ok(ParsedTokenRevoke {
+            token: TokenId(bytes),
+            dry_run: self.dry_run,
+        })
+    }
+}
+
+/// JSON reply payload for `$AB.API.TOKEN.REVOKE`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TokenRevokeResponse {
+    /// `true` when this reply came from `dry_run` (nothing was proposed or changed).
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Public token identifier.
+    pub token_id: String,
+}
+
+/// JSON request payload for `$AB.API.SHARD.REBALANCE`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShardRebalanceRequest {
+    /// Optional expected slot of the previous rebalance
+    /// (`ClusterView::rebalance.started`, or `0` when none has run); when
+    /// omitted, the edge reads it from `Backend::registry()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<u64>,
+    /// When `true`, rehearse the command via `Backend::rehearse` without
+    /// proposing any change.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// JSON reply payload for `$AB.API.SHARD.REBALANCE`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ShardRebalanceResponse {
+    /// `true` when this reply came from `dry_run` (nothing was proposed or changed).
+    #[serde(default)]
+    pub dry_run: bool,
+    /// The `expect` slot used for the command.
+    pub expect: u64,
+    /// Slot that started this rebalance (`Applied::Rebalance::started`),
+    /// omitted on `dry_run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_slot: Option<u64>,
 }
 
 /// JSON request payload for `$AB.API.NODE.DRAIN`.
@@ -1223,6 +1658,8 @@ pub struct TokenListRequest {
 pub struct TokenInfo {
     /// Public token identifier (32 lowercase hex characters).
     pub token_id: String,
+    /// Admin NKey (`U...`) that created this token.
+    pub by: String,
     /// Registry time in milliseconds at which the token stops admitting.
     pub expires_ms: u64,
     /// Remaining node admissions allowed by this token.
@@ -1345,6 +1782,7 @@ pub fn build_token_list(
 fn build_token_info(token_id: TokenId, token: &TokenView) -> TokenInfo {
     TokenInfo {
         token_id: token_id.to_string(),
+        by: encode_user_public_key(token.by),
         expires_ms: token.expires_ms,
         uses_left: token.uses_left,
         roles: roles_to_strings(token.roles),
@@ -1362,15 +1800,29 @@ pub struct KeyListRequest {
     /// Maximum number of keys to return in this page (`>= 1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+    /// When `true`, include revoked keys (`permissions: []`) kept on record
+    /// along with their last change slot. Defaults to `false`.
+    #[serde(default)]
+    pub include_revoked: bool,
 }
 
-/// One active client key entry returned by `$AB.API.KEY.LIST`.
+/// One client key entry returned by `$AB.API.KEY.LIST`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct KeyInfo {
     /// NATS user public NKey (`U...`).
     pub key: String,
-    /// Permissions granted to this key (`"publish"`, `"read"`, `"admin"`).
+    /// Permissions granted to this key (`"publish"`, `"read"`, `"admin"`),
+    /// empty when the key is revoked.
     pub permissions: Vec<String>,
+    /// Optional human label assigned to the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Admin NKey (`U...`) that last changed this key, omitted for the
+    /// bootstrap key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// Registry slot that created or last changed this key (`KeyView::changed`).
+    pub changed_slot: u64,
 }
 
 /// JSON reply payload for `$AB.API.KEY.LIST`.
@@ -1425,10 +1877,11 @@ pub fn build_key_list(
         .keys
         .iter()
         .filter(|(key, _)| after_key.is_none_or(|a| **key > a))
+        .filter(|(_, kv)| req.include_revoked || kv.permissions != Permissions::NONE)
         .peekable();
 
-    while let Some((&client_key, &perms)) = iter.next() {
-        let info = build_key_info(client_key, perms);
+    while let Some((&client_key, key_view)) = iter.next() {
+        let info = build_key_info(client_key, key_view);
         let item_len = serde_json::to_vec(&info)
             .expect("KeyInfo serialization cannot fail")
             .len();
@@ -1477,10 +1930,13 @@ pub fn build_key_list(
     Ok(resp)
 }
 
-fn build_key_info(key: ClientKey, perms: Permissions) -> KeyInfo {
+fn build_key_info(key: ClientKey, key_view: &KeyView) -> KeyInfo {
     KeyInfo {
         key: encode_user_public_key(key),
-        permissions: permissions_to_strings(perms),
+        permissions: permissions_to_strings(key_view.permissions),
+        name: key_view.name.clone(),
+        by: key_view.by.map(encode_user_public_key),
+        changed_slot: key_view.changed.0,
     }
 }
 
@@ -4352,6 +4808,27 @@ pub fn roles_to_strings(roles: Roles) -> Vec<String> {
     out
 }
 
+/// Parses permission names (`"publish"`, `"read"`, `"admin"`) into a non-empty
+/// [`Permissions`] bit set.
+pub fn parse_permissions(names: &[String]) -> Result<Permissions, String> {
+    if names.is_empty() {
+        return Err("at least one permission (publish, read, admin) is required".into());
+    }
+    let mut perms = Permissions::NONE;
+    for raw in names {
+        match raw.trim() {
+            "publish" => perms = perms.union(Permissions::PUBLISH),
+            "read" => perms = perms.union(Permissions::READ),
+            "admin" => perms = perms.union(Permissions::ADMIN),
+            other => return Err(format!("unknown permission {other:?}")),
+        }
+    }
+    if perms == Permissions::NONE {
+        return Err("at least one permission (publish, read, admin) is required".into());
+    }
+    Ok(perms)
+}
+
 /// Formats a [`Permissions`] bit set into canonical permission strings.
 pub fn permissions_to_strings(perms: Permissions) -> Vec<String> {
     let mut out = Vec::new();
@@ -4659,6 +5136,7 @@ mod tests {
         });
 
         let mut tokens = BTreeMap::new();
+        let token_creator = ClientKey([0x11; 32]);
         for (idx, uses_left, roles) in [
             (0x10u8, 2, Roles::ALL),
             (0x20u8, 0, Roles::STORAGE),
@@ -4669,6 +5147,7 @@ mod tests {
             tokens.insert(
                 TokenId([idx; 16]),
                 TokenView {
+                    by: token_creator,
                     secret_sha256: [idx.wrapping_add(0x11); 32],
                     expires_ms: 999_000 + u64::from(idx),
                     uses_left,
@@ -4678,14 +5157,51 @@ mod tests {
         }
 
         let mut keys = BTreeMap::new();
-        keys.insert(ClientKey([0x11; 32]), Permissions::ALL);
-        keys.insert(ClientKey([0x22; 32]), Permissions::PUBLISH);
-        keys.insert(ClientKey([0x33; 32]), Permissions::READ);
+        keys.insert(
+            ClientKey([0x11; 32]),
+            KeyView {
+                permissions: Permissions::ALL,
+                name: Some("bootstrap".into()),
+                by: None,
+                changed: Slot(1),
+            },
+        );
+        keys.insert(
+            ClientKey([0x22; 32]),
+            KeyView {
+                permissions: Permissions::PUBLISH,
+                name: Some("writer".into()),
+                by: Some(ClientKey([0x11; 32])),
+                changed: Slot(10),
+            },
+        );
+        keys.insert(
+            ClientKey([0x33; 32]),
+            KeyView {
+                permissions: Permissions::READ,
+                name: None,
+                by: Some(ClientKey([0x11; 32])),
+                changed: Slot(11),
+            },
+        );
         keys.insert(
             ClientKey([0x44; 32]),
-            Permissions::PUBLISH.union(Permissions::READ),
+            KeyView {
+                permissions: Permissions::PUBLISH.union(Permissions::READ),
+                name: Some("worker".into()),
+                by: Some(ClientKey([0x11; 32])),
+                changed: Slot(12),
+            },
         );
-        keys.insert(ClientKey([0x55; 32]), Permissions::ADMIN);
+        keys.insert(
+            ClientKey([0x55; 32]),
+            KeyView {
+                permissions: Permissions::ADMIN,
+                name: Some("ops".into()),
+                by: Some(ClientKey([0x11; 32])),
+                changed: Slot(13),
+            },
+        );
 
         RegistryView {
             applied: Slot(30),
@@ -4708,6 +5224,7 @@ mod tests {
                     effective: Some(Slot(35)),
                     cancelled: false,
                 }),
+                rebalance: None,
             }),
             nodes: Arc::new(nodes),
             keys: Arc::new(keys),
@@ -5115,6 +5632,7 @@ mod tests {
             &KeyListRequest {
                 after: None,
                 limit: Some(2),
+                include_revoked: false,
             },
             1 << 20,
         )
@@ -5125,7 +5643,13 @@ mod tests {
             expected_keys[0..2]
         );
         assert_eq!(p1.keys[0].permissions, vec!["publish", "read", "admin"]);
+        assert_eq!(p1.keys[0].name.as_deref(), Some("bootstrap"));
+        assert_eq!(p1.keys[0].by, None);
+        assert_eq!(p1.keys[0].changed_slot, 1);
         assert_eq!(p1.keys[1].permissions, vec!["publish"]);
+        assert_eq!(p1.keys[1].name.as_deref(), Some("writer"));
+        assert_eq!(p1.keys[1].by.as_deref(), Some(expected_keys[0].as_str()));
+        assert_eq!(p1.keys[1].changed_slot, 10);
         assert_eq!(p1.next_cursor.as_deref(), Some(expected_keys[1].as_str()));
 
         let p2 = build_key_list(
@@ -5133,6 +5657,7 @@ mod tests {
             &KeyListRequest {
                 after: p1.next_cursor.clone(),
                 limit: Some(2),
+                include_revoked: false,
             },
             1 << 20,
         )
@@ -5150,6 +5675,7 @@ mod tests {
             &KeyListRequest {
                 after: p2.next_cursor.clone(),
                 limit: Some(2),
+                include_revoked: false,
             },
             1 << 20,
         )
@@ -5164,7 +5690,7 @@ mod tests {
         // Byte-budget pagination under a tight cap.
         let mut collected = Vec::new();
         let mut cursor = None;
-        let tiny_limit = 340;
+        let tiny_limit = 460;
         let mut pages = 0;
         for _ in 0..10 {
             let page = build_key_list(
@@ -5172,6 +5698,7 @@ mod tests {
                 &KeyListRequest {
                     after: cursor,
                     limit: None,
+                    include_revoked: false,
                 },
                 tiny_limit,
             )
@@ -5200,6 +5727,7 @@ mod tests {
                 &KeyListRequest {
                     after: None,
                     limit: Some(0),
+                    include_revoked: false,
                 },
                 1 << 20
             ),
@@ -5211,6 +5739,7 @@ mod tests {
                 &KeyListRequest {
                     after: Some("not-an-nkey".into()),
                     limit: None,
+                    include_revoked: false,
                 },
                 1 << 20
             ),
@@ -5222,6 +5751,7 @@ mod tests {
                 &KeyListRequest {
                     after: Some(expected_keys[0].to_ascii_lowercase()),
                     limit: None,
+                    include_revoked: false,
                 },
                 1 << 20
             ),
@@ -6724,6 +7254,7 @@ mod tests {
                 voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
                 elected: Slot(1),
                 change: None,
+                rebalance: None,
                 settings: Settings::default(),
             }),
             nodes: Arc::new(nodes),
@@ -7271,6 +7802,7 @@ mod tests {
                 voters: vec![ReplicaId(1)],
                 elected: Slot(1),
                 change: None,
+                rebalance: None,
                 settings: Settings::default(),
             }),
             nodes: Arc::new(nodes),
@@ -7514,6 +8046,7 @@ mod tests {
                 voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
                 elected: Slot(1),
                 change: None,
+                rebalance: None,
                 settings: Settings::default(),
             }),
             nodes: Arc::new(nodes),
@@ -8169,6 +8702,7 @@ mod tests {
                 voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
                 elected: Slot(1),
                 change: None,
+                rebalance: None,
                 settings: Settings::default(),
             }),
             nodes: Arc::new(nodes),
@@ -8992,5 +9526,283 @@ mod tests {
         assert_eq!(list.shards[0].move_waiting_for.as_deref(), Some("node"));
         assert!(!list.shards[2].has_to_move);
         assert_eq!(list.shards[2].move_waiting_for, None);
+    }
+
+    #[test]
+    fn node_update_zone_tri_state_and_new_request_validators() {
+        // 1. NODE.UPDATE distinguishes missing "zone", "zone": null, and "zone": "az-a".
+        let omitted: NodeUpdateRequest =
+            serde_json::from_str(r#"{"node":2,"weight":10}"#).expect("omitted zone");
+        assert_eq!(omitted.zone, None);
+        assert_eq!(omitted.weight, Some(10));
+        let omitted_json = serde_json::to_string(&omitted).expect("ser");
+        assert!(!omitted_json.contains("zone"), "json={omitted_json}");
+
+        let cleared: NodeUpdateRequest =
+            serde_json::from_str(r#"{"node":2,"zone":null}"#).expect("null zone");
+        assert_eq!(cleared.zone, Some(None));
+        let cleared_json = serde_json::to_string(&cleared).expect("ser");
+        assert!(
+            cleared_json.contains(r#""zone":null"#),
+            "json={cleared_json}"
+        );
+        let cleared_rt: NodeUpdateRequest = serde_json::from_str(&cleared_json).expect("rt");
+        assert_eq!(cleared_rt.zone, Some(None));
+
+        let set_zone: NodeUpdateRequest =
+            serde_json::from_str(r#"{"node":2,"zone":"us-east-1a"}"#).expect("set zone");
+        assert_eq!(set_zone.zone, Some(Some("us-east-1a".to_owned())));
+        assert_eq!(
+            set_zone.to_node_change(),
+            NodeChange {
+                url: None,
+                zone: Some(Some("us-east-1a".to_owned())),
+                weight: None,
+                roles: None,
+            }
+        );
+
+        // Unknown field "roles" is rejected on NODE.UPDATE.
+        assert!(
+            serde_json::from_str::<NodeUpdateRequest>(r#"{"node":2,"roles":["storage"]}"#).is_err()
+        );
+
+        // 2. NODE.ROLES accepts valid roles and rejects empty/unknown roles.
+        let roles_ok = NodeRolesRequest {
+            node: 2,
+            roles: vec!["storage".into()],
+            expect: Some(7),
+            force: true,
+            dry_run: false,
+        }
+        .parse_and_validate()
+        .expect("roles ok");
+        assert_eq!(roles_ok.roles, Roles::STORAGE);
+        assert!(
+            NodeRolesRequest {
+                node: 2,
+                roles: Vec::new(),
+                expect: None,
+                force: false,
+                dry_run: false,
+            }
+            .parse_and_validate()
+            .is_err()
+        );
+
+        // 3. KEY.ADD validates NKey, non-empty permissions, and 1..=64 byte name.
+        let sample_key = encode_user_public_key(ClientKey([0x42; 32]));
+        let ka = KeyAddRequest {
+            key: sample_key.clone(),
+            permissions: vec!["publish".into(), "read".into()],
+            name: Some("ingester".into()),
+            expect: Some(9),
+            dry_run: false,
+        }
+        .parse_and_validate()
+        .expect("key add ok");
+        assert_eq!(
+            ka.permissions,
+            Permissions::PUBLISH.union(Permissions::READ)
+        );
+        assert_eq!(ka.name.as_deref(), Some("ingester"));
+        assert!(
+            KeyAddRequest {
+                key: sample_key.clone(),
+                permissions: Vec::new(),
+                name: None,
+                expect: None,
+                dry_run: false,
+            }
+            .parse_and_validate()
+            .is_err()
+        );
+        assert!(
+            KeyAddRequest {
+                key: sample_key.clone(),
+                permissions: vec!["read".into()],
+                name: Some(String::new()),
+                expect: None,
+                dry_run: false,
+            }
+            .parse_and_validate()
+            .is_err()
+        );
+        assert!(
+            KeyAddRequest {
+                key: sample_key.clone(),
+                permissions: vec!["read".into()],
+                name: Some("x".repeat(MAX_KEY_NAME + 1)),
+                expect: None,
+                dry_run: false,
+            }
+            .parse_and_validate()
+            .is_err()
+        );
+
+        // 4. KEY.REVOKE never accepts "force".
+        assert!(
+            serde_json::from_str::<KeyRevokeRequest>(&format!(
+                r#"{{"key":"{sample_key}","force":true}}"#
+            ))
+            .is_err()
+        );
+
+        // 5. TOKEN.REVOKE requires 32 lowercase hex chars.
+        assert!(
+            TokenRevokeRequest {
+                token_id: "aa".repeat(16),
+                dry_run: false,
+            }
+            .parse_and_validate()
+            .is_ok()
+        );
+        assert!(
+            TokenRevokeRequest {
+                token_id: "AA".repeat(16),
+                dry_run: false,
+            }
+            .parse_and_validate()
+            .is_err()
+        );
+
+        // 6. SHARD.REBALANCE accepts empty payload and explicit expect.
+        let rb: ShardRebalanceRequest = parse_optional_json_request(b"").expect("empty rebalance");
+        assert_eq!(rb, ShardRebalanceRequest::default());
+
+        // 7. Concern::FewerZones maps to forceable fewer_zones with counts.
+        let fz = ConcernInfo::from(Concern::FewerZones { left: 2, need: 3 });
+        assert_eq!(fz.kind, "fewer_zones");
+        assert!(fz.forceable);
+        assert_eq!(fz.left, Some(2));
+        assert_eq!(fz.need, Some(3));
+        assert!(fz.description.contains("2"));
+        assert!(fz.description.contains("3"));
+    }
+
+    #[test]
+    fn key_list_filters_revoked_by_default_and_info_reports_rebalance_progress() {
+        let mut view = sample_view();
+        let admin_key = ClientKey([0x11; 32]);
+        let revoked_mid = ClientKey([0x38; 32]);
+        let revoked_last = ClientKey([0x99; 32]);
+        {
+            let keys = Arc::make_mut(&mut view.keys);
+            keys.insert(
+                revoked_mid,
+                KeyView {
+                    permissions: Permissions::NONE,
+                    name: Some("retired-mid".into()),
+                    by: Some(admin_key),
+                    changed: Slot(22),
+                },
+            );
+            keys.insert(
+                revoked_last,
+                KeyView {
+                    permissions: Permissions::NONE,
+                    name: Some("retired-last".into()),
+                    by: Some(admin_key),
+                    changed: Slot(29),
+                },
+            );
+        }
+
+        // Default list excludes both revoked keys and emits no spurious trailing cursor.
+        let active_page =
+            build_key_list(&view, &KeyListRequest::default(), 1 << 20).expect("active keys");
+        assert_eq!(active_page.keys.len(), 5);
+        assert_eq!(active_page.next_cursor, None);
+        assert!(active_page.keys.iter().all(|k| !k.permissions.is_empty()));
+
+        // Paginated active list ends cleanly on the 5th active key even though revoked_last follows.
+        let last_active_page = build_key_list(
+            &view,
+            &KeyListRequest {
+                after: Some(encode_user_public_key(ClientKey([0x44; 32]))),
+                limit: Some(1),
+                include_revoked: false,
+            },
+            1 << 20,
+        )
+        .expect("last active");
+        assert_eq!(last_active_page.keys.len(), 1);
+        assert_eq!(
+            last_active_page.keys[0].key,
+            encode_user_public_key(ClientKey([0x55; 32]))
+        );
+        assert_eq!(last_active_page.next_cursor, None);
+
+        // include_revoked: true lists all 7 keys including revoked metadata and changed_slot.
+        let all_page = build_key_list(
+            &view,
+            &KeyListRequest {
+                after: None,
+                limit: None,
+                include_revoked: true,
+            },
+            1 << 20,
+        )
+        .expect("all keys");
+        assert_eq!(all_page.keys.len(), 7);
+        let mid_info = all_page
+            .keys
+            .iter()
+            .find(|k| k.key == encode_user_public_key(revoked_mid))
+            .expect("revoked mid");
+        assert!(mid_info.permissions.is_empty());
+        assert_eq!(mid_info.name.as_deref(), Some("retired-mid"));
+        assert_eq!(
+            mid_info.by.as_deref(),
+            Some(encode_user_public_key(admin_key).as_str())
+        );
+        assert_eq!(mid_info.changed_slot, 22);
+
+        // TOKEN.LIST carries `by`.
+        let tok_page =
+            build_token_list(&view, &TokenListRequest::default(), 1 << 20).expect("tokens");
+        assert!(
+            tok_page
+                .tokens
+                .iter()
+                .all(|t| t.by == encode_user_public_key(admin_key))
+        );
+
+        // INFO reports rebalance progress: None -> running -> finished.
+        assert_eq!(build_cluster_info(&view).rebalance, None);
+        Arc::make_mut(&mut view.cluster).rebalance = Some(Rebalance {
+            by: admin_key,
+            expected: Slot(0),
+            started: Slot(31),
+            next: Some(ShardId(2)),
+        });
+        let running = build_cluster_info(&view).rebalance.expect("running");
+        assert_eq!(
+            running,
+            RebalanceInfo {
+                running: true,
+                started_slot: 31,
+                next_shard: Some(2),
+                checked_shards: 2,
+                total_shards: 3,
+            }
+        );
+        Arc::make_mut(&mut view.cluster).rebalance = Some(Rebalance {
+            by: admin_key,
+            expected: Slot(0),
+            started: Slot(31),
+            next: None,
+        });
+        let done = build_cluster_info(&view).rebalance.expect("finished");
+        assert_eq!(
+            done,
+            RebalanceInfo {
+                running: false,
+                started_slot: 31,
+                next_shard: None,
+                checked_shards: 3,
+                total_shards: 3,
+            }
+        );
     }
 }
