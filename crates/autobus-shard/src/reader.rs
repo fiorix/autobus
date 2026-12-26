@@ -704,10 +704,14 @@ fn release_tip(shard: &ShardView, active: GenerationId, open_committed: Offset) 
     tip
 }
 
-// Rejects a cursor that can never be valid for this shard. A cursor of a
-// generation this node does not know is reported as such; the host first
-// brings the registry up to date and asks again.
-fn check_cursor(view: &RegistryView, shard: &ShardView, cursor: &Cursor) -> Result<(), ReadError> {
+/// Rejects a cursor that can never be valid for this shard. A cursor of a
+/// generation this node does not know is reported as such; the host first
+/// brings the registry up to date and asks again.
+pub fn check_cursor(
+    view: &RegistryView,
+    shard: &ShardView,
+    cursor: &Cursor,
+) -> Result<(), ReadError> {
     if !view.cluster.generations.contains(&cursor.generation()) {
         return Err(ReadError::HistoryUnavailable);
     }

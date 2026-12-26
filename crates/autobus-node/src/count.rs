@@ -52,7 +52,8 @@ pub(crate) struct Stretch {
 }
 
 impl Stretch {
-    fn part(&self, range: OffsetRange) -> Self {
+    /// The same, but only `range` of it.
+    pub fn part(&self, range: OffsetRange) -> Self {
         Self {
             range,
             ..self.clone()
@@ -85,6 +86,10 @@ impl Tally {
             cut: None,
             uncounted: 0,
         }
+    }
+
+    pub fn is_list(&self) -> bool {
+        matches!(self.about, About::Names(..))
     }
 
     /// Adds what is released of one shard, in the order of its history.

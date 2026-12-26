@@ -43,6 +43,7 @@ use super::{ADMIN, GENERATION, SHARDS, Stepped, TestClock, delivered, queue, sto
 use crate::core::{Trace, Traced, pin_sets};
 use crate::{Answer, Clock, Config, Core, Outbound, Status};
 
+mod counts;
 mod epochs;
 mod moves;
 mod trims;
@@ -317,6 +318,7 @@ fn kind(request: &Request) -> &'static str {
         Request::Verify(_) => "Verify",
         Request::Fetch(_) => "Fetch",
         Request::Repair(_) => "Repair",
+        Request::Count(_) => "Count",
     }
 }
 
@@ -3182,6 +3184,11 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     if !damage {
         check_disks(seed, &cluster, &history);
     }
+    // And every node counts what it serves.
+
+    for node in &in_service {
+        cluster.check_counts(*node, &["orders", quiet.as_str()]);
+    }
     let History { seen, batch, .. } = &history;
     // Nothing is due in the past once the cluster is at rest.
     let now = MonoTime::from_millis(cluster.clock.0.0.get());
@@ -4967,10 +4974,11 @@ mod hosts {
 
     use autobus_core::id::{ClientKey, NodeId, NodeKey, Permissions};
     use autobus_core::ingress::{
-        AdminError, Backend, Publish, ReadItem, ReadRequest, ReadStart, ServerInfo,
+        AdminError, Backend, Publish, QueueInfo, ReadItem, ReadRequest, ReadStart, ServerInfo,
     };
     use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
     use autobus_core::registry::{MAX_TOKEN_LIFE_MS, NodeChange, RegistryView, Rejected};
+    use autobus_core::store::StoreOp;
     use autobus_core::wire::{JoinRequest, RegistryMessage};
     use bytes::Bytes;
     use tokio::sync::mpsc;
@@ -5808,6 +5816,41 @@ mod hosts {
     }
 
     #[tokio::test]
+    async fn a_count_ends_with_its_caller() {
+        let local = tokio::task::LocalSet::new();
+        let done = local.run_until(async {
+            let (mut host, handle) = solo(|_| Vec::new());
+            // The disk has no answer to a count.
+            host.core().store_mut().keep_back = Some(|op| matches!(op, StoreOp::Count(_)));
+            tokio::task::spawn_local(async move {
+                let _ = host.run().await;
+            });
+            ready(&handle).await;
+            while handle.publish(message("to be counted")).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let soon = Duration::from_millis(200);
+            let page = || tokio::time::timeout(soon, handle.queues(None, 10));
+            // What is still in memory is counted without the disk.
+            while page().await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // Two run at a time. A third is turned away.
+            let (one, two, three) = tokio::join!(page(), page(), page());
+            assert!(one.is_err() && two.is_err(), "both have to wait");
+            assert_eq!(three, Ok(Err(ReadError::Unavailable)));
+            // Both are over once the loop has looked, because nobody waits for
+            // them any more.
+            tokio::time::sleep(soon).await;
+            assert!(page().await.is_err(), "it has its place, and waits");
+            handle.stop();
+        });
+        tokio::time::timeout(Duration::from_secs(20), done)
+            .await
+            .expect("the loop answers");
+    }
+
+    #[tokio::test]
     async fn three_hosts_carry_publishes_and_reads_over_their_links() {
         let local = tokio::task::LocalSet::new();
         let done = local.run_until(async {
@@ -5871,6 +5914,23 @@ mod hosts {
                         break;
                     }
                 }
+            }
+            // And counts them, also behind a cursor. One that no node gave out
+            // is turned away for good.
+            for handle in &handles {
+                let info = handle.queue_info(queue("orders"), None).await;
+                let info = info.expect("a count");
+                assert_eq!((info.records, info.uncounted), (3, 0));
+                let first = info.first.expect("a record").cursor();
+                let behind = handle.queue_info(queue("orders"), Some(first)).await;
+                assert_eq!(behind, Ok(QueueInfo { records: 2, ..info }));
+                let ahead = format!("{}:9:1", first.generation());
+                let ahead = Some(ahead.parse().expect("a cursor"));
+                let turned = handle.queue_info(queue("orders"), ahead).await;
+                assert_eq!(turned, Err(ReadError::InvalidCursor));
+                let page = handle.queues(None, 10).await.expect("a page");
+                let names = page.queues.iter().map(|entry| entry.queue.as_str());
+                assert_eq!(names.collect::<Vec<_>>(), ["orders"]);
             }
             for handle in &handles {
                 handle.stop();

@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use autobus_core::id::{ClientKey, NodeKey, ShardId};
 use autobus_core::ingress::AdminError;
 use autobus_core::registry::{Concern, NodeChange, Rejected, SettingsChange};
+use autobus_core::store::{Select, StoreOp};
 
 use super::*;
 use crate::host::{Dial, Reached, reach_all_but};
@@ -43,7 +44,12 @@ impl Cluster {
     }
 
     // Asks `node` as an admin and returns what it says.
-    fn ask(&mut self, node: u64, command: Command, dry: bool) -> Result<Outcome, AdminError> {
+    pub(super) fn ask(
+        &mut self,
+        node: u64,
+        command: Command,
+        dry: bool,
+    ) -> Result<Outcome, AdminError> {
         let core = self.core(node);
         match dry {
             true => core.rehearse(52, ADMIN, command),
@@ -56,7 +62,7 @@ impl Cluster {
         }
     }
 
-    fn drain_of(&self, node: u64, force: bool) -> Command {
+    pub(super) fn drain_of(&self, node: u64, force: bool) -> Command {
         Command::Drain {
             by: ADMIN,
             node: NodeId(node),
@@ -564,7 +570,8 @@ fn a_scan_for_message_ids_goes_elsewhere_when_a_disk_is_slow() {
     let old = cluster.sequencer("orders").expect("an epoch");
     // Whoever is next begins with what is on its own disk.
     let next: Vec<u64> = others.into_iter().filter(|node| *node != old).collect();
-    cluster.core(next[0]).store_mut().hold_ids = true;
+    cluster.core(next[0]).store_mut().keep_back =
+        Some(|op| matches!(op, StoreOp::Read(read) if read.select == Select::Ids));
     cluster.leave(old, &mut BTreeMap::new());
     for _ in 0..100 {
         if cluster.sequencer("orders") != Some(old) {
@@ -581,7 +588,7 @@ fn a_scan_for_message_ids_goes_elsewhere_when_a_disk_is_slow() {
     cluster.pass(200);
     assert_eq!(again(&mut cluster), Ok((1, 1, true)));
     // What its own disk had to say comes now, and changes nothing.
-    cluster.core(next[0]).store_mut().hold_ids = false;
+    cluster.core(next[0]).store_mut().keep_back = None;
     cluster.pass(100);
     assert_eq!(again(&mut cluster), Ok((1, 1, true)));
 }

@@ -36,7 +36,7 @@ use autobus_core::store::{
 };
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{
-    Commit, DecisionRef, Digest, Fetch, RangeCall, RangeDone, RangeError, RangeReply, Reply,
+    Commit, Count, DecisionRef, Digest, Fetch, RangeCall, RangeDone, RangeError, RangeReply, Reply,
     Request,
 };
 use autobus_registry::TickTimer;
@@ -45,10 +45,16 @@ use autobus_shard::reader::{Reader, Step};
 use autobus_shard::replica::{self, Replica};
 use autobus_shard::sequencer::{self, IdReadiness, Limits, Sequencer, Token};
 
+use crate::count::Counted;
 use crate::disk::Watch;
 use crate::holdings::{self, Holdings};
 use crate::remote::{Holder, answers, holders};
 use crate::trim::{self, Floors, Reports};
+
+mod counts;
+
+pub use counts::CountId;
+use counts::Counting;
 
 /// The clocks of the machine a node runs on.
 pub trait Clock {
@@ -457,6 +463,8 @@ pub struct Core<S, R, C> {
     taken_seq: u64,
     // The nodes that took too long with a page, this one among them.
     slow: Slow,
+    counts: BTreeMap<CountId, Counting>,
+    counted: Vec<(CountId, Result<Counted, ReadError>)>,
     // The scans of earlier message IDs, by the epoch whose sequencer they
     // are for.
     id_scans: BTreeMap<EpochKey, IdScan>,
@@ -676,6 +684,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             taken: BTreeMap::new(),
             taken_seq: 0,
             slow: Slow::default(),
+            counts: BTreeMap::new(),
+            counted: Vec::new(),
             id_scans: BTreeMap::new(),
             id_scans_failed: BTreeMap::new(),
             id_pages_left: ID_SCAN_PAGES,
@@ -966,7 +976,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             None => read.ask.map_or(Some(read.deadline), |(_, again)| {
                 Some(again.min(read.deadline))
             }),
-            Some((Fetching::Store { until, .. } | Fetching::Peer { until, .. }, _)) => Some(*until),
+            Some((from, _)) => Some(from.until()),
         });
         let asking = self
             .asking
@@ -978,10 +988,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             .forwards
             .values()
             .map(|forward| Some(forward.made + wait));
-        let scans = self.id_scans.values().map(|scan| match scan.reading {
-            Some((Fetching::Store { until, .. } | Fetching::Peer { until, .. }, ..)) => Some(until),
+        let scans = self.id_scans.values().map(|scan| match &scan.reading {
+            Some((from, ..)) => Some(from.until()),
             None => scan.retry_at,
         });
+        let counts = self.counts.values().map(|count| Some(count.due()));
         let disks = self.disks.iter().map(Watch::next_look);
         machines
             .chain(disks)
@@ -989,6 +1000,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             .chain(asking)
             .chain(forwards)
             .chain(scans)
+            .chain(counts)
             .chain([
                 tick,
                 self.boot_retry_at,
@@ -1193,8 +1205,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 self.route_sequencer(stop.key, rest);
             }
             PeerMessage::Request(request) => {
-                if let Request::Fetch(fetch) = &request {
-                    self.share_commit(fetch.call.key);
+                if let Request::Fetch(Fetch { call, .. }) | Request::Count(Count { call, .. }) =
+                    &request
+                {
+                    self.share_commit(call.key);
                 }
                 let Some(process) = &mut self.process else {
                     return;
@@ -1340,15 +1354,18 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             process.coordinator.on_sent(request, origin.link);
         }
         if let Outbound::To {
-            message: PeerMessage::Request(Request::Fetch(fetch)),
+            message:
+                PeerMessage::Request(
+                    Request::Fetch(Fetch { call, .. }) | Request::Count(Count { call, .. }),
+                ),
             ..
         } = message
         {
-            if let Some(pull) = self.pulls.get_mut(&fetch.call.id) {
+            if let Some(pull) = self.pulls.get_mut(&call.id) {
                 pull.link = Some(origin.link);
             }
             for (id, link, _) in self.calls() {
-                if id == fetch.call.id {
+                if id == call.id {
                     *link = Some(origin.link);
                 }
             }
@@ -1419,19 +1436,23 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         }
     }
 
-    // The calls to other nodes that a read or a scan waits for: the number,
-    // the connection it left on, and until when an answer counts.
+    // The calls to other nodes that a read, a scan or a count waits for: the
+    // number, the connection it left on, and until when an answer counts.
     fn calls(&mut self) -> impl Iterator<Item = (u64, &mut Option<u64>, MonoTime)> {
         let reads = self.reads.values_mut();
         let reads = reads.filter_map(|read| read.waiting.as_mut().map(|(from, _)| from));
         let scans = self.id_scans.values_mut();
         let scans = scans.filter_map(|scan| scan.reading.as_mut().map(|(from, ..)| from));
-        reads.chain(scans).filter_map(|from| match from {
-            Fetching::Store { .. } => None,
-            Fetching::Peer {
-                id, link, until, ..
-            } => Some((*id, link, *until)),
-        })
+        let counts = self.counts.values_mut().flat_map(Counting::waiting);
+        reads
+            .chain(scans)
+            .chain(counts)
+            .filter_map(|from| match from {
+                Fetching::Store { .. } => None,
+                Fetching::Peer {
+                    id, link, until, ..
+                } => Some((*id, link, *until)),
+            })
     }
 
     // A page that the replica asked for does not come. It hears so as if
@@ -1519,9 +1540,12 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 ..
             } if fetch.call.id & REPLICA_CALLS != 0 => self.pull_lost(fetch.call.id),
             Outbound::To {
-                message: PeerMessage::Request(Request::Fetch(fetch)),
+                message:
+                    PeerMessage::Request(
+                        Request::Fetch(Fetch { call, .. }) | Request::Count(Count { call, .. }),
+                    ),
                 ..
-            } => self.on_fetched(fetch.call.id, Err(RangeError::Unfinished)),
+            } => self.on_fetched(call.id, Err(RangeError::Unfinished)),
             _ => {}
         }
     }
@@ -1940,15 +1964,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         }
         match Reader::new(request.clone(), &self.view, shard, committed) {
             Ok(reader) => {
-                // An epoch that has its only copy here ends for a reader
-                // where this node can vouch for it. Of any other epoch
-                // the rest is somewhere else.
-                let mut alone = self.saved_commits.clone();
-                alone.retain(|key, _| {
-                    let epoch = shard.epochs.iter().find(|epoch| epoch.key == *key);
-                    epoch.is_some_and(|epoch| epoch.replicas.len() == 1)
-                });
-                let reader = reader.limit_local(alone);
+                let reader = reader.limit_local(self.vouched(shard));
                 self.reads.insert(
                     id,
                     Read {
@@ -1985,6 +2001,18 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             }
             Err(error) => self.end_read(id, Err(error)),
         }
+    }
+
+    // How far this node can vouch for each epoch of `shard` that has its
+    // only copy here. It ends there for a reader. Of any other epoch the
+    // rest is somewhere else.
+    fn vouched(&self, shard: &ShardView) -> BTreeMap<EpochKey, Offset> {
+        let mut alone = self.saved_commits.clone();
+        alone.retain(|key, _| {
+            let epoch = shard.epoch(*key);
+            epoch.is_some_and(|epoch| epoch.replicas.len() == 1)
+        });
+        alone
     }
 
     /// Batches of reads that finished since the last call.
@@ -2031,6 +2059,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         for id in reads.chain(asking).chain(doubted) {
             self.finished.push((id, Err(ReadError::Unavailable)));
         }
+        self.end_counts();
         // No new stores from here on. Fences and seals still run, which is
         // what the handoff that follows needs.
         let _ = self.store.submit(StoreOp::Drain, self.now);
@@ -2118,6 +2147,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         for id in reads.chain(asking).chain(doubted) {
             self.finished.push((id, Err(ReadError::Unavailable)));
         }
+        self.end_counts();
     }
 
     // The store failed a flush: the records of that flush are gone from
@@ -2598,6 +2628,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     .map(|(id, _)| *id)
                 {
                     self.on_read(id, result);
+                } else if let Some(id) = self.count_for(ticket) {
+                    self.on_count(id, result);
                 } else {
                     self.replica_event(StoreEvent::Complete { ticket, result });
                 }
@@ -2961,7 +2993,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             let view = Arc::clone(&self.view);
             let shard = view.shard(epoch.shard);
             let from = shard.and_then(|shard| {
-                let found = holders(&view, shard.epoch(epoch)?, &op, me, None);
+                let wanted = OffsetRange::after(op.after, op.through)?;
+                let found = holders(&view, shard.epoch(epoch)?, wanted, me, None);
                 let holder = self.slow.last(found, now).find(|holder| {
                     let node = &holder.boot.node;
                     !scan.failed.contains(node) && !scan.silent.contains(node)
@@ -3511,7 +3544,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         // Pages of the own store that are late. One that comes after all has
         // nobody left who waits for it.
         let is_late =
-            |from: &Fetching| matches!(from, Fetching::Store { until, .. } if now >= *until);
+            |from: &Fetching| matches!(from, Fetching::Store { .. }) && now >= from.until();
         let reads = self.reads.iter();
         let late: Vec<ReadId> = reads
             .filter(|(_, read)| read.waiting.as_ref().is_some_and(|(from, _)| is_late(from)))
@@ -3553,6 +3586,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             // One more look at the latest state before the batch goes out.
             self.step_read(id);
         }
+        self.poll_counts();
     }
 
     // Lets every parked read look again: the commit or the view moved.
@@ -3595,7 +3629,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     let me = self.config.node;
                     let saved = self.saved_commits.get(&op.key).copied();
                     let holder = shard.epoch(op.key).and_then(|epoch| {
-                        let found = holders(&view, epoch, &op, me, saved);
+                        let wanted = OffsetRange::after(op.after, op.through)?;
+                        let found = holders(&view, epoch, wanted, me, saved);
                         let mut found = self.slow.last(found, now);
                         found.find(|holder| !read.failed.1.contains(&holder.boot.node))
                     });
@@ -3773,7 +3808,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             |(_, read)| matches!(read.waiting, Some((Fetching::Peer { id, .. }, _)) if id == call),
         );
         let Some((&id, read)) = found else {
-            return self.on_ids_fetched(call, result);
+            let asked = |from: &Fetching| matches!(from, Fetching::Peer { id, .. } if *id == call);
+            return match self.count_of(asked) {
+                Some((count, node)) => self.on_count_from(count, node, result),
+                None => self.on_ids_fetched(call, result),
+            };
         };
         let (shard_id, reported) = (read.shard, read.reported);
         // Judged against the state as it is now, like a page of the own
@@ -3864,7 +3903,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         if let Some((&id, read)) = waits {
             read.reported = reported;
             self.step_read(id);
+            return;
         }
+        self.count_from(asked, &report);
     }
 
     // What is committed in the open epoch of `shard`, as far as a read
@@ -4015,7 +4056,26 @@ fn fetch_of(
     holder: Incarnation,
     patience: Duration,
 ) -> Option<Fetch> {
-    let through = shard.epochs.iter().position(|epoch| epoch.key == op.key)?;
+    let wanted = OffsetRange::after(op.after, op.through)?;
+    Some(Fetch {
+        call: call_of(id, shard, op.key, wanted, holder, patience)?,
+        select: op.select.clone(),
+        start_ms: op.start_ms,
+        max_items: op.max_items,
+        max_bytes: op.max_bytes,
+    })
+}
+
+// The same for whatever is asked about a stretch: what it is bound to.
+fn call_of(
+    id: u64,
+    shard: &ShardView,
+    key: EpochKey,
+    range: OffsetRange,
+    holder: Incarnation,
+    patience: Duration,
+) -> Option<RangeCall> {
+    let through = shard.epochs.iter().position(|epoch| epoch.key == key)?;
     let epoch = &shard.epochs[through];
     let decision = epoch.decision.as_ref();
     let required_slot = shard.epochs[..=through]
@@ -4024,24 +4084,27 @@ fn fetch_of(
         .chain([epoch.created])
         .chain(decision.map(|decision| decision.decided_at))
         .max()?;
-    Some(Fetch {
-        call: RangeCall {
-            id,
-            to: holder,
-            key: op.key,
-            required_slot,
-            decision: decision.map(|decision| DecisionRef {
-                decided_at: decision.decided_at,
-                version: decision.version,
-            }),
-            range: OffsetRange::after(op.after, op.through)?,
-            timeout_ms: patience.as_millis() as u64,
-        },
-        select: op.select.clone(),
-        start_ms: op.start_ms,
-        max_items: op.max_items,
-        max_bytes: op.max_bytes,
+    Some(RangeCall {
+        id,
+        to: holder,
+        key,
+        required_slot,
+        decision: decision.map(|decision| DecisionRef {
+            decided_at: decision.decided_at,
+            version: decision.version,
+        }),
+        range,
+        timeout_ms: patience.as_millis() as u64,
     })
+}
+
+impl Fetching {
+    // When it is late.
+    fn until(&self) -> MonoTime {
+        match self {
+            Self::Store { until, .. } | Self::Peer { until, .. } => *until,
+        }
+    }
 }
 
 // Until when each node that took too long with a page is asked after all

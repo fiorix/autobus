@@ -29,20 +29,6 @@ pub fn stretches(
     let mut found = Vec::new();
     for epoch in &shard.epochs {
         let key = epoch.key;
-        let begin = Cursor::At {
-            generation: key.generation,
-            epoch: key.epoch,
-            offset: epoch.floor,
-        };
-        let after = match shard.trimmed_in(key.generation) {
-            Some(Cursor::At {
-                epoch: trimmed,
-                offset,
-                ..
-            }) if trimmed == key.epoch => Some(offset.max(epoch.floor)),
-            Some(trim) if trim > begin => None,
-            _ => Some(epoch.floor),
-        };
         let recovered = epoch.phase == Phase::Recovered;
         let decision = epoch.decision.as_ref().filter(|_| recovered);
         let end = match epoch.phase {
@@ -54,10 +40,9 @@ pub fn stretches(
             }
         };
         let losses = decision.map_or(&[][..], |decision| &decision.losses);
-        if let Some(after) = after {
-            let kept = retained(after, end, losses);
-            found.extend(kept.into_iter().map(|range| (key, range)));
-        }
+        // What is trimmed ends at the floor of the first epoch that is left.
+        let kept = retained(epoch.floor, end, losses);
+        found.extend(kept.into_iter().map(|range| (key, range)));
         // Nothing behind it is released before it is recovered.
         if !recovered {
             break;

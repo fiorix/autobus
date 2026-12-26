@@ -26,10 +26,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use autobus_core::id::{ClientKey, NodeId, NodeKey, Permissions, Slot};
 use autobus_core::ingress::{
-    AdminError, Backend, NotReady, Publish, PublishAck, PublishError, PublishInfo, ReadBatch,
-    ReadError, ReadRequest, ServerInfo,
+    AdminError, Backend, NotReady, Publish, PublishAck, PublishError, PublishInfo, QueueInfo,
+    QueuePage, ReadBatch, ReadError, ReadRequest, ServerInfo,
 };
 use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
+use autobus_core::position::Cursor;
 use autobus_core::queue::QueueName;
 use autobus_core::registry::{
     Command, NodeChange, NodeState, Outcome, RegistryClient, RegistryView,
@@ -42,6 +43,7 @@ use tokio::task::JoinSet;
 use autobus_core::wire::{JoinRequest, RegistryMessage};
 
 use crate::core::{Alert, Answer, Clock, Core, Outbound, Probe};
+use crate::count::{About, Counted};
 
 /// The longest the loop sleeps. The store's own timers, such as its flush
 /// interval, run on calls from the loop.
@@ -64,11 +66,13 @@ type PublishReply = oneshot::Sender<Result<PublishAck, PublishError>>;
 // Derives the client addresses of the cluster from an applied view.
 type ConnectUrls = Box<dyn Fn(&RegistryView) -> Vec<String> + Send>;
 type ReadReply = oneshot::Sender<Result<ReadBatch, ReadError>>;
+type CountReply = oneshot::Sender<Result<Counted, ReadError>>;
 
 enum Call {
     // A publish and when it arrived at the handle.
     Publish(Publish, MonoTime, PublishReply),
     Read(ReadRequest, ReadReply),
+    Count(About, CountReply),
     PublishInfo(
         QueueName,
         oneshot::Sender<Result<PublishInfo, PublishError>>,
@@ -271,6 +275,14 @@ impl Handle {
 }
 
 impl Handle {
+    async fn count(&self, about: About) -> Result<Counted, ReadError> {
+        let (reply, counted) = oneshot::channel();
+        if self.calls.send(Call::Count(about, reply)).await.is_err() {
+            return Err(ReadError::Unavailable);
+        }
+        counted.await.unwrap_or(Err(ReadError::Unavailable))
+    }
+
     /// Has this node reach others through `dial` from now on.
     pub(crate) fn set_dial(&self, dial: Box<dyn Dial>) {
         // Set once, by the one place that builds the transport.
@@ -462,6 +474,45 @@ impl Backend for Handle {
                 return Err(ReadError::Unavailable);
             }
             outcome.await.unwrap_or(Err(ReadError::Unavailable))
+        }
+    }
+
+    fn queue_info(
+        &self,
+        queue: QueueName,
+        after: Option<Cursor>,
+    ) -> impl Future<Output = Result<QueueInfo, ReadError>> + Send {
+        let handle = self.clone();
+        async move {
+            let about = About::Queue(queue, after);
+            let counted = match handle.count(about.clone()).await {
+                // A node that is up to date may have given the cursor out,
+                // and this one can be behind it.
+                Err(ReadError::InvalidCursor | ReadError::HistoryUnavailable) => {
+                    let fresh = handle.registry().await;
+                    fresh.map_err(|NotReady| ReadError::Unavailable)?;
+                    handle.count(about).await
+                }
+                counted => counted,
+            };
+            match counted? {
+                Counted::Queue(info) => Ok(info),
+                Counted::Names(_) => Err(ReadError::Unavailable),
+            }
+        }
+    }
+
+    fn queues(
+        &self,
+        after: Option<QueueName>,
+        max_items: u32,
+    ) -> impl Future<Output = Result<QueuePage, ReadError>> + Send {
+        let handle = self.clone();
+        async move {
+            match handle.count(About::Names(after, max_items)).await? {
+                Counted::Names(page) => Ok(page),
+                Counted::Queue(_) => Err(ReadError::Unavailable),
+            }
         }
     }
 
@@ -720,6 +771,11 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn core(&mut self) -> &mut Core<S, R, SystemClock> {
+        &mut self.core
+    }
+
     /// Runs until the node has stopped or halted, and gives the core back
     /// so its owner can close the store and the registry in order. What is
     /// still waiting for an answer then gets none: a publish is reported
@@ -727,6 +783,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
     pub async fn run(mut self) -> Core<S, R, SystemClock> {
         let mut publishes: HashMap<u64, PublishReply> = HashMap::new();
         let mut reads: HashMap<u64, ReadReply> = HashMap::new();
+        let mut counts: HashMap<u64, CountReply> = HashMap::new();
         let mut asks: HashMap<u64, Asker> = HashMap::new();
         let mut next_id = 0_u64;
         let mut calls_open = true;
@@ -752,6 +809,18 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                     let _ = reply.send(result);
                 }
             }
+            for (id, result) in self.core.take_counts() {
+                if let Some(reply) = counts.remove(&id) {
+                    let _ = reply.send(result);
+                }
+            }
+            // A count is work for every disk, and ends with its caller.
+            counts.retain(|id, reply| {
+                if reply.is_closed() {
+                    self.core.drop_count(*id);
+                }
+                !reply.is_closed()
+            });
             for (id, answer) in self.core.take_answers() {
                 match (asks.remove(&id), answer) {
                     (Some(Asker::View(reply)), Answer::View(view)) => {
@@ -866,6 +935,11 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                             next_id += 1;
                             reads.insert(next_id, reply);
                             self.core.read(next_id, request);
+                        }
+                        Some(Call::Count(about, reply)) => {
+                            next_id += 1;
+                            counts.insert(next_id, reply);
+                            self.core.count(next_id, about);
                         }
                         Some(Call::PublishInfo(queue, reply)) => {
                             let _ = reply.send(self.core.publish_info(&queue));

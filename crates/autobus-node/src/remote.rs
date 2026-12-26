@@ -18,7 +18,7 @@ pub(crate) struct Holder {
     pub through: Offset,
 }
 
-/// Who can serve the stretch of `op`, in the order to ask: this node, then
+/// Who can serve the stretch `wanted`, in the order to ask: this node, then
 /// those of its zone, then the others, and of each the ones that count as
 /// up before the ones that do not. `saved` is the most this node can vouch
 /// for in its own copy, where its store came back without its tail.
@@ -29,14 +29,11 @@ pub(crate) struct Holder {
 pub(crate) fn holders(
     view: &RegistryView,
     epoch: &EpochView,
-    op: &ReadOp,
+    wanted: OffsetRange,
     me: NodeId,
     saved: Option<Offset>,
 ) -> Vec<Holder> {
     let Some(generation) = view.active_generation() else {
-        return Vec::new();
-    };
-    let Some(wanted) = OffsetRange::after(op.after, op.through) else {
         return Vec::new();
     };
     let zone = view.nodes.get(&me).and_then(|node| node.zone.as_ref());
@@ -243,7 +240,8 @@ mod tests {
         me: u64,
         saved: Option<u64>,
     ) -> Vec<(u64, u64)> {
-        holders(view, epoch, op, NodeId(me), saved.map(offset))
+        let wanted = OffsetRange::after(op.after, op.through).expect("a stretch");
+        holders(view, epoch, wanted, NodeId(me), saved.map(offset))
             .iter()
             .map(|holder| (holder.boot.node.0, holder.through.get()))
             .collect()
