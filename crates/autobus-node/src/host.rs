@@ -29,6 +29,7 @@ use autobus_core::ingress::{
     AdminError, Backend, NotReady, Publish, PublishAck, PublishError, PublishInfo, QueueInfo,
     QueuePage, ReadBatch, ReadError, ReadRequest, ServerInfo,
 };
+use autobus_core::metrics::{Histogram, Page};
 use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::position::Cursor;
 use autobus_core::queue::QueueName;
@@ -89,6 +90,7 @@ enum Call {
     Rehearse(ClientKey, Command, OutcomeReply),
     // An admin key that an operator left with this node, and its ID.
     Grant(Grant, OutcomeReply),
+    Metrics(oneshot::Sender<Page>),
 }
 
 type ViewReply = oneshot::Sender<Result<Arc<RegistryView>, NotReady>>;
@@ -587,6 +589,16 @@ impl Backend for Handle {
             Ok(outcome)
         }
     }
+
+    fn metrics(&self) -> impl Future<Output = Result<Page, NotReady>> + Send {
+        let calls = self.calls.clone();
+        async move {
+            let (reply, page) = oneshot::channel();
+            let sent = calls.send(Call::Metrics(reply)).await;
+            sent.map_err(|_| NotReady)?;
+            page.await.map_err(|_| NotReady)
+        }
+    }
 }
 
 /// The clocks of this machine: a monotonic one that starts with the
@@ -833,6 +845,8 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
         let mut calls_open = true;
         let mut stop_passed_on = false;
         let mut look_at_reads = self.clock.now();
+        // How long the publishes waited until the loop got to them.
+        let mut waits = Histogram::default();
         loop {
             if !stop_passed_on && self.shared.stopping.load(Ordering::Acquire) {
                 stop_passed_on = true;
@@ -979,6 +993,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                             // it was told is refused before a position is
                             // assigned. Once assigned it runs to its end.
                             let waited = self.clock.now().saturating_since(arrived);
+                            waits.observe(waited);
                             let budget = self.core.admission_budget();
                             // What the queue did not use up is what the
                             // publish has left, here or at the node it
@@ -1040,6 +1055,9 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                                 let _ = reply.send(Err(AdminError::NotReady));
                             }
                         }
+                        Some(Call::Metrics(reply)) => {
+                            let _ = reply.send(self.metrics(&waits));
+                        }
                         // Every handle is gone: nobody is left to serve.
                         // A closed channel stays readable, so it is not
                         // asked again.
@@ -1051,6 +1069,21 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 }
             }
         }
+    }
+
+    fn metrics(&mut self, waits: &Histogram) -> Page {
+        let mut page = self.core.metrics();
+        page.gauge(
+            "autobus_node_waiting_calls",
+            "Calls of clients that wait for the loop of the node.",
+            self.calls.len() as u64,
+        );
+        page.histogram(
+            "autobus_node_publish_wait_seconds",
+            "Time that publishes waited for the loop of the node.",
+            waits,
+        );
+        page
     }
 
     // Has done what the core wants on record. A disk that does not answer

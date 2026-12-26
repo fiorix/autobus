@@ -5720,6 +5720,41 @@ mod hosts {
     }
 
     #[tokio::test]
+    async fn the_edge_gets_the_numbers_through_the_loop() {
+        let local = tokio::task::LocalSet::new();
+        let done = local.run_until(async {
+            let (host, handle) = solo(|_| Vec::new());
+            let running = tokio::task::spawn_local(async move {
+                let _ = host.run().await;
+            });
+            ready(&handle).await;
+            let publish = Publish {
+                queue: QueueName::new("orders").expect("valid"),
+                msg_id: None,
+                headers: Bytes::new(),
+                payload: Bytes::from_static(b"one"),
+                expected_generation: None,
+                min_dedup_ms: None,
+            };
+            handle.publish(publish).await.expect("stored");
+            let page = handle.metrics().await.expect("a page").into_text();
+            for line in [
+                "autobus_node_ready 1",
+                "autobus_node_waiting_calls 0",
+                "autobus_node_publish_wait_seconds_count 1",
+                "autobus_shard_commit_seconds_count 1",
+            ] {
+                assert!(page.lines().any(|found| found == line), "{line}\n{page}");
+            }
+            // Nobody is there to answer for a node that is gone.
+            handle.stop();
+            running.await.expect("a stop in order");
+            assert!(handle.metrics().await.is_err());
+        });
+        done.await;
+    }
+
+    #[tokio::test]
     async fn the_edge_reads_a_fresh_view_and_proposes_through_the_loop() {
         let local = tokio::task::LocalSet::new();
         let done = local.run_until(async {

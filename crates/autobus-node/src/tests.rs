@@ -42,6 +42,7 @@ use crate::host::admitted;
 use crate::{Alert, Clock, Config, Core, ReadId, Status, starts};
 
 mod cluster;
+mod metrics;
 
 const GENERATION: GenerationId = GenerationId([0x47; 16]);
 const NODE: NodeId = NodeId(1);

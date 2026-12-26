@@ -52,9 +52,11 @@ use crate::remote::{Holder, answers, holders};
 use crate::trim::{self, Floors, Reports};
 
 mod counts;
+mod metrics;
 
 pub use counts::CountId;
 use counts::Counting;
+use metrics::Numbers;
 
 /// The clocks of the machine a node runs on.
 pub trait Clock {
@@ -552,6 +554,7 @@ pub struct Core<S, R, C> {
     // What the registry wants to know of other nodes' addresses.
     probes: Vec<Probe>,
     alerts: Vec<Alert>,
+    numbers: Numbers,
     reads: BTreeMap<ReadId, Read>,
     // Reads that wait to hear what is committed.
     asking: BTreeMap<ReadId, Asking>,
@@ -760,6 +763,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             answers: Vec::new(),
             probes: Vec::new(),
             alerts: Vec::new(),
+            numbers: Numbers::default(),
             reads: BTreeMap::new(),
             asking: BTreeMap::new(),
             doubted: BTreeMap::new(),
@@ -1150,6 +1154,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             let mut out = Vec::new();
             let key = sequencer.key();
             sequencer.set_full(self.full);
+            self.numbers.takes(token, now);
             sequencer.publish(now, wall_ms, token, publish, &mut out);
             self.stamped_ms = self.stamped_ms.max(sequencer.newest_ms());
             self.route_sequencer(key, out);
@@ -1812,6 +1817,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         if self.is_over() {
             self.keep_differences();
         }
+        for alert in &self.alerts {
+            self.numbers.alert(alert);
+        }
         std::mem::take(&mut self.alerts)
     }
 
@@ -1822,6 +1830,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     pub fn last_alerts(&mut self) -> Vec<Alert> {
         self.registry.close();
         self.keep_differences();
+        for alert in &self.alerts {
+            self.numbers.alert(alert);
+        }
         std::mem::take(&mut self.alerts)
     }
 
@@ -2125,6 +2136,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
 
     /// Batches of reads that finished since the last call.
     pub fn take_reads(&mut self) -> Vec<(ReadId, Result<ReadBatch, ReadError>)> {
+        for (_, result) in &self.finished {
+            self.numbers.read(result);
+        }
         std::mem::take(&mut self.finished)
     }
 
@@ -3517,7 +3531,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     class: request.class(),
                     message: PeerMessage::Request(request),
                 }),
-                sequencer::Output::Ack { token, result } => self.ack(token, result),
+                sequencer::Output::Ack { token, result } => {
+                    self.numbers.settles(token, &result, self.now);
+                    self.ack(token, result);
+                }
                 sequencer::Output::Propose(command) => {
                     self.work.push_back(Work::Propose(vec![command]));
                 }
