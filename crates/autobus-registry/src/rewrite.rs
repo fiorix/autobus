@@ -432,8 +432,8 @@ impl Shard {
 
 impl EpochState {
     /// Counts what was readable, through `marked`, as committed. A mark can be
-    /// the only proof of that, and it is all that an epoch without an end
-    /// keeps.
+    /// the only proof of that, and an epoch without an end can keep no more
+    /// than what is proved.
     fn count_mark(&mut self, marked: Offset) {
         if self.decision.is_none() {
             // If a clean tail is below it, one of the two is false. With both

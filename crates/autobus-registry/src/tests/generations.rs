@@ -81,11 +81,11 @@ fn a_new_generation_counts_its_epochs_from_the_start() {
     assert_eq!(rig.shard().store_gate, None, "{before:?} has no end");
 }
 
-/// A decision on it can be lost, and with it the word of a member that knew
-/// more. So if one may have lost what it had, everything beyond the last
-/// proven commit is lost, although every member has it.
+/// A decision on one that was superseded can be lost, and with it the word of
+/// a member that knew more. So if one may have lost what it had, everything
+/// beyond the last proven commit is lost, although every member has it.
 #[test]
-fn an_epoch_without_a_decision_keeps_what_was_committed() {
+fn an_epoch_that_can_have_been_ended_keeps_what_was_committed() {
     let rig = Rig::new(3, 1, 3);
     let old = rig.current();
     let mut rig = begun(superseded(rig), 0x22);
@@ -123,6 +123,48 @@ fn an_epoch_that_was_open_keeps_what_all_its_members_hold() {
     rig.run(command).expect("decided");
     let decision = rig.epoch(old).decision.expect("decided");
     assert_eq!((decision.end, &decision.losses[..]), (offset(8), &[][..]));
+}
+
+/// What destroys some nodes often takes the power of the others too. As
+/// nobody has ended the epoch, it is a crash like any other.
+#[test]
+fn an_epoch_that_was_open_outlives_the_crash_of_its_members() {
+    let lost_after = |end: u64| LossRange::unknown_tail(offset(end + 1)).expect("tail");
+    let crashed = |held| TailReport {
+        beyond: vec![range(9, held)],
+        ..tail(false, 6, 2)
+    };
+    let cases = [
+        // One lost nothing, so it has whatever the others accepted.
+        ([tail(false, 9, 2), tail(true, 8, 2)], 8, vec![]),
+        // Together they have all but two in between.
+        (
+            [tail(false, 5, 2), crashed(11)],
+            11,
+            vec![LossRange::bounded(range(7, 8)), lost_after(11)],
+        ),
+        (
+            [tail(false, 5, 2), tail(false, 4, 2)],
+            6,
+            vec![lost_after(6)],
+        ),
+    ];
+    for ([first, second], end, losses) in cases {
+        let rig = Rig::new(3, 1, 4);
+        let old = rig.current();
+        let nodes = members(&rig, old);
+        let mut rig = begun(rig, 0x22);
+        let mut tails = vec![(nodes[0], first), (nodes[1], second)];
+        let command = rig.decided(old, &tails);
+        let missing = vec![NodeId(nodes[2])];
+        let refused = Err(Rejected::IncompleteEvidence { missing });
+        assert_eq!(rig.run(command), refused, "it may know better");
+        tails.push((nodes[2], tail(false, 6, 2)));
+        let command = rig.decided(old, &tails);
+        rig.run(command).expect("decided");
+        let decision = rig.epoch(old).decision.expect("decided");
+        assert_eq!((decision.end, decision.losses), (offset(end), losses));
+    }
 }
 
 /// Somebody can have ended it further on, by the word of one that has more,
