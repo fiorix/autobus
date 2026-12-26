@@ -5,7 +5,7 @@
 //! the loss and the repair range from the evidence, so a proposer cannot
 //! state an outcome that its evidence does not support.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -154,6 +154,9 @@ impl Settings {
     /// Whether a cluster whose longest deduplication window is
     /// `max_dedup_window_ms` can run with these.
     ///
+    /// Every voter decides by this what it applies, so these ranges belong to
+    /// the format of the registry: two versions of them are two formats.
+    ///
     /// # Errors
     ///
     /// The first setting that is out of its range.
@@ -246,14 +249,16 @@ impl Settings {
 
 impl Settings {
     /// The age, in registry time, at which a mark is trimmed: the retention,
-    /// and never before the longest window of message IDs is over.
+    /// and never before the longest window of message IDs is over. Voters
+    /// apply it, so it belongs to the format of the registry.
     pub fn trim_after_ms(&self, max_dedup_window_ms: u64) -> u64 {
         self.retention_ms.max(window_over_ms(max_dedup_window_ms))
     }
 
     /// The least time, in registry time, between two marks of a shard. What
     /// is trimmed goes by so much later than it could, and a shard has no
-    /// more than seventeen marks.
+    /// more than seventeen marks. Voters apply it, so it belongs to the
+    /// format of the registry.
     pub fn mark_every_ms(&self, max_dedup_window_ms: u64) -> u64 {
         (self.trim_after_ms(max_dedup_window_ms) / 16).max(self.tick_interval_ms)
     }
@@ -550,6 +555,10 @@ pub enum StopEvidence {
     Recovery {
         /// The generation that the cluster went on in.
         generation: GenerationId,
+        /// Whether the epoch was still open in the state that this
+        /// generation began with. Otherwise it was superseded there, and the
+        /// voters that were lost can have ended it.
+        was_open: bool,
     },
 }
 
@@ -557,7 +566,7 @@ codec_enum!(StopEvidence {
     0 => Stopped { key, sequencer, committed },
     1 => ProcessExited { attested_by },
     2 => Operator { key, reason },
-    3 => Recovery { generation },
+    3 => Recovery { generation, was_open },
 });
 
 /// The state an admin expects an epoch to be in. A conditional command is
@@ -1150,6 +1159,18 @@ pub enum Command {
         /// one as the last, the store was set back.
         last_boot: Option<Incarnation>,
     },
+    /// Lets clients in again after a recovery. The state that the generation
+    /// began with can be older than what admins changed last: a key that was
+    /// revoked counts again, and a node that was blocked is in again. So an
+    /// admin looks at the keys and the nodes first, and
+    /// [`ClusterView::admins_only`] holds until then. Where clients are let
+    /// in already nothing changes.
+    AdmitClients {
+        /// The admin who looked.
+        by: ClientKey,
+        /// The generation that was looked at: the active one.
+        generation: GenerationId,
+    },
 }
 
 impl Command {
@@ -1174,6 +1195,7 @@ impl Command {
             | Self::RevokeToken { by, .. }
             | Self::Rebalance { by, .. }
             | Self::SetConfig { by, .. }
+            | Self::AdmitClients { by, .. }
             | Self::AbandonEpoch { by, .. } => Some(*by),
             // A stop that an operator confirms is the operator's command,
             // and the key that confirmed it is its author. A stop that the
@@ -1243,6 +1265,7 @@ codec_enum!(Command {
     32 => Rebalance { by, expect },
     33 => NodeGrant { from, grant, key, seen },
     34 => Rebind { generation, node, expect, operation, last_boot },
+    35 => AdmitClients { by, generation },
 });
 
 /// Names one submission across its retries and across the voters it is
@@ -1468,6 +1491,8 @@ pub enum Applied {
         /// That ID.
         replica: ReplicaId,
     },
+    /// Clients are let in.
+    AdmitClients,
 }
 
 codec_enum!(Applied {
@@ -1506,6 +1531,7 @@ codec_enum!(Applied {
     32 => Rebalance { started },
     33 => NodeGrant { changed },
     34 => Rebind { replica },
+    35 => AdmitClients,
 });
 
 /// Why a command changed nothing. A rejected command leaves the registry
@@ -1960,6 +1986,13 @@ pub struct ClusterView {
     /// one generation to the next, so [`generation_at`](Self::generation_at)
     /// tells which one decided a slot.
     pub begins: Vec<Slot>,
+    /// The nodes that an operator named as destroyed when the cluster was
+    /// recovered, for any of the generations. They count as gone for every
+    /// epoch, and what only they held is lost.
+    pub destroyed: BTreeSet<NodeId>,
+    /// Whether only admins are served, because the cluster was recovered and
+    /// none of them has let the clients in yet.
+    pub admins_only: bool,
     /// Number of shards.
     pub shard_count: u32,
     /// Largest client message, headers and payload together.
@@ -3182,6 +3215,10 @@ mod tests {
                 operation: [0x78; 16],
                 last_boot: Some(incarnation(2, 41)),
             },
+            Command::AdmitClients {
+                by: ClientKey([9; 32]),
+                generation: generation(),
+            },
         ]
     }
 
@@ -3191,8 +3228,8 @@ mod tests {
             .iter()
             .map(|command| command.admin_key().is_some())
             .collect();
-        let expected: Vec<bool> = (0..35)
-            .map(|tag| matches!(tag, 11 | 12 | 16 | 17 | 20..=22 | 24..=32))
+        let expected: Vec<bool> = (0..36)
+            .map(|tag| matches!(tag, 11 | 12 | 16 | 17 | 20..=22 | 24..=32 | 35))
             .collect();
         assert_eq!(authors, expected);
     }
@@ -3244,6 +3281,7 @@ mod tests {
         assert_eq!(StopEvidence::from_slice(&stopped.to_bytes()), Ok(stopped));
         let recovery = StopEvidence::Recovery {
             generation: key().generation,
+            was_open: true,
         };
         assert_eq!(StopEvidence::from_slice(&recovery.to_bytes()), Ok(recovery));
 
@@ -3292,10 +3330,10 @@ mod tests {
             assert_eq!(Command::from_slice(&encoded), Ok(command));
         }
         assert_eq!(
-            Command::from_slice(&[35]),
+            Command::from_slice(&[36]),
             Err(DecodeError::InvalidTag {
                 type_name: "Command",
-                tag: 35
+                tag: 36
             })
         );
     }
@@ -3431,6 +3469,7 @@ mod tests {
             Applied::Rebind {
                 replica: ReplicaId(6),
             },
+            Applied::AdmitClients,
         ];
         for (tag, value) in applied.into_iter().enumerate() {
             let encoded = value.to_bytes();
@@ -3667,6 +3706,8 @@ mod tests {
                 cluster_version: 1,
                 generations: vec![generation()],
                 begins: vec![Slot(0)],
+                destroyed: BTreeSet::new(),
+                admins_only: false,
                 shard_count: 1,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,
@@ -3895,6 +3936,8 @@ mod tests {
                 cluster_version: 1,
                 generations: vec![GenerationId([0; 16]), generation()],
                 begins: vec![Slot(2), Slot(5)],
+                destroyed: BTreeSet::new(),
+                admins_only: false,
                 shard_count: 1,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,

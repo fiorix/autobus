@@ -144,9 +144,10 @@ struct Decided {
     released: BTreeSet<(EpochKey, LossRange)>,
     recovered: BTreeSet<EpochKey>,
     holds: BTreeMap<ShardId, Hold>,
-    // Shards with a released loss and an epoch still to recover: the hold
-    // runs a full window from the last recovery.
-    loss_pending: BTreeSet<ShardId>,
+    // Shards with a released loss and an epoch still to recover, with the
+    // longest window of an epoch that lost something since: the hold runs for
+    // that from the last recovery.
+    loss_pending: BTreeMap<ShardId, u64>,
     // Shards that have epochs of an earlier generation to recover: nobody knows
     // which message IDs were lost with the end of it.
     begun_anew: BTreeSet<ShardId>,
@@ -778,7 +779,8 @@ impl Oracle {
                             hold.since = view.applied;
                         }
                         hold.until_ms = hold.until_ms.max(until_ms);
-                        self.state.loss_pending.insert(key.shard);
+                        let owed = self.state.loss_pending.entry(key.shard).or_insert(0);
+                        *owed = epoch.dedup_window_ms.max(*owed);
                     }
                 }
                 let lost = |offset: Offset| decision.losses.iter().any(|l| l.contains(offset));
@@ -807,26 +809,15 @@ impl Oracle {
             }
             // With a loss released and an epoch still to recover, the hold
             // runs a full window from the moment the last one is recovered.
-            if self.state.loss_pending.contains(&shard.shard) && shard.unresolved().next().is_none()
+            // Losses from before that had their own.
+            let is_whole = shard.unresolved().next().is_none();
+            if is_whole
+                && let Some(window) = self.state.loss_pending.remove(&shard.shard)
+                && let Some(hold) = self.state.holds.get_mut(&shard.shard)
             {
-                self.state.loss_pending.remove(&shard.shard);
-                let window = shard
-                    .epochs
-                    .iter()
-                    .filter(|epoch| {
-                        epoch
-                            .decision
-                            .as_ref()
-                            .is_some_and(|d| !d.losses.is_empty())
-                    })
-                    .map(|epoch| epoch.dedup_window_ms)
-                    .max()
-                    .unwrap_or(0);
-                if let Some(hold) = self.state.holds.get_mut(&shard.shard) {
-                    hold.until_ms = hold.until_ms.max(now_ms + window);
-                }
+                hold.until_ms = hold.until_ms.max(now_ms + window);
             }
-            if self.state.begun_anew.contains(&shard.shard) && shard.unresolved().next().is_none() {
+            if is_whole && self.state.begun_anew.contains(&shard.shard) {
                 self.state.begun_anew.remove(&shard.shard);
                 if let Some(hold) = self.state.holds.get_mut(&shard.shard) {
                     hold.until_ms = now_ms + self.window_ms;
@@ -1970,6 +1961,44 @@ mod tests {
         oracle
             .outcome(1, &ack(2, 1, false), &recovered, later)
             .expect("acknowledged");
+    }
+
+    #[test]
+    fn a_hold_after_a_loss_is_as_long_as_the_window_of_what_was_lost_since() {
+        // The first epoch had the long window, and lost something long ago.
+        // The second one has a short window and loses something now.
+        let tail = LossRange::unknown_tail(offset(3)).expect("tail");
+        let first = ended(Phase::Recovered, 2, vec![tail], true);
+        let mut second = RegistryView::clone(&first);
+        second.applied = Slot(20);
+        let shard = Arc::make_mut(&mut second.shards[0]);
+        let mut lost = EpochView::clone(&shard.epochs[1]);
+        (lost.phase, lost.dedup_window_ms) = (Phase::Recovered, 10_000);
+        (lost.stopped, lost.superseded) = (true, Some(Slot(18)));
+        lost.decision.clone_from(&shard.epochs[0].decision);
+        lost.committed_prefix = shard.epochs[0].committed_prefix;
+        let mut open = EpochView::clone(&shard.epochs[1]);
+        open.key = key(0, 3);
+        shard.epochs = vec![Arc::clone(&shard.epochs[0]), Arc::new(lost), Arc::new(open)];
+        shard.current = Some(key(0, 3));
+        let now = 10_000 + 2 * WINDOW;
+        let known = || {
+            let mut oracle = Oracle::new(WINDOW);
+            oracle.applied(&first, 10_000).expect("recovered");
+            oracle.applied(&second, now).expect("recovered as well");
+            oracle
+        };
+        let error = failure(place(
+            &mut known(),
+            1,
+            3,
+            1,
+            Some("m"),
+            &second,
+            now + 9_999,
+        ));
+        assert!(error.contains("inside the hold"), "{error}");
+        place(&mut known(), 1, 3, 1, Some("m"), &second, now + 10_000).expect("after the hold");
     }
 
     fn data(epoch: u32, offset: u64) -> ReadItem {

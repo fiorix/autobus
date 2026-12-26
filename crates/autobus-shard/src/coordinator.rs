@@ -1222,7 +1222,9 @@ impl Coordinator {
             .seal_asked_at
             .is_none_or(|at| now.saturating_since(at) >= ASK_AGAIN);
         let mut owed = false;
-        for replica in &epoch.replicas {
+        let destroyed = &self.view.cluster.destroyed;
+        let left = epoch.replicas.iter();
+        for replica in left.filter(|member| !destroyed.contains(&member.node)) {
             let answered = recovery
                 .answers
                 .get(&replica.node)
@@ -1277,10 +1279,15 @@ impl Coordinator {
         // What each member is known to hold: its answer to this node, or
         // else what the registry has on record of it. A member may have
         // answered a coordinator that is gone and be gone itself, and
-        // its word still counts towards an end.
+        // its word still counts towards an end. One that was destroyed
+        // before the cluster was recovered is given up for every epoch.
+        let destroyed = &self.view.cluster.destroyed;
         let (all_answered, any_clean, any_dirty) = {
-            let tails: Vec<_> = epoch
-                .replicas
+            let members = epoch.replicas.iter();
+            let left: Vec<_> = members
+                .filter(|member| !destroyed.contains(&member.node))
+                .collect();
+            let tails: Vec<_> = left
                 .iter()
                 .filter_map(|member| {
                     let here = recovery.answers.get(&member.node);
@@ -1292,7 +1299,7 @@ impl Coordinator {
                 })
                 .collect();
             (
-                tails.len() == epoch.replicas.len(),
+                tails.len() == left.len(),
                 tails.iter().any(|tail| tail.clean),
                 tails.iter().any(|tail| !tail.clean),
             )
@@ -2309,6 +2316,52 @@ mod tests {
         let commands = proposals(&out).pop().expect("a proposal");
         assert!(
             matches!(&commands[..], [Command::Decided { answers, .. }] if answers.len() == 3),
+            "{commands:?}"
+        );
+    }
+
+    #[test]
+    fn a_member_that_was_destroyed_is_neither_asked_nor_waited_for() {
+        let recovered = |destroyed: &[u64]| {
+            let mut view = recovered_since(&handoff(3, Phase::Closing, 22, |_| {}));
+            let edited = Arc::make_mut(&mut view);
+            let cluster = Arc::make_mut(&mut edited.cluster);
+            cluster.destroyed = destroyed.iter().copied().map(NodeId).collect();
+            view
+        };
+        let asked = |out: &[Output]| -> Vec<u64> {
+            let sent = out.iter().filter_map(|output| match output {
+                Output::Send {
+                    to,
+                    request: Request::Seal(_),
+                } => Some(to.0),
+                _ => None,
+            });
+            sent.collect()
+        };
+        let mut out = Vec::new();
+        let view = recovered(&[2]);
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        coordinator.on_view(at(0), view, &mut out);
+        assert_eq!(asked(&out), [1, 3]);
+        coordinator.on_reply(at(10), Reply::Sealed(answer(1, true, 100)), &mut out);
+        assert!(proposals(&out).is_empty());
+        coordinator.on_reply(at(11), Reply::Sealed(answer(3, true, 100)), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(
+            matches!(&commands[..], [Command::Decided { answers, .. }] if answers.len() == 2),
+            "{commands:?}"
+        );
+
+        // With nobody left there is nothing to wait for.
+        out.clear();
+        let view = recovered(&[1, 2, 3]);
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        coordinator.on_view(at(0), view, &mut out);
+        assert!(asked(&out).is_empty());
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(
+            matches!(&commands[..], [Command::Decided { answers, .. }] if answers.is_empty()),
             "{commands:?}"
         );
     }

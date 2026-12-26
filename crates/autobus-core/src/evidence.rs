@@ -11,7 +11,8 @@ use std::collections::BTreeSet;
 use crate::id::{GenerationId, NodeId, Offset};
 use crate::range::{LossRange, OffsetRange, intersect, union, without};
 use crate::registry::{
-    EpochView, Location, MemberEvidence, Phase, Rejected, ReviewedEnd, SealAnswer, TailReport,
+    EpochView, Location, MemberEvidence, Phase, RegistryView, Rejected, ReviewedEnd, SealAnswer,
+    StopEvidence, TailReport,
 };
 
 /// The end that the tails of the members that count give an epoch.
@@ -26,6 +27,8 @@ use crate::registry::{
 ///
 /// What is trimmed, through `floor`, is neither held nor lost: the end is
 /// never below it, and a loss begins after it.
+///
+/// Voters apply this, so it belongs to the format of the registry.
 ///
 /// # Errors
 ///
@@ -45,35 +48,63 @@ pub fn end_of(
     end_within(floor, Offset::MAX, tails)
 }
 
-/// The end that the same tails give an epoch whose generation is over, and
-/// which had none by the state that the next one began with.
-///
-/// The nodes that were lost with the generation may have fixed one, and
-/// nobody is left to say so. What some member knew as committed was in the
-/// epoch wherever that end was, so it stays: `committed` is the highest such
-/// offset on record, and the tails are looked through as well. What a member
-/// has behind it may have been discarded, and comes back for nobody. It may
-/// as well have been kept and read, so all of it is lost, however far it
-/// went.
-///
-/// A member that is silent could prove more. So every one has to report,
-/// also beside a clean tail.
-///
-/// # Errors
-///
-/// The members without a report, in the order given.
-pub fn proved_end_of(
-    floor: Offset,
-    committed: Offset,
-    tails: &[(NodeId, Option<&TailReport>)],
-) -> Result<ReviewedEnd, Vec<NodeId>> {
-    let reports = tails.iter().filter_map(|(_, tail)| *tail);
-    let known = reports.map(|tail| tail.committed).max();
-    end_within(
-        floor,
-        known.map_or(committed, |known| known.max(committed)),
-        tails,
-    )
+/// An epoch whose generation is over, and which had no end by the state that
+/// the next one began with. The nodes that were lost with the generation may
+/// have fixed one, and nobody is left to say so.
+#[derive(Clone, Copy, Debug)]
+pub struct CutOff {
+    /// What is trimmed.
+    pub floor: Offset,
+    /// The highest commit on record.
+    pub committed: Offset,
+    /// Whether it was still open by that state.
+    pub was_open: bool,
+    /// How many members it began with.
+    pub members: usize,
+}
+
+impl CutOff {
+    /// The end that the tails of the members that are left give it.
+    ///
+    /// If all that it began with are there and clean, it ends as any other,
+    /// at the lowest of them. An end takes the word of a member, given after
+    /// the epoch was superseded. If it was still open, a member that gave
+    /// one knows of more than the next generation, and is kept out of it.
+    /// So none of these did, and nothing is lost. If it was superseded, an
+    /// end can have been fixed, but not below the lowest clean tail. It can
+    /// have been above, and read up to there, so what followed is lost.
+    ///
+    /// Otherwise it ends with what is proved. What some member knew as
+    /// committed was in the epoch wherever its end was, so it stays. What a
+    /// member has behind that may have been discarded, and comes back for
+    /// nobody. It may as well have been kept and read, so all of it is lost,
+    /// however far it went.
+    ///
+    /// A member that is silent could prove more. So every one has to report,
+    /// also beside a clean tail.
+    ///
+    /// Voters apply this, so it belongs to the format of the registry.
+    ///
+    /// # Errors
+    ///
+    /// The members without a report, in the order given.
+    pub fn end(&self, tails: &[(NodeId, Option<&TailReport>)]) -> Result<ReviewedEnd, Vec<NodeId>> {
+        let reports = || tails.iter().filter_map(|(_, tail)| *tail);
+        let clean = reports().filter(|tail| tail.clean).map(|tail| tail.tail);
+        if clean.clone().count() == self.members
+            && let Some(end) = clean.min()
+        {
+            let end = end.max(self.floor);
+            let rest = end.next().and_then(LossRange::unknown_tail);
+            return Ok(ReviewedEnd {
+                end,
+                losses: rest.filter(|_| !self.was_open).into_iter().collect(),
+            });
+        }
+        let known = reports().map(|tail| tail.committed).max();
+        let proved = known.map_or(self.committed, |known| known.max(self.committed));
+        end_within(self.floor, proved, tails)
+    }
 }
 
 // The end by what all members hold together, up to `limit`.
@@ -108,6 +139,24 @@ impl TailReport {
         let prefix = OffsetRange::after(self.floor, self.tail);
         let all = prefix.into_iter().chain(self.beyond.iter().copied());
         union(all.collect())
+    }
+}
+
+impl RegistryView {
+    /// What [`EpochView::review`] says of `epoch` in this state. The nodes
+    /// that were destroyed before the cluster was recovered are given up, in
+    /// addition to those in `gone`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`EpochView::review`].
+    pub fn review(
+        &self,
+        epoch: &EpochView,
+        gone: &BTreeSet<NodeId>,
+    ) -> Result<ReviewedEnd, Rejected> {
+        let gone = gone.union(&self.cluster.destroyed).copied().collect();
+        epoch.review(&gone, self.active_generation())
     }
 }
 
@@ -219,10 +268,20 @@ impl EpochView {
         self.decision.is_none() && active.is_some_and(|active| active != self.key.generation)
     }
 
+    /// Whether this epoch was open in the state that the generation after its
+    /// own began with.
+    pub fn was_open(&self) -> bool {
+        matches!(
+            self.evidence.stop,
+            Some(StopEvidence::Recovery { was_open: true, .. })
+        )
+    }
+
     /// The end that a forced end would fix from the evidence on record in the
     /// generation `active`, with the members in `gone` given up. No losses
     /// means that a member that is left holds everything. An epoch that is
-    /// [cut off](Self::is_cut_off) ends by [`proved_end_of`].
+    /// [cut off](Self::is_cut_off) ends by [`CutOff::end`]. Of a state ask
+    /// [`RegistryView::review`], which knows whom else to give up.
     ///
     /// An operator who names the lost members vouches for the rest, so
     /// even beside a clean tail each of those has to have reported.
@@ -261,7 +320,13 @@ impl EpochView {
             return Err(Rejected::IncompleteEvidence { missing });
         }
         let end = if self.is_cut_off(active) {
-            proved_end_of(self.floor, self.committed_prefix, &tails)
+            let cut_off = CutOff {
+                floor: self.floor,
+                committed: self.committed_prefix,
+                was_open: self.was_open(),
+                members: self.replicas.len(),
+            };
+            cut_off.end(&tails)
         } else {
             end_of(self.floor, &tails)
         };
@@ -363,8 +428,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::id::{Epoch, EpochKey, Incarnation, ShardId, Slot};
-    use crate::registry::{Decision, EpochEvidence, FenceReceipt};
+    use crate::id::{ClusterId, Epoch, EpochKey, Incarnation, ShardId, Slot};
+    use crate::registry::{ClusterView, Decision, EpochEvidence, FenceReceipt, Settings};
 
     fn offset(value: u64) -> Offset {
         Offset::new(value).expect("offset")
@@ -387,6 +452,47 @@ mod tests {
             generation: GenerationId([1; 16]),
             node: NodeId(node),
             boot_slot: Slot(slot),
+        }
+    }
+
+    // Of an epoch that was superseded before.
+    fn cut_off(floor: u64, committed: u64, members: usize) -> CutOff {
+        CutOff {
+            floor: offset(floor),
+            committed: offset(committed),
+            was_open: false,
+            members,
+        }
+    }
+
+    // A state in which `generation` is active, with `destroyed` gone.
+    fn state(generation: GenerationId, destroyed: &[u64]) -> RegistryView {
+        let cluster = ClusterView {
+            cluster_id: ClusterId([1; 16]),
+            cluster_version: 1,
+            generations: vec![generation],
+            begins: vec![Slot(1)],
+            destroyed: destroyed.iter().copied().map(NodeId).collect(),
+            admins_only: false,
+            shard_count: 1,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            settings: Settings::default(),
+            configured: Slot(1),
+            voters: Vec::new(),
+            elected: Slot(1),
+            change: None,
+            rebalance: None,
+        };
+        RegistryView {
+            applied: Slot(20),
+            time_ms: 0,
+            tick_seq: 0,
+            cluster: Arc::new(cluster),
+            nodes: Arc::default(),
+            keys: Arc::default(),
+            tokens: Arc::default(),
+            shards: Vec::new(),
         }
     }
 
@@ -499,9 +605,10 @@ mod tests {
         let nodes = |floor, committed, tails: [Option<&TailReport>; 3]| {
             let numbered = (1..).map(NodeId).zip(tails);
             let numbered = numbered.collect::<Vec<_>>();
-            proved_end_of(offset(floor), offset(committed), &numbered)
+            // A fourth member was destroyed.
+            cut_off(floor, committed, 4).end(&numbered)
         };
-        // All of them have five, clean, and one heard that three were
+        // All that are left have five, clean, and one heard that three were
         // committed. The end can have been anywhere from there on.
         let (clean, heard) = (knows(true, 5, 2), knows(true, 5, 3));
         let all = [Some(&clean), Some(&heard), Some(&clean)];
@@ -527,7 +634,48 @@ mod tests {
         // What is trimmed is not lost, and nobody has to hold it.
         assert_eq!(nodes(3, 3, all), Ok(lost_after(3)));
         assert_eq!(nodes(4, 3, all), Ok(lost_after(4)));
-        assert_eq!(proved_end_of(offset(2), offset(9), &[]), Ok(lost_after(2)));
+        assert_eq!(cut_off(2, 9, 1).end(&[]), Ok(lost_after(2)));
+        // An epoch that was open is no exception.
+        let numbered = [(NodeId(1), Some(&clean)), (NodeId(2), Some(&heard))];
+        let mut opened = cut_off(0, 0, 3);
+        opened.was_open = true;
+        assert_eq!(opened.end(&numbered), Ok(lost_after(3)));
+    }
+
+    #[test]
+    fn after_its_generation_an_epoch_keeps_what_all_its_members_hold() {
+        let knows = |clean, tail| TailReport {
+            committed: offset(3),
+            ..report(clean, tail)
+        };
+        let (nine, seven, eight) = (knows(true, 9), knows(true, 7), knows(true, 8));
+        let end = |was_open, floor, tails: [Option<&TailReport>; 3]| {
+            let numbered: Vec<_> = (1..).map(NodeId).zip(tails).collect();
+            let known = CutOff {
+                was_open,
+                ..cut_off(floor, 0, 3)
+            };
+            known.end(&numbered)
+        };
+        let kept = |through| ReviewedEnd {
+            end: offset(through),
+            losses: Vec::new(),
+        };
+        let all = [Some(&nine), Some(&seven), Some(&eight)];
+        assert_eq!(end(true, 0, all), Ok(kept(7)));
+        // If it was superseded, somebody may have read the eighth.
+        assert_eq!(end(false, 0, all), Ok(lost_after(7)));
+        // What is trimmed stays so.
+        assert_eq!(end(true, 8, all), Ok(kept(8)));
+        assert_eq!(end(false, 8, all), Ok(lost_after(8)));
+        // One that may have lost what it accepted, or that says nothing.
+        for was_open in [true, false] {
+            let dirty = knows(false, 7);
+            let found = end(was_open, 0, [Some(&nine), Some(&dirty), Some(&eight)]);
+            assert_eq!(found, Ok(lost_after(3)));
+            let found = end(was_open, 0, [Some(&nine), None, Some(&eight)]);
+            assert_eq!(found, Err(vec![NodeId(2)]));
+        }
     }
 
     #[test]
@@ -888,6 +1036,10 @@ mod tests {
         assert_eq!(epoch.review(&gone(&[3]), active), missing(&[2]));
         assert_eq!(epoch.review(&gone(&[2, 3]), active), Ok(lost_after(4)));
         assert_eq!(epoch.review(&gone(&[1, 2, 3]), active), Ok(lost_after(0)));
+        // One that was destroyed is given up without a word.
+        let without = state(key().generation, &[3, 7]);
+        assert_eq!(without.review(&epoch, &gone(&[])), missing(&[2]));
+        assert_eq!(without.review(&epoch, &gone(&[2])), Ok(lost_after(4)));
         // A clean tail does not excuse a member that says nothing.
         let mut epoch = fenced(&[answer(1, Some(report(true, 4)))]);
         assert_eq!(epoch.review(&gone(&[3]), active), missing(&[2]));
@@ -914,8 +1066,22 @@ mod tests {
             losses: Vec::new(),
         };
         let nobody = BTreeSet::new();
-        assert_eq!(epoch.review(&nobody, Some(key().generation)), Ok(kept));
-        assert_eq!(epoch.review(&nobody, next), Ok(lost_after(6)));
+        let same = Some(key().generation);
+        assert_eq!(epoch.review(&nobody, same), Ok(kept.clone()));
+        let without = state(GenerationId([2; 16]), &[1]);
+        // It was superseded before, as far as anybody can tell.
+        assert!(!epoch.was_open());
+        assert_eq!(epoch.review(&nobody, next), Ok(lost_after(7)));
+        assert_eq!(without.review(&epoch, &nobody), Ok(lost_after(6)));
+        let mut known = EpochEvidence::clone(&epoch.evidence);
+        known.stop = Some(StopEvidence::Recovery {
+            generation: GenerationId([2; 16]),
+            was_open: true,
+        });
+        epoch.evidence = Arc::new(known);
+        assert!(epoch.was_open());
+        assert_eq!(epoch.review(&nobody, next), Ok(kept));
+        assert_eq!(without.review(&epoch, &nobody), Ok(lost_after(6)));
         assert!(epoch.is_cut_off(next));
         assert!(!epoch.is_cut_off(Some(key().generation)) && !epoch.is_cut_off(None));
         // An end that is on record stands.
