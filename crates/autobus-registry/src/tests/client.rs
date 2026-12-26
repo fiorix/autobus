@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use autobus_core::peer::{LinkClass, Origin, PeerId};
 use autobus_core::registry::{
-    Applied, Command, HaltReason, NodeView, RegistryClient, RegistryEvent, Rejected, RequestId,
-    SubmitError,
+    Applied, Changed, Command, HaltReason, NodeView, RegistryClient, RegistryEvent, Rejected,
+    RequestId, SubmitError,
 };
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{Digest, Health, RegistryMessage};
@@ -22,6 +22,7 @@ use super::voters::lone_voter;
 use super::*;
 use crate::client::{Handle, MAX_OPEN, MAX_REHEARSALS, connect};
 use crate::engine::Seat;
+use crate::events::join_applied;
 use crate::testing::disk::Memory;
 use crate::testing::network::Group;
 use crate::{Inbox, LocalRegistry, OpenError, Outbox};
@@ -900,4 +901,32 @@ fn messages_do_not_pile_up_behind_a_disk_that_hangs() {
         assert!(Instant::now() < deadline, "never taken in");
         thread::park_timeout(Duration::from_millis(1));
     }
+}
+
+#[test]
+fn a_newer_state_is_joined_past_what_does_not_depend_on_one() {
+    let mut rig = Rig::new(1, 1, 3);
+    let older = rig.view();
+    rig.tick(10).expect("ticks");
+    let newer = rig.view();
+    let is_joined = |past: RegistryEvent| {
+        let announced = RegistryEvent::Applied {
+            view: Arc::clone(&older),
+            changed: Changed::default(),
+        };
+        let mut events = [announced, past];
+        let changed = Changed::default();
+        let left = join_applied(events.iter_mut().rev(), Arc::clone(&newer), changed);
+        let [RegistryEvent::Applied { view, .. }, _] = &events else {
+            panic!("{events:?}");
+        };
+        let expected = if left.is_none() { &newer } else { &older };
+        assert_eq!(view.applied, expected.applied);
+        left.is_none()
+    };
+    let request = RequestId(1);
+    assert!(is_joined(RegistryEvent::Leads(true)));
+    assert!(is_joined(RegistryEvent::DialsNobody(true)));
+    assert!(!is_joined(RegistryEvent::VotersHoldAll(true)));
+    assert!(!is_joined(RegistryEvent::Unknown { request }));
 }
