@@ -2405,7 +2405,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
                                 retained_bytes: 8_192,
                                 newest_ms: 0,
                             }),
-                            ..MemberEvidence::default()
+                            reported_by: Some(Slot(11)),
                         },
                         MemberEvidence {
                             fence: Some(FenceReceipt {

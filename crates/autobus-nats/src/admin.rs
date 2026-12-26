@@ -3526,25 +3526,17 @@ pub fn build_force_end_plan(
                         });
                         continue;
                     }
-                    let has_surviving_clean = epoch.replicas.iter().any(|m| {
-                        m.node != destroyed.node
-                            && !view.cluster.destroyed.contains(&m.node)
-                            && epoch
-                                .evidence_of(m.node)
-                                .and_then(|e| e.tail.as_ref())
-                                .is_some_and(|t| t.clean)
-                    });
-                    // In an epoch that was cut off a clean tail does not stand
-                    // for the members that are silent.
-                    let is_cut_off = epoch.is_cut_off(view.active_generation());
-                    if has_surviving_clean && !is_cut_off {
+                    if epoch
+                        .end_with([], &view.cluster.destroyed, view.active_generation())
+                        .is_ok()
+                    {
                         shard_excluded.push(ForceEndPlanExcluded {
                             generation: gen_str,
                             shard: shard_id,
                             epoch: epoch_num,
                             phase: phase_str(Phase::Fenced).to_owned(),
                             reason: "has_ordinary_path".to_owned(),
-                            detail: "a surviving member has a clean tail on record; ordinary recovery can decide this epoch without loss".to_owned(),
+                            detail: "evidence already on record suffices for ordinary recovery to decide this epoch".to_owned(),
                         });
                         continue;
                     }
@@ -7121,7 +7113,7 @@ mod tests {
                             retained_bytes: 4_096,
                             newest_ms: 0,
                         }),
-                        ..MemberEvidence::default()
+                        reported_by: Some(Slot(6)),
                     },
                     MemberEvidence {
                         fence: Some(FenceReceipt {
@@ -7554,7 +7546,7 @@ mod tests {
             id_hold: None,
         });
 
-        // Shard 1: Fenced with surviving clean member 1 -> excluded (`has_ordinary_path`).
+        // Shard 1: Fenced with surviving own clean member 1 -> excluded (`has_ordinary_path`).
         let k1 = mk_key(1, 1);
         let s1 = Arc::new(ShardView {
             shard: ShardId(1),
@@ -7581,7 +7573,7 @@ mod tests {
                         MemberEvidence {
                             fence: Some(mk_fence(k1, inc(1, 11))),
                             tail: Some(mk_tail(true, 90)),
-                            ..MemberEvidence::default()
+                            reported_by: Some(Slot(11)),
                         },
                         MemberEvidence::default(),
                         MemberEvidence::default(),
@@ -12804,8 +12796,8 @@ mod tests {
         nodes.insert(NodeId(3), mk_node(3, 53, true, NodeState::Active));
         nodes.insert(NodeId(4), mk_node(4, 54, false, NodeState::Blocked));
 
-        // Shard 0: cut-off Fenced epoch (was_open=true) where all members [1, 3] are clean ->
-        // review keeps full lowest clean tail (80) with NO loss.
+        // Shard 0: cut-off Fenced epoch (was_open=true) where all members [1, 3] reported
+        // clean from later boots (100 and 80) -> review keeps the lowest-but-one (100) with NO loss.
         let k0 = EpochKey {
             generation: gen1,
             shard: ShardId(0),
@@ -13108,7 +13100,7 @@ mod tests {
             },
         )
         .expect("was_open=true review");
-        assert_eq!(rev0.end, Some(80));
+        assert_eq!(rev0.end, Some(100));
         assert!(rev0.losses.is_empty(), "losses={:?}", rev0.losses);
 
         let rev1 = build_force_end_review(
@@ -13216,6 +13208,334 @@ mod tests {
                     down_boot: Some(n2_g1.to_string()),
                 }],
             })
+        );
+    }
+
+    #[test]
+    fn build_force_end_plan_distinguishes_own_single_later_and_two_later_clean_tails() {
+        use autobus_core::id::{ClusterId, NodeKey, ReplicaId};
+        use autobus_core::registry::{ClusterView, EpochEvidence, MemberEvidence};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let gen_id = GenerationId([0x66; 16]);
+        let off = |n: u64| Offset::new(n).expect("offset");
+        let inc = |node: u64, slot: u64| Incarnation {
+            generation: gen_id,
+            node: NodeId(node),
+            boot_slot: Slot(slot),
+        };
+        let mk_key = |shard: u32| EpochKey {
+            generation: gen_id,
+            shard: ShardId(shard),
+            epoch: Epoch::FIRST,
+        };
+        let mk_fence =
+            |key: EpochKey, member: Incarnation, answered_by: Incarnation| FenceReceipt {
+                key,
+                member,
+                answered_by,
+                applied: Slot(20),
+            };
+        let mk_tail = |clean: bool, tail: u64| TailReport {
+            clean,
+            floor: Offset::ZERO,
+            tail: off(tail),
+            beyond: Vec::new(),
+            unavailable: Vec::new(),
+            committed: off(tail),
+            retained_bytes: tail * 32,
+            newest_ms: 0,
+        };
+        let mk_node = |id: u64, boot: u64, up: bool| NodeView {
+            replica: ReplicaId(id as u32),
+            rebind: None,
+            key: NodeKey([id as u8; 32]),
+            url: format!("ws://127.0.0.1:{}", 18000 + id),
+            zone: None,
+            roles: Roles::ALL,
+            weight: 1,
+            state: NodeState::Active,
+            changed: Slot(1),
+            full: false,
+            up,
+            boot: Some(Slot(boot)),
+            stopped: false,
+            suspected_by: BTreeMap::new(),
+            banned: Vec::new(),
+        };
+
+        let mut nodes = BTreeMap::new();
+        nodes.insert(NodeId(1), mk_node(1, 31, true));
+        nodes.insert(NodeId(2), mk_node(2, 32, true));
+        nodes.insert(NodeId(3), mk_node(3, 13, false));
+
+        // Shard 0: two members [1, 3], node 3 gone, node 1 clean by itself (boot 11)
+        // -> excluded (`has_ordinary_path`).
+        let k0 = mk_key(0);
+        let s0 = Arc::new(ShardView {
+            shard: ShardId(0),
+            current: None,
+            high_water: Some(Epoch::FIRST),
+            epochs: vec![Arc::new(EpochView {
+                key: k0,
+                sequencer: inc(1, 11),
+                replicas: vec![inc(1, 11), inc(3, 13)],
+                dedup_window_ms: 120_000,
+                created: Slot(15),
+                floor: Offset::ZERO,
+                superseded: Some(Slot(20)),
+                phase: Phase::Fenced,
+                last_transition_ms: 10_000,
+                fenced: vec![NodeId(1)],
+                committed_prefix: off(90),
+                durable: vec![off(90), Offset::ZERO],
+                decision: None,
+                stopped: true,
+                recovered: None,
+                locations: Vec::new(),
+                evidence: Arc::new(EpochEvidence {
+                    members: vec![
+                        MemberEvidence {
+                            fence: Some(mk_fence(k0, inc(1, 11), inc(1, 11))),
+                            tail: Some(mk_tail(true, 90)),
+                            reported_by: Some(Slot(11)),
+                        },
+                        MemberEvidence::default(),
+                    ],
+                    ..EpochEvidence::default()
+                }),
+            })],
+            trim: None,
+            earlier_trims: Vec::new(),
+            trim_ms: 0,
+            marks: Vec::new(),
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        });
+
+        // Shard 1: two members [1, 3], node 3 gone, node 1 clean by a later process (boot 31 > 11)
+        // -> INCLUDED in the plan with end=90 and loss 91:end.
+        let k1 = mk_key(1);
+        let s1 = Arc::new(ShardView {
+            shard: ShardId(1),
+            current: None,
+            high_water: Some(Epoch::FIRST),
+            epochs: vec![Arc::new(EpochView {
+                key: k1,
+                sequencer: inc(1, 11),
+                replicas: vec![inc(1, 11), inc(3, 13)],
+                dedup_window_ms: 120_000,
+                created: Slot(15),
+                floor: Offset::ZERO,
+                superseded: Some(Slot(20)),
+                phase: Phase::Fenced,
+                last_transition_ms: 10_000,
+                fenced: vec![NodeId(1)],
+                committed_prefix: off(90),
+                durable: vec![off(90), Offset::ZERO],
+                decision: None,
+                stopped: true,
+                recovered: None,
+                locations: Vec::new(),
+                evidence: Arc::new(EpochEvidence {
+                    members: vec![
+                        MemberEvidence {
+                            fence: Some(mk_fence(k1, inc(1, 11), inc(1, 31))),
+                            tail: Some(mk_tail(true, 90)),
+                            reported_by: Some(Slot(31)),
+                        },
+                        MemberEvidence::default(),
+                    ],
+                    ..EpochEvidence::default()
+                }),
+            })],
+            trim: None,
+            earlier_trims: Vec::new(),
+            trim_ms: 0,
+            marks: Vec::new(),
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        });
+
+        // Shard 2: three members [1, 2, 3], node 3 gone, nodes 1 and 2 BOTH clean by later
+        // processes (boot 31 > 11 and boot 32 > 12) -> excluded (`has_ordinary_path`).
+        let k2 = mk_key(2);
+        let s2 = Arc::new(ShardView {
+            shard: ShardId(2),
+            current: None,
+            high_water: Some(Epoch::FIRST),
+            epochs: vec![Arc::new(EpochView {
+                key: k2,
+                sequencer: inc(1, 11),
+                replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
+                dedup_window_ms: 120_000,
+                created: Slot(15),
+                floor: Offset::ZERO,
+                superseded: Some(Slot(20)),
+                phase: Phase::Fenced,
+                last_transition_ms: 10_000,
+                fenced: vec![NodeId(1), NodeId(2)],
+                committed_prefix: off(90),
+                durable: vec![off(90), off(90), Offset::ZERO],
+                decision: None,
+                stopped: true,
+                recovered: None,
+                locations: Vec::new(),
+                evidence: Arc::new(EpochEvidence {
+                    members: vec![
+                        MemberEvidence {
+                            fence: Some(mk_fence(k2, inc(1, 11), inc(1, 31))),
+                            tail: Some(mk_tail(true, 90)),
+                            reported_by: Some(Slot(31)),
+                        },
+                        MemberEvidence {
+                            fence: Some(mk_fence(k2, inc(2, 12), inc(2, 32))),
+                            tail: Some(mk_tail(true, 90)),
+                            reported_by: Some(Slot(32)),
+                        },
+                        MemberEvidence::default(),
+                    ],
+                    ..EpochEvidence::default()
+                }),
+            })],
+            trim: None,
+            earlier_trims: Vec::new(),
+            trim_ms: 0,
+            marks: Vec::new(),
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        });
+
+        // Shard 3: three members [1, 2, 3], node 3 gone, node 1 clean by a later process and
+        // node 2 dirty -> INCLUDED in the plan with end=90 and loss 91:end.
+        let k3 = mk_key(3);
+        let s3 = Arc::new(ShardView {
+            shard: ShardId(3),
+            current: None,
+            high_water: Some(Epoch::FIRST),
+            epochs: vec![Arc::new(EpochView {
+                key: k3,
+                sequencer: inc(1, 11),
+                replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
+                dedup_window_ms: 120_000,
+                created: Slot(15),
+                floor: Offset::ZERO,
+                superseded: Some(Slot(20)),
+                phase: Phase::Fenced,
+                last_transition_ms: 10_000,
+                fenced: vec![NodeId(1), NodeId(2)],
+                committed_prefix: off(80),
+                durable: vec![off(90), off(80), Offset::ZERO],
+                decision: None,
+                stopped: true,
+                recovered: None,
+                locations: Vec::new(),
+                evidence: Arc::new(EpochEvidence {
+                    members: vec![
+                        MemberEvidence {
+                            fence: Some(mk_fence(k3, inc(1, 11), inc(1, 31))),
+                            tail: Some(mk_tail(true, 90)),
+                            reported_by: Some(Slot(31)),
+                        },
+                        MemberEvidence {
+                            fence: Some(mk_fence(k3, inc(2, 12), inc(2, 32))),
+                            tail: Some(mk_tail(false, 80)),
+                            reported_by: Some(Slot(32)),
+                        },
+                        MemberEvidence::default(),
+                    ],
+                    ..EpochEvidence::default()
+                }),
+            })],
+            trim: None,
+            earlier_trims: Vec::new(),
+            trim_ms: 0,
+            marks: Vec::new(),
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        });
+
+        let view = RegistryView {
+            applied: Slot(40),
+            time_ms: 20_000,
+            tick_seq: 1,
+            cluster: Arc::new(ClusterView {
+                cluster_id: ClusterId([0x66; 16]),
+                cluster_version: 1,
+                generations: vec![gen_id],
+                begins: vec![Slot(1)],
+                destroyed: BTreeSet::new(),
+                admins_only: false,
+                shard_count: 4,
+                max_payload: 1 << 20,
+                max_dedup_window_ms: 120_000,
+                settings: Settings::default(),
+                configured: Slot(1),
+                voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+                elected: Slot(1),
+                change: None,
+                rebalance: None,
+            }),
+            nodes: Arc::new(nodes),
+            keys: Arc::default(),
+            tokens: Arc::default(),
+            shards: vec![s0, s1, s2, s3],
+        };
+
+        let plan = build_force_end_plan(
+            &view,
+            &ParsedShardForceEndPlan {
+                destroyed_node: inc(3, 13),
+                after_shard: None,
+            },
+            1 << 20,
+        )
+        .expect("plan ok");
+
+        assert_eq!(plan.entries.len(), 2, "entries={:?}", plan.entries);
+        assert_eq!(plan.entries[0].shard, 1);
+        assert_eq!(
+            plan.entries[0].reviewed,
+            Some(ReviewedEndInfo {
+                end: 90,
+                losses: vec![LossRangeInfo {
+                    first: 91,
+                    last: None,
+                }],
+            })
+        );
+        assert_eq!(plan.entries[1].shard, 3);
+        assert_eq!(
+            plan.entries[1].reviewed,
+            Some(ReviewedEndInfo {
+                end: 90,
+                losses: vec![LossRangeInfo {
+                    first: 91,
+                    last: None,
+                }],
+            })
+        );
+
+        assert_eq!(plan.excluded.len(), 2, "excluded={:?}", plan.excluded);
+        assert_eq!(
+            (plan.excluded[0].shard, plan.excluded[0].reason.as_str()),
+            (0, "has_ordinary_path")
+        );
+        assert_eq!(
+            (plan.excluded[1].shard, plan.excluded[1].reason.as_str()),
+            (2, "has_ordinary_path")
+        );
+        assert!(
+            !plan.excluded[0]
+                .detail
+                .contains("a surviving member has a clean tail"),
+            "detail={}",
+            plan.excluded[0].detail
         );
     }
 }

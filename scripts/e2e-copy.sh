@@ -208,6 +208,8 @@ open_epoch_num() {
 }
 
 # Publishes $3 records via node $1 with prefix $2, optionally asserting epoch $4.
+# Publishes without --id because after a loss gap a shard accepts no ID until
+# the dedup window has passed.
 publish_batch() {
     pb_node=$1
     pb_prefix=$2
@@ -217,7 +219,7 @@ publish_batch() {
     while [ "$pb_i" -lt "$pb_count" ]; do
         pb_i=$((pb_i + 1))
         pb_payload="${pb_prefix}-${pb_i}"
-        pb_json=$(client "$pb_node" --json pub "$QUEUE" "$pb_payload" --id "$pb_payload")
+        pb_json=$(client "$pb_node" --json pub "$QUEUE" "$pb_payload")
         pb_cur=$(json_str "$pb_json" cursor)
         [ -n "$pb_cur" ] || fail "publish $pb_payload returned no cursor: $pb_json"
         if [ -n "$pb_want_ep" ]; then
