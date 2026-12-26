@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use autobus_core::id::{ClusterId, NodeId, NodeKey, Roles};
+use autobus_core::id::{ClusterId, Incarnation, NodeId, NodeKey, Roles};
 use autobus_core::ingress::Backend;
 use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::{
@@ -263,25 +263,24 @@ impl Desk {
             return refused(JoinRefusal::OtherGeneration);
         }
         let node = request.node;
-        let itself = |view: &RegistryView| {
-            let known = view.nodes.get(&node).filter(|known| known.key == key)?;
-            let made = Rebind {
-                operation: request.operation,
-                previous: request.previous,
-            };
-            Some((known.replica, known.rebind == Some(made), known.url.clone()))
+        let made = Rebind {
+            operation: request.operation,
+            previous: request.previous,
         };
-        let Some((mut replica, is_made, url)) = itself(&view) else {
+        let itself = |view: &RegistryView| {
+            let known = view.nodes.get(&node);
+            known.filter(|known| known.key == key).cloned()
+        };
+        let Some(mut known) = itself(&view) else {
             return refused(JoinRefusal::Unknown);
         };
-        // The answer to an operation that went through can have been lost.
-        if !is_made {
-            // Whoever asks does not run. If somebody answers where the node
-            // is known to be, that is the node, and this one is a copy.
-            let found = self.peer.probe(&url, Some(key), PROBE_WAIT).await;
-            if found.is_ok_and(|found| found.key == key) {
-                return refused(JoinRefusal::StillRuns);
-            }
+        // Whoever asks does not run. If somebody answers where the node is
+        // known to be, that is the node, and this one is a copy.
+        let found = self.peer.probe(&known.url, Some(key), PROBE_WAIT).await;
+        if found.is_ok_and(|found| found.key == key) {
+            return refused(JoinRefusal::StillRuns);
+        }
+        if known.rebind != Some(made) {
             match self.handle.rebind(request.clone()).await {
                 Ok(Ok(Applied::Rebind { .. })) => {}
                 Ok(Err(why)) => return refused(no_new_id(why)),
@@ -292,10 +291,31 @@ impl Desk {
             };
             view = current;
             match itself(&view) {
-                Some((id, true, _)) => replica = id,
-                _ => return refused(JoinRefusal::Retry),
+                Some(node) => known = node,
+                None => return refused(JoinRefusal::Unknown),
             }
         }
+        // The answer to an operation that went through can have been lost, so
+        // it is given again. But only until the node starts with it: from
+        // then on whoever still asks is a copy.
+        if known.rebind != Some(made) {
+            return refused(JoinRefusal::Retry);
+        }
+        if !known.state.is_member() {
+            return refused(JoinRefusal::Blocked);
+        }
+        let last_boot = known.boot.map(|boot_slot| Incarnation {
+            generation: request.generation,
+            node,
+            boot_slot,
+        });
+        if last_boot != request.last_boot {
+            return refused(JoinRefusal::OtherBoot);
+        }
+        if known.up {
+            return refused(JoinRefusal::StillRuns);
+        }
+        let replica = known.replica;
         JoinAnswer::Admitted {
             node,
             replica,

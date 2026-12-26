@@ -13,8 +13,8 @@ use std::sync::Arc;
 use autobus_core::disk::{Disk, DiskWork, StoreWork};
 use autobus_core::hash::shard_of;
 use autobus_core::id::{
-    ClientKey, ClusterId, EpochKey, GenerationId, Incarnation, NodeId, NodeKey, Permissions, Roles,
-    Slot, TokenId,
+    ClientKey, ClusterId, EpochKey, GenerationId, Incarnation, NodeId, NodeKey, Permissions,
+    ReplicaId, Roles, Slot, TokenId,
 };
 use autobus_core::ingress::{
     AdminError, Publish, PublishAck, PublishError, ReadBatch, ReadError, ReadItem, ReadRequest,
@@ -588,6 +588,7 @@ impl Machine {
         };
         let config = Config {
             node: NODE,
+            replica: ReplicaId(1),
             nonce: [self.starts; 16],
             binary_version: "0.1.0".to_owned(),
             max_cluster_version: 1,

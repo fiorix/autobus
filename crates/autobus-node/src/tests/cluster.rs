@@ -15,7 +15,8 @@ use std::task::Waker;
 
 use autobus_core::hash::shard_of;
 use autobus_core::id::{
-    ClusterId, Epoch, EpochKey, Incarnation, Member, NodeId, NodeKey, Offset, Roles, Slot,
+    ClusterId, Epoch, EpochKey, Incarnation, Member, NodeId, NodeKey, Offset, ReplicaId, Roles,
+    Slot,
 };
 use autobus_core::ingress::{
     Gap, GapKind, Publish, PublishAck, PublishError, ReadBatch, ReadError, ReadItem, ReadRequest,
@@ -97,6 +98,12 @@ struct Voice {
     node: NodeId,
     process: [u8; 16],
     client: ScriptedClient,
+}
+
+// The member ID that a node has on record.
+fn replica_of(log: &Rc<RefCell<Log>>, node: u64) -> ReplicaId {
+    let view = log.borrow().registry.view();
+    view.nodes[&NodeId(node)].replica
 }
 
 impl Voice {
@@ -470,6 +477,7 @@ impl Cluster {
         let voice = Voice::new(&log, NodeId(node), nonce);
         let config = Config {
             node: NodeId(node),
+            replica: replica_of(&log, node),
             nonce,
             binary_version: "0.1.0".to_owned(),
             max_cluster_version: 1,
@@ -5258,6 +5266,7 @@ mod hosts {
         let voice = Voice::new(&cluster.log, NodeId(node), nonce);
         let config = Config {
             node: NodeId(node),
+            replica: replica_of(&cluster.log, node),
             nonce,
             binary_version: "0.1.0".to_owned(),
             max_cluster_version: 1,
@@ -5373,6 +5382,7 @@ mod hosts {
         let voice = Voice::new(&log, NodeId(1), [1; 16]);
         let config = Config {
             node: NodeId(1),
+            replica: replica_of(&log, 1),
             nonce: [1; 16],
             binary_version: "0.1.0".to_owned(),
             max_cluster_version: 1,
