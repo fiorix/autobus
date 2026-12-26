@@ -1,10 +1,12 @@
 #!/bin/sh
 # End-to-end check of disaster recovery for voter majority loss with five real
 # nodes at three replicas per epoch:
-#   1. Five nodes (1, 2, 3 vote; 4, 5 do not) at replication 3. Publishers run
-#      on four queues (one per shard), two with message IDs and two without,
-#      recording every acknowledged cursor and payload. A client key is added,
-#      used and revoked, and node 5 is drained so both states must carry over.
+#   1. Five nodes (1, 2, 3 vote; 4, 5 do not) at replication 3. Voter 2
+#      restarts once so its last boot in `node list` advances past its
+#      earlier epoch incarnation. Publishers run on four queues (one per
+#      shard), two with message IDs and two without, recording every
+#      acknowledged cursor and payload. A client key is added, used and
+#      revoked, and node 5 is drained so both states must carry over.
 #   2. Nodes 1 and 2 are killed with SIGKILL while publishers run, and their
 #      directories are removed (destroyed). Surviving nodes 3, 4 and 5 lose
 #      quorum, turn clients away, and cannot decide anything.
@@ -110,7 +112,7 @@ client() {
 }
 
 # Column $3 of node $2 in `node list` as shown by node $1:
-#   3=STATE 4=UP 5=VOTER 6=ROLES 7=WEIGHT 13=FULL 14=TO_LEAVE
+#   3=STATE 4=UP 5=VOTER 6=ROLES 7=WEIGHT 9=BOOT 13=FULL 14=TO_LEAVE
 node_col() {
     "$BIN" --server "$(url "$1")" node list 2> /dev/null \
         | awk -F '\t' -v n="$2" -v col="$3" 'NR > 1 && $1 == n { print $col }'
@@ -401,6 +403,20 @@ resolve_destroyed_nodes_for_shards() {
         sleep 0.1
     done
 
+    # Look up the last boot incarnation of each destroyed node from `node list`.
+    # `shard force-end --gone` takes each node's last boot, not an earlier boot
+    # that an epoch's `replicas` list may still name after a restart.
+    boot1=$(node_col 3 1 9)
+    boot2=$(node_col 3 2 9)
+    case "$boot1" in
+        '' | *[!0-9]*) fail "could not read last boot slot of node 1 from node list: $(client 3 node list)" ;;
+    esac
+    case "$boot2" in
+        '' | *[!0-9]*) fail "could not read last boot slot of node 2 from node list: $(client 3 node list)" ;;
+    esac
+    last_boot_1="${OLD_GEN}:1:${boot1}"
+    last_boot_2="${OLD_GEN}:2:${boot2}"
+
     # Force-end any old epoch still stuck in fenced because nodes 1 and/or 2 are destroyed.
     for s in 0 1 2 3; do
         sjson=$(client 3 --json shard info "$s")
@@ -412,11 +428,17 @@ resolve_destroyed_nodes_for_shards() {
             ep_gen=$(json_str "$ep_line" generation)
             ep_num=$(json_num "$ep_line" epoch)
             reps=$(printf '%s\n' "$ep_line" | sed -n 's/.*"replicas":\[\([^]]*\)\].*/\1/p')
-            gone_list=$(printf '%s\n' "$reps" \
-                | tr ',' '\n' \
-                | tr -d '"' \
-                | grep -E ':(1|2):' \
-                | paste -sd ',' - || true)
+            gone_list=""
+            if printf '%s\n' "$reps" | grep -qE '"[0-9a-f]{32}:1:[0-9]+"'; then
+                gone_list="$last_boot_1"
+            fi
+            if printf '%s\n' "$reps" | grep -qE '"[0-9a-f]{32}:2:[0-9]+"'; then
+                if [ -n "$gone_list" ]; then
+                    gone_list="${gone_list},${last_boot_2}"
+                else
+                    gone_list="$last_boot_2"
+                fi
+            fi
             [ -n "$ep_gen" ] && [ -n "$ep_num" ] && [ -n "$gone_list" ] || continue
             rev_out=$(client 3 shard force-end "$s" \
                 --generation "$ep_gen" \
@@ -708,6 +730,24 @@ client 1 node promote 2 3 > /dev/null
 wait_voters 3 "1,2,3"
 shards_open 1
 
+# Restart voter 2 once cleanly so its last boot in `node list` advances past
+# the boot named in epoch 1's replicas while all 4 shards reopen on [1, 2, 3].
+BOOT2_BEFORE=$(node_col 1 2 9)
+case "$BOOT2_BEFORE" in
+    '' | *[!0-9]*) fail "could not read node 2 boot slot before restart: $(client 1 node list)" ;;
+esac
+stop_node 2 TERM 0
+start_node 2
+nodes_up 1 3
+shards_open 1
+BOOT2_AFTER=$(node_col 1 2 9)
+case "$BOOT2_AFTER" in
+    '' | *[!0-9]*) fail "could not read node 2 boot slot after restart: $(client 1 node list)" ;;
+esac
+[ "$BOOT2_AFTER" -gt "$BOOT2_BEFORE" ] \
+    || fail "node 2 boot slot did not advance on restart: before=$BOOT2_BEFORE after=$BOOT2_AFTER"
+echo "   restarted voter 2 once in step 1 (boot slot $BOOT2_BEFORE -> $BOOT2_AFTER)"
+
 join_node 4 1 --roles storage,sequencer
 start_node 4
 join_node 5 1 --roles storage,sequencer
@@ -808,7 +848,7 @@ done
 
 # Note any pre-disaster epoch whose 3 replicas are all among {3, 4, 5}.
 for s in 0 1 2 3; do
-    raw=$(client 1 --json shard info "$s")
+    raw=$(client 3 --json shard info "$s")
     printf '%s\n' "$raw" \
         | awk '{ gsub(/\{"generation":"/, "\n{\"generation\":\""); print }' \
         | grep '"epoch":' \
