@@ -3051,13 +3051,9 @@ fn format_core_offset_ranges(ranges: &[OffsetRange]) -> String {
 fn node_can_keep_data(view: &RegistryView, epoch: &EpochView, id: NodeId, n: &NodeView) -> bool {
     matches!(n.state, NodeState::Active | NodeState::Draining)
         && (epoch.replica(id).is_some() || n.roles.contains(Roles::STORAGE))
-        && n.boot.is_some_and(|boot_slot| {
-            !view.is_banned(Incarnation {
-                generation: epoch.key.generation,
-                node: id,
-                boot_slot,
-            })
-        })
+        && view
+            .incarnation(id)
+            .is_some_and(|boot| !view.is_banned(boot))
 }
 
 fn down_candidate_nodes(
@@ -3102,8 +3098,7 @@ pub fn build_force_end_plan(
     let Some(node_view) = view.nodes.get(&destroyed.node) else {
         return Err(ForceEndPlanError::Rejected(Rejected::UnknownNode));
     };
-    let active_gen = view.active_generation();
-    if active_gen != Some(destroyed.generation) || node_view.boot != Some(destroyed.boot_slot) {
+    if view.incarnation(destroyed.node) != Some(destroyed) {
         return Err(ForceEndPlanError::Rejected(Rejected::StaleIncarnation {
             current: node_view.boot,
         }));
@@ -3126,16 +3121,7 @@ pub fn build_force_end_plan(
                 let down_boot = if up {
                     None
                 } else {
-                    active_gen
-                        .zip(nv.and_then(|n| n.boot))
-                        .map(|(gen_id, boot_slot)| {
-                            Incarnation {
-                                generation: gen_id,
-                                node: node_id,
-                                boot_slot,
-                            }
-                            .to_string()
-                        })
+                    view.incarnation(node_id).map(|boot| boot.to_string())
                 };
                 MissingGoneNode {
                     node: node_id,
@@ -3345,13 +3331,9 @@ pub fn build_force_end_plan(
                             m.node != destroyed.node
                                 && view.nodes.get(&m.node).is_some_and(|n| {
                                     matches!(n.state, NodeState::Active | NodeState::Draining)
-                                        && n.boot.is_some_and(|boot_slot| {
-                                            !view.is_banned(Incarnation {
-                                                generation: epoch.key.generation,
-                                                node: m.node,
-                                                boot_slot,
-                                            })
-                                        })
+                                        && view
+                                            .incarnation(m.node)
+                                            .is_some_and(|boot| !view.is_banned(boot))
                                 })
                         })
                         .count();
@@ -3364,13 +3346,9 @@ pub fn build_force_end_plan(
                                 && n.state == NodeState::Active
                                 && n.weight > 0
                                 && n.roles.contains(Roles::STORAGE)
-                                && n.boot.is_some_and(|boot_slot| {
-                                    !view.is_banned(Incarnation {
-                                        generation: epoch.key.generation,
-                                        node: id,
-                                        boot_slot,
-                                    })
-                                })
+                                && view
+                                    .incarnation(id)
+                                    .is_some_and(|boot| !view.is_banned(boot))
                         })
                         .count();
                     let other_can_keep_data = view.nodes.iter().any(|(id, n)| {
@@ -3623,12 +3601,11 @@ pub fn build_force_end_review(
         }));
     }
 
-    let active_gen = view.active_generation();
     for holder in &parsed.gone {
         let Some(node) = view.nodes.get(&holder.node) else {
             return Err(ForceEndReviewError::Rejected(Rejected::UnknownNode));
         };
-        if active_gen != Some(holder.generation) || node.boot != Some(holder.boot_slot) {
+        if view.incarnation(holder.node) != Some(*holder) {
             return Err(ForceEndReviewError::Rejected(Rejected::StaleIncarnation {
                 current: node.boot,
             }));
@@ -3646,16 +3623,7 @@ pub fn build_force_end_review(
                 let down_boot = if up {
                     None
                 } else {
-                    active_gen
-                        .zip(node_view.and_then(|n| n.boot))
-                        .map(|(gen_id, boot_slot)| {
-                            Incarnation {
-                                generation: gen_id,
-                                node: node_id,
-                                boot_slot,
-                            }
-                            .to_string()
-                        })
+                    view.incarnation(node_id).map(|boot| boot.to_string())
                 };
                 MissingGoneNode {
                     node: node_id,
@@ -4272,6 +4240,10 @@ pub struct ShardInfoResponse {
     /// or `generation:epoch:end`), absent while nothing is trimmed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trim: Option<String>,
+    /// Trim cursors for earlier generations before [`trim`](Self::trim) of
+    /// which anything was trimmed, in history order; omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier_trims: Vec<String>,
     /// Newest timestamp in milliseconds among trimmed records, absent while
     /// nothing is trimmed. A read by time starting strictly after this time
     /// has missed nothing.
@@ -4343,6 +4315,11 @@ pub fn build_shard_info(
         current_epoch: shard_view.current.map(|k| k.epoch.get()),
         high_water: shard_view.high_water.map(|e| e.get()),
         trim: shard_view.trim.map(|p| p.to_string()),
+        earlier_trims: shard_view
+            .earlier_trims
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
         trim_ms: shard_view.trim.map(|_| shard_view.trim_ms),
         trim_hold: Some(build_trim_hold(view, shard_view)),
         store_gate: shard_view.store_gate.map(|s| s.0),
@@ -5263,6 +5240,7 @@ mod tests {
                 epoch: Epoch::FIRST,
                 offset: off(5),
             }),
+            earlier_trims: Vec::new(),
             trim_ms: 8_000,
             marks: Vec::new(),
             store_gate: Some(Slot(10)),
@@ -5336,6 +5314,7 @@ mod tests {
             epochs: vec![s1_ep1, s1_ep2],
             high_water: Epoch::new(2),
             trim: None,
+            earlier_trims: Vec::new(),
             trim_ms: 0,
             marks: Vec::new(),
             store_gate: Some(Slot(22)),
@@ -5357,6 +5336,7 @@ mod tests {
             epochs: Vec::new(),
             high_water: None,
             trim: None,
+            earlier_trims: Vec::new(),
             trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
@@ -5440,6 +5420,7 @@ mod tests {
                 cluster_id,
                 cluster_version: 1,
                 generations: vec![gen1, gen2],
+                begins: vec![Slot(0), Slot(1)],
                 shard_count: 3,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,
@@ -6183,6 +6164,7 @@ mod tests {
                         unavailable: vec![OffsetRange::new(off(101), off(104)).expect("unavail")],
                         committed: off(100),
                         retained_bytes: 8_192,
+                        newest_ms: 0,
                     }),
                     reported_by: Some(Slot(19)),
                 },
@@ -6748,6 +6730,7 @@ mod tests {
                             unavailable: Vec::new(),
                             committed: off(100),
                             retained_bytes: 4_096,
+                            newest_ms: 0,
                         }),
                         ..MemberEvidence::default()
                     },
@@ -6766,6 +6749,7 @@ mod tests {
                             unavailable: Vec::new(),
                             committed: off(80),
                             retained_bytes: 2_048,
+                            newest_ms: 0,
                         }),
                         ..MemberEvidence::default()
                     },
@@ -7107,6 +7091,7 @@ mod tests {
             unavailable: Vec::new(),
             committed: off(tail),
             retained_bytes: tail * 100,
+            newest_ms: 0,
         };
         let mk_fence = |key: EpochKey, member: Incarnation| FenceReceipt {
             key,
@@ -7172,6 +7157,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            earlier_trims: Vec::new(),
             trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
@@ -7216,6 +7202,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            earlier_trims: Vec::new(),
             trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
@@ -7261,6 +7248,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            earlier_trims: Vec::new(),
             trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
@@ -7309,6 +7297,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            earlier_trims: Vec::new(),
             trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
@@ -7382,6 +7371,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            earlier_trims: Vec::new(),
             trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
@@ -7462,6 +7452,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            earlier_trims: Vec::new(),
             trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
@@ -7477,6 +7468,7 @@ mod tests {
                 cluster_id: ClusterId([0x11; 16]),
                 cluster_version: 1,
                 generations: vec![gen2],
+                begins: vec![Slot(0)],
                 shard_count: 6,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,
@@ -7719,6 +7711,7 @@ mod tests {
             unavailable: Vec::new(),
             committed: off(tail),
             retained_bytes: tail * 100,
+            newest_ms: 0,
         };
         let mk_key = |shard: u32| EpochKey {
             generation: gen2,
@@ -7853,6 +7846,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            earlier_trims: Vec::new(),
             trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
@@ -7917,6 +7911,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            earlier_trims: Vec::new(),
             trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
@@ -7981,6 +7976,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            earlier_trims: Vec::new(),
             trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
@@ -8014,6 +8010,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            earlier_trims: Vec::new(),
             trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
@@ -8029,6 +8026,7 @@ mod tests {
                 cluster_id: ClusterId([0x22; 16]),
                 cluster_version: 1,
                 generations: vec![gen2],
+                begins: vec![Slot(0)],
                 shard_count: 4,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,
@@ -8233,6 +8231,7 @@ mod tests {
                             unavailable: vec![range(5, 5)],
                             committed: off(4),
                             retained_bytes: 400,
+                            newest_ms: 0,
                         }),
                         ..MemberEvidence::default()
                     },
@@ -8246,6 +8245,7 @@ mod tests {
                             unavailable: Vec::new(),
                             committed: off(4),
                             retained_bytes: 400,
+                            newest_ms: 0,
                         }),
                         ..MemberEvidence::default()
                     },
@@ -8259,6 +8259,7 @@ mod tests {
                             unavailable: Vec::new(),
                             committed: off(4),
                             retained_bytes: 400,
+                            newest_ms: 0,
                         }),
                         ..MemberEvidence::default()
                     },
@@ -8274,6 +8275,7 @@ mod tests {
                 cluster_id: ClusterId([0x55; 16]),
                 cluster_version: 1,
                 generations: vec![gen2],
+                begins: vec![Slot(0)],
                 shard_count: 1,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,
@@ -8291,6 +8293,7 @@ mod tests {
                 epochs: vec![ep1, ep2],
                 high_water: Epoch::new(2),
                 trim: None,
+                earlier_trims: Vec::new(),
                 trim_ms: 0,
                 marks: Vec::new(),
                 store_gate: None,
@@ -8635,6 +8638,7 @@ mod tests {
                                 unavailable: vec![range(5, 5)],
                                 committed: off(4),
                                 retained_bytes: 400,
+                                newest_ms: 0,
                             }),
                             ..MemberEvidence::default()
                         },
@@ -8648,6 +8652,7 @@ mod tests {
                                 unavailable: Vec::new(),
                                 committed: off(4),
                                 retained_bytes: 400,
+                                newest_ms: 0,
                             }),
                             ..MemberEvidence::default()
                         },
@@ -8661,6 +8666,7 @@ mod tests {
                                 unavailable: Vec::new(),
                                 committed: off(4),
                                 retained_bytes: 400,
+                                newest_ms: 0,
                             }),
                             ..MemberEvidence::default()
                         },
@@ -8670,6 +8676,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            earlier_trims: Vec::new(),
             trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
@@ -8720,6 +8727,7 @@ mod tests {
                                 unavailable: Vec::new(),
                                 committed: off(10),
                                 retained_bytes: 1_000,
+                                newest_ms: 0,
                             }),
                             ..MemberEvidence::default()
                         },
@@ -8733,6 +8741,7 @@ mod tests {
                                 unavailable: Vec::new(),
                                 committed: off(10),
                                 retained_bytes: 1_000,
+                                newest_ms: 0,
                             }),
                             ..MemberEvidence::default()
                         },
@@ -8746,6 +8755,7 @@ mod tests {
                                 unavailable: vec![range(21, 30)],
                                 committed: off(10),
                                 retained_bytes: 2_000,
+                                newest_ms: 0,
                             }),
                             ..MemberEvidence::default()
                         },
@@ -8755,6 +8765,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            earlier_trims: Vec::new(),
             trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
@@ -8805,6 +8816,7 @@ mod tests {
                                 unavailable: Vec::new(),
                                 committed: off(10),
                                 retained_bytes: 1_000,
+                                newest_ms: 0,
                             }),
                             ..MemberEvidence::default()
                         },
@@ -8818,6 +8830,7 @@ mod tests {
                                 unavailable: Vec::new(),
                                 committed: off(10),
                                 retained_bytes: 1_000,
+                                newest_ms: 0,
                             }),
                             ..MemberEvidence::default()
                         },
@@ -8831,6 +8844,7 @@ mod tests {
                                 unavailable: Vec::new(),
                                 committed: off(10),
                                 retained_bytes: 2_000,
+                                newest_ms: 0,
                             }),
                             ..MemberEvidence::default()
                         },
@@ -8840,6 +8854,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            earlier_trims: Vec::new(),
             trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
@@ -8881,6 +8896,7 @@ mod tests {
                                 unavailable: Vec::new(),
                                 committed: off(10),
                                 retained_bytes: 1_000,
+                                newest_ms: 0,
                             }),
                             ..MemberEvidence::default()
                         },
@@ -8894,6 +8910,7 @@ mod tests {
                                 unavailable: Vec::new(),
                                 committed: off(10),
                                 retained_bytes: 1_000,
+                                newest_ms: 0,
                             }),
                             ..MemberEvidence::default()
                         },
@@ -8907,6 +8924,7 @@ mod tests {
                                 unavailable: Vec::new(),
                                 committed: off(10),
                                 retained_bytes: 1_000,
+                                newest_ms: 0,
                             }),
                             ..MemberEvidence::default()
                         },
@@ -8916,6 +8934,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            earlier_trims: Vec::new(),
             trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
@@ -8931,6 +8950,7 @@ mod tests {
                 cluster_id: ClusterId([0x56; 16]),
                 cluster_version: 1,
                 generations: vec![gen2],
+                begins: vec![Slot(0)],
                 shard_count: 4,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,
@@ -9657,6 +9677,7 @@ mod tests {
             ],
             high_water: Epoch::new(2),
             trim: None,
+            earlier_trims: Vec::new(),
             trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
@@ -9692,6 +9713,7 @@ mod tests {
             })],
             high_water: Some(Epoch::FIRST),
             trim: None,
+            earlier_trims: Vec::new(),
             trim_ms: 0,
             marks: Vec::new(),
             store_gate: Some(Slot(12)),
@@ -10373,5 +10395,323 @@ mod tests {
             assert_eq!(env.error.reason, expected_reason);
             assert!(!env.error.description.is_empty());
         }
+    }
+
+    #[test]
+    fn force_end_plan_and_review_use_prior_generation_incarnations() {
+        use autobus_core::registry::{EpochEvidence, MemberEvidence};
+
+        let gen1 = GenerationId([0x22; 16]);
+        let gen2 = GenerationId([0x33; 16]);
+        let off = |v: u64| Offset::new(v).expect("offset");
+        let inc = |generation: GenerationId, node: u64, slot: u64| Incarnation {
+            generation,
+            node: NodeId(node),
+            boot_slot: Slot(slot),
+        };
+        let mk_tail = |clean: bool, tail: u64| TailReport {
+            clean,
+            floor: Offset::ZERO,
+            tail: off(tail),
+            beyond: Vec::new(),
+            unavailable: Vec::new(),
+            committed: off(tail),
+            retained_bytes: tail * 100,
+            newest_ms: 0,
+        };
+        let mk_fence =
+            |key: EpochKey, member: Incarnation, answered_by: Incarnation| FenceReceipt {
+                key,
+                member,
+                answered_by,
+                applied: Slot(58),
+            };
+
+        // Cluster recovered into gen2 at slot 50. Nodes 1 and 4 booted in gen2;
+        // nodes 2 and 3 last booted in gen1 (slots 12 and 14) and have not run
+        // since the recovery.
+        let mut nodes = BTreeMap::new();
+        for (id, boot_slot, up) in [
+            (1u64, 55u64, true),
+            (2, 12, false),
+            (3, 14, false),
+            (4, 56, true),
+        ] {
+            nodes.insert(
+                NodeId(id),
+                NodeView {
+                    replica: ReplicaId(id as u32),
+                    rebind: None,
+                    key: NodeKey([id as u8; 32]),
+                    url: format!("wss://n{id}.example.com:7422"),
+                    zone: None,
+                    roles: Roles::ALL,
+                    weight: 10,
+                    state: NodeState::Active,
+                    changed: Slot(1),
+                    full: false,
+                    up,
+                    boot: Some(Slot(boot_slot)),
+                    stopped: !up,
+                    suspected_by: BTreeMap::new(),
+                    banned: Vec::new(),
+                },
+            );
+        }
+
+        // Shard 0: gen1 epoch 1 on [1, 2, 3], fenced by node 1 (in gen2),
+        // missing both node 2 (gen1:2:12) and node 3 (gen1:3:14).
+        let k0 = EpochKey {
+            generation: gen1,
+            shard: ShardId(0),
+            epoch: Epoch::FIRST,
+        };
+        let s0 = Arc::new(ShardView {
+            shard: ShardId(0),
+            current: None,
+            epochs: vec![Arc::new(EpochView {
+                key: k0,
+                sequencer: inc(gen1, 1, 10),
+                replicas: vec![inc(gen1, 1, 10), inc(gen1, 2, 12), inc(gen1, 3, 14)],
+                dedup_window_ms: 120_000,
+                created: Slot(15),
+                floor: Offset::ZERO,
+                superseded: Some(Slot(50)),
+                phase: Phase::Fenced,
+                last_transition_ms: 1_000,
+                fenced: vec![NodeId(1)],
+                committed_prefix: off(40),
+                durable: vec![off(40), Offset::ZERO, Offset::ZERO],
+                stopped: true,
+                decision: None,
+                recovered: None,
+                locations: Vec::new(),
+                evidence: Arc::new(EpochEvidence {
+                    members: vec![
+                        MemberEvidence {
+                            fence: Some(mk_fence(k0, inc(gen1, 1, 10), inc(gen2, 1, 55))),
+                            tail: Some(mk_tail(false, 40)),
+                            reported_by: Some(Slot(55)),
+                        },
+                        MemberEvidence::default(),
+                        MemberEvidence::default(),
+                    ],
+                    ..EpochEvidence::default()
+                }),
+            })],
+            high_water: None,
+            trim: None,
+            earlier_trims: Vec::new(),
+            trim_ms: 0,
+            marks: Vec::new(),
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        });
+
+        // Shard 1: gen1 epoch 1 on [1, 2, 4], fenced by nodes 1 and 4 (in gen2),
+        // missing only node 2 (gen1:2:12).
+        let k1 = EpochKey {
+            generation: gen1,
+            shard: ShardId(1),
+            epoch: Epoch::FIRST,
+        };
+        let s1 = Arc::new(ShardView {
+            shard: ShardId(1),
+            current: None,
+            epochs: vec![Arc::new(EpochView {
+                key: k1,
+                sequencer: inc(gen1, 1, 10),
+                replicas: vec![inc(gen1, 1, 10), inc(gen1, 2, 12), inc(gen1, 4, 16)],
+                dedup_window_ms: 120_000,
+                created: Slot(16),
+                floor: Offset::ZERO,
+                superseded: Some(Slot(50)),
+                phase: Phase::Fenced,
+                last_transition_ms: 1_000,
+                fenced: vec![NodeId(1), NodeId(4)],
+                committed_prefix: off(50),
+                durable: vec![off(50), Offset::ZERO, off(50)],
+                stopped: true,
+                decision: None,
+                recovered: None,
+                locations: Vec::new(),
+                evidence: Arc::new(EpochEvidence {
+                    members: vec![
+                        MemberEvidence {
+                            fence: Some(mk_fence(k1, inc(gen1, 1, 10), inc(gen2, 1, 55))),
+                            tail: Some(mk_tail(false, 50)),
+                            reported_by: Some(Slot(55)),
+                        },
+                        MemberEvidence::default(),
+                        MemberEvidence {
+                            fence: Some(mk_fence(k1, inc(gen1, 4, 16), inc(gen2, 4, 56))),
+                            tail: Some(mk_tail(false, 50)),
+                            reported_by: Some(Slot(56)),
+                        },
+                    ],
+                    ..EpochEvidence::default()
+                }),
+            })],
+            high_water: None,
+            trim: None,
+            earlier_trims: Vec::new(),
+            trim_ms: 0,
+            marks: Vec::new(),
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        });
+
+        let view = RegistryView {
+            applied: Slot(60),
+            time_ms: 20_000,
+            tick_seq: 10,
+            cluster: Arc::new(ClusterView {
+                cluster_id: ClusterId([0x44; 16]),
+                cluster_version: 1,
+                generations: vec![gen1, gen2],
+                begins: vec![Slot(0), Slot(50)],
+                shard_count: 2,
+                max_payload: 1 << 20,
+                max_dedup_window_ms: 120_000,
+                configured: Slot(1),
+                voters: vec![ReplicaId(1), ReplicaId(4)],
+                elected: Slot(50),
+                change: None,
+                rebalance: None,
+                settings: Settings::default(),
+            }),
+            nodes: Arc::new(nodes),
+            keys: Arc::new(BTreeMap::new()),
+            tokens: Arc::new(BTreeMap::new()),
+            shards: vec![s0, s1],
+        };
+
+        let n2_gen1 = inc(gen1, 2, 12);
+        let n2_gen2_wrong = inc(gen2, 2, 12);
+        let n3_gen1 = inc(gen1, 3, 14);
+        assert_eq!(view.incarnation(NodeId(2)), Some(n2_gen1));
+        assert_eq!(view.incarnation(NodeId(3)), Some(n3_gen1));
+
+        // 1. build_force_end_plan rejects node 2 under the active generation gen2.
+        let wrong_plan_req = ParsedShardForceEndPlan {
+            destroyed_node: n2_gen2_wrong,
+            after_shard: None,
+        };
+        assert_eq!(
+            build_force_end_plan(&view, &wrong_plan_req, 1 << 20),
+            Err(ForceEndPlanError::Rejected(Rejected::StaleIncarnation {
+                current: Some(Slot(12)),
+            }))
+        );
+
+        // 2. build_force_end_plan accepts node 2 under its actual gen1 boot:
+        //    - shard 0 is excluded with needs_other_members naming node 3's gen1 boot;
+        //    - shard 1 produces a fenced entry with gone = [gen1:2:12].
+        let ok_plan_req = ParsedShardForceEndPlan {
+            destroyed_node: n2_gen1,
+            after_shard: None,
+        };
+        let plan = build_force_end_plan(&view, &ok_plan_req, 1 << 20).expect("plan");
+        assert_eq!(plan.destroyed_node, n2_gen1.to_string());
+        assert_eq!(plan.excluded.len(), 1);
+        assert_eq!(plan.excluded[0].shard, 0);
+        assert_eq!(plan.excluded[0].reason, "needs_other_members");
+        assert!(
+            plan.excluded[0].detail.contains(&n3_gen1.to_string()),
+            "detail should cite gen1 boot of node 3: {}",
+            plan.excluded[0].detail
+        );
+        assert!(
+            !plan.excluded[0]
+                .detail
+                .contains(&inc(gen2, 3, 14).to_string()),
+            "detail must not fabricate a gen2 boot for node 3: {}",
+            plan.excluded[0].detail
+        );
+        assert_eq!(plan.entries.len(), 1);
+        assert_eq!(plan.entries[0].shard, 1);
+        assert_eq!(plan.entries[0].generation, gen1.to_string());
+        assert_eq!(plan.entries[0].gone, vec![n2_gen1.to_string()]);
+
+        // 3. build_force_end_review rejects node 2 under gen2.
+        let mk_review_req = |key: EpochKey, gone: Vec<Incarnation>| ParsedShardForceEnd {
+            request_id: Some([0xaa; 16]),
+            key,
+            expect: ExpectedState {
+                phase: Phase::Fenced,
+                version: None,
+            },
+            range: None,
+            reviewed: None,
+            gone,
+            reason: "recovered disaster".to_owned(),
+            dry_run: true,
+        };
+        assert_eq!(
+            build_force_end_review(&view, &mk_review_req(k0, vec![n2_gen2_wrong])),
+            Err(ForceEndReviewError::Rejected(Rejected::StaleIncarnation {
+                current: Some(Slot(12)),
+            }))
+        );
+
+        // 4. build_force_end_review on shard 0 with only node 2 (gen1:2:12) returns
+        //    MissingGone citing node 3's true gen1 boot (gen1:3:14).
+        assert_eq!(
+            build_force_end_review(&view, &mk_review_req(k0, vec![n2_gen1])),
+            Err(ForceEndReviewError::MissingGone {
+                range_form: false,
+                missing: vec![MissingGoneNode {
+                    node: NodeId(3),
+                    up: false,
+                    down_boot: Some(n3_gen1.to_string()),
+                }],
+            })
+        );
+
+        // 5. build_force_end_review on shard 0 with both gen1 boots succeeds.
+        let review = build_force_end_review(&view, &mk_review_req(k0, vec![n2_gen1, n3_gen1]))
+            .expect("review");
+        assert!(review.dry_run);
+        assert_eq!(review.gone, vec![n2_gen1.to_string(), n3_gen1.to_string()]);
+        assert_eq!(review.end, Some(40));
+        assert_eq!(
+            review.losses,
+            vec![LossRangeInfo {
+                first: 41,
+                last: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn shard_info_includes_earlier_trims_only_when_non_empty() {
+        let mut view = sample_view();
+        let gen1 = GenerationId([0x22; 16]);
+        let off = |v: u64| Offset::new(v).expect("offset");
+
+        let empty = build_shard_info(&view, ShardId(0), true).expect("shard 0");
+        assert!(empty.earlier_trims.is_empty());
+        let empty_json = serde_json::to_string(&empty).expect("json");
+        assert!(!empty_json.contains("earlier_trims"), "{empty_json}");
+
+        let c1 = Cursor::EpochEnd {
+            generation: gen1,
+            epoch: Epoch::FIRST,
+        };
+        let c2 = Cursor::At {
+            generation: gen1,
+            epoch: Epoch::new(2).expect("epoch 2"),
+            offset: off(9),
+        };
+        Arc::make_mut(&mut view.shards[0]).earlier_trims = vec![c1, c2];
+        let filled = build_shard_info(&view, ShardId(0), true).expect("shard 0");
+        assert_eq!(filled.earlier_trims, vec![c1.to_string(), c2.to_string()]);
+        let filled_json = serde_json::to_string(&filled).expect("json");
+        assert!(
+            filled_json.contains(&format!(r#""earlier_trims":["{c1}","{c2}"]"#)),
+            "{filled_json}"
+        );
     }
 }
