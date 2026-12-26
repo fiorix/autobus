@@ -1019,7 +1019,13 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                             if let Some(from) = self.core.boot() {
                                 next_id += 1;
                                 asks.insert(next_id, Asker::Outcome(reply));
-                                let command = Command::NodeGrant { from, grant, key };
+                                let command = Command::NodeGrant {
+                                    from,
+                                    grant,
+                                    key,
+                                    // The file does not say it yet.
+                                    seen: Slot(u64::MAX),
+                                };
                                 self.core.propose(next_id, command);
                             } else {
                                 let _ = reply.send(Err(AdminError::NotReady));

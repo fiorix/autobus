@@ -342,11 +342,12 @@ pub(crate) fn apply(
             from: named,
             grant,
             key,
+            seen,
         } => {
             if from != *named {
                 return Err(Rejected::NotPermitted);
             }
-            state.node_grant(slot, from.node, *grant, *key, changes)
+            state.node_grant(slot, from.node, *grant, (*key, *seen), changes)
         }
         Command::Rebind {
             generation,
