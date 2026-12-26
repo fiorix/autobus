@@ -49,6 +49,7 @@ use crate::{Answer, Clock, Config, Core, Outbound, Status};
 
 mod copies;
 mod counts;
+mod damage;
 mod epochs;
 mod moves;
 mod recovery;

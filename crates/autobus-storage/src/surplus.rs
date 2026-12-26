@@ -7,11 +7,11 @@
 use std::collections::BTreeMap;
 
 use autobus_core::id::{EpochKey, Incarnation, Member, Offset, ShardId, Slot};
-use autobus_core::range::{OffsetRange, union, without};
+use autobus_core::range::{OffsetRange, union};
 use autobus_core::registry::{EpochView, RegistryView, ShardView, Trimmed};
 
 use crate::inspect::Report;
-use crate::trim::{Floors, above};
+use crate::trim::{Floors, above, shared};
 
 /// What a store has that a state of the registry does not know of.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -221,11 +221,6 @@ fn committed(shard: &ShardView, epoch: &EpochView) -> Offset {
         .committed_prefix
         .max(epoch.floor)
         .max(marked.unwrap_or(Offset::ZERO))
-}
-
-// What two lists have in common, both in order and without overlaps.
-fn shared(ranges: &[OffsetRange], others: &[OffsetRange]) -> Vec<OffsetRange> {
-    without(ranges, &without(ranges, others))
 }
 
 fn records(ranges: &[OffsetRange]) -> u64 {

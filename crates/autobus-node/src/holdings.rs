@@ -14,19 +14,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use autobus_core::id::{EpochKey, Incarnation, Offset};
+use autobus_core::id::{EpochKey, Incarnation};
 use autobus_core::range::{OffsetRange, intersect, union, without};
 use autobus_core::registry::{Command, EpochView, Phase, RegistryView, RepairReceipt, ShardView};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{DecisionRef, RangeCall, RangeDone, RangeError, RangeReply};
 
-/// How many records the store is asked about first. How long that takes is
-/// not known here: it reads whole blocks, with what other shards have in
-/// them. So the next piece is twice as long after one that was quick, and
-/// half as long after one that was slow.
-const FIRST_PIECE: u64 = 1024;
-const QUICK: Duration = Duration::from_secs(1);
-const SLOW: Duration = Duration::from_secs(2);
+use crate::piece::Piece;
 
 /// How long an answer is waited for, and then once more before the store is
 /// asked again: it may still be reading.
@@ -84,8 +78,7 @@ pub(crate) struct Holdings {
     asked: Option<(RangeCall, MonoTime)>,
     ask_at: Option<MonoTime>,
     calls: u64,
-    // How many records it is asked about at once.
-    piece: u64,
+    piece: Piece,
     // Whether the registry takes this node's word now.
     heard: bool,
 }
@@ -108,7 +101,7 @@ impl Holdings {
             asked: None,
             ask_at: None,
             calls: 0,
-            piece: FIRST_PIECE,
+            piece: Piece::default(),
             heard: false,
         }
     }
@@ -179,18 +172,13 @@ impl Holdings {
             let first = news.get(&call.key);
             first.is_none_or(|first| call.id >= *first)
         };
-        let records = call.range.last().get() - call.range.first().get() + 1;
         match result {
             // It proves itself, also when it was not waited for any more.
             Ok(RangeDone::Verified(receipt))
                 if self.proves(&call, &receipt) && after(&self.denied) =>
             {
-                if took.is_some_and(|took| took < QUICK) {
-                    // One that was shorter than it could be says nothing of
-                    // a longer one.
-                    self.piece = self.piece.max(records.saturating_mul(2));
-                } else if took.is_some_and(|took| took > SLOW) {
-                    self.piece = (records / 2).max(1);
+                if let Some(took) = took {
+                    self.piece.took(call.range, took);
                 }
                 let found = self.found.entry(call.key).or_insert(RepairReceipt {
                     ranges: Vec::new(),
@@ -219,7 +207,7 @@ impl Holdings {
                 }
             }
             _ if took.is_none() => return,
-            Err(RangeError::OutOfTime) => self.out_of_time(now, records),
+            Err(RangeError::OutOfTime) => self.out_of_time(now, call.range),
             _ => self.ask_at = Some(now + ASK_AGAIN),
         }
         // What was found may be on record by now, lie in a declared loss or
@@ -236,7 +224,7 @@ impl Holdings {
             && now >= since + VERIFY_TIMEOUT
         {
             self.asked = None;
-            self.out_of_time(now, call.range.last().get() - call.range.first().get() + 1);
+            self.out_of_time(now, call.range);
         }
         self.step(now, view, out);
     }
@@ -261,9 +249,8 @@ impl Holdings {
         self.step(now, view, out);
     }
 
-    // It was asked about so many records.
-    fn out_of_time(&mut self, now: MonoTime, records: u64) {
-        self.piece = (records / 2).max(1);
+    fn out_of_time(&mut self, now: MonoTime, asked: OffsetRange) {
+        self.piece.halve(asked);
         self.ask_at = Some(now + VERIFY_TIMEOUT);
     }
 
@@ -350,10 +337,7 @@ impl Holdings {
         while let Some(key) = self.todo.first().copied() {
             let next = view.epoch(key).and_then(|epoch| {
                 let range = *self.unasked(epoch, &self.missing(epoch)).first()?;
-                let last = range.first().get().saturating_add(self.piece - 1);
-                let last = Offset::new(last).map_or(range.last(), |last| last.min(range.last()));
-                let piece = OffsetRange::new(range.first(), last)?;
-                Some((epoch.decision.as_ref()?, piece))
+                Some((epoch.decision.as_ref()?, self.piece.of(range)))
             });
             let Some((decision, range)) = next else {
                 self.todo.remove(&key);
@@ -400,9 +384,9 @@ impl Holdings {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use autobus_core::id::{
-        ClusterId, Epoch, GenerationId, NodeId, NodeKey, ReplicaId, Roles, ShardId, Slot,
+        ClusterId, Epoch, GenerationId, NodeId, NodeKey, Offset, ReplicaId, Roles, ShardId, Slot,
     };
     use autobus_core::range::LossRange;
     use autobus_core::registry::{ClusterView, Decision, Location, NodeState, NodeView, Settings};
@@ -411,19 +395,19 @@ mod tests {
 
     const GENERATION: GenerationId = GenerationId([1; 16]);
 
-    fn offset(value: u64) -> Offset {
+    pub(crate) fn offset(value: u64) -> Offset {
         Offset::new(value).expect("offset")
     }
 
-    fn range(first: u64, last: u64) -> OffsetRange {
+    pub(crate) fn range(first: u64, last: u64) -> OffsetRange {
         OffsetRange::new(offset(first), offset(last)).expect("range")
     }
 
-    fn at(ms: u64) -> MonoTime {
+    pub(crate) fn at(ms: u64) -> MonoTime {
         MonoTime::ZERO + Duration::from_millis(ms)
     }
 
-    fn boot(node: u64, slot: u64) -> Incarnation {
+    pub(crate) fn boot(node: u64, slot: u64) -> Incarnation {
         Incarnation {
             generation: GENERATION,
             node: NodeId(node),
@@ -433,11 +417,11 @@ mod tests {
 
     // This process: the third node, which was assigned at boot 3 and has
     // started again since.
-    fn me() -> Incarnation {
+    pub(crate) fn me() -> Incarnation {
         boot(3, 30)
     }
 
-    fn key(epoch: u32) -> EpochKey {
+    pub(crate) fn key(epoch: u32) -> EpochKey {
         EpochKey {
             generation: GENERATION,
             shard: ShardId(0),
@@ -447,7 +431,7 @@ mod tests {
 
     // Epoch `number` of nodes 1 to 3, recovered with the end at 10 and on
     // record at the first two.
-    fn recovered(number: u32) -> EpochView {
+    pub(crate) fn recovered(number: u32) -> EpochView {
         let copy = |node| Location {
             node: NodeId(node),
             range: range(1, 10),
@@ -476,6 +460,7 @@ mod tests {
             stopped: true,
             recovered: Some(Slot(21)),
             locations: vec![copy(1), copy(2)],
+            lacking: Vec::new(),
             evidence: Arc::default(),
         }
     }
@@ -487,7 +472,7 @@ mod tests {
         epoch
     }
 
-    fn view(epochs: Vec<EpochView>) -> RegistryView {
+    pub(crate) fn view(epochs: Vec<EpochView>) -> RegistryView {
         let node = NodeView {
             replica: ReplicaId(3),
             rebind: None,
@@ -501,6 +486,7 @@ mod tests {
             boot: Some(me().boot_slot),
             binary: None,
             stopped: false,
+            compared: false,
             suspected_by: BTreeMap::new(),
             banned: Vec::new(),
             changed: Slot(0),
@@ -546,7 +532,10 @@ mod tests {
         }
     }
 
-    fn with_node(epochs: Vec<EpochView>, edit: impl FnOnce(&mut NodeView)) -> RegistryView {
+    pub(crate) fn with_node(
+        epochs: Vec<EpochView>,
+        edit: impl FnOnce(&mut NodeView),
+    ) -> RegistryView {
         let mut view = view(epochs);
         let nodes = Arc::make_mut(&mut view.nodes);
         edit(nodes.get_mut(&NodeId(3)).expect("this node"));
@@ -986,7 +975,7 @@ mod tests {
             for output in std::mem::take(&mut rig.out) {
                 if let Output::Verify(call) = output {
                     if call.key == key(101) {
-                        assert_eq!(call.range, range(1, FIRST_PIECE));
+                        assert_eq!(call.range, range(1, crate::piece::FIRST));
                         return;
                     }
                     rig.verified(call);

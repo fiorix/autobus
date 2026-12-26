@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use autobus_core::codec_struct;
 use autobus_core::id::{Epoch, EpochKey, GenerationId, Offset, ShardId};
-use autobus_core::range::OffsetRange;
+use autobus_core::range::{OffsetRange, without};
 
 /// Per shard and generation the oldest epoch of which something may be left,
 /// and through where it is trimmed. A floor only ever rises.
@@ -70,6 +70,11 @@ pub(crate) fn above(floor: Offset, ranges: &[OffsetRange]) -> Vec<OffsetRange> {
     ranges
         .filter_map(|range| part_above(floor, *range))
         .collect()
+}
+
+/// What two lists have in common, both in order and without overlaps.
+pub(crate) fn shared(ranges: &[OffsetRange], others: &[OffsetRange]) -> Vec<OffsetRange> {
+    without(ranges, &without(ranges, others))
 }
 
 /// What is there of an epoch, with the size of each stretch.

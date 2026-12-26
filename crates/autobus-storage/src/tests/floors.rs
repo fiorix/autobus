@@ -410,16 +410,15 @@ fn a_retry_is_not_held_against_damage_that_is_trimmed_meanwhile() {
     let read = ticket(&mut s, copy(2, 6));
     raise(&mut s, 3);
     let results = completed(&mut s);
-    // It has read only what is gone. Asked once more it is compared with
-    // the rest.
-    assert_eq!(results[&retry], Err(StoreError::Busy));
+    assert_eq!(results[&retry], stored(10));
     assert_eq!(results[&read], trimmed(3));
-    assert_eq!(call(&mut s, append(2, 10)), stored(10));
-    assert!(report(&mut s).clean);
+    // Nothing that is still needed was damaged.
+    let said = report(&mut s);
+    assert_eq!((said.clean, said.tail), (true, off(10)));
 }
 
 #[test]
-fn each_damaged_stretch_keeps_a_seal_back_until_it_is_trimmed() {
+fn each_damaged_stretch_is_named_until_it_is_trimmed() {
     let (d, mut s) = blocks();
     call(&mut s, fence()).unwrap();
     corrupt(&d, &[0, 2]);
@@ -427,9 +426,18 @@ fn each_damaged_stretch_keeps_a_seal_back_until_it_is_trimmed() {
     // The later one is found first.
     assert_eq!(call(&mut s, verify(8, 8)), lost(7, 9));
     assert_eq!(call(&mut s, verify(2, 2)), lost(1, 3));
-    for (through, named) in [(0, (1, 3)), (2, (3, 3)), (3, (7, 9)), (8, (9, 9))] {
+    let last = range(7, 9);
+    for (through, tail, beyond, named) in [
+        (0, 0, vec![range(4, 6)], vec![range(1, 3), last]),
+        (2, 2, vec![range(4, 6)], vec![range(3, 3), last]),
+        (3, 6, vec![], vec![last]),
+        (8, 8, vec![], vec![range(9, 9)]),
+    ] {
         raise(&mut s, through);
-        assert_eq!(call(&mut s, seal()), lost(named.0, named.1));
+        let said = report(&mut s);
+        assert_eq!((said.floor, said.tail), (off(through), off(tail)));
+        assert_eq!((said.beyond, said.unavailable), (beyond, named));
+        assert_eq!(said.retained_bytes == 0, tail == through);
     }
     raise(&mut s, 9);
     let said = report(&mut s);

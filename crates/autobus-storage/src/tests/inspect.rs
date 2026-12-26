@@ -134,8 +134,11 @@ pub(super) fn foretells(d: &Memory, cfg: Config) -> Option<Report> {
     // More of a file can be vouched for now, and then more of it counts.
     let mut more = false;
     for (file, was) in after.files.iter_mut().zip(&expected.files) {
-        if was.trouble.is_none() && file.confirmed > was.confirmed {
-            file.trouble = None;
+        if file.confirmed > was.confirmed {
+            // What comes before that is as bad as it was.
+            if was.trouble.is_none() {
+                file.trouble = None;
+            }
             more |= is_damaged(&disk, file.part, was.confirmed, file.confirmed);
         }
     }
@@ -391,11 +394,20 @@ fn a_look_reads_headers_of_more_than_one_sector() {
     assert_eq!(look(&|d| cut(d, header), &good), short);
     let flip = |d: &Memory| d.corrupt(FILE, header - 1, 1).unwrap();
     assert_eq!(look(&flip, &good), (0, Some(Trouble::BrokenHeader)));
-    let bad = Trace::default();
-    bad.inject_nth(2, Fault::ReadError(8191), |io| {
-        matches!(io.operation, Operation::Read(_))
-    });
-    assert_eq!(look(&|_| {}, &bad), (0, Some(Trouble::Unreadable)));
+    // The first page tells how many there are. If they do not read, it
+    // begins again, and only that counts.
+    for (fails, found) in [
+        (&[2][..], (bytes.len(), None)),
+        (&[2, 4], (0, Some(Trouble::Unreadable))),
+    ] {
+        let bad = Trace::default();
+        let mut n = 0;
+        bad.before(move |io| {
+            n += u32::from(matches!(io.operation, Operation::Read(_)));
+            fails.contains(&n).then_some(Fault::ReadGlitch(8191))
+        });
+        assert_eq!(look(&|_| {}, &bad), found, "{fails:?}");
+    }
 }
 
 // Damage in a record is nothing that a quick look sees, and it does not say
