@@ -1,7 +1,7 @@
 //! Records go once they were readable for long enough, across restarts,
 //! repairs and handoffs, and whoever looks for one that is gone is told.
 
-use autobus_core::registry::EpochView;
+use autobus_core::registry::{EpochView, SettingsChange};
 
 use super::recovery::{NEXT, set};
 use super::*;
@@ -74,6 +74,63 @@ impl Cluster {
         self.settle();
         delivered(&self.read_of(node, 77))
     }
+
+    // Takes three records for "orders" and loses the sequencer that did.
+    // Nobody can make the third copy of them until `unsent` is empty.
+    // Returns that sequencer, and a node that has a copy.
+    fn unrepaired(&mut self) -> [u64; 2] {
+        let old = self.sequencer("orders").expect("an epoch");
+        for _ in 0..3 {
+            self.publish(old, "orders", None).expect("acknowledged");
+        }
+        self.unsent.extend(["Repair", "Fetch"]);
+        self.crash(old);
+        let members = self.oldest_epoch("orders").replicas;
+        let mut members = members.iter().map(|member| member.node.0);
+        let other = members.find(|node| *node != old).expect("another member");
+        for _ in 0..12 {
+            self.pass(500);
+        }
+        [old, other]
+    }
+
+    // Publishes to "orders" every other second until the first five records
+    // of the epoch that takes them are trimmed. Returns how many it has.
+    fn trimmed_while_open(&mut self) -> u64 {
+        for published in 1..=100 {
+            let acked = self.publish(1, "orders", None);
+            assert_eq!(acked, Ok((1, published, false)));
+            for _ in 0..4 {
+                self.pass(500);
+            }
+            let trim = self.trim_of("orders");
+            if trim.is_some_and(|trim| trim >= cursor(1, 5)) {
+                return published;
+            }
+        }
+        panic!("the open epoch is never trimmed");
+    }
+
+    // Lets time pass until "2:1" of "orders" can be read at `node`, and
+    // returns when that was.
+    fn readable_at(&mut self, node: u64) -> u64 {
+        for _ in 0..120 {
+            if self.read(node, "orders").contains(&"2:1".to_owned()) {
+                return self.now();
+            }
+            self.pass(500);
+        }
+        panic!("it can never be read");
+    }
+}
+
+// A queue of another shard than that of "orders".
+fn healthy() -> String {
+    let shard = |name: &str| shard_of(&queue(name), SHARDS);
+    (0..)
+        .map(|number| format!("queue-{number}"))
+        .find(|name| shard(name) != shard("orders"))
+        .expect("another shard")
 }
 
 fn cursor(epoch: u32, offset: u64) -> Cursor {
@@ -254,25 +311,8 @@ fn a_clock_that_is_set_back_hides_nothing_that_is_trimmed() {
 #[test]
 fn records_behind_an_unrepaired_epoch_do_not_age_and_other_shards_go_on() {
     let mut cluster = trimming(4);
-    let old = cluster.sequencer("orders").expect("an epoch");
-    for _ in 0..3 {
-        cluster.publish(old, "orders", None).expect("acknowledged");
-    }
-    // Its sequencer is gone, and nobody can make the third copy.
-    cluster.unsent.insert("Repair");
-    cluster.unsent.insert("Fetch");
-    cluster.crash(old);
-    // One that reads from its own disk.
-    let members = cluster.oldest_epoch("orders").replicas;
-    let mut members = members.iter().map(|member| member.node.0);
-    let other = members.find(|node| *node != old).expect("another member");
-    let healthy = (0..)
-        .map(|number| format!("queue-{number}"))
-        .find(|name| shard_of(&queue(name), SHARDS) != shard_of(&queue("orders"), SHARDS))
-        .expect("another shard");
-    for _ in 0..12 {
-        cluster.pass(500);
-    }
+    let [old, other] = cluster.unrepaired();
+    let healthy = healthy();
     let hidden = cluster.publish(other, "orders", None);
     assert_eq!(hidden, Ok((2, 1, false)));
     let shown = cluster.publish(other, &healthy, None);
@@ -295,14 +335,7 @@ fn records_behind_an_unrepaired_epoch_do_not_age_and_other_shards_go_on() {
     // With the repair the later record can be read, and is as young as that.
     cluster.unsent.clear();
     cluster.start(old);
-    let readable = (0..120)
-        .find_map(|_| {
-            let read = cluster.read(other, "orders").contains(&"2:1".to_owned());
-            let at = read.then_some(cluster.now());
-            cluster.pass(500);
-            at
-        })
-        .expect("it is repaired");
+    let readable = cluster.readable_at(other);
     let gone = cluster.trimmed_at("orders", cursor(2, 1)) - readable;
     assert!(
         (RETENTION - 500..=RETENTION + LATE).contains(&gone),
@@ -313,19 +346,7 @@ fn records_behind_an_unrepaired_epoch_do_not_age_and_other_shards_go_on() {
 #[test]
 fn a_member_that_lost_its_memory_answers_for_what_is_left_of_an_epoch() {
     let mut cluster = trimming(3);
-    // A record every other second: the open epoch is trimmed from its start.
-    let mut published = 0;
-    while cluster
-        .trim_of("orders")
-        .is_none_or(|trim| trim < cursor(1, 5))
-    {
-        let acked = cluster.publish(1, "orders", None);
-        published += 1;
-        assert_eq!(acked, Ok((1, published, false)));
-        for _ in 0..4 {
-            cluster.pass(500);
-        }
-    }
+    let published = cluster.trimmed_while_open();
     let old = cluster.sequencer("orders").expect("an epoch");
     let member = (1..=3).find(|node| *node != old).expect("a member");
     // Nobody can finish the epoch but by its three members, and one of them
@@ -349,5 +370,197 @@ fn a_member_that_lost_its_memory_answers_for_what_is_left_of_an_epoch() {
     assert_eq!(trim, cursor(1, first.floor.get()));
     for node in 1..=3 {
         assert_eq!(cluster.read(node, "orders"), all, "at node {node}");
+    }
+}
+
+// Of a member that is gone, all that the registry knows is that nobody needs
+// what is trimmed.
+#[test]
+fn a_node_in_place_of_a_silent_member_gets_all_that_is_not_trimmed() {
+    let mut cluster = trimming(4);
+    let published = cluster.trimmed_while_open();
+    let old = cluster.sequencer("orders").expect("an epoch");
+    let open = cluster.oldest_epoch("orders");
+    let members: Vec<u64> = open.replicas.iter().map(|member| member.node.0).collect();
+    let silent = members.iter().copied().find(|node| *node != old);
+    let silent = silent.expect("another member");
+    cluster.crash(silent);
+    // The floor rises while the epoch is open, and not again before it is
+    // recovered.
+    let mut floors = BTreeSet::new();
+    let mut epoch = open;
+    for _ in 0..600 {
+        cluster.pass(100);
+        epoch = cluster.oldest_epoch("orders");
+        if epoch.phase != Phase::Open {
+            floors.insert(epoch.floor);
+        }
+        if epoch.phase == Phase::Recovered {
+            break;
+        }
+    }
+    assert_eq!(epoch.phase, Phase::Recovered);
+    assert_eq!(floors, BTreeSet::from([epoch.floor]));
+    let floor = epoch.floor.get();
+    assert!(floor >= 5 && published > floor + 1, "{floor}, {published}");
+    let at = members.iter().position(|node| *node == silent);
+    assert_eq!(epoch.durable[at.expect("a member")], epoch.floor);
+    assert_eq!(epoch.repair_from(), epoch.floor);
+    let copied: Vec<(u64, u64, u64)> = epoch
+        .locations
+        .iter()
+        .filter(|copy| !members.contains(&copy.node.0))
+        .map(|copy| {
+            (
+                copy.node.0,
+                copy.range.first().get(),
+                copy.range.last().get(),
+            )
+        })
+        .collect();
+    let spare = (1..=4).find(|node| !members.contains(node));
+    let spare = spare.expect("a node that had no part in it");
+    assert_eq!(copied, [(spare, floor + 1, published)]);
+    let log = cluster.log.borrow();
+    let of_epoch = log.oracle.records().filter(|(key, ..)| *key == epoch.key);
+    let there: Vec<u64> = of_epoch
+        .filter(|(_, _, record)| cluster.on_disks(record).contains(&spare))
+        .map(|(_, offset, _)| offset.get())
+        .collect();
+    assert_eq!(there, (floor + 1..=published).collect::<Vec<_>>());
+}
+
+// The first tick after an outage counts all of it at once. Nobody could read
+// the record for most of that time, or the registry had just heard that
+// somebody can.
+#[test]
+fn an_outage_of_the_registry_makes_no_record_older_that_is_released_late() {
+    const OUTAGE: u64 = 2 * RETENTION;
+    for is_released in [false, true] {
+        let mut cluster = trimming(6);
+        let [_, other] = cluster.unrepaired();
+        let hidden = cluster.publish(other, "orders", None);
+        assert_eq!(hidden, Ok((2, 1, false)));
+        let published = cluster.now();
+        while cluster.now() < published + RETENTION + LATE {
+            cluster.pass(500);
+        }
+        let mark = |cluster: &Cluster| {
+            let view = cluster.view();
+            let shard = view.shard(shard_of(&queue("orders"), SHARDS));
+            let mark = shard.expect("known").marks.last().copied();
+            mark.filter(|mark| mark.through.epoch.get() == 2)
+        };
+        assert_eq!(mark(&cluster), None);
+        if is_released {
+            // It ends between the release and the tick that follows it.
+            cluster.unsent.clear();
+            for _ in 0..600 {
+                if mark(&cluster).is_some() {
+                    break;
+                }
+                cluster.pass(100);
+            }
+            assert_eq!(mark(&cluster).map(|mark| mark.since_ms), Some(None));
+        }
+
+        let before = cluster.view().time_ms;
+        let voters = voters_of(&cluster.view());
+        for voter in &voters[1..] {
+            cluster.isolate(*voter);
+        }
+        let end = cluster.now() + OUTAGE;
+        while cluster.now() < end {
+            cluster.pass(500);
+        }
+        assert_eq!(cluster.view().time_ms, before);
+        // No tick of that time arrives. The next one makes up for them.
+        let flights = cluster.log.borrow_mut().registry.flights();
+        for flight in flights {
+            cluster.log.borrow_mut().registry.discard(flight.id);
+        }
+        cluster.unsent.clear();
+        for voter in &voters[1..] {
+            cluster.reconnect(*voter);
+        }
+        cluster.pass(500);
+        let readable = cluster.readable_at(other);
+        cluster.pass(2_000);
+        assert!(cluster.view().time_ms >= before + OUTAGE);
+        let gone = cluster.trimmed_at("orders", cursor(2, 1)) - readable;
+        assert!(
+            (RETENTION - 500..=RETENTION + LATE).contains(&gone),
+            "{gone} ms, released before: {is_released}"
+        );
+    }
+}
+
+// The room behind an epoch that is not repaired is for all that comes after
+// it, and none of it is given back with the age of what took it.
+#[test]
+fn a_reseat_leaves_what_is_left_of_the_room_while_other_shards_trim() {
+    let full = Err(PublishError::WriteCapReached);
+    let mut cluster = trimming(6);
+    // All that is published to one queue from here on is of one size.
+    cluster.token = 99;
+    let [_, other] = cluster.unrepaired();
+    let size = {
+        let log = cluster.log.borrow();
+        let (.., record) = log.oracle.records().next().expect("a record");
+        record.encoded_len() as u64
+    };
+    // Five messages, and one byte too little for a sixth.
+    cluster.configure(SettingsChange {
+        unrecovered_write_cap_bytes: Some(6 * size - 1),
+        ..SettingsChange::default()
+    });
+    let healthy = healthy();
+    let trims = |cluster: &mut Cluster| {
+        let shown = cluster.publish(other, &healthy, None);
+        let (epoch, offset, _) = shown.expect("acknowledged");
+        let published = cluster.now();
+        let gone = cluster.trimmed_at(&healthy, cursor(epoch, offset)) - published;
+        assert!((RETENTION..=RETENTION + LATE).contains(&gone), "{gone} ms");
+    };
+    for offset in 1..=2 {
+        let acked = cluster.publish(other, "orders", None);
+        assert_eq!(acked, Ok((2, offset, false)));
+    }
+    trims(&mut cluster);
+
+    // Nobody can reach one of the members. The third message gets to the two
+    // others, and the shard gets an epoch without that one. It counts as
+    // well: nobody knows that the epoch could end before it.
+    let open = cluster.epochs("orders").swap_remove(1);
+    let sequencer = open.sequencer.node.0;
+    let mut members = open.replicas.iter().map(|member| member.node.0);
+    let away = members.find(|node| *node != sequencer).expect("a member");
+    cluster.isolate(away);
+    cluster.submit(sequencer, "orders", None);
+    let timeout = cluster.view().cluster.settings.store_timeout_ms;
+    cluster.pass(timeout);
+    assert_eq!(cluster.current("orders"), Some(3));
+    cluster.pass(1_000);
+    let between = cluster.epochs("orders").swap_remove(1).decision;
+    assert_eq!(between.map(|decision| decision.end.get()), Some(3));
+    cluster.reconnect(away);
+    trims(&mut cluster);
+    let taken = [(); 5].map(|()| cluster.publish(other, "orders", None));
+    assert_eq!(taken[..2], [Ok((3, 1, false)), Ok((3, 2, false))]);
+    assert_eq!(taken[2..], [full; 3]);
+    trims(&mut cluster);
+    assert_eq!(cluster.publish(other, "orders", None), full);
+    let first = cluster.oldest_epoch("orders");
+    assert_eq!((first.key.epoch.get(), first.phase), (1, Phase::Decided));
+
+    // The repair ends the limit, and all of it was kept.
+    cluster.unsent.clear();
+    cluster.readable_at(other);
+    let read = cluster.read(other, "orders");
+    let all = ["1:1", "1:2", "1:3", "2:1", "2:2", "2:3", "3:1", "3:2"];
+    assert_eq!(read, all);
+    for offset in 3..=8 {
+        let acked = cluster.publish(other, "orders", None);
+        assert_eq!(acked, Ok((3, offset, false)));
     }
 }
