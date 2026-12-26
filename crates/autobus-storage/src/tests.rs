@@ -2862,6 +2862,7 @@ mod pins;
 mod removal;
 mod schedules;
 mod sizes;
+mod surplus;
 mod unreadable;
 
 // Five boots of one store under random operations, faults, damage and

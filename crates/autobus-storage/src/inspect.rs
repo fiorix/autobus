@@ -10,6 +10,7 @@ use autobus_core::store::{Floor, Marker, Startup};
 use crate::io::{Reads, invalid};
 use crate::journal::{self, State, Status};
 use crate::partition;
+pub use crate::surplus::{Count, EpochSurplus, Surplus, Why};
 
 /// How much of a store to read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

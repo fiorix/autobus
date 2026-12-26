@@ -60,6 +60,7 @@ mod partition;
 mod pins;
 mod read;
 mod recent;
+mod surplus;
 mod trim;
 mod worker;
 
