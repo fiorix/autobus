@@ -27,13 +27,16 @@
 #      reminder only on the voter, confirm each blocked node takes no clients
 #      (HTTP 503) while publishers keep moving via failover, then unblock each
 #      and confirm it rejoins and serves directly again.
-#   8. Stop publishers and read back every acknowledged record from every node,
-#      once and in order, with --fail-on-gap.
+#   8. Stop publishers, read back every acknowledged record from every node,
+#      once and in order, with --fail-on-gap, and verify `queue info`,
+#      `queue info --after`, and `queue list` across all 4 nodes (uncounted=0).
 #   9. Drain node 4, verify `node remove 4` refuses naming how many copies stay
 #      and how long it still holds them, shorten retention (above the default
 #      2-minute dedup window), remove node 4 once its copies trim, verify its
-#      daemon exits on its own and logs why, then start node 4 again and verify
-#      it exits non-zero by itself with the same reason.
+#      daemon exits on its own and logs why, start node 4 again and verify it
+#      exits non-zero by itself with the same reason, then verify `queue info`,
+#      `queue info --after`, and `queue list` across the 3 surviving nodes
+#      (uncounted=0).
 #  10. `local inspect`: verify a running node refuses inspection (with and
 #      without --verify-crc), stop node 3 cleanly, and inspect it without
 #      --verify-crc, with --verify-crc, and as JSON.
@@ -281,6 +284,118 @@ wait_blocked_read_refusal() {
             fail "blocked node $wbr_node still answered read after ${wbr_ms}ms (> 7000ms)"
         fi
         sleep 0.1
+    done
+}
+
+# Verifies `queue info`, `queue info --after <mid>`, and `queue list` from every
+# node in $2 (space-separated node IDs) against the four publisher queues
+# Q0..Q3. When $3 is "exact", every queue must match $DIR/acked.$s verbatim
+# (--fail-on-gap); when $3 is "live", reads each queue with --skip-gap --json
+# to obtain exact surviving count, first, last, and middle cursor (requiring at
+# least $4 records per queue). In every case `uncounted` must be 0 at every node
+# and every queue must appear once in `queue list` at every node.
+verify_queues() {
+    vq_tag=$1
+    vq_nodes=$2
+    vq_mode=$3
+    vq_min=${4:-1}
+
+    vq_ref=$(printf '%s\n' "$vq_nodes" | awk '{ print $1 }')
+    for s in 0 1 2 3; do
+        q=$(cat "$DIR/q.$s")
+        if [ "$vq_mode" = "exact" ]; then
+            "$BIN" --server "$(url "$vq_ref")" --json read "$q" --fail-on-gap \
+                > "$DIR/vq.${vq_tag}.read.$s.jsonl" 2> "$DIR/vq.err" \
+                || fail "verify_queues ($vq_tag): read $q failed: $(cat "$DIR/vq.err")"
+        else
+            "$BIN" --server "$(url "$vq_ref")" --json read "$q" --skip-gap \
+                > "$DIR/vq.${vq_tag}.read.$s.jsonl" 2> "$DIR/vq.err" \
+                || fail "verify_queues ($vq_tag): read --skip-gap $q failed: $(cat "$DIR/vq.err")"
+        fi
+        grep '"type":"record"' "$DIR/vq.${vq_tag}.read.$s.jsonl" \
+            > "$DIR/vq.${vq_tag}.recs.$s.jsonl" || true
+        cnt=$(wc -l < "$DIR/vq.${vq_tag}.recs.$s.jsonl" | tr -d ' ')
+        if [ "$vq_mode" = "exact" ]; then
+            acked_cnt=$(wc -l < "$DIR/acked.$s" | tr -d ' ')
+            expect "$cnt" "$acked_cnt" "verify_queues ($vq_tag) read count for $q"
+        fi
+        [ "$cnt" -ge "$vq_min" ] \
+            || fail "verify_queues ($vq_tag): $q has $cnt records (expected >= $vq_min)"
+        first_cur=$(head -n 1 "$DIR/vq.${vq_tag}.recs.$s.jsonl" \
+            | sed -n 's/.*"cursor":"\([^"]*\)".*/\1/p')
+        last_cur=$(tail -n 1 "$DIR/vq.${vq_tag}.recs.$s.jsonl" \
+            | sed -n 's/.*"cursor":"\([^"]*\)".*/\1/p')
+        mid_idx=$((cnt / 2))
+        [ "$mid_idx" -ge 1 ] || mid_idx=1
+        mid_cur=$(sed -n "${mid_idx}p" "$DIR/vq.${vq_tag}.recs.$s.jsonl" \
+            | sed -n 's/.*"cursor":"\([^"]*\)".*/\1/p')
+        rest_cnt=$((cnt - mid_idx))
+        [ -n "$first_cur" ] && [ -n "$last_cur" ] && [ -n "$mid_cur" ] \
+            || fail "verify_queues ($vq_tag): failed to parse cursors for $q"
+
+        printf '%s\t%s\t%s\t%s\n' "$q" "$first_cur" "$last_cur" "$cnt" \
+            > "$DIR/vq.${vq_tag}.expect.$s"
+
+        for n in $vq_nodes; do
+            "$BIN" --server "$(url "$n")" queue info "$q" \
+                > "$DIR/vq.info.out" 2> "$DIR/vq.info.err" \
+                || fail "verify_queues ($vq_tag): queue info $q at node $n failed: $(cat "$DIR/vq.info.err")"
+            [ ! -s "$DIR/vq.info.err" ] \
+                || fail "verify_queues ($vq_tag): unexpected stderr on queue info $q at node $n: $(cat "$DIR/vq.info.err")"
+            expect "$(awk '$1 == "queue:" { print $2 }' "$DIR/vq.info.out")" "$q" \
+                "queue info name ($vq_tag, n$n)"
+            expect "$(awk '$1 == "first:" { print $2 }' "$DIR/vq.info.out")" "$first_cur" \
+                "queue info first ($vq_tag, $q, n$n)"
+            expect "$(awk '$1 == "last:" { print $2 }' "$DIR/vq.info.out")" "$last_cur" \
+                "queue info last ($vq_tag, $q, n$n)"
+            expect "$(awk '$1 == "records:" { print $2 }' "$DIR/vq.info.out")" "$cnt" \
+                "queue info records ($vq_tag, $q, n$n)"
+            expect "$(awk '$1 == "uncounted:" { print $2 }' "$DIR/vq.info.out")" "0" \
+                "queue info uncounted ($vq_tag, $q, n$n)"
+
+            "$BIN" --server "$(url "$n")" queue info "$q" --after "$mid_cur" \
+                > "$DIR/vq.after.out" 2> "$DIR/vq.after.err" \
+                || fail "verify_queues ($vq_tag): queue info --after $q at node $n failed: $(cat "$DIR/vq.after.err")"
+            [ ! -s "$DIR/vq.after.err" ] \
+                || fail "verify_queues ($vq_tag): unexpected stderr on queue info --after $q at node $n: $(cat "$DIR/vq.after.err")"
+            expect "$(awk '$1 == "first:" { print $2 }' "$DIR/vq.after.out")" "$first_cur" \
+                "queue info --after first ($vq_tag, $q, n$n)"
+            expect "$(awk '$1 == "last:" { print $2 }' "$DIR/vq.after.out")" "$last_cur" \
+                "queue info --after last ($vq_tag, $q, n$n)"
+            expect "$(awk '$1 == "records:" { print $2 }' "$DIR/vq.after.out")" "$rest_cnt" \
+                "queue info --after records ($vq_tag, $q, n$n)"
+            expect "$(awk '$1 == "after:" { print $2 }' "$DIR/vq.after.out")" "$mid_cur" \
+                "queue info --after echo ($vq_tag, $q, n$n)"
+            expect "$(awk '$1 == "uncounted:" { print $2 }' "$DIR/vq.after.out")" "0" \
+                "queue info --after uncounted ($vq_tag, $q, n$n)"
+        done
+    done
+
+    for n in $vq_nodes; do
+        "$BIN" --server "$(url "$n")" queue list \
+            > "$DIR/vq.list.out" 2> "$DIR/vq.list.err" \
+            || fail "verify_queues ($vq_tag): queue list at node $n failed: $(cat "$DIR/vq.list.err")"
+        [ ! -s "$DIR/vq.list.err" ] \
+            || fail "verify_queues ($vq_tag): unexpected stderr on queue list at node $n: $(cat "$DIR/vq.list.err")"
+        expect "$(head -n 1 "$DIR/vq.list.out")" "$(printf 'QUEUE\tFIRST\tLAST\tRECORDS')" \
+            "queue list heading ($vq_tag, n$n)"
+        dup_cnt=$(awk -F '\t' 'NR > 1 { seen[$1]++; if (seen[$1] > 1) dups++ } END { print dups + 0 }' "$DIR/vq.list.out")
+        expect "$dup_cnt" "0" "duplicate queue names in queue list ($vq_tag, n$n)"
+
+        "$BIN" --server "$(url "$n")" --json queue list \
+            > "$DIR/vq.list.json" 2> "$DIR/vq.list.json.err" \
+            || fail "verify_queues ($vq_tag): queue list --json at node $n failed: $(cat "$DIR/vq.list.json.err")"
+        grep -q '"uncounted":0' "$DIR/vq.list.json" \
+            || fail "verify_queues ($vq_tag): queue list --json at node $n had non-zero uncounted: $(cat "$DIR/vq.list.json")"
+
+        for s in 0 1 2 3; do
+            want_line=$(cat "$DIR/vq.${vq_tag}.expect.$s")
+            q=$(cat "$DIR/q.$s")
+            matches=$(awk -F '\t' -v q="$q" 'NR > 1 && $1 == q { c++ } END { print c + 0 }' "$DIR/vq.list.out")
+            expect "$matches" "1" "queue $q occurrences in queue list ($vq_tag, n$n)"
+            got_line=$(awk -F '\t' -v q="$q" 'NR > 1 && $1 == q { print $0 }' "$DIR/vq.list.out")
+            expect "$got_line" "$want_line" "queue list row for $q ($vq_tag, n$n)"
+        done
     done
 }
 
@@ -1040,6 +1155,8 @@ if [ -f "$DIR/direct.acked" ]; then
     done < "$DIR/direct.acked"
 fi
 echo "   verified all $total_acked acknowledged records across 4 queues from all 4 nodes (--fail-on-gap)"
+verify_queues "quiet" "1 2 3 4" "exact" 10
+echo "   verified queue info, queue info --after, and queue list across all 4 nodes while quiet (uncounted=0)"
 
 # Compute max ack wait during moves, by phase, and overall.
 cat "$DIR"/lat.* > "$DIR/lat.all"
@@ -1177,6 +1294,41 @@ echo "   restarted node 4 exited on its own (code=$code4_restart): $(grep 'an op
 
 nodes_up 1 3
 shards_open 1
+
+# Raise retention back above the check duration so nothing trims mid-check,
+# confirm uncounted=0 immediately after node 4 removal on all 3 surviving nodes,
+# then publish fresh acknowledged records to all 4 queues and verify queue info,
+# queue info --after, and queue list at every surviving node (1, 2, 3).
+OUT=$(client 1 config set --retention 10m)
+for n in 1 2 3; do
+    "$BIN" --server "$(url "$n")" --json queue list \
+        > "$DIR/vq.pre.list.json" 2> "$DIR/vq.pre.list.err" \
+        || fail "post-remove queue list --json at node $n failed: $(cat "$DIR/vq.pre.list.err")"
+    [ ! -s "$DIR/vq.pre.list.err" ] \
+        || fail "post-remove queue list --json unexpected stderr at node $n: $(cat "$DIR/vq.pre.list.err")"
+    grep -q '"uncounted":0' "$DIR/vq.pre.list.json" \
+        || fail "post-remove queue list at node $n had non-zero uncounted: $(cat "$DIR/vq.pre.list.json")"
+    for s in 0 1 2 3; do
+        q=$(cat "$DIR/q.$s")
+        "$BIN" --server "$(url "$n")" queue info "$q" \
+            > "$DIR/vq.pre.info.out" 2> "$DIR/vq.pre.info.err" \
+            || fail "post-remove queue info $q at node $n failed: $(cat "$DIR/vq.pre.info.err")"
+        [ ! -s "$DIR/vq.pre.info.err" ] \
+            || fail "post-remove queue info $q unexpected stderr at node $n: $(cat "$DIR/vq.pre.info.err")"
+        expect "$(awk '$1 == "uncounted:" { print $2 }' "$DIR/vq.pre.info.out")" "0" \
+            "post-remove pre-pub queue info uncounted ($q, n$n)"
+    done
+done
+for s in 0 1 2 3; do
+    q=$(cat "$DIR/q.$s")
+    for k in 1 2 3 4 5 6; do
+        pnode=$(( (s + k) % 3 + 1 ))
+        payload="post-remove-s${s}-m${k}"
+        client "$pnode" pub "$q" "$payload" --id "$payload" > /dev/null
+    done
+done
+verify_queues "post_remove" "1 2 3" "live" 6
+echo "   verified queue info, queue info --after, and queue list across nodes 1..3 after node 4 removal (uncounted=0)"
 
 echo "== metrics"
 echo "   total acknowledged records: $total_acked"
