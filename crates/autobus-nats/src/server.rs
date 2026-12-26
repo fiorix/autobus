@@ -386,6 +386,12 @@ impl<B: Backend> Server<B> {
     /// Binds a TCP listener at `addr` (and an optional loopback `/metrics`
     /// listener when [`ServerConfig::metrics_listen`] is set) and returns the
     /// server and its [`IngressHandle`].
+    ///
+    /// Intended for tests and single-listener callers (`metrics_listen: None`):
+    /// when `metrics_listen` is `Some`, a returned [`io::Error`] does not say
+    /// which of the two addresses failed to bind. Callers that bind both and
+    /// need distinct errors should bind `addr` themselves and call
+    /// [`Self::from_listener`].
     pub async fn bind(
         addr: SocketAddr,
         backend: Arc<B>,
@@ -1488,9 +1494,7 @@ async fn drain_parser_and_pending<B: Backend>(
             DispatchResult::Continue => continue,
             DispatchResult::Backpressured(op) => {
                 if !from_pending {
-                    rt.shared
-                        .metrics
-                        .command_rejected(CommandRejectReason::Inflight);
+                    rt.shared.metrics.command_delayed();
                 }
                 *pending_op = Some(PendingOp { op, arrived });
                 return true;
