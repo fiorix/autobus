@@ -763,7 +763,8 @@ pub(crate) struct DecisionState {
     pub sources: Vec<Copies>,
     /// The size a member reported whose copy has no hole up to the end.
     /// `None` if there is no such member: what a report says of its size
-    /// ends at the first hole.
+    /// ends at the first hole. If all of them have more than is kept, it is
+    /// as much as there can be.
     pub retained_bytes: Option<u64>,
     /// No record through the end is stamped later, as the members said when
     /// it was fixed. What one of them has lost since can be there in a copy.

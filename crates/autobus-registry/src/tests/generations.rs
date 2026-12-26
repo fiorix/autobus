@@ -100,6 +100,29 @@ fn an_epoch_without_a_decision_keeps_what_was_committed() {
     assert_eq!(shard.id_hold.map(|hold| hold.window_ms), Some(window_ms));
 }
 
+/// The end lies within every tail, so nobody has said how much the epoch
+/// keeps. What an unrecovered epoch before it allows to be written would be
+/// nothing without a number.
+#[test]
+fn the_size_of_an_epoch_that_was_cut_off_is_known_at_most() {
+    let mut rig = Rig::new(3, 1, 3);
+    rig.reseat(&[], 0).expect("handed over");
+    let second = rig.current();
+    let mut rig = begun(rig, 0x22);
+    let used = |rig: &Rig| rig.shard().write_cap.map(|cap| cap.used_bytes);
+    assert_eq!(used(&rig), Some(None));
+    let sized = |bytes, end| TailReport {
+        retained_bytes: bytes,
+        ..tail(false, end, 7)
+    };
+    let tails = [(1, sized(900, 9)), (2, sized(800, 8)), (3, sized(500, 5))];
+    let command = rig.decided(second, &tails);
+    rig.run(command).expect("decided");
+    let decision = rig.epoch(second).decision.expect("decided");
+    assert_eq!(decision.end, offset(7));
+    assert_eq!(used(&rig), Some(Some(800)));
+}
+
 #[test]
 fn a_dirty_end_of_the_generation_before_is_repaired_in_the_next_one() {
     let rig = Rig::new(3, 1, 4);

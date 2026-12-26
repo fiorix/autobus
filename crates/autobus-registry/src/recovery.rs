@@ -6,6 +6,7 @@
 //! it is merged into a copy of the epoch, which replaces the original only
 //! once the whole command is valid.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -883,8 +884,9 @@ impl EpochState {
         gone: &BTreeSet<NodeId>,
     ) -> Vec<OffsetRange> {
         let mut sources = Vec::new();
-        let mut retained_bytes = (found.end == self.floor).then_some(0);
         let mut newest_ms = 0;
+        // The tail that goes on least behind the end, or ends there.
+        let mut nearest = None;
         for member in &self.members {
             let node = member.replica.node;
             let Some(tail) = member.tail.as_ref().filter(|_| !gone.contains(&node)) else {
@@ -893,10 +895,17 @@ impl EpochState {
             let held = tail.held().into_iter();
             sources.extend(held.map(|range| Copies { node, range }));
             newest_ms = tail.newest_ms.max(newest_ms);
-            if tail.tail == found.end && found.end > self.floor {
-                retained_bytes = retained_bytes.max(Some(tail.retained_bytes));
+            if tail.tail >= found.end {
+                let size = (tail.tail, Reverse(tail.retained_bytes));
+                nearest = Some(nearest.map_or(size, |other| size.min(other)));
             }
         }
+        let size = nearest.map(|(_, Reverse(bytes))| bytes);
+        let retained_bytes = if found.end == self.floor {
+            Some(0)
+        } else {
+            size
+        };
         let stretches = retained(self.floor, found.end, &found.losses);
         self.decision = Some(DecisionState {
             decided_at: slot,

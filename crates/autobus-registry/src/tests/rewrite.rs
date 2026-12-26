@@ -202,6 +202,16 @@ fn whatever_was_under_way_is_over() {
     let mut rig = Rig::new(3, 4, 6);
     rig.hand_votes(&[1, 2, 3]);
     let closed = hand_over(&mut rig, 5);
+    let reseated = ShardId(1);
+    let key = rig.view().shard(reseated).expect("a shard").current;
+    let slow = rig.epoch(key.expect("open")).replicas[0].node.0;
+    rig.reseat_shard(reseated, &[slow], 0).expect("handed over");
+    let given_up = |rig: &Rig| {
+        let state = rig.registry.state().expect("a cluster");
+        let shard = &state.shards[reseated.0 as usize];
+        (shard.exclusions.len(), shard.reseats.len())
+    };
+    assert_eq!(given_up(&rig), (1, 1));
     rig.capacity(4, true).expect("noted");
     let silent = Command::Suspect {
         target: rig.incarnation(5),
@@ -262,6 +272,8 @@ fn whatever_was_under_way_is_over() {
         assert_eq!(last.evidence.stop, Some(recovery));
         assert!(last.stopped);
     }
+    // How a node did in a shard before says nothing of how it does now.
+    assert_eq!(given_up(&rig), (0, 0));
     // Every shard can have accepted something since, also an idle one. So
     // its IDs come back a whole window after the last handoff.
     let window_ms = now.cluster.max_dedup_window_ms;
@@ -271,6 +283,29 @@ fn whatever_was_under_way_is_over() {
     // What had its end keeps it, and so does whoever stopped it.
     let (was, is) = (before.epoch(closed), now.epoch(closed));
     assert_eq!(format!("{is:?}"), format!("{was:?}"));
+}
+
+/// The second recovery comes while the first boot of the one before still
+/// waits for the others.
+#[test]
+fn every_generation_waits_for_its_nodes_from_its_first_boot() {
+    let rig = Rig::new(3, 1, 3);
+    let (mut rig, _) = recovered(&rig, &plan(&[1, 2, 3], &[]));
+    let holddown_ms = rig.view().cluster.settings.placement_holddown_ms;
+    rig.boot(1);
+    rig.tick(holddown_ms - 1).expect("tick");
+    assert_eq!(rig.shard().current, None);
+    let again = Plan {
+        generation: GenerationId([0x33; 16]),
+        ..plan(&[1, 2, 3], &[])
+    };
+    let (mut rig, _) = recovered(&rig, &again);
+    rig.boot(1);
+    rig.tick(holddown_ms - 1).expect("tick");
+    assert_eq!(rig.shard().current, None);
+    rig.boot(2);
+    rig.boot(3);
+    assert!(rig.shard().current.is_some());
 }
 
 /// No command says that a cluster was recovered. Whoever takes one that does

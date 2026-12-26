@@ -299,7 +299,6 @@ impl State {
         }
         // The first boot begins the wait for the others.
         self.cold_since_ms = None;
-        self.in_place = 0;
 
         let cluster = &mut self.cluster;
         cluster.voters.clone_from(&leader_order);
