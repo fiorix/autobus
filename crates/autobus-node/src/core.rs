@@ -3042,13 +3042,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             let from = shard.and_then(|shard| {
                 let wanted = OffsetRange::after(op.after, op.through)?;
                 let found = holders(&view, shard.epoch(epoch)?, wanted, me, None);
-                let holder = self.slow.last(found, now).find(|holder| {
-                    let node = &holder.boot.node;
-                    !scan.failed.contains(node) && !scan.silent.contains(node)
-                });
-                Some((shard, holder?))
+                let is_out =
+                    |node: &NodeId| scan.failed.contains(node) || scan.silent.contains(node);
+                Some((shard, self.slow.next(found, is_out, now)?))
             });
-            let Some((shard, holder)) = from else {
+            let Some((shard, (holder, patience))) = from else {
                 scan.todo.push_front((epoch, window_ms, after, through));
                 if scan.silent.is_empty() {
                     // Nobody has it. The sequencer waits out its window.
@@ -3064,7 +3062,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 scan.todo
                     .push_front((epoch, window_ms, op.through, through));
             }
-            let patience = self.slow.patience(holder.boot.node, now);
+            op.deadline = now + patience;
             if holder.boot.node != me {
                 self.read_seq += 1;
                 let call = READ_CALLS | self.read_seq;
@@ -3265,7 +3263,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         else {
             return;
         };
-        self.heard(&from);
+        if result != Err(RangeError::Unfinished) {
+            self.heard(&from);
+        }
         let goes_on = match result {
             Ok(RangeDone::Page(page)) => self.take_ids(key, holder, &op, window_ms, page),
             Err(RangeError::Trimmed { floor }) => self.skip_trimmed(key, &op, window_ms, floor),
@@ -3636,6 +3636,15 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         self.poll_counts();
     }
 
+    /// Nobody waits for this read any more.
+    pub fn drop_read(&mut self, id: ReadId) {
+        self.asking.remove(&id);
+        self.doubted.remove(&id);
+        self.reads.remove(&id);
+        #[cfg(test)]
+        self.asked.remove(&id);
+    }
+
     // Lets every parked read look again: the commit or the view moved.
     fn wake_reads(&mut self) {
         let parked: Vec<ReadId> = self
@@ -3678,10 +3687,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     let holder = shard.epoch(op.key).and_then(|epoch| {
                         let wanted = OffsetRange::after(op.after, op.through)?;
                         let found = holders(&view, epoch, wanted, me, saved);
-                        let mut found = self.slow.last(found, now);
-                        found.find(|holder| !read.failed.1.contains(&holder.boot.node))
+                        let failed = |node: &NodeId| read.failed.1.contains(node);
+                        self.slow.next(found, failed, now)
                     });
-                    let Some(holder) = holder else {
+                    let Some((holder, patience)) = holder else {
                         // Nobody serves it now. That is no end of the
                         // queue: what is owed is owed, and the client
                         // asks again.
@@ -3693,7 +3702,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                         continue;
                     };
                     op.through = holder.through;
-                    let patience = self.slow.patience(holder.boot.node, now);
+                    // Nobody takes the page after that, and the store has
+                    // others to serve.
+                    op.deadline = now + patience;
                     if holder.boot.node != me {
                         self.read_seq += 1;
                         let call = READ_CALLS | self.read_seq;
@@ -3869,7 +3880,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let view = Arc::clone(&self.view);
         let waiting = self.reads.get_mut(&id).and_then(|read| read.waiting.take());
         if let Some((from @ Fetching::Peer { holder, .. }, op)) = waiting {
-            self.heard(&from);
+            // A link that went down says nothing about the disk behind it.
+            if result != Err(RangeError::Unfinished) {
+                self.heard(&from);
+            }
             let Some(read) = self.reads.get_mut(&id) else {
                 return;
             };
@@ -4184,12 +4198,26 @@ impl Slow {
         self.0.get(&node).is_some_and(|until| now < *until)
     }
 
-    // How long to wait for `node`.
-    fn patience(&self, node: NodeId, now: MonoTime) -> Duration {
-        match self.has(node, now) {
+    // Whom of `holders` to ask next, if those that `failed` are out, and how
+    // long to wait. As long as there is another one this is not long. The
+    // last one gets all the time that a store can take, and so does the
+    // first if all are slow: then the next one is hardly better.
+    fn next(
+        &self,
+        holders: Vec<Holder>,
+        failed: impl Fn(&NodeId) -> bool,
+        now: MonoTime,
+    ) -> Option<(Holder, Duration)> {
+        let all = holders.len();
+        let left = self.last(holders, now);
+        let left: Vec<Holder> = left.filter(|holder| !failed(&holder.boot.node)).collect();
+        let holder = *left.first()?;
+        let are_slow = left.len() == all && self.has(holder.boot.node, now);
+        let patience = match left.len() == 1 || are_slow {
             true => STORE_READ_BUDGET,
             false => FETCH_TIMEOUT,
-        }
+        };
+        Some((holder, patience))
     }
 
     // `holders` in their order, but the slow ones last.

@@ -49,6 +49,9 @@ use crate::count::{About, Counted};
 /// interval, run on calls from the loop.
 const IDLE_TICK: Duration = Duration::from_millis(50);
 
+/// How often the loop looks for reads that nobody waits for any more.
+const READ_CALLERS: Duration = Duration::from_millis(100);
+
 /// The most control events the loop takes in a row before it looks at
 /// everything else that waits. Control goes first, and never alone for
 /// long: a flood of it must not keep clients, data and timers waiting.
@@ -788,6 +791,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
         let mut next_id = 0_u64;
         let mut calls_open = true;
         let mut stop_passed_on = false;
+        let mut look_at_reads = self.clock.now();
         loop {
             if !stop_passed_on && self.shared.stopping.load(Ordering::Acquire) {
                 stop_passed_on = true;
@@ -821,6 +825,17 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 }
                 !reply.is_closed()
             });
+            // So does a read. One that looks for its starting time can have
+            // a long way to go, and there can be many that only wait.
+            if self.clock.now() >= look_at_reads {
+                look_at_reads = self.clock.now() + READ_CALLERS;
+                reads.retain(|id, reply| {
+                    if reply.is_closed() {
+                        self.core.drop_read(*id);
+                    }
+                    !reply.is_closed()
+                });
+            }
             for (id, answer) in self.core.take_answers() {
                 match (asks.remove(&id), answer) {
                     (Some(Asker::View(reply)), Answer::View(view)) => {
