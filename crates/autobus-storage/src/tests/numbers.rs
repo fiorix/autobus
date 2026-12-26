@@ -221,9 +221,11 @@ fn a_write_that_fails_is_counted_by_what_it_had() {
     };
     // The store goes on after the first one only.
     for (fault, halts) in [(Fault::DataSync, false), (Fault::MetaSync, true)] {
-        let s = flush(fault);
+        let mut s = flush(fault);
         assert_eq!(s.is_halted(), halts);
         assert_eq!(labelled(&s, "failed_writes_total"), only("records", 1.0));
+        s.advance(ms(1), 0);
+        assert_eq!(shown(&s, "flush_seconds_count"), 0.0);
     }
     for (fault, halts) in [(Fault::DataSync, false), (Fault::MetaSync, true)] {
         let d = Memory::default();
@@ -240,6 +242,38 @@ fn a_write_that_fails_is_counted_by_what_it_had() {
     call(&mut s, append(1, 1)).unwrap_err();
     assert!(s.is_halted());
     assert_eq!(labelled(&s, "failed_writes_total"), only("journal", 1.0));
+    // Its records were taken, so it was not refused.
+    s.advance(ms(1), 0);
+    assert_eq!(shown(&s, "appended_records_total"), 1.0);
+    assert_eq!(labelled(&s, "refused_appends_total"), []);
+    assert_eq!(shown(&s, "append_seconds_count"), 0.0);
+}
+
+// Nobody asks for most flushes, and a disk that is slow shows by them.
+#[test]
+fn a_buffer_waits_for_the_disk_without_anybody_who_asks_for_it() {
+    let mut s = running(&Memory::default());
+    let waiting = |s: &Store| labelled(s, "waiting_operations");
+    call(&mut s, append(1, 1)).unwrap();
+    s.advance(ms(999), 0);
+    assert_eq!(waiting(&s), []);
+    s.advance(ms(1_000), 0);
+    assert_eq!(waiting(&s), only("flush", 1.0));
+    // The other buffer fills up behind it. It is due once nothing fits.
+    let mut next = 2;
+    loop {
+        match s.submit(append(next, next), ms(1_000)) {
+            Ok(_) => assert_eq!(waiting(&s), only("flush", 1.0)),
+            Err(error) => break assert_eq!(error, StoreError::Busy),
+        }
+        next += 1;
+    }
+    assert!(next > 3);
+    assert_eq!(waiting(&s), only("flush", 2.0));
+    drive(&mut s);
+    assert_eq!(waiting(&s), []);
+    s.advance(ms(1_000), 0);
+    assert_eq!(shown(&s, "flush_seconds_count"), 2.0);
 }
 
 #[test]
@@ -254,7 +288,8 @@ fn what_waits_for_a_disk_is_shown_by_its_kind() {
     assert_eq!(waiting(&s), only("journal", 2.0));
     drive(&mut s);
     assert_eq!(waiting(&s), []);
-    for n in [1.0, 2.0] {
+    // The buffer counts, and each that waits for it.
+    for n in [2.0, 3.0] {
         pending(&mut s, StoreOp::Flush, NOW);
         assert_eq!(waiting(&s), only("flush", n));
     }
@@ -337,9 +372,25 @@ fn a_read_is_counted_by_where_it_looked_and_why_it_was_turned_away() {
     s.advance(ms(60), 0);
     drive(&mut s);
     assert_eq!(shed(&s), [only("late", 4.0), only("room", 2.0)].concat());
+    // Those that got no records say nothing of how long it takes.
+    s.advance(ms(70), 0);
+    assert_eq!(shown(&s, "disk_read_seconds_count"), 2.0);
+    d.inject(Fault::ReadRefused(0));
+    assert_eq!(call(&mut s, look(60_000)), Err(StoreError::Io));
+    s.advance(ms(80), 0);
+    assert_eq!(shown(&s, "disk_read_seconds_count"), 2.0);
     // A slot keeps what it read into.
     assert_eq!(labelled(&s, "memory_bytes").len(), 1);
     assert!(shown(&s, "memory_bytes{pool=\"read\"}") >= 4096.0);
+    // One that comes too late is turned away although it needs no disk.
+    call(&mut s, append(3, 3)).unwrap();
+    let hot = ReadOp {
+        after: off(2),
+        deadline: ms(60),
+        ..read(3)
+    };
+    assert_eq!(s.submit(StoreOp::Read(hot), ms(80)), busy);
+    assert_eq!(shed(&s), [only("late", 5.0), only("room", 2.0)].concat());
 }
 
 #[test]
@@ -356,13 +407,41 @@ fn the_records_that_are_kept_are_shown_with_their_limit() {
     assert_eq!(shown(&s, recent), 0.0);
     call(&mut s, StoreOp::Flush).unwrap();
     assert!(shown(&s, recent) >= size(1, 3));
+    let slot = f64::from((64 << 20) + 4_095);
     let limits = [
         ("append", 16_384.0),
-        ("read", 8_192.0),
+        ("read", 2.0 * slot),
         ("recent", 1_048_576.0),
     ];
     let limits = limits.map(|(pool, limit)| (pool.to_owned(), limit));
     assert_eq!(labelled(&s, "memory_limit_bytes"), limits);
+}
+
+// A reader takes a whole block, however large the blocks were when it was
+// written.
+#[test]
+fn the_readers_take_no_more_than_their_limit() {
+    let d = Memory::default();
+    let large = Config {
+        buffer_bytes: 1 << 16,
+        segment_bytes: 1 << 15,
+        partition_bytes: 1 << 16,
+        index_bytes: 1 << 18,
+        ..config()
+    };
+    let mut s = d.open(large).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+    call(&mut s, append(1, 100)).unwrap();
+    call(&mut s, StoreOp::Shutdown).unwrap();
+    drop(s);
+    let mut s = d.open(config()).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(2))).unwrap();
+    call(&mut s, StoreOp::Read(read(1))).unwrap();
+    let [used, limit] = ["memory_bytes", "memory_limit_bytes"].map(|name| {
+        let name = format!("{name}{{pool=\"read\"}}");
+        shown(&s, &name)
+    });
+    assert!(used > 2.0 * 4_096.0 && used <= limit, "{used} of {limit}");
 }
 
 #[test]

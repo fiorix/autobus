@@ -124,6 +124,17 @@ pub(crate) async fn headroom(d: &Device) -> u64 {
 
 pub(crate) type Files = BTreeMap<u64, File>;
 
+/// What the files take that are needed or read.
+#[derive(Clone, Copy, Default)]
+struct Charge {
+    /// All there can be if the disk did not tell the size of one.
+    held: u64,
+    /// The same without those.
+    measured: u64,
+    /// How far they can grow.
+    growth: u64,
+}
+
 pub(crate) struct Window {
     pub part: u64,
     pub room: u64,
@@ -198,7 +209,7 @@ pub(crate) struct Pins {
     // Cache only the disk part of the charge, what is held and how far it
     // can grow. The two pending write buffers change on the hot path and
     // cost constant time to add.
-    disk_charge: Option<(u64, u64)>,
+    disk_charge: Option<Charge>,
     headroom: u64,
     // For whoever watches the store.
     space: Space,
@@ -229,11 +240,11 @@ impl Pins {
     /// Takes stock of what is pinned. That can take a look at every file, so
     /// it is not for whoever only wants to see the number.
     pub fn look(&mut self, cfg: &Config) {
-        let (pinned, growth) = self.charge(cfg);
-        let reserved = u128::from(growth) + self.pending(cfg, self.buffer);
-        let limit = self.limit(cfg, pinned);
+        let charge = self.charge(cfg);
+        let reserved = u128::from(charge.growth) + self.pending(cfg, self.buffer);
+        let limit = self.limit(cfg, charge.held);
         let most = |bytes: u128| bytes.try_into().unwrap_or(u64::MAX);
-        self.space.pinned = pinned;
+        self.space.pinned = charge.measured;
         self.space.reserved = most(reserved);
         self.space.limit = most(limit);
     }
@@ -399,25 +410,26 @@ impl Pins {
             .is_some_and(|w| self.held(&self.files[&w.part]))
     }
 
-    // What is held on the disk, and how far it can grow there.
-    fn charge(&mut self, cfg: &Config) -> (u64, u64) {
+    fn charge(&mut self, cfg: &Config) -> Charge {
         if let Some(charge) = self.disk_charge {
             return charge;
         }
         let read = self.readers.values().flat_map(|(_, parts)| parts);
         let read: BTreeSet<_> = read.collect();
         let open = self.open.as_ref().map(|window| window.part);
-        let (mut held, mut growth) = (0, 0);
+        let mut charge = Charge::default();
         for (part, file) in &self.files {
             let is_needed = self.held(file);
             if is_needed || read.contains(part) {
-                held = file.data.saturating_add(file.index).saturating_add(held);
+                let bytes = file.data.saturating_add(file.index);
+                charge.held = charge.held.saturating_add(bytes);
+                charge.measured += file.allocated().unwrap_or(0);
             }
             if is_needed && open == Some(*part) {
-                growth = file.growth(cfg);
+                charge.growth = file.growth(cfg);
             }
         }
-        *self.disk_charge.insert((held, growth))
+        *self.disk_charge.insert(charge)
     }
 
     fn disk_usage(&self, cfg: &Config) -> PinUsage {
@@ -540,7 +552,7 @@ impl Pins {
             if cfg.max_pinned_partition_bytes == Some(0) {
                 return Err(StoreError::RecoveryStalled);
             }
-            let (held, growth) = self.charge(cfg);
+            let Charge { held, growth, .. } = self.charge(cfg);
             let limit = self.limit(cfg, held);
             let disk = u128::from(held) + u128::from(growth);
             if disk + self.pending(cfg, plan) > limit {
@@ -579,5 +591,27 @@ mod tests {
         assert_eq!(limit(&pins, u64::MAX), 0);
         pins.headroom = 0;
         assert_eq!(limit(&pins, 7), 7);
+    }
+
+    // It holds everything back, and is still no size that anybody can add up.
+    #[test]
+    fn a_file_of_unknown_size_is_not_shown_as_one_that_takes_everything() {
+        let size = |data| File {
+            data,
+            index: 4_096,
+            ..File::default()
+        };
+        let files = [(1, size(8_192)), (2, size(u64::MAX)), (3, size(4_096))];
+        let mut pins = Pins::new(Files::from(files), 1 << 20, Floors::default());
+        let key = EpochKey {
+            generation: autobus_core::id::GenerationId([7; 16]),
+            shard: autobus_core::id::ShardId(0),
+            epoch: autobus_core::id::Epoch::FIRST,
+        };
+        pins.hold(Ticket(1), key, 1..=3);
+        pins.look(&Config::default());
+        let space = pins.space();
+        assert_eq!((space.pinned, space.limit), (12_288 + 8_192, 0));
+        assert_eq!(space.held, space.pinned);
     }
 }

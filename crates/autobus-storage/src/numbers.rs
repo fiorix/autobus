@@ -126,11 +126,20 @@ impl Numbers {
             return;
         };
         match (what, error) {
+            (_, None) => self.over.push((what, since)),
             (Timed::Append, Some(error)) => self.refuse(error),
-            _ => self.over.push((what, since)),
+            // How soon one fails does not tell how long they take.
+            (Timed::Read | Timed::Flush, Some(_)) => {}
         }
     }
 
+    /// The records of an append are counted as taken, and it fails after
+    /// that. It was not refused.
+    pub fn forget(&mut self, ticket: Ticket) {
+        self.waiting.remove(&ticket);
+    }
+
+    /// The records of a buffer are safe.
     pub fn flushed(&mut self, since: MonoTime) {
         self.over.push((Timed::Flush, since));
     }
@@ -220,7 +229,7 @@ impl Numbers {
 
         page.gauges(
             "autobus_store_waiting_operations",
-            "Operations that wait for a disk.",
+            "Operations that wait for a disk. Those of a flush are the buffers of records that are being written or are due, and the calls that wait for them.",
             "kind",
             at.waiting,
         );
@@ -246,12 +255,12 @@ impl Numbers {
         );
         page.histogram(
             "autobus_store_disk_read_seconds",
-            "Time of a read that has to look at the disk.",
+            "Time until a read that has to look at the disk has its answer. Those that failed are not in it.",
             &self.read,
         );
         page.counters(
             "autobus_store_shed_reads_total",
-            "Looks at the disk that were turned away, as all slots were taken or as it was too late.",
+            "Reads and counts that were turned away: all slots for the disk were taken, or their time was up, wherever the records are.",
             "reason",
             ["room", "late"].into_iter().zip(self.shed),
         );
@@ -263,7 +272,7 @@ impl Numbers {
         );
         page.gauge(
             "autobus_store_free_bytes",
-            "Disk space that is left before the reserve.",
+            "Disk space that is left for records, without the reserve and without what the append buffers can take. 0 if a separate disk of the journal is down to its own reserve.",
             at.disk.free,
         );
         page.gauge(
@@ -273,17 +282,17 @@ impl Numbers {
         );
         page.gauge(
             "autobus_store_pinned_bytes",
-            "Disk space of files that a recovery or a read holds.",
+            "Disk space of files that a recovery or a read holds. One whose size is not known is left out.",
             at.disk.pinned,
         );
         page.gauge(
             "autobus_store_reserved_bytes",
-            "Disk space that these files can still grow by.",
+            "Disk space that is kept for these files to grow, and for those that the records in memory will begin.",
             at.disk.reserved,
         );
         page.gauge(
             "autobus_store_pinned_limit_bytes",
-            "What the two may come to before writes beside a recovery are refused.",
+            "What pinned and reserved bytes may come to. Above it, or if the size of a pinned file is not known, the store refuses records of shards that wait for the recovery of an earlier epoch.",
             at.disk.limit,
         );
         page.gauge(
