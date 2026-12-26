@@ -769,8 +769,8 @@ impl Story {
     }
 }
 
-// Nothing was given up that is there, what was recovered since has all
-// its copies, and every queue has its borders, also one without a record.
+// Nothing was given up that is there, what was recovered since has the
+// copies it needs, and every queue has its borders, also one without a record.
 fn check_kept(seed: u64, cluster: &mut Cluster, left: &[u64], last: &Aftermath) {
     let view = cluster.view();
     for (key, at) in &last.kept {
@@ -787,15 +787,27 @@ fn check_kept(seed: u64, cluster: &mut Cluster, left: &[u64], last: &Aftermath) 
         let epoch = view.epoch(*key).expect("nothing is trimmed here");
         let decision = epoch.decision.as_ref().expect("it is recovered");
         let offsets = (1..=decision.end.get()).filter_map(Offset::new);
+        let synced = epoch.durable.iter().copied().min();
+        let synced = synced.map_or(Offset::ZERO, |all| all.min(epoch.committed_prefix));
         let is_lost = |at: &Offset| decision.losses.iter().any(|loss| loss.contains(*at));
         for at in offsets.filter(|at| !is_lost(at)) {
             let log = cluster.log.borrow();
             let record = log.oracle.record(*key, at).expect("it was sent");
             let mut disks = cluster.on_disks(record);
             disks.retain(|node| left.contains(node));
+            // What every member has synced is not copied again when one of
+            // them is gone, and the others have it still.
+            let members = epoch.replicas.iter().map(|member| member.node.0);
+            let mut left = members.filter(|node| left.contains(node));
+            let is_there = if at <= synced {
+                left.all(|node| disks.contains(&node))
+            } else {
+                disks.len() >= epoch.replicas.len()
+            };
             assert!(
-                disks.len() >= epoch.replicas.len(),
-                "seed {seed}: {at:?} of {key:?} is on the disks of {disks:?} only"
+                is_there,
+                "seed {seed}: {at:?} of {key:?} is on the disks of {disks:?} only, \
+                 and all had it through {synced:?}"
             );
         }
     }
