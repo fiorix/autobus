@@ -15,6 +15,7 @@
 //! `cargo test -p autobus --test node_restarts -- --ignored`.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -815,6 +816,83 @@ fn a_copy_of_a_node_does_not_start_whether_the_original_answers_or_not() {
     is_after(&known);
     two.stop_gracefully();
     one.stop_gracefully();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Two histories of one cluster: its only voter was set back to a copy after
+// the other node had heard of a later start.
+#[test]
+#[ignore = "needs real files under the target directory and free ports"]
+fn a_node_does_not_go_on_from_a_snapshot_of_another_history() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("node-histories-{}", std::process::id()));
+    let (first, client) = cluster(&dir);
+    let one = Node::start(&first);
+    let (second, url) = join(&dir, &client);
+    let through = Client {
+        server: url,
+        key: client.key.clone(),
+    };
+    let two = Node::start(&second);
+    let known = through.look(1, &|node| node["up"] == true)["boot_slot"].clone();
+    client.look(2, &|node| node["up"] == true);
+    one.stop_gracefully();
+    let earlier = copy(&first, &dir.join("earlier"));
+    let one = Node::start(&first);
+    through.look(1, &|node| node["up"] == true && node["boot_slot"] != known);
+    two.kill();
+    one.kill();
+
+    // More happens in the other history than the node has seen in this one.
+    let one = Node::start(&earlier);
+    client.look(1, &|node| node["up"] == true);
+    for _ in 0..8 {
+        let token = client.run(&["token", "create", "--ttl", "10m", "--uses", "1"]);
+        assert!(token.status.success(), "{token:?}");
+    }
+    one.stop_gracefully();
+
+    let recover = |what: &str, args: &[&dyn AsRef<OsStr>]| {
+        let mut command = Command::new(BIN);
+        command.args(["local", "recover-cluster", what]);
+        command.args(args.iter().map(AsRef::as_ref));
+        let out = command.output().expect("it runs");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let made_of = |voter: &Path, name: &str| {
+        let (snapshot, bundle) = (dir.join(format!("{name}.snapshot")), dir.join(name));
+        let exported = Command::new(BIN)
+            .args(["local", "snapshot-export", "--data"])
+            .arg(voter)
+            .arg("--out")
+            .arg(&snapshot)
+            .output()
+            .expect("export runs");
+        assert!(exported.status.success(), "{exported:?}");
+        let args: [&dyn AsRef<OsStr>; 8] = [
+            &"--data",
+            &voter,
+            &"--snapshot",
+            &snapshot,
+            &"--voters",
+            &"1",
+            &"--out",
+            &bundle,
+        ];
+        let (made, why) = recover("prepare", &args);
+        assert!(made, "{why}");
+        bundle
+    };
+    let other = made_of(&earlier, "other");
+    let (installed, why) = recover("install", &[&"--data", &second, &"--bundle", &other]);
+    assert!(!installed);
+    assert!(why.contains("different starts of node 1"), "{why}");
+    let own = made_of(&first, "own");
+    let (installed, why) = recover("install", &[&"--data", &second, &"--bundle", &own]);
+    assert!(installed, "{why}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
