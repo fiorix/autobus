@@ -1827,6 +1827,7 @@ async fn revoke_key_barrier_enforces_permission_changes_across_pub_read_admin_an
         NodeId(1),
         NodeView {
             replica: ReplicaId(1),
+            rebind: None,
             key: NodeKey([1; 32]),
             url: "ws://127.0.0.1:7421".into(),
             zone: None,

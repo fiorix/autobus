@@ -5337,6 +5337,11 @@ fn write_token_list_text(out: &mut impl Write, resp: &TokenListResponse) -> io::
 fn write_key_list_text(out: &mut impl Write, resp: &KeyListResponse) -> io::Result<()> {
     writeln!(out, "KEY\tPERMISSIONS\tNAME\tBY\tCHANGED")?;
     for k in &resp.keys {
+        let by = match (&k.by, k.by_node) {
+            (Some(admin), _) => admin.clone(),
+            (None, Some(node)) => format!("node {node}"),
+            (None, None) => "-".to_owned(),
+        };
         writeln!(
             out,
             "{}\t{}\t{}\t{}\t{}",
@@ -5347,7 +5352,7 @@ fn write_key_list_text(out: &mut impl Write, resp: &KeyListResponse) -> io::Resu
                 k.permissions.join(",")
             },
             k.name.as_deref().unwrap_or("-"),
-            k.by.as_deref().unwrap_or("-"),
+            by,
             k.changed_slot
         )?;
     }
@@ -5950,6 +5955,7 @@ mod tests {
         NodeInfo {
             node_id: id,
             replica_id: id as u32,
+            previous_replica: None,
             key: format!("{id:064x}"),
             url: format!("ws://127.0.0.1:{}", 7400 + id),
             zone: None,
@@ -8131,5 +8137,76 @@ mod tests {
             resolve_timeout(&bad_global, DEFAULT_QUEUE_LIST_TIMEOUT),
             Err((EXIT_INVALID_ARG, _))
         ));
+    }
+
+    #[test]
+    fn key_list_renders_node_grant_author_and_node_list_keeps_table_columns() {
+        let mut buf = Vec::new();
+        write_key_list_text(
+            &mut buf,
+            &KeyListResponse {
+                applied_slot: 50,
+                keys: vec![
+                    KeyInfo {
+                        key: "UROOT".into(),
+                        permissions: vec!["publish".into(), "read".into(), "admin".into()],
+                        name: Some("root".into()),
+                        by: None,
+                        by_node: None,
+                        changed_slot: 1,
+                    },
+                    KeyInfo {
+                        key: "UDISK".into(),
+                        permissions: vec!["publish".into(), "read".into(), "admin".into()],
+                        name: None,
+                        by: None,
+                        by_node: Some(3),
+                        changed_slot: 42,
+                    },
+                    KeyInfo {
+                        key: "UWORKER".into(),
+                        permissions: vec!["read".into()],
+                        name: Some("reader".into()),
+                        by: Some("UROOT".into()),
+                        by_node: None,
+                        changed_slot: 43,
+                    },
+                ],
+                next_cursor: None,
+            },
+        )
+        .expect("render key list");
+        let text = String::from_utf8(buf).expect("utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "KEY\tPERMISSIONS\tNAME\tBY\tCHANGED");
+        assert_eq!(lines[1], "UROOT\tpublish,read,admin\troot\t-\t1");
+        assert_eq!(lines[2], "UDISK\tpublish,read,admin\t-\tnode 3\t42");
+        assert_eq!(lines[3], "UWORKER\tread\treader\tUROOT\t43");
+
+        let mut node = mk_node(4, true, Some(10), false);
+        node.replica_id = 9;
+        node.previous_replica = Some(4);
+        let mut nbuf = Vec::new();
+        write_node_list_text(
+            &mut nbuf,
+            &NodeListResponse {
+                applied_slot: 50,
+                nodes: vec![node],
+                next_cursor: None,
+            },
+        )
+        .expect("render node list");
+        let ntext = String::from_utf8(nbuf).expect("utf8");
+        let nlines: Vec<&str> = ntext.lines().collect();
+        assert_eq!(
+            nlines[0],
+            "NODE\tREPLICA\tSTATE\tUP\tVOTER\tROLES\tWEIGHT\tZONE\tBOOT\tSUSPECTS\tBANNED\tURL\tFULL\tTO_LEAVE"
+        );
+        assert_eq!(nlines[1].split('\t').count(), 14);
+        assert!(
+            nlines[1].starts_with("4\t9\tactive\t"),
+            "line={}",
+            nlines[1]
+        );
     }
 }

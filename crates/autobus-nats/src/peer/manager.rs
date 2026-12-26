@@ -1332,6 +1332,7 @@ mod tests {
             NodeId(1),
             NodeView {
                 replica: ReplicaId(1),
+                rebind: None,
                 key: s1.node_key(),
                 url: url1,
                 zone: None,
@@ -1351,6 +1352,7 @@ mod tests {
             NodeId(2),
             NodeView {
                 replica: ReplicaId(2),
+                rebind: None,
                 key: s2.node_key(),
                 url: url2,
                 zone: None,
