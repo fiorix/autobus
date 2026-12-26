@@ -40,7 +40,14 @@ pub(crate) fn read(meta: &Path) -> Result<Vec<Start>, Error> {
         Err(error) => return Err(failed("read", &path, error)),
     };
     let known = text.lines().map(parse).collect::<Option<_>>();
-    known.ok_or_else(|| failed("read", &path, "it has a line that is no start"))
+    known.ok_or_else(|| {
+        let why = "it has a line that is no start. This file lists the starts of the node that were \
+                   cut off before its store knew of them, and no record is lost if it is deleted. \
+                   The node then goes on, unless its last start was one of those: the cluster \
+                   takes it for a copy of itself in that case, and a new node has to join in its \
+                   place";
+        failed("read", &path, why)
+    })
 }
 
 /// Whether `nonce` is that of an earlier start of the node in `meta` with this
@@ -147,6 +154,10 @@ mod tests {
             fs::write(dir.join(FILE), format!("{bad}\n")).expect("a file");
             let error = super::read(&dir).expect_err("refused").to_string();
             assert!(error.contains("no start"), "{bad}: {error}");
+            // Whoever reads that has to find the file and know what to do.
+            let path = dir.join(FILE).display().to_string();
+            assert!(error.contains(&path), "{error}");
+            assert!(error.contains("if it is deleted"), "{error}");
         }
         let _ = fs::remove_dir_all(&dir);
     }

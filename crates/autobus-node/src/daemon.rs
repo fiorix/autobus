@@ -1477,10 +1477,10 @@ pub async fn run(
             data.display(),
         ))),
         (Status::Halted(HaltReason::Superseded { by }), _) => Err(Error::new(format!(
-            "another process has started as this node, at slot {}, and nothing of what it did is \
-             in {}. If this directory is a copy or a restored backup, it must never run: join a \
-             new node with empty directories in its place. If it is the original, a copy of it has \
-             run, and what that one acknowledged is only there",
+            "another process has started as this node, at slot {}, and {} knows nothing of it. If \
+             this directory is a copy or a restored backup, it must never run: join a new node with \
+             empty directories in its place. If it is the original, a copy of it was started. That \
+             one has records of its own only if it was ever ready",
             by.0,
             data.display(),
         ))),
