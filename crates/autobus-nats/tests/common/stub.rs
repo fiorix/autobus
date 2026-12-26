@@ -18,6 +18,7 @@ use autobus_core::ingress::{
     PublishInfo, QueueEntry, QueueInfo, QueuePage, ReadBatch, ReadError, ReadItem, ReadRequest,
     ReadStart, ServerInfo,
 };
+use autobus_core::metrics::Page;
 use autobus_core::position::{Cursor, Position};
 use autobus_core::queue::QueueName;
 use autobus_core::range::{LossRange, OffsetRange, intersect, retained, union};
@@ -86,6 +87,20 @@ struct QueuesCancelHook {
     drop_notify: Arc<Notify>,
 }
 
+#[derive(Clone)]
+pub enum MetricsBehavior {
+    NotReady,
+    Page(Page),
+    Hang,
+    Hold {
+        entered: Arc<AtomicUsize>,
+        entered_notify: Arc<Notify>,
+        release: Arc<Notify>,
+        released: Arc<AtomicBool>,
+        page: Page,
+    },
+}
+
 struct DropFlag {
     dropped: Arc<AtomicBool>,
     drop_notify: Arc<Notify>,
@@ -123,6 +138,7 @@ pub struct StubBackend {
     admin_apply_then_close: Mutex<VecDeque<IngressHandle>>,
     admin_apply_then_revoke: Mutex<VecDeque<IngressHandle>>,
     queues_cancel_hook: Mutex<Option<QueuesCancelHook>>,
+    metrics_behavior: Mutex<MetricsBehavior>,
 }
 
 impl StubBackend {
@@ -193,7 +209,12 @@ impl StubBackend {
             admin_apply_then_close: Mutex::new(VecDeque::new()),
             admin_apply_then_revoke: Mutex::new(VecDeque::new()),
             queues_cancel_hook: Mutex::new(None),
+            metrics_behavior: Mutex::new(MetricsBehavior::NotReady),
         })
+    }
+
+    pub fn set_metrics_behavior(&self, behavior: MetricsBehavior) {
+        *self.metrics_behavior.lock().expect("metrics lock") = behavior;
     }
 
     /// Makes `read()` budget by `Record::encoded_len()` and count zero for
@@ -1206,6 +1227,33 @@ impl Backend for StubBackend {
             tokio::time::sleep(delay).await;
         }
         self.rehearse_sync(caller, command)
+    }
+
+    async fn metrics(&self) -> Result<Page, NotReady> {
+        let behavior = self.metrics_behavior.lock().expect("metrics lock").clone();
+        match behavior {
+            MetricsBehavior::NotReady => Err(NotReady),
+            MetricsBehavior::Page(page) => Ok(page),
+            MetricsBehavior::Hang => std::future::pending().await,
+            MetricsBehavior::Hold {
+                entered,
+                entered_notify,
+                release,
+                released,
+                page,
+            } => {
+                entered.fetch_add(1, AtomicOrdering::AcqRel);
+                entered_notify.notify_waiters();
+                loop {
+                    let notified = release.notified();
+                    if released.load(AtomicOrdering::Acquire) {
+                        break;
+                    }
+                    notified.await;
+                }
+                Ok(page)
+            }
+        }
     }
 }
 

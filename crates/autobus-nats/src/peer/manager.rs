@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use autobus_core::id::{GenerationId, NodeId, NodeKey, Slot};
+use autobus_core::metrics::Page;
 use autobus_core::peer::{FRAME_BYTES, LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::{NodeState, RegistryView};
 use autobus_core::wire::JoinAnswer;
@@ -15,6 +16,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 
 use crate::client::build_tls_config;
+use crate::metrics::PeerMetrics;
 use crate::peer::link::{
     HandshakeError, LinkOutbound, PeerViewReject, ProbeError, ProbeResult, is_incarnation_banned,
     run_outbound_connection, run_probe, validate_peer_in_view,
@@ -227,6 +229,7 @@ pub(crate) struct PeerState {
     pending_joins: Mutex<HashMap<u64, oneshot::Sender<JoinAnswer>>>,
     last_handshake_failures: Mutex<HashMap<(NodeId, LinkClass, bool), RecordedHandshakeFailure>>,
     anonymous_handshake_failures: AtomicU64,
+    metrics: Arc<PeerMetrics>,
     down_tasks: Mutex<Vec<JoinHandle<()>>>,
     events: EventSenders,
     tls_config: Result<Arc<rustls::ClientConfig>, String>,
@@ -262,6 +265,7 @@ impl PeerState {
             pending_joins: Mutex::new(HashMap::new()),
             last_handshake_failures: Mutex::new(HashMap::new()),
             anonymous_handshake_failures: AtomicU64::new(0),
+            metrics: Arc::new(PeerMetrics::default()),
             down_tasks: Mutex::new(Vec::new()),
             events,
             tls_config,
@@ -407,6 +411,14 @@ impl PeerState {
         self.anonymous_handshake_failures.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn metrics(&self) -> Arc<PeerMetrics> {
+        Arc::clone(&self.metrics)
+    }
+
+    pub(crate) fn write_metrics(&self, page: &mut Page) {
+        self.metrics.write_to(page);
+    }
+
     /// Records a handshake failure for an outbound dial or an authenticated
     /// inbound node. Updates `last_handshake_error` to the latest details, and
     /// emits `PeerEvent::HandshakeFailed` on `events.control` when the failure
@@ -424,6 +436,9 @@ impl PeerState {
         dialed: bool,
         error: HandshakeError,
     ) {
+        if dialed {
+            self.metrics.dial_failure(class);
+        }
         let mut map = self
             .last_handshake_failures
             .lock()
@@ -745,6 +760,7 @@ impl PeerState {
                 announced: false,
             },
         );
+        self.metrics.conn_inc(origin.class);
         drop(links);
         self.clear_handshake_failure(origin.peer.node, origin.class, origin.dialed);
         Ok(())
@@ -752,7 +768,9 @@ impl PeerState {
 
     pub(crate) fn unregister_link(&self, origin: Origin) {
         let mut links = self.links.lock().expect("peer links lock poisoned");
-        links.by_link_id.remove(&origin.link);
+        if links.by_link_id.remove(&origin.link).is_some() {
+            self.metrics.conn_dec(origin.class);
+        }
         let key = (origin.peer.node, origin.class);
         let index = if origin.dialed {
             &mut links.outbound_index
