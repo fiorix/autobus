@@ -39,7 +39,7 @@ use bytes::Bytes;
 
 use crate::core::{Errand, Start};
 use crate::host::admitted;
-use crate::{Alert, Clock, Config, Core, ReadId, Status};
+use crate::{Alert, Clock, Config, Core, ReadId, Status, starts};
 
 mod cluster;
 
@@ -514,7 +514,7 @@ struct Unsettled(Vec<Start>);
 impl Unsettled {
     fn carry_out(&mut self, errand: Errand) {
         match errand {
-            Errand::Note(start) => self.0.push(start),
+            Errand::Note(start) => starts::add(&mut self.0, start),
             Errand::TakeBack(start) => self.0.retain(|other| *other != start),
             Errand::Forget => self.0.clear(),
         }
@@ -526,7 +526,7 @@ struct Machine {
     disk: Memory,
     durable: Rc<RefCell<Durable>>,
     core: Option<Core<Stepped, Handle, TestClock>>,
-    starts: u8,
+    starts: u32,
     unsettled: Unsettled,
     clock: TestClock,
     // How many message IDs a sequencer of the next start may hold.
@@ -605,7 +605,7 @@ impl Machine {
         self.starts += 1;
         let mut store = Stepped::new(self.disk.open(storage_config()).expect("opens"));
         store.instant_ids = self.instant_ids;
-        let nonce = [self.starts; 16];
+        let nonce = self.nonce();
         let handle = Handle {
             durable: Rc::clone(&self.durable),
             pending: VecDeque::new(),
@@ -628,6 +628,11 @@ impl Machine {
             shutdown_seal_grace_ms: 5_000,
         };
         self.core = Some(Core::new(config, store, handle, self.clock.clone()));
+    }
+
+    // What the last process that was made named itself.
+    fn nonce(&self) -> [u8; 16] {
+        u128::from(self.starts).to_be_bytes()
     }
 
     // Starts a process and lets the host call it once.
@@ -2029,7 +2034,7 @@ fn a_copy_never_goes_on_from_a_boot_of_its_own() {
     machine.core().poll();
     let start = Start {
         after: Some(boot),
-        nonce: [machine.starts; 16],
+        nonce: machine.nonce(),
     };
     assert_eq!(machine.core().take_errand(), Some(Errand::Note(start)));
     machine.unsettled.carry_out(Errand::Note(start));
@@ -2392,6 +2397,48 @@ fn whatever_cuts_starts_off_the_store_goes_on_and_no_older_one_does() {
     assert!(often.iter().all(|times| *times > 100), "{often:?}");
 }
 
+// Whoever restarts a node by itself does that within minutes.
+#[test]
+fn starts_that_are_refused_over_and_over_never_keep_the_right_store_out() {
+    let mut machine = Machine::init();
+    machine.publish(1, "orders", None).expect("acknowledged");
+    machine.stop();
+    let older = machine.disk.copy();
+    machine.start();
+    let (epoch, offset, _) = machine.publish(2, "orders", None).expect("acknowledged");
+    machine.stop();
+    machine.cut_off(Stage::Boot, true);
+    let left = machine.unsettled.0.clone();
+    assert_eq!(left.len(), 1);
+
+    // An older store in the place of the right one, by mistake.
+    let disk = std::mem::replace(&mut machine.disk, older);
+    for _ in 0..=starts::KEPT {
+        machine.start();
+        let status = machine.core().status();
+        let is_known = matches!(status, Status::Halted(HaltReason::Superseded { .. }));
+        assert!(is_known, "{status:?}");
+        machine.kill();
+    }
+    assert_eq!(machine.unsettled.0, left);
+    machine.disk = disk;
+    // The right one, with a binary from before an upgrade of the cluster.
+    machine.max_version = 0;
+    for _ in 0..=starts::KEPT {
+        machine.start();
+        let ended = Status::Halted(HaltReason::UnsupportedVersion { needed: 1 });
+        assert_eq!(machine.core().status(), ended);
+        machine.kill();
+    }
+    assert_eq!(machine.unsettled.0, left);
+
+    machine.max_version = 1;
+    machine.start();
+    assert_eq!(machine.core().status(), Status::Running);
+    let served = delivered(&machine.read("orders", 1_000).expect("a batch"));
+    assert!(served.contains(&format!("{epoch}:{offset}")), "{served:?}");
+}
+
 #[test]
 fn a_start_is_on_record_from_before_its_boot_until_its_store_has_begun_it() {
     let mut machine = Machine::created();
@@ -2405,7 +2452,7 @@ fn a_start_is_on_record_from_before_its_boot_until_its_store_has_begun_it() {
     };
     let start = Start {
         after: None,
-        nonce: [machine.starts; 16],
+        nonce: machine.nonce(),
     };
     machine.core().poll();
     assert_eq!(machine.core().take_errand(), Some(Errand::Note(start)));

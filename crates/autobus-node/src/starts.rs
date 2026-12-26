@@ -27,7 +27,7 @@ const STAGED: &str = "starts.tmp";
 
 // More starts in a row that got no further are not all on record. Each of them
 // had reached a majority of the voters, and none was refused its boot.
-const KEPT: usize = 256;
+pub(crate) const KEPT: usize = 256;
 
 // What stands for the last boot of a store that has begun none.
 const NONE: &str = "none";
@@ -60,11 +60,16 @@ pub(crate) fn has(meta: &Path, last: Option<Incarnation>, nonce: [u8; 16]) -> Re
 
 /// Adds `start`, the one under way.
 pub(crate) fn note(meta: &Path, start: Start) -> Result<(), Error> {
-    // Those of another store stay: it can be put back.
     let mut known = read(meta)?;
+    add(&mut known, start);
+    write(meta, &known)
+}
+
+/// Adds `start` to those that are `known`. Those of another store stay: it can
+/// be put back.
+pub(crate) fn add(known: &mut Vec<Start>, start: Start) {
     known.drain(..(known.len() + 1).saturating_sub(KEPT));
     known.push(start);
-    write(meta, &known)
 }
 
 /// Takes `start` out again. Its boot was refused.
