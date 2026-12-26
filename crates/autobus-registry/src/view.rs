@@ -174,6 +174,7 @@ fn node_view(generation: GenerationId, node: &Node) -> NodeView {
     };
     NodeView {
         replica: node.replica,
+        rebind: node.rebind,
         key: node.key,
         url: node.url.clone(),
         zone: node.zone.clone(),

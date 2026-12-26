@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use autobus_core::id::{Paths, Permissions, ShardId, TokenId};
 use autobus_core::registry::{
-    Applied, Changed, Command, ExpectedState, MAX_TOKEN_LIFE_MS, NodeChange, Phase, SettingsChange,
-    StopEvidence,
+    Applied, Changed, Command, ExpectedState, KeyAuthor, MAX_TOKEN_LIFE_MS, NodeChange, Phase,
+    Rebind, SettingsChange, StopEvidence,
 };
 
 use sha2::{Digest, Sha256};
@@ -376,6 +376,43 @@ fn trace(mut arrange: impl FnMut(&mut Command)) -> (Rig, Vec<Outcome>) {
     let command = Command::RevokeToken { by: ADMIN, token };
     run(&mut rig, 1, command).expect("revoked");
     run(&mut rig, 1, rebalance(Slot(0))).expect("begun");
+
+    // A key comes from the disk of a voter, once, and none from that of a
+    // node that does not vote. The second admin comes back that way.
+    let mut grant = |rig: &mut Rig, node, key| {
+        let command = Command::NodeGrant {
+            from: rig.incarnation(node),
+            grant: [1; 16],
+            key,
+        };
+        run(rig, node, command)
+    };
+    let third = ClientKey([0xaf; 32]);
+    grant(&mut rig, 1, third).expect("brought in");
+    grant(&mut rig, 1, third).expect_err("it is used up");
+    grant(&mut rig, 5, third).expect_err("it does not vote");
+    grant(&mut rig, 3, second).expect("brought in");
+
+    // Two nodes come back without their registry.
+    let rebind = |rig: &Rig, node: u64, expect, operation| Command::Rebind {
+        generation: GENERATION,
+        node: NodeId(node),
+        expect: ReplicaId(expect),
+        operation: [operation; 16],
+        last_boot: Some(rig.incarnation(node)),
+    };
+    let command = rebind(&rig, 5, 5, 1);
+    run(&mut rig, 1, command.clone()).expect_err("it runs");
+    let incarnation = rig.incarnation(5);
+    run(&mut rig, 5, Command::Down { incarnation }).expect("down");
+    run(&mut rig, 1, command.clone()).expect("rebound");
+    run(&mut rig, 3, command).expect("rebound before");
+    let command = rebind(&rig, 5, 5, 2);
+    run(&mut rig, 1, command).expect_err("it has another one");
+    let command = rebind(&rig, 5, 7, 2);
+    run(&mut rig, 1, command).expect("rebound");
+    let command = rebind(&rig, 3, 3, 1);
+    run(&mut rig, 1, command).expect_err("it votes");
     (rig, outcomes)
 }
 
@@ -389,7 +426,7 @@ fn the_trace_covers_every_command() {
     kinds.sort_unstable();
     kinds.dedup();
     // Every tag but 0 and 2: the rig bootstraps and boots by itself.
-    let all: Vec<u8> = (1..=32).filter(|kind| *kind != 2).collect();
+    let all: Vec<u8> = (1..=34).filter(|kind| *kind != 2).collect();
     assert_eq!(kinds, all);
 }
 
@@ -538,18 +575,18 @@ const SNAPSHOT: &str = "0100000001010000000000000001c1c1c1c1c1c1c1c1c1c1c1c1c1c1
     000000c80000000000000060ea000000000000307500000000000001000000983a00000000000060ea00\
     00000000001027000000000000f40100000000000008000000080000000000000400000000c027090000\
     000000000000000000000001000000010000000000000000000000000000000000000000000000000000\
-    000000010000000100000000000000010000000101010101010101010101010101010101010101010101\
-    0101010101010101011300000068747470733a2f2f6e6f64652d312e7465737400030100000000000000\
-    00000000000001010100000000000000000100000000000000010000000000000005000000302e312e30\
-    01000000000000000000000000000000000000000002000000000000000200000001000000adadadadad\
-    adadadadadadadadadadadadadadadadadadadadadadadadadadad070000000000000000000000000000\
-    000000000000000000000000000000000001000000010100000001000000111111111111111111111111\
-    111111110000000001000000111111111111111111111111111111110100000000000000010000000000\
-    000001000000111111111111111111111111111111110100000000000000010000000000000000000000\
-    00000000000000c0d4010000000000010000000000000000000000000000000000000000000000000000\
+    000000010000000100000000000000010000000001010101010101010101010101010101010101010101\
+    010101010101010101011300000068747470733a2f2f6e6f64652d312e74657374000301000000000000\
+    0000000000000001010100000000000000000100000000000000010000000000000005000000302e312e\
+    300100000000000000000000000000000000000000000000000002000000000000000200000001000000\
+    adadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadad07000000000000000000\
+    000000000000000000000000000000000000000000000100000001010000000100000011111111111111\
+    111111111111111111000000000100000011111111111111111111111111111111010000000000000001\
+    000000000000000100000011111111111111111111111111111111010000000000000001000000000000\
+    000000000000000000000000c0d401000000000001000000000000000000000000000000000000000000\
     000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
-    0000000000000000";
-const SNAPSHOT_DIGEST: &str = "f1f5dca626de335000905d38817648fec0bb5bef8e81ef464dee2c7e09a3891a";
+    00000000000000000000000000";
+const SNAPSHOT_DIGEST: &str = "e15fce020862f901ccaaf4a2bcd788cc3ef5e9eda11309ddbf3068f486b9389d";
 
 #[test]
 fn a_fixed_record_has_fixed_bytes() {
@@ -593,9 +630,9 @@ fn a_fixed_trace_has_a_fixed_digest() {
 }
 
 const TRACE_DIGESTS: [&str; 3] = [
-    "5a04ce3c8539a1cfc552b7fa88c59907b037531fae4864b98dc6fde41ee71f2e",
-    "f16507ad2511f09188d13617af64d6ca449d23fbb875a9377ee537257d421c39",
-    "2e6bcaab76c120d274f06741f4a7b9986679d83aec96ef308bec2e02f2f80179",
+    "b575156734d4693d58a8eb566ee3dc564a3558646e2d2077e54ba7490b9d9863",
+    "466f92853a291b1ce611f698713ac750fde7ed7da394e23e6fb0f3968128e4ab",
+    "9a5fd5678fd02b0ff8ea48d620194331baa59b40d63f578fb293a40dfe6115af",
 ];
 
 /// Copies that are told of after the recovery, by a member that was never
@@ -694,7 +731,7 @@ fn what_is_told_after_the_recovery_has_a_fixed_digest_in_any_order() {
     }
 }
 
-const TOLD_DIGEST: &str = "6fb5914fb312fb833673ac2d6499b8915f468f2cdb04c7f4d368ae710090caaf";
+const TOLD_DIGEST: &str = "ffbe655eb3922505bdf9b36a6cb9ba71f52b965d458db6a86944739f1023763c";
 
 fn outcomes_bytes(outcomes: &[Outcome]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -799,6 +836,17 @@ fn token_of(state: &mut crate::state::State) -> &mut crate::state::Token {
 
 fn key_of(state: &mut crate::state::State, key: ClientKey) -> &mut crate::state::Key {
     state.keys.get_mut(&key).expect("key")
+}
+
+/// How the fifth node got the ID that it has.
+fn rebind_of(state: &mut crate::state::State) -> &mut Rebind {
+    let node = state.nodes.get_mut(&NodeId(5)).expect("node");
+    node.rebind.as_mut().expect("rebound")
+}
+
+fn granted(node: u64, grant: u8) -> Option<KeyAuthor> {
+    let (node, grant) = (NodeId(node), [grant; 16]);
+    Some(KeyAuthor::Node { node, grant })
 }
 
 fn rebalance_of(state: &mut crate::state::State) -> &mut crate::state::Rebalance {
@@ -922,7 +970,7 @@ fn restore(applied: Slot, state: crate::state::State) -> Result<Registry, Snapsh
 #[test]
 fn impossible_states_are_refused() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [Edit; 73] = [
+    let edits: [Edit; 82] = [
         |s| s.cluster.shard_count += 1,
         |s| s.cluster.settings.liveness_interval_ms = s.cluster.settings.node_timeout_ms,
         |s| s.cluster.generations.clear(),
@@ -951,6 +999,27 @@ fn impossible_states_are_refused() {
         |s| s.next_replica = ReplicaId(5),
         |s| node_of(s).key = NodeKey([2; 32]),
         |s| node_of(s).replica = ReplicaId(2),
+        // The ID before is one that somebody has, its own, a later one, one
+        // that another node had, and one of a node that is gone.
+        |s| rebind_of(s).previous = ReplicaId(3),
+        |s| rebind_of(s).previous = ReplicaId(8),
+        |s| rebind_of(s).previous = ReplicaId(9),
+        |s| {
+            node_of(s).replica = ReplicaId(9);
+            s.cluster.voters[0] = ReplicaId(9);
+            change_of(s).voters[0] = ReplicaId(9);
+            s.next_replica = ReplicaId(10);
+            node_of(s).rebind = Some(*rebind_of(s));
+        },
+        |s| {
+            let rebind = Some(*rebind_of(s));
+            let mut nodes = s.nodes.values_mut();
+            let removed = nodes.find(|node| node.state == NodeState::Removed);
+            let removed = removed.expect("one is");
+            (removed.replica, removed.rebind) = (ReplicaId(9), rebind);
+            s.next_replica = ReplicaId(10);
+            s.nodes.get_mut(&NodeId(5)).expect("node").rebind = None;
+        },
         |s| token_of(s).uses_left = 3,
         |s| token_of(s).expires_ms = s.clock.time_ms,
         |s| token_of(s).expires_ms = s.clock.time_ms + MAX_TOKEN_LIFE_MS + 1,
@@ -1037,13 +1106,28 @@ fn impossible_states_are_refused() {
         |s| node_of(s).url.clear(),
         |s| node_of(s).zone = Some(String::new()),
         // No admin, one that nobody let in, and two that came by themselves.
-        |s| key_of(s, ADMIN).permissions = Permissions::READ,
+        |s| {
+            let keys = s.keys.values_mut();
+            keys.for_each(|key| key.permissions = Permissions::READ);
+        },
         |s| key_of(s, ADMIN).changed = Slot(1_000),
-        |s| key_of(s, ADMIN).by = Some(ClientKey([1; 32])),
+        |s| key_of(s, ADMIN).by = Some(KeyAuthor::Admin(ClientKey([1; 32]))),
         |s| key_of(s, ADMIN).name = Some("x".repeat(65)),
         |s| s.keys.values_mut().for_each(|key| key.by = None),
+        // A grant of no node, one that is not used up, all of them, and one
+        // for two keys.
+        |s| key_of(s, ADMIN).by = granted(9, 1),
+        |s| key_of(s, ADMIN).by = granted(1, 2),
+        |s| node_of(s).used_grants.clear(),
+        |s| key_of(s, ADMIN).by = granted(1, 1),
         // A token of somebody who is an admin no more.
-        |s| s.tokens.values_mut().for_each(|token| token.uses_left = 1),
+        |s| {
+            let token = s.tokens.values_mut().find(|token| token.by != ADMIN);
+            let token = token.expect("of the second admin");
+            token.uses_left = 1;
+            let by = token.by;
+            key_of(s, by).permissions = Permissions::READ;
+        },
         |s| rebalance_of(s).started = Slot(1_000),
         |s| rebalance_of(s).expected = rebalance_of(s).started,
         |s| left_of(s).next = ShardId(s.cluster.shard_count),

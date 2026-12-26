@@ -970,6 +970,35 @@ pub enum Command {
         /// with the same value again repeats a request that was carried out.
         expect: Slot,
     },
+    /// Makes a client key an admin on the word of a voter. An operator left it
+    /// on the disk of that node, because the cluster has no admin whose key is
+    /// at hand. Each grant counts once, whatever becomes of its key.
+    NodeGrant {
+        /// The boot of the voter, which proposes this itself.
+        from: Incarnation,
+        /// Drawn once, together with the file that holds the key.
+        grant: [u8; 16],
+        /// The key. It keeps what it may do already.
+        key: ClientKey,
+    },
+    /// Gives a node another consensus member ID, because its registry is lost
+    /// or cannot be read. What it promised in consensus is lost as well, so a
+    /// node that votes gets none, and the ID that it had never comes back. Its
+    /// epochs and its boot stay. A seed proposes this, like an admission.
+    Rebind {
+        /// The generation the node ran in last.
+        generation: GenerationId,
+        /// The node.
+        node: NodeId,
+        /// The member ID that it had.
+        expect: ReplicaId,
+        /// Drawn once by the node, and kept until it has the answer. The same
+        /// one again gets the same answer.
+        operation: [u8; 16],
+        /// The last boot that its store began. If the registry has another
+        /// one as the last, the store was set back.
+        last_boot: Option<Incarnation>,
+    },
 }
 
 impl Command {
@@ -1061,6 +1090,8 @@ codec_enum!(Command {
     30 => SetKey { by, key, expect, permissions, name },
     31 => RevokeToken { by, token },
     32 => Rebalance { by, expect },
+    33 => NodeGrant { from, grant, key },
+    34 => Rebind { generation, node, expect, operation, last_boot },
 });
 
 /// Names one submission across its retries and across the voters it is
@@ -1275,6 +1306,17 @@ pub enum Applied {
         /// The slot at which it began.
         started: Slot,
     },
+    /// The key is one of an admin.
+    NodeGrant {
+        /// The slot of its last change. That is an earlier one if it was the
+        /// key of an admin already.
+        changed: Slot,
+    },
+    /// The node has another member ID.
+    Rebind {
+        /// That ID.
+        replica: ReplicaId,
+    },
 }
 
 codec_enum!(Applied {
@@ -1311,6 +1353,8 @@ codec_enum!(Applied {
     30 => SetKey { changed },
     31 => RevokeToken,
     32 => Rebalance { started },
+    33 => NodeGrant { changed },
+    34 => Rebind { replica },
 });
 
 /// Why a command changed nothing. A rejected command leaves the registry
@@ -1451,6 +1495,22 @@ pub enum Rejected {
     },
     /// No key with the admin permission would be left.
     LastAdmin,
+    /// The node had this grant recorded before, be it by the same request.
+    /// What its key may do now is another matter: it can have been revoked.
+    GrantUsed,
+    /// The node that proposes this does not vote.
+    NotVoter,
+    /// The node does not have the member ID that the request names. It never
+    /// had it, or has got another one since.
+    Rebound {
+        /// The one that it has.
+        replica: ReplicaId,
+        /// The operation that gave it, if one did.
+        operation: Option<[u8; 16]>,
+    },
+    /// The node counts as up. Either it runs, or it has just stopped and the
+    /// voters have yet to notice.
+    StillRuns,
 }
 
 /// What speaks against a command of an operator.
@@ -1579,6 +1639,10 @@ codec_enum!(Rejected {
     28 => StillVotes,
     29 => StillAssigned { shards },
     30 => LastAdmin,
+    31 => GrantUsed,
+    32 => NotVoter,
+    33 => Rebound { replica, operation },
+    34 => StillRuns,
 });
 
 /// The result of applying one command.
@@ -1803,11 +1867,32 @@ pub struct KeyView {
     pub permissions: Permissions,
     /// What operators call it.
     pub name: Option<String>,
-    /// The admin who changed it last. The first key of a cluster has none.
-    pub by: Option<ClientKey>,
+    /// Who changed it last. `None` for the first key of a cluster as long as
+    /// nobody did.
+    pub by: Option<KeyAuthor>,
     /// The slot of that change.
     pub changed: Slot,
 }
+
+/// Who says what a client key may do.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeyAuthor {
+    /// An admin, with [`Command::SetKey`].
+    Admin(ClientKey),
+    /// Whoever could write to the disk of a voter, with
+    /// [`Command::NodeGrant`].
+    Node {
+        /// The voter.
+        node: NodeId,
+        /// The grant.
+        grant: [u8; 16],
+    },
+}
+
+codec_enum!(KeyAuthor {
+    0 => Admin(key),
+    1 => Node { node, grant },
+});
 
 /// A recorded change of the voters on its way into effect.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1849,11 +1934,28 @@ pub struct Suspicion {
     pub failed: Paths,
 }
 
+/// How a node got the consensus member ID that it has, if it had another one
+/// before.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Rebind {
+    /// The operation, as [`Command::Rebind`] named it.
+    pub operation: [u8; 16],
+    /// The ID that it had.
+    pub previous: ReplicaId,
+}
+
+codec_struct!(Rebind {
+    operation,
+    previous
+});
+
 /// One node as the registry sees it.
 #[derive(Clone, Debug)]
 pub struct NodeView {
     /// Its consensus member id.
     pub replica: ReplicaId,
+    /// How it got that one, or `None` if it has it since it was admitted.
+    pub rebind: Option<Rebind>,
     /// Its pinned public key.
     pub key: NodeKey,
     /// Its advertised URL.
@@ -2792,6 +2894,18 @@ mod tests {
                 by: ClientKey([0x44; 32]),
                 expect: Slot(95),
             },
+            Command::NodeGrant {
+                from: incarnation(1, 40),
+                grant: [0x77; 16],
+                key: ClientKey([0x45; 32]),
+            },
+            Command::Rebind {
+                generation: generation(),
+                node: NodeId(2),
+                expect: ReplicaId(2),
+                operation: [0x78; 16],
+                last_boot: Some(incarnation(2, 41)),
+            },
         ]
     }
 
@@ -2801,7 +2915,7 @@ mod tests {
             .iter()
             .map(|command| command.admin_key().is_some())
             .collect();
-        let expected: Vec<bool> = (0..33)
+        let expected: Vec<bool> = (0..35)
             .map(|tag| matches!(tag, 11 | 12 | 16 | 17 | 20..=22 | 24..=32))
             .collect();
         assert_eq!(authors, expected);
@@ -2898,10 +3012,10 @@ mod tests {
             assert_eq!(Command::from_slice(&encoded), Ok(command));
         }
         assert_eq!(
-            Command::from_slice(&[33]),
+            Command::from_slice(&[35]),
             Err(DecodeError::InvalidTag {
                 type_name: "Command",
-                tag: 33
+                tag: 35
             })
         );
     }
@@ -3033,6 +3147,10 @@ mod tests {
             Applied::SetKey { changed: Slot(96) },
             Applied::RevokeToken,
             Applied::Rebalance { started: Slot(97) },
+            Applied::NodeGrant { changed: Slot(98) },
+            Applied::Rebind {
+                replica: ReplicaId(6),
+            },
         ];
         for (tag, value) in applied.into_iter().enumerate() {
             let encoded = value.to_bytes();
@@ -3124,6 +3242,13 @@ mod tests {
             Rejected::StillVotes,
             Rejected::StillAssigned { shards: 7 },
             Rejected::LastAdmin,
+            Rejected::GrantUsed,
+            Rejected::NotVoter,
+            Rejected::Rebound {
+                replica: ReplicaId(6),
+                operation: Some([0x78; 16]),
+            },
+            Rejected::StillRuns,
         ];
         for (tag, value) in rejected.into_iter().enumerate() {
             let encoded = value.to_bytes();
@@ -3208,6 +3333,7 @@ mod tests {
     fn node_view(node: u8, state: NodeState) -> NodeView {
         NodeView {
             replica: ReplicaId(node.into()),
+            rebind: None,
             key: NodeKey([node; 32]),
             url: format!("ws://10.0.0.{node}:7001"),
             zone: None,
@@ -3498,7 +3624,10 @@ mod tests {
             nodes: Arc::new(BTreeMap::new()),
             keys: Arc::new(BTreeMap::from([
                 (admin, may(Permissions::ALL, None)),
-                (revoked, may(Permissions::NONE, Some(admin))),
+                (
+                    revoked,
+                    may(Permissions::NONE, Some(KeyAuthor::Admin(admin))),
+                ),
             ])),
             tokens: Arc::new(BTreeMap::new()),
             shards: vec![Arc::new(shard)],
