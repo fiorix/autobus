@@ -12,8 +12,7 @@ use std::time::Duration;
 use autobus_core::disk::Disk;
 use autobus_core::hash::shard_of;
 use autobus_core::id::{
-    ClientKey, EpochKey, Incarnation, Member, NodeId, NodeKey, Offset, Permissions, ReplicaId,
-    ShardId, Slot,
+    ClientKey, EpochKey, Incarnation, Member, NodeId, NodeKey, Offset, Permissions, ShardId, Slot,
 };
 use autobus_core::ingress::{
     AdminError, NotReady, Publish, PublishAck, PublishError, PublishInfo, ReadBatch, ReadError,
@@ -70,8 +69,6 @@ pub trait Clock {
 pub struct Config {
     /// The identity the registry gave this node at admission.
     pub node: NodeId,
-    /// The consensus member ID that its registry runs with.
-    pub replica: ReplicaId,
     /// A value fresh for this process start. A retry of the same start
     /// repeats it.
     pub nonce: [u8; 16],
@@ -2305,11 +2302,6 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     self.halt(HaltReason::Removed);
                     return;
                 }
-                // Nor under a member ID that is retired.
-                if let Some(replica) = self.other_replica() {
-                    self.halt(HaltReason::Rebound { replica });
-                    return;
-                }
                 // A shorter interval can come with a shorter node timeout.
                 // The next proof is due by that then, and at once if the last
                 // one does not hold for so long any more.
@@ -2559,21 +2551,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         }
     }
 
-    // The member ID that this node has on record, if it is not the one that
-    // this process runs with.
-    fn other_replica(&self) -> Option<ReplicaId> {
-        let node = self.view.nodes.get(&self.config.node)?;
-        (node.replica != self.config.replica).then_some(node.replica)
-    }
-
     // Requests the boot of this process, as the successor of the boot the
     // current view shows for the node.
     fn request_boot(&mut self) {
-        // The view can have shown that from the start.
-        if let Some(replica) = self.other_replica() {
-            self.halt(HaltReason::Rebound { replica });
-            return;
-        }
         let Some(generation) = self.view.active_generation() else {
             // No generation is active: there is nothing to boot into.
             // The view is looked at again after a pause.

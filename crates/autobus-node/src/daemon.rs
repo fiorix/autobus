@@ -1173,7 +1173,6 @@ pub async fn run(
 
     let config = Config {
         node: node_id,
-        replica: ReplicaId(node.replica),
         nonce: random()?,
         binary_version: env!("CARGO_PKG_VERSION").to_owned(),
         max_cluster_version: SCHEMA_VERSION,
