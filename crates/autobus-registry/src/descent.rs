@@ -61,10 +61,10 @@ impl fmt::Display for Departure {
                 write!(f, "it was in generation {id} when the other one was not")
             }
             Self::Boot(node) => write!(f, "the two know of different starts of node {node}"),
-            Self::Node(node) => write!(f, "the two have node {node} on record otherwise"),
+            Self::Node(node) => write!(f, "the two disagree on node {node}"),
             Self::Epoch(key) => write!(
                 f,
-                "the two have epoch {} of shard {} in generation {} on record otherwise",
+                "the two disagree on epoch {} of shard {} in generation {}",
                 key.epoch, key.shard, key.generation
             ),
             Self::Other(what) => write!(f, "the two differ in {what}"),
@@ -86,10 +86,11 @@ impl std::error::Error for Departure {
 /// an export, and `genesis` that of the node that it was taken from.
 ///
 /// An error is a proof that it is not. No error is none that it is: what both
-/// decided after they parted can have been replaced or trimmed since. A start
-/// is on record for good, so what is left are histories in which no node has
-/// started since then, on the side of `older`. If both have a digest of the
-/// same slot, that tells more.
+/// decided after they parted can have been replaced or trimmed since. A fork
+/// leaves the start of a voter that was set back, and on one of the branches
+/// only. Once that voter has started again there, its first start no longer
+/// shows. So where both have a digest of the same slot, compare that as well:
+/// [`inspect_at`](crate::inspect_at) finds it.
 pub fn descends(older: &Inspection, newer: &Bytes, genesis: &Genesis) -> Result<(), Departure> {
     let held = older.held.as_ref();
     let held = held.ok_or(Departure::Unreadable(OpenError::Missing))?;
