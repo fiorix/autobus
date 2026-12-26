@@ -355,7 +355,8 @@ pub struct QueueInfo {
     /// yet. They can belong to any queue, and where nobody knows how many
     /// there are it counts one. Unless this is zero, there can be more
     /// records than it says, before the first one and after the last one
-    /// too. If it is zero, everything counts that was acknowledged by then.
+    /// too. If it is zero, everything counts that was acknowledged by then
+    /// and is neither trimmed nor declared lost.
     pub uncounted: u64,
 }
 
