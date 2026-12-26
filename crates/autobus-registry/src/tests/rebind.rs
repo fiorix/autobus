@@ -469,6 +469,9 @@ fn a_registry_fits_the_store_that_is_there() {
     };
     let drains = state_of(|node| node.state = NodeState::Draining);
     join(&admitted, drains).expect("joins");
+    // Its last boot runs after all, or a copy of it does.
+    let up = state_of(|node| (node.stopped, node.up) = (false, true));
+    refused(&admitted, &up, "counts as up");
     let blocked = state_of(|node| node.state = NodeState::Blocked);
     refused(&admitted, &blocked, "may not take part");
     let booted = state_of(|node| {

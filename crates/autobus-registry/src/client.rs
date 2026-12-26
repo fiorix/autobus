@@ -137,9 +137,9 @@ impl LocalRegistry {
     /// `snapshot` was read from a seed and covers `admitted.through`. It has
     /// to hold the node as `admitted` describes it, with the same last boot,
     /// or it is [`Unfit`](OpenError::Unfit) and nothing is written. A node
-    /// that votes or has begun another boot is refused, because what it told
-    /// the others is not in the snapshot. The caller keeps the genesis and the
-    /// replica for [`open`](Self::open).
+    /// that votes, counts as up or has begun another boot is refused, because
+    /// what it told the others is not in the snapshot. The caller keeps the
+    /// genesis and the replica for [`open`](Self::open).
     ///
     /// Nothing is sent. Until somebody opens the registry, `dir` can be
     /// emptied and filled again.

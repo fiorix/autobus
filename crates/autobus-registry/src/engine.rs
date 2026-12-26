@@ -445,6 +445,9 @@ impl<F: Files> Engine<F> {
             last_boot == admitted.last_boot,
             "the node has run as another boot",
         )?;
+        // It was not up when it got its member ID. Whoever asks for the answer
+        // again can be a copy of a node that runs with that ID by now.
+        ensure(!node.up, "the node counts as up")?;
         let elected = cluster
             .change
             .iter()

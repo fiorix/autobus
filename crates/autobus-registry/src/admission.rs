@@ -27,8 +27,8 @@ pub fn token_hash(cluster: ClusterId, token: TokenId, secret: &[u8; 32]) -> [u8;
 
 /// Who a node is, once a seed has admitted it or got it another member ID.
 ///
-/// The first two and the last one come from the node itself. If the seed could supply them,
-/// they would prove nothing about what it sends next.
+/// The first two and the last one come from the node itself. If the seed could
+/// supply them, they would prove nothing about what it sends next.
 #[derive(Clone, Debug)]
 pub struct Admitted {
     /// The cluster that the token of the node names.
