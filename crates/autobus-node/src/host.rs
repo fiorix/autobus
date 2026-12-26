@@ -120,6 +120,8 @@ struct Shared {
     stopping: AtomicBool,
     view: Mutex<Option<Arc<RegistryView>>>,
     info: Mutex<ServerInfo>,
+    // Publishes that the loop did not get to in time.
+    late: AtomicU64,
     // What whoever runs the node has yet to be told.
     alerts: Mutex<Vec<Alert>>,
 }
@@ -470,6 +472,7 @@ impl Backend for Handle {
         publish: Publish,
     ) -> impl Future<Output = Result<PublishAck, PublishError>> + Send {
         let calls = self.calls.clone();
+        let shared = Arc::clone(&self.shared);
         // The admission budget counts from here, not from when the loop
         // gets to the call.
         let arrived = self.clock.now();
@@ -483,7 +486,10 @@ impl Backend for Handle {
                 Ok(Ok(())) => {}
                 // Nothing was handed over: the node is gone.
                 Ok(Err(_)) => return Err(PublishError::ShardUnavailable),
-                Err(_) => return Err(PublishError::CapacityExhausted),
+                Err(_) => {
+                    shared.late.fetch_add(1, Ordering::Relaxed);
+                    return Err(PublishError::CapacityExhausted);
+                }
             }
             // Handed over and never answered: it may have been appended.
             outcome.await.unwrap_or(Err(PublishError::UnknownOutcome))
@@ -773,6 +779,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
             stopping: AtomicBool::new(false),
             view: Mutex::new(None),
             info: Mutex::new(info.clone()),
+            late: AtomicU64::new(0),
             alerts: Mutex::new(Vec::new()),
         });
         let handle = Handle {
@@ -1002,6 +1009,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                             let left = budget.saturating_sub(waited);
                             let left_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
                             if left_ms == 0 {
+                                self.shared.late.fetch_add(1, Ordering::Relaxed);
                                 let _ = reply.send(Err(PublishError::CapacityExhausted));
                             } else {
                                 next_id += 1;
@@ -1071,7 +1079,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
         }
     }
 
-    fn metrics(&mut self, waits: &Histogram) -> Page {
+    pub(crate) fn metrics(&mut self, waits: &Histogram) -> Page {
         let mut page = self.core.metrics();
         page.gauge(
             "autobus_node_waiting_calls",
@@ -1080,8 +1088,13 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
         );
         page.histogram(
             "autobus_node_publish_wait_seconds",
-            "Time that publishes waited for the loop of the node.",
+            "Time that publishes waited for the loop of the node, if it got to them.",
             waits,
+        );
+        page.counter(
+            "autobus_node_late_publishes_total",
+            "Publishes that were refused as the loop of the node did not get to them in time.",
+            self.shared.late.load(Ordering::Relaxed),
         );
         page
     }

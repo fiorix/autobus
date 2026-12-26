@@ -1452,6 +1452,163 @@ fn others(cluster: &Cluster, name: &str) -> (u64, u64, u64) {
     )
 }
 
+// The lines of the number `name` that `node` shows and that are not zero, by
+// their label.
+fn counted(cluster: &mut Cluster, node: u64, name: &str) -> Vec<(String, u64)> {
+    let text = cluster.core(node).metrics().into_text();
+    let lines = text.lines().filter_map(|line| line.strip_prefix(name));
+    lines
+        .filter_map(|line| {
+            let (label, value) = line.split_once("=\"")?.1.split_once("\"} ")?;
+            Some((label.to_owned(), value.parse().ok()?))
+        })
+        .filter(|(_, value)| *value > 0)
+        .collect()
+}
+
+// Hands on all that `node` has to send, and nothing more.
+fn carry_all(cluster: &mut Cluster, node: u64) {
+    for outbound in cluster.core(node).take_outbound() {
+        cluster.carry(node, outbound);
+    }
+}
+
+#[test]
+fn a_publish_for_another_node_is_counted_by_what_came_of_it() {
+    let mut cluster = Cluster::new();
+    let (sequencer, ingress, _) = others(&cluster, "orders");
+    let mut expected = Vec::new();
+    let mut one_more = |cluster: &mut Cluster, how: &str| {
+        expected.push((how.to_owned(), 1));
+        let name = "autobus_node_forwarded_publishes_total";
+        let mut found = counted(cluster, ingress, name);
+        found.sort();
+        expected.sort();
+        assert_eq!(found, expected, "after {how}");
+    };
+    for how in ["stored", "duplicate"] {
+        let acked = cluster.publish(ingress, "orders", Some("m"));
+        acked.expect("acknowledged");
+        one_more(&mut cluster, how);
+    }
+
+    // It is for a generation that never was.
+    let of = |payload: &'static [u8], expected_generation| Publish {
+        queue: queue("orders"),
+        msg_id: None,
+        headers: Bytes::new(),
+        payload: Bytes::from_static(payload),
+        expected_generation,
+        min_dedup_ms: None,
+    };
+    let other = of(b"other", Some(GenerationId([9; 16])));
+    cluster.sent(1_001, &other);
+    cluster.core(ingress).publish_within(1_001, other, 50);
+    cluster.settle();
+    one_more(&mut cluster, "refused");
+
+    // Its time is up before it leaves.
+    let late = of(b"late", None);
+    cluster.sent(1_002, &late);
+    cluster.core(ingress).publish_within(1_002, late, 50);
+    cluster.clock.0.0.set(cluster.clock.0.0.get() + 60);
+    carry_all(&mut cluster, ingress);
+    one_more(&mut cluster, "late");
+
+    // The link goes with it.
+    cluster.submit(ingress, "orders", None);
+    carry_all(&mut cluster, ingress);
+    cluster.cut(ingress, sequencer);
+    one_more(&mut cluster, "link_lost");
+    cluster.heal(ingress, sequencer);
+    cluster.settle();
+
+    // It leaves and nobody says anything. What is said later changes nothing.
+    cluster.submit(ingress, "orders", None);
+    carry_all(&mut cluster, ingress);
+    cluster.clock.0.0.set(cluster.clock.0.0.get() + 5_001);
+    cluster.core(ingress).poll();
+    one_more(&mut cluster, "no_answer");
+    cluster.settle();
+
+    // Nobody takes it for as long.
+    cluster.submit(ingress, "orders", None);
+    cluster.clock.0.0.set(cluster.clock.0.0.get() + 5_001);
+    cluster.core(ingress).poll();
+    one_more(&mut cluster, "not_sent");
+    cluster.settle();
+
+    cluster.submit(ingress, "orders", None);
+    cluster.core(ingress).store_mut().inject = Some(StoreEvent::Halted);
+    cluster.core(ingress).poll();
+    one_more(&mut cluster, "given_up");
+}
+
+#[test]
+fn a_publish_that_no_sequencer_had_is_counted_by_the_reason() {
+    let mut cluster = Cluster::new();
+    let (sequencer, ingress, third) = others(&cluster, "orders");
+    cluster
+        .publish(third, "orders", None)
+        .expect("acknowledged");
+    let refused = |cluster: &mut Cluster, node| {
+        counted(cluster, node, "autobus_node_refused_publishes_total")
+    };
+    let forward = |budget_ms| {
+        PeerMessage::Forward(Forward {
+            id: 901,
+            publish: Publish {
+                queue: queue("orders"),
+                msg_id: None,
+                headers: Bytes::new(),
+                payload: Bytes::from_static(b"one"),
+                expected_generation: None,
+                min_dedup_ms: None,
+            },
+            budget_ms,
+        })
+    };
+    let to_sequencer = link_of(&cluster, sequencer, third, LinkClass::Data, false);
+    cluster.core(sequencer).peer(to_sequencer, forward(0));
+    assert_eq!(refused(&mut cluster, sequencer), [("late".to_owned(), 1)]);
+    // This one sequences nothing of it, whatever the other believes.
+    cluster.core(third).peer(to_sequencer, forward(50));
+    let elsewhere = ("no_sequencer".to_owned(), 1);
+    assert_eq!(refused(&mut cluster, third), [elsewhere]);
+
+    // Nothing leaves, and there is room for so many.
+    for _ in 0..4_098 {
+        cluster.submit(ingress, "orders", None);
+    }
+    assert_eq!(refused(&mut cluster, ingress), [("full".to_owned(), 2)]);
+    cluster.clock.0.0.set(cluster.clock.0.0.get() + 60_000);
+    cluster.submit(ingress, "orders", None);
+    cluster.core(ingress).stop();
+    cluster.submit(ingress, "orders", None);
+    let mut found = refused(&mut cluster, ingress);
+    found.sort();
+    let one = |why: &str| (why.to_owned(), 1);
+    let full = ("full".to_owned(), 2);
+    assert_eq!(found, [full, one("no_contact"), one("not_running")]);
+}
+
+#[test]
+fn a_sequencer_that_gives_up_on_a_replica_is_counted() {
+    let mut cluster = Cluster::new();
+    let (sequencer, member, _) = others(&cluster, "orders");
+    let name = "autobus_shard_reseats_total";
+    cluster.core(member).store_mut().hold = true;
+    cluster.submit(sequencer, "orders", None);
+    cluster.settle();
+    assert_eq!(counted(&mut cluster, sequencer, name), []);
+    cluster.pass(10_000);
+    let found = counted(&mut cluster, sequencer, name);
+    assert!(
+        matches!(&found[..], [(why, _)] if why == "replicas"),
+        "{found:?}"
+    );
+}
+
 #[test]
 fn only_the_connection_a_publish_left_on_settles_it() {
     let mut cluster = Cluster::new();
@@ -6272,7 +6429,14 @@ mod hosts {
         );
         assert_eq!(started.elapsed(), Duration::from_millis(100));
         assert!(handle.enqueue(message("still full")).is_none());
-        drop(host);
+        // It shows, although the loop never saw it.
+        let page = {
+            let mut host = host;
+            host.metrics(&autobus_core::metrics::Histogram::default())
+                .into_text()
+        };
+        let line = "autobus_node_late_publishes_total 1";
+        assert!(page.lines().any(|found| found == line), "{page}");
     }
 
     #[tokio::test]
