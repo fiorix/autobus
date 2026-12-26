@@ -56,6 +56,9 @@ const EVENTS: usize = 64;
 /// The weight a node is admitted with. An operator changes it later.
 const WEIGHT: u32 = 1;
 
+/// How long a node takes at most to find out what it can without the others.
+const ALONE_WAIT: Duration = Duration::from_millis(100);
+
 /// The registry's way to other nodes. A registry is opened with it and
 /// reaches nobody until the transport is bound.
 #[derive(Clone, Default)]
@@ -67,6 +70,26 @@ impl Wire {
         // Bound once, by the one place that builds the transport.
         let _ = self.0.set(peer);
     }
+
+    /// How long a handshake may wait for news of the registry. No other node
+    /// can tell any before links lead both ways, and the handshake that waits
+    /// may be the one that such a link needs. What this node can find out
+    /// alone it knows at once.
+    pub(crate) fn patience(&self) -> Duration {
+        let up = self.0.get().map(PeerHandle::links_up);
+        if up.is_some_and(|up| is_answered(&up)) {
+            Duration::MAX
+        } else {
+            ALONE_WAIT
+        }
+    }
+}
+
+// Whether some process gets what the registry asks, and this one its answer.
+fn is_answered(up: &[(PeerId, LinkClass, bool)]) -> bool {
+    let has = |peer, dialed| up.contains(&(peer, LinkClass::Control, dialed));
+    up.iter()
+        .any(|(peer, ..)| has(*peer, true) && has(*peer, false))
 }
 
 impl Outbox for Wire {
@@ -750,6 +773,28 @@ mod tests {
 
     use super::*;
     use LinkClass::{Bulk, Control, Data};
+
+    #[test]
+    fn the_registry_is_answered_once_control_links_lead_both_ways() {
+        let peer = |boot| PeerId {
+            node: NodeId(2),
+            boot: Some(Slot(boot)),
+        };
+        let to = (peer(5), LinkClass::Control, true);
+        let from = (peer(5), LinkClass::Control, false);
+        assert!(is_answered(&[to, from]));
+        for up in [
+            vec![],
+            vec![to],
+            vec![from],
+            // Another class does not carry the answer, and another process of
+            // the node does not have it.
+            vec![to, (peer(5), LinkClass::Bulk, false)],
+            vec![to, (peer(4), LinkClass::Control, false)],
+        ] {
+            assert!(!is_answered(&up), "{up:?}");
+        }
+    }
 
     #[test]
     fn a_token_that_admits_nobody_makes_a_seed_call_nobody() {

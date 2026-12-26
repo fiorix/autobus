@@ -229,6 +229,36 @@ fn a_report_is_taken_back_only_when_all_three_paths_work() {
     }
 }
 
+#[test]
+fn only_one_that_votes_can_say_that_it_reaches_nobody() {
+    let mut post = Post::new(3, 4);
+    assert_eq!(post.liveness.reaches(), None);
+    post.quiet_seconds(70);
+    assert_eq!(post.liveness.reaches(), Some(true));
+    for node in 1..=4 {
+        post.dead.insert(node, Paths::FRESH_DIAL);
+    }
+    post.quiet_seconds(70);
+    assert_eq!(post.liveness.reaches(), Some(false));
+    // It dials nobody any more, and that is no good news.
+    let replica = post.rig.view().nodes[&NodeId(ME)].replica;
+    for registry in [&mut post.rig.registry, &mut post.rig.restored] {
+        registry.edit(|state| state.cluster.voters.retain(|voter| *voter != replica));
+    }
+    post.rig.boot(4);
+    post.quiet_seconds(70);
+    assert_eq!(post.liveness.reaches(), None);
+}
+
+#[test]
+fn a_voter_that_was_in_contact_with_nobody_yet_does_not_look_at_its_dials() {
+    let mut post = Post::new(3, 4);
+    post.connected = false;
+    post.quiet_seconds(150);
+    assert!(post.dials >= 6, "each was dialed twice");
+    assert_eq!(post.liveness.reaches(), None);
+}
+
 /// The links can work again long before anybody tries a new connection.
 #[test]
 fn a_report_waits_for_a_new_connection_made_after_it() {
@@ -249,8 +279,8 @@ fn a_report_waits_for_a_new_connection_made_after_it() {
     assert_eq!(told, [post.unsuspect(4, 3)]);
 }
 
-/// Each of the two dials takes as long as it may, so the first one is older
-/// than the rounds that show silence.
+/// Each of the three dials takes as long as it may, so the first one is older
+/// than the rounds that show silence. Somebody else is reached before the last.
 #[test]
 fn new_connections_that_come_to_nothing_without_a_word_are_reported() {
     for (interval, timeout) in [(1_000, 5_000), (1_000, 3_000), (2_000, 30_000)] {
@@ -263,7 +293,7 @@ fn new_connections_that_come_to_nothing_without_a_word_are_reported() {
         while told.is_empty() {
             waited += 1;
             assert!(
-                waited < 60 + 2 * timeout / 1_000,
+                waited < 62 + 3 * timeout / 1_000,
                 "nothing after {waited} s"
             );
             told = post.applied_second();

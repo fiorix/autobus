@@ -1551,6 +1551,9 @@ pub enum Rejected {
     StaleBoot {
         /// The node's current boot slot.
         current: Option<Slot>,
+        /// The nonce of the process that booted there. A node knows by it
+        /// whether that was a process of its own.
+        nonce: Option<[u8; 16]>,
     },
     /// The boot repeats a nonce with different fields.
     NonceConflict,
@@ -1788,7 +1791,7 @@ codec_enum!(Rejected {
     0 => NotBootstrapped,
     1 => AlreadyBootstrapped,
     2 => StaleTick { seq },
-    3 => StaleBoot { current },
+    3 => StaleBoot { current, nonce },
     4 => NonceConflict,
     5 => VersionTooOld { need },
     6 => StaleIncarnation { current },
@@ -2767,10 +2770,11 @@ pub enum RegistryEvent {
     },
     /// Whether new connections of this voter fail to every node that it
     /// dials. `true` comes once each of them has failed twice in a row and
-    /// none was reached since the first of those failures, `false` once one
-    /// is reached after that. The fault is as likely here as there, for one
+    /// none was reached since the last of them began to, `false` once one is
+    /// reached after that. The fault is as likely here as there, for one
     /// where a certificate or a name server is not in order. So this voter
-    /// then holds no node for down by such dials. Links that are up go on.
+    /// holds no further node for down by such dials. One that failed while
+    /// others could still be reached stays down. Links that are up go on.
     DialsNobody(bool),
     /// The handle stopped serving for good.
     Halted(HaltReason),
@@ -3490,6 +3494,7 @@ mod tests {
             Rejected::StaleTick { seq: 3 },
             Rejected::StaleBoot {
                 current: Some(Slot(9)),
+                nonce: Some([0x5a; 16]),
             },
             Rejected::NonceConflict,
             Rejected::VersionTooOld { need: 2 },

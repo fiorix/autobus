@@ -272,7 +272,7 @@ impl ErrorEnvelope {
                 "stale_tick",
                 format!("stale tick base (current seq {seq})"),
             ),
-            Rejected::StaleBoot { current } => (
+            Rejected::StaleBoot { current, .. } => (
                 409,
                 ERR_CODE_CONFLICT,
                 false,

@@ -20,7 +20,7 @@ use autobus_core::codec_struct;
 use autobus_core::id::{GenerationId, Incarnation, NodeId, NodeKey, ReplicaId, ShardId, Slot};
 use autobus_core::registry::{EpochView, Genesis, RegistryView};
 use autobus_core::wire::Digest;
-use autobus_registry::{LocalRegistry, Plan, rewrite, view_of};
+use autobus_registry::{LocalRegistry, Plan, descends, rewrite, view_of};
 use autobus_storage::inspect::{Look, Report};
 use autobus_storage::{Config, StoreLock};
 use bytes::Bytes;
@@ -185,8 +185,9 @@ pub fn prepare(options: &Preparation) -> Result<Prepared, Error> {
     let file = stopped.itself.file.as_ref();
     let file = file.map_err(|error| refused(error.to_string()))?;
     let ours = export.genesis.generation;
+    let old = (&export.snapshot, &export.genesis);
     stopped
-        .fits(&source, file, options.force)
+        .fits(&source, old, file, options.force)
         .map_err(refused)?;
     let meta = &stopped.itself.meta;
     let mark = Mark::find(meta)?.filter(|mark| mark.is_of(ours));
@@ -295,7 +296,8 @@ pub fn install(data: &Path, bundle: &Path, force: bool) -> Result<Installed, Err
         return Ok(installed(&file, true));
     }
 
-    stopped.fits(&source, &file, force).map_err(refused)?;
+    let old = (&made.original, &made.source_genesis);
+    stopped.fits(&source, old, &file, force).map_err(refused)?;
     let mark = Mark::find(&meta)?.filter(|mark| mark.is_of(made.source_genesis.generation));
     let mark = mark.filter(|mark| mark.generation != generation.to_string());
     if let Some(mark) = mark.filter(|_| !force) {
@@ -548,8 +550,14 @@ impl Stopped {
         })
     }
 
-    // Whether this node can go on from `source`.
-    fn fits(&self, source: &Source<'_>, file: &NodeFile, force: bool) -> Result<(), String> {
+    // Whether this node can go on from `source`, which was read from `old`.
+    fn fits(
+        &self,
+        source: &Source<'_>,
+        old: (&Bytes, &Genesis),
+        file: &NodeFile,
+        force: bool,
+    ) -> Result<(), String> {
         let cluster = &source.view.cluster;
         if file.cluster_id != cluster.cluster_id.to_string() {
             return Err("it is of another cluster than the snapshot".to_owned());
@@ -574,7 +582,18 @@ impl Stopped {
                 refusal_text(refusal)
             ));
         }
-        source.covers(self.itself.node, self.key, &self.store, Some(&registry))
+        source.covers(self.itself.node, self.key, &self.store, Some(&registry))?;
+        // It can have been away for so long that no digest tells. If it never
+        // applied anything, it contradicts nothing.
+        if registry.view.is_none() {
+            return Ok(());
+        }
+        descends(&registry, old.0, old.1).map_err(|why| {
+            format!(
+                "its registry does not lead to the snapshot: {why}. One of the two was set back, \
+                 or they are of two histories"
+            )
+        })
     }
 
     // Whether this node, which is in the generation of `made`, got it from

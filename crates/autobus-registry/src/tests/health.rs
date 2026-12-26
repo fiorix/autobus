@@ -1258,26 +1258,124 @@ fn a_node_that_takes_no_new_connections_goes_down_and_comes_back() {
     }
 }
 
+/// What `node` said since the last time of whether it reaches nobody.
+fn dials_nobody(network: &mut Cluster, node: NodeId) -> Vec<bool> {
+    let events = network.events(node).into_iter();
+    let news = events.filter_map(|event| match event {
+        RegistryEvent::DialsNobody(nobody) => Some(nobody),
+        _ => None,
+    });
+    news.collect()
+}
+
 #[test]
-fn one_voter_of_three_that_can_dial_nobody_takes_nobody_down() {
-    // The links that it has go on, so its reports count.
-    for others in [2, 0] {
-        let mut network = cluster(3, others, 4, 5);
+fn a_voter_that_can_dial_nobody_takes_nobody_down() {
+    // The links that it has go on, so its reports would count.
+    for (voters, others) in [(3, 2), (1, 3), (1, 1), (3, 0)] {
+        let mut network = cluster(voters, others, 4, 5);
         network.boot_all();
         network.pass(INTERVAL);
         let nodes: Vec<NodeId> = network.up();
         refuse(&mut network, &[1], &nodes);
-        for _ in 0..200 {
+        for _ in 0..300 {
             network.pass(SECOND);
-            let view = network.view(FIRST);
-            assert!(view.nodes.values().all(|node| node.up));
+            assert_well(&mut network);
         }
-        for node in nodes.into_iter().filter(|node| *node != FIRST) {
-            assert_eq!(reports(&mut network, node), [(1, Paths::FRESH_DIAL)]);
+        for node in &nodes {
+            let said = dials_nobody(&mut network, *node);
+            assert_eq!(said, vec![true; usize::from(*node == FIRST)], "{node}");
         }
         network.refused.clear();
-        network.pass(4 * SECOND);
+        for _ in 0..90 {
+            network.pass(SECOND);
+            assert_well(&mut network);
+        }
+        for node in &nodes {
+            let said = dials_nobody(&mut network, *node);
+            assert_eq!(said, vec![false; usize::from(*node == FIRST)], "{node}");
+        }
+    }
+}
+
+/// As when the authority that signed all certificates has expired.
+#[test]
+fn a_cluster_that_can_open_no_new_connections_goes_on_with_those_it_has() {
+    for (voters, others) in [(3, 2), (1, 3), (3, 0), (1, 1)] {
+        let mut network = cluster(voters, others, 4, 7);
+        network.boot_all();
+        network.pass(INTERVAL);
+        let nodes: Vec<NodeId> = network.up();
+        let all: Vec<u64> = (1..=voters as u64).collect();
+        let votes = |node: &NodeId| usize::from(all.contains(&node.0));
+        let epochs = |network: &mut Cluster| {
+            let view = network.view(FIRST);
+            let epochs = view.shards.iter().map(|shard| shard.current);
+            epochs.collect::<Vec<_>>()
+        };
+        let before = epochs(&mut network);
+        assert!(before.iter().all(Option::is_some));
+
+        refuse(&mut network, &all, &nodes);
+        for _ in 0..10 * INTERVAL.as_secs() {
+            network.pass(SECOND);
+            assert_well(&mut network);
+            assert_eq!(epochs(&mut network), before);
+        }
+        for node in &nodes {
+            let said = dials_nobody(&mut network, *node);
+            assert_eq!(said, vec![true; votes(node)], "{node}");
+        }
+        network.refused.clear();
+        for _ in 0..2 * INTERVAL.as_secs() {
+            network.pass(SECOND);
+            assert_well(&mut network);
+            assert_eq!(epochs(&mut network), before);
+        }
+        for node in &nodes {
+            let said = dials_nobody(&mut network, *node);
+            assert_eq!(said, vec![false; votes(node)], "{node}");
+        }
+    }
+}
+
+#[test]
+fn a_node_that_dies_is_found_by_its_links_if_nobody_can_dial() {
+    for (voters, others) in [(3, 2), (1, 3)] {
+        let mut network = cluster(voters, others, 4, 7);
+        network.boot_all();
+        network.pass(INTERVAL);
+        let nodes: Vec<NodeId> = network.up();
+        let all: Vec<u64> = (1..=voters as u64).collect();
+        refuse(&mut network, &all, &nodes);
+        network.pass(3 * INTERVAL);
         assert_well(&mut network);
+        network.crash(OTHER);
+        until(&mut network, OTHER, false);
+        network.pass(INTERVAL);
+        let reported: Vec<_> = all.iter().map(|voter| (*voter, BOTH)).collect();
+        assert_eq!(reports(&mut network, OTHER), reported);
+        let view = network.view(FIRST);
+        assert_eq!(view.nodes.values().filter(|node| !node.up).count(), 1);
+    }
+}
+
+/// It reaches nobody over any path, so it is not new connections that an
+/// operator has to look at.
+#[test]
+fn a_voter_that_is_cut_off_says_nothing_of_its_new_connections() {
+    let mut network = healthy(2, 3);
+    network.pass(INTERVAL);
+    let others: Vec<NodeId> = network.up().into_iter().skip(1).collect();
+    for other in &others {
+        network.cut(FIRST, *other);
+        network.cut(*other, FIRST);
+    }
+    network.pass(4 * INTERVAL);
+    network.heal();
+    network.pass(2 * INTERVAL);
+    assert_well(&mut network);
+    for node in network.up() {
+        assert_eq!(dials_nobody(&mut network, node), [], "{node}");
     }
 }
 

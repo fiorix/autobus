@@ -1600,6 +1600,8 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
             cluster_version: 1,
             generations: vec![gen_id],
             begins: vec![Slot(0)],
+            destroyed: std::collections::BTreeSet::new(),
+            admins_only: false,
             shard_count: 2,
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,
@@ -2535,6 +2537,8 @@ async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
             cluster_version: 1,
             generations: vec![gen_id],
             begins: vec![Slot(0)],
+            destroyed: std::collections::BTreeSet::new(),
+            admins_only: false,
             shard_count: 1,
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,
@@ -3308,6 +3312,8 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
             cluster_version: 1,
             generations: vec![gen_id],
             begins: vec![Slot(0)],
+            destroyed: std::collections::BTreeSet::new(),
+            admins_only: false,
             shard_count: 2,
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,
@@ -4428,6 +4434,8 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
             cluster_version: 1,
             generations: vec![gen_id],
             begins: vec![Slot(0)],
+            destroyed: std::collections::BTreeSet::new(),
+            admins_only: false,
             shard_count: 2,
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,
@@ -5225,6 +5233,8 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
             cluster_version: 1,
             generations: vec![gen_id],
             begins: vec![Slot(0)],
+            destroyed: std::collections::BTreeSet::new(),
+            admins_only: false,
             shard_count: 1,
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,
@@ -5977,6 +5987,8 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
             cluster_version: 1,
             generations: vec![gen_id],
             begins: vec![Slot(0)],
+            destroyed: std::collections::BTreeSet::new(),
+            admins_only: false,
             shard_count: 5,
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,
@@ -8234,6 +8246,8 @@ fn build_cli_ops_view(
             cluster_version: 1,
             generations: vec![gen_id],
             begins: vec![Slot(0)],
+            destroyed: std::collections::BTreeSet::new(),
+            admins_only: false,
             shard_count: 2,
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,
@@ -11827,7 +11841,10 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
                         reported_by: Some(Slot(53)),
                     },
                 ],
-                stop: Some(StopEvidence::Recovery { generation: gen2 }),
+                stop: Some(StopEvidence::Recovery {
+                    generation: gen2,
+                    was_open: false,
+                }),
                 ..EpochEvidence::default()
             }),
         })],
@@ -11899,7 +11916,10 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
                         reported_by: Some(Slot(53)),
                     },
                 ],
-                stop: Some(StopEvidence::Recovery { generation: gen2 }),
+                stop: Some(StopEvidence::Recovery {
+                    generation: gen2,
+                    was_open: false,
+                }),
                 ..EpochEvidence::default()
             }),
         })],
@@ -11997,7 +12017,10 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
                         reported_by: Some(Slot(31)),
                     },
                 ],
-                stop: Some(StopEvidence::Recovery { generation: gen2 }),
+                stop: Some(StopEvidence::Recovery {
+                    generation: gen2,
+                    was_open: false,
+                }),
                 ..EpochEvidence::default()
             }),
         })],
@@ -12030,6 +12053,8 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
             cluster_version: 1,
             generations: vec![gen1, gen2],
             begins: vec![Slot(0), Slot(50)],
+            destroyed: std::collections::BTreeSet::new(),
+            admins_only: false,
             shard_count: 3,
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,
@@ -12336,7 +12361,10 @@ async fn cli_force_end_plan_handles_recovered_epochs_and_confirm_stop_prerequisi
             ],
             evidence: Arc::new(EpochEvidence {
                 members: vec![MemberEvidence::default(); 2],
-                stop: Some(StopEvidence::Recovery { generation: gen2 }),
+                stop: Some(StopEvidence::Recovery {
+                    generation: gen2,
+                    was_open: false,
+                }),
                 ..EpochEvidence::default()
             }),
         })],
@@ -12426,6 +12454,8 @@ async fn cli_force_end_plan_handles_recovered_epochs_and_confirm_stop_prerequisi
             cluster_version: 1,
             generations: vec![gen1, gen2],
             begins: vec![Slot(0), Slot(50)],
+            destroyed: std::collections::BTreeSet::new(),
+            admins_only: false,
             shard_count: 2,
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,
@@ -12579,6 +12609,280 @@ async fn cli_force_end_plan_handles_recovered_epochs_and_confirm_stop_prerequisi
     assert_eq!(final_s0.version, 1);
     assert_eq!(final_s1.version, 1);
     assert!(final_view.shards[1].epochs[0].stopped);
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn cli_cluster_admit_clients_info_admins_only_and_destroyed_node_list() {
+    use autobus_core::id::{NodeId, NodeKey, ReplicaId, Roles, Slot};
+    use autobus_core::registry::{
+        ClusterView, KeyView, NodeState, NodeView, RegistryView, Settings,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let dir = tempdir().expect("tempdir");
+    let admin_seed = NKeySeed::generate_user();
+    let app_seed = NKeySeed::generate_user();
+    let admin_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
+    let app_path = write_seed_file(dir.path(), "app.nk", &app_seed);
+    let admin = admin_path.to_str().expect("utf8");
+    let app = app_path.to_str().expect("utf8");
+
+    let cluster = ClusterId([0xe1; 16]);
+    let gen1 = GenerationId([0xe2; 16]);
+    let gen2 = GenerationId([0xe3; 16]);
+
+    let mut nodes = BTreeMap::new();
+    for (id, boot_slot, up, state) in [
+        (1u64, 51u64, true, NodeState::Active),
+        (2, 12, false, NodeState::Blocked),
+        (4, 54, false, NodeState::Blocked),
+    ] {
+        nodes.insert(
+            NodeId(id),
+            NodeView {
+                replica: ReplicaId(id as u32),
+                rebind: None,
+                key: NodeKey([id as u8; 32]),
+                url: format!("wss://n{id}.example.com:7422"),
+                zone: None,
+                roles: Roles::ALL,
+                weight: 10,
+                state,
+                changed: Slot(50),
+                full: false,
+                up,
+                boot: Some(Slot(boot_slot)),
+                stopped: !up,
+                suspected_by: BTreeMap::new(),
+                banned: Vec::new(),
+            },
+        );
+    }
+
+    let mut keys = BTreeMap::new();
+    keys.insert(
+        admin_seed.client_key(),
+        KeyView {
+            permissions: Permissions::ALL,
+            name: Some("root".into()),
+            by: None,
+            changed: Slot(1),
+        },
+    );
+    keys.insert(
+        app_seed.client_key(),
+        KeyView {
+            permissions: Permissions::PUBLISH.union(Permissions::READ),
+            name: Some("worker".into()),
+            by: Some(admin_seed.client_key()),
+            changed: Slot(2),
+        },
+    );
+
+    let destroyed: BTreeSet<NodeId> = [NodeId(2)].into_iter().collect();
+    let view = RegistryView {
+        applied: Slot(60),
+        time_ms: 30_000,
+        tick_seq: 10,
+        cluster: Arc::new(ClusterView {
+            cluster_id: cluster,
+            cluster_version: 1,
+            generations: vec![gen1, gen2],
+            begins: vec![Slot(0), Slot(50)],
+            destroyed,
+            admins_only: true,
+            shard_count: 1,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            configured: Slot(1),
+            voters: vec![ReplicaId(1)],
+            elected: Slot(50),
+            change: None,
+            rebalance: None,
+            settings: Settings::default(),
+        }),
+        nodes: Arc::new(nodes),
+        keys: Arc::new(keys),
+        tokens: Arc::new(BTreeMap::new()),
+        shards: Vec::new(),
+    };
+
+    let backend = StubBackend::new(cluster, gen2);
+    backend.set_registry_view(Some(Arc::new(view)));
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    backend.grant_key(
+        app_seed.client_key(),
+        Permissions::PUBLISH.union(Permissions::READ),
+    );
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // 1. Both `info` and `cluster info` report admins_only in text and JSON.
+    for cmd in [&["info"][..], &["cluster", "info"][..]] {
+        let mut args = vec!["--server", &url, "--key", admin];
+        args.extend_from_slice(cmd);
+        let text_out = run_cli(&args, None).await;
+        assert_eq!(text_out.status.code(), Some(0));
+        let stdout = String::from_utf8_lossy(&text_out.stdout);
+        assert!(stdout.contains("clients: admins only"), "stdout={stdout}");
+
+        let mut json_args = vec!["--server", &url, "--key", admin, "--json"];
+        json_args.extend_from_slice(cmd);
+        let json_out = run_cli(&json_args, None).await;
+        assert_eq!(json_out.status.code(), Some(0));
+        let v: serde_json::Value = serde_json::from_slice(&json_out.stdout).expect("json");
+        assert_eq!(v["admins_only"], true);
+    }
+
+    // 2. `node list` marks destroyed node 2 as blocked(destroyed) / destroyed:true
+    //    while plain blocked node 4 stays blocked / destroyed:false.
+    let nl_text = run_cli(&["--server", &url, "--key", admin, "node", "list"], None).await;
+    assert_eq!(nl_text.status.code(), Some(0));
+    let nl_stdout = String::from_utf8_lossy(&nl_text.stdout);
+    assert!(
+        nl_stdout.contains("\tblocked(destroyed)\t") && nl_stdout.contains("\tblocked\t"),
+        "stdout={nl_stdout}"
+    );
+    let nl_json = run_cli(
+        &["--server", &url, "--key", admin, "--json", "node", "list"],
+        None,
+    )
+    .await;
+    assert_eq!(nl_json.status.code(), Some(0));
+    let nl_v: serde_json::Value = serde_json::from_slice(&nl_json.stdout).expect("nl json");
+    let nodes_arr = nl_v["nodes"].as_array().expect("nodes array");
+    assert_eq!(nodes_arr[1]["node_id"], 2);
+    assert_eq!(nodes_arr[1]["destroyed"], true);
+    assert_eq!(nodes_arr[2]["node_id"], 4);
+    assert_eq!(nodes_arr[2]["destroyed"], false);
+
+    // 3. Non-admin client gets retryable exit 3 (not exit 4 Auth) while admins_only holds.
+    let non_admin_before = run_cli(
+        &["--server", &url, "--key", app, "--timeout", "500ms", "info"],
+        None,
+    )
+    .await;
+    assert_eq!(
+        non_admin_before.status.code(),
+        Some(3),
+        "stderr={}",
+        String::from_utf8_lossy(&non_admin_before.stderr)
+    );
+
+    // 4. `cluster admit-clients` without --yes prints review to stderr and exits 2.
+    let review = run_cli(
+        &["--server", &url, "--key", admin, "cluster", "admit-clients"],
+        None,
+    )
+    .await;
+    assert_eq!(review.status.code(), Some(2));
+    let review_err = String::from_utf8_lossy(&review.stderr);
+    assert!(
+        review_err.contains(&gen2.to_string())
+            && review_err.contains("keys revoked")
+            && review_err.contains(&app_seed.public_key())
+            && review_err.contains("publish,read")
+            && review_err.contains("node 2 (destroyed)")
+            && review_err.contains("node 4 (blocked)")
+            && review_err.contains("--yes"),
+        "stderr={review_err}"
+    );
+
+    // 5. Wrong generation is refused; --dry-run succeeds without admitting;
+    //    --yes admits clients and is idempotent on repeat.
+    let wrong_gen = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "cluster",
+            "admit-clients",
+            "--generation",
+            &gen1.to_string(),
+            "--yes",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(wrong_gen.status.code(), Some(2));
+
+    let dry = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "cluster",
+            "admit-clients",
+            "--dry-run",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(dry.status.code(), Some(0));
+
+    let admit1 = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "cluster",
+            "admit-clients",
+            "--generation",
+            &gen2.to_string(),
+            "--yes",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        admit1.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&admit1.stderr)
+    );
+    let admit2 = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "cluster",
+            "admit-clients",
+            "--yes",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(admit2.status.code(), Some(0));
+
+    // 6. After admit-clients, `cluster info` text omits `clients: admins only`
+    //    (JSON has `admins_only: false`) and the non-admin client succeeds.
+    let after_info = run_cli(&["--server", &url, "--key", app, "cluster", "info"], None).await;
+    assert_eq!(
+        after_info.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&after_info.stderr)
+    );
+    let after_stdout = String::from_utf8_lossy(&after_info.stdout);
+    assert!(
+        !after_stdout.contains("clients: admins only"),
+        "stdout={after_stdout}"
+    );
+    let after_json = run_cli(
+        &["--server", &url, "--key", app, "--json", "cluster", "info"],
+        None,
+    )
+    .await;
+    assert_eq!(after_json.status.code(), Some(0));
+    let v_after: serde_json::Value = serde_json::from_slice(&after_json.stdout).expect("json");
+    assert_eq!(v_after["admins_only"], false);
 
     handle.shutdown();
     task.await.expect("stopped");

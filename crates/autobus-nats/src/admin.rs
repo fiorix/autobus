@@ -611,6 +611,10 @@ pub struct ClusterInfoResponse {
     pub node_count: usize,
     /// Active join tokens still able to admit.
     pub active_tokens: usize,
+    /// `true` after cluster recovery while only admin keys are admitted,
+    /// until an admin runs `cluster admit-clients`.
+    #[serde(default)]
+    pub admins_only: bool,
 }
 
 /// Builds a [`ClusterInfoResponse`] directly from an applied [`RegistryView`].
@@ -667,6 +671,7 @@ pub fn build_cluster_info(view: &RegistryView) -> ClusterInfoResponse {
         rebalance,
         node_count: view.nodes.len(),
         active_tokens: view.tokens.len(),
+        admins_only: view.cluster.admins_only,
     }
 }
 
@@ -1457,6 +1462,57 @@ pub struct ClusterCancelVotersResponse {
     pub requested: u64,
 }
 
+/// JSON request payload for `$AB.API.CLUSTER.ADMIT_CLIENTS`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterAdmitClientsRequest {
+    /// Active recovery generation (32 lowercase hex characters) reviewed by the
+    /// operator. When omitted, the edge reads `view.active_generation()` from
+    /// `Backend::registry()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
+    /// When `true`, rehearse the command via `Backend::rehearse` without
+    /// proposing any change.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Validated fields extracted from [`ClusterAdmitClientsRequest`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ParsedClusterAdmitClients {
+    /// Optional caller-supplied recovery generation.
+    pub generation: Option<GenerationId>,
+    /// Whether to rehearse without proposing.
+    pub dry_run: bool,
+}
+
+impl ClusterAdmitClientsRequest {
+    /// Validates `generation` (when present) as 32 lowercase hex digits.
+    pub fn parse_and_validate(&self) -> Result<ParsedClusterAdmitClients, String> {
+        let generation = match self.generation.as_deref() {
+            Some(raw) => Some(
+                raw.parse::<GenerationId>()
+                    .map_err(|_| "generation must be 32 lowercase hex digits".to_owned())?,
+            ),
+            None => None,
+        };
+        Ok(ParsedClusterAdmitClients {
+            generation,
+            dry_run: self.dry_run,
+        })
+    }
+}
+
+/// JSON reply payload for `$AB.API.CLUSTER.ADMIT_CLIENTS`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClusterAdmitClientsResponse {
+    /// `true` when this reply came from `dry_run` (nothing was proposed or changed).
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Active recovery generation admitted (32 lowercase hex characters).
+    pub generation: String,
+}
+
 /// JSON request payload for `$AB.API.NODE.LIST`.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1530,6 +1586,10 @@ pub struct NodeInfo {
     /// Permanently banned incarnations of this node (`generation:node:slot`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub banned: Vec<String>,
+    /// Whether this node was declared destroyed in cluster recovery (cannot be
+    /// unblocked; a replacement joins with a fresh identity).
+    #[serde(default)]
+    pub destroyed: bool,
 }
 
 /// JSON reply payload for `$AB.API.NODE.LIST`.
@@ -1687,6 +1747,7 @@ fn build_node_info(view: &RegistryView, node_id: NodeId, node: &NodeView) -> Nod
         voter: view.cluster.voters.contains(&node.replica),
         suspected_by,
         banned: node.banned.iter().map(ToString::to_string).collect(),
+        destroyed: view.cluster.destroyed.contains(&node_id),
     }
 }
 
@@ -3064,11 +3125,11 @@ pub struct ForceEndPlanExcluded {
     pub epoch: u32,
     /// Lifecycle phase (`"closing"`, `"fenced"`, `"decided"`, or `"recovered"`).
     pub phase: String,
-    /// Machine-readable exclusion reason (`"no_fence"`, `"has_ordinary_path"`,
-    /// `"needs_other_members"`, `"needs_other_holders"`, `"already_reported"`,
-    /// `"needs_replacement_storage"`, `"awaiting_stop"`, `"recovery_searching"`,
-    /// `"no_holder_on_record"`, `"review_refused"`, `"missing_decision"`,
-    /// `"decision_version_overflow"`).
+    /// Machine-readable exclusion reason (`"no_fence"`, `"already_destroyed"`,
+    /// `"has_ordinary_path"`, `"needs_other_members"`, `"needs_other_holders"`,
+    /// `"already_reported"`, `"needs_replacement_storage"`, `"awaiting_stop"`,
+    /// `"recovery_searching"`, `"no_holder_on_record"`, `"review_refused"`,
+    /// `"missing_decision"`, `"decision_version_overflow"`).
     pub reason: String,
     /// Human-readable explanation of why this epoch was excluded.
     pub detail: String,
@@ -3120,7 +3181,8 @@ fn format_core_offset_ranges(ranges: &[OffsetRange]) -> String {
 }
 
 fn node_can_keep_data(view: &RegistryView, epoch: &EpochView, id: NodeId, n: &NodeView) -> bool {
-    matches!(n.state, NodeState::Active | NodeState::Draining)
+    !view.cluster.destroyed.contains(&id)
+        && matches!(n.state, NodeState::Active | NodeState::Draining)
         && (epoch.replica(id).is_some() || n.roles.contains(Roles::STORAGE))
         && view
             .incarnation(id)
@@ -3187,7 +3249,9 @@ pub fn build_force_end_plan(
         .nodes
         .iter()
         .filter(|(id, n)| {
-            n.up && matches!(n.state, NodeState::Active | NodeState::Draining)
+            !view.cluster.destroyed.contains(id)
+                && n.up
+                && matches!(n.state, NodeState::Active | NodeState::Draining)
                 && view.incarnation(**id).is_some_and(|boot| {
                     !view.is_banned(boot) && active_gen.is_none_or(|g| boot.generation == g)
                 })
@@ -3416,6 +3480,17 @@ pub fn build_force_end_plan(
 
             match epoch.phase {
                 Phase::Closing => {
+                    if view.cluster.destroyed.contains(&destroyed.node) {
+                        shard_excluded.push(ForceEndPlanExcluded {
+                            generation: gen_str,
+                            shard: shard_id,
+                            epoch: epoch_num,
+                            phase: phase_str(Phase::Closing).to_owned(),
+                            reason: "already_destroyed".to_owned(),
+                            detail: "node was already declared destroyed in cluster recovery; ordinary recovery does not wait for it".to_owned(),
+                        });
+                        continue;
+                    }
                     shard_excluded.push(ForceEndPlanExcluded {
                         generation: gen_str,
                         shard: shard_id,
@@ -3426,6 +3501,17 @@ pub fn build_force_end_plan(
                     });
                 }
                 Phase::Fenced => {
+                    if view.cluster.destroyed.contains(&destroyed.node) {
+                        shard_excluded.push(ForceEndPlanExcluded {
+                            generation: gen_str,
+                            shard: shard_id,
+                            epoch: epoch_num,
+                            phase: phase_str(Phase::Fenced).to_owned(),
+                            reason: "already_destroyed".to_owned(),
+                            detail: "node was already declared destroyed in cluster recovery; ordinary recovery does not wait for it".to_owned(),
+                        });
+                        continue;
+                    }
                     if epoch
                         .evidence_of(destroyed.node)
                         .is_some_and(|m| m.tail.is_some())
@@ -3442,6 +3528,7 @@ pub fn build_force_end_plan(
                     }
                     let has_surviving_clean = epoch.replicas.iter().any(|m| {
                         m.node != destroyed.node
+                            && !view.cluster.destroyed.contains(&m.node)
                             && epoch
                                 .evidence_of(m.node)
                                 .and_then(|e| e.tail.as_ref())
@@ -3461,7 +3548,7 @@ pub fn build_force_end_plan(
                         });
                         continue;
                     }
-                    match epoch.review(&gone_set, view.active_generation()) {
+                    match view.review(epoch, &gone_set) {
                         Ok(reviewed) => {
                             let surviving_ranges: Vec<OffsetRangeInfo> =
                                 retained(Offset::ZERO, reviewed.end, &reviewed.losses)
@@ -3603,6 +3690,7 @@ pub fn build_force_end_plan(
                         .iter()
                         .filter(|m| {
                             m.node != destroyed.node
+                                && !view.cluster.destroyed.contains(&m.node)
                                 && view.nodes.get(&m.node).is_some_and(|n| {
                                     matches!(n.state, NodeState::Active | NodeState::Draining)
                                         && view
@@ -3617,6 +3705,7 @@ pub fn build_force_end_plan(
                         .filter(|(id, n)| {
                             let id = **id;
                             id != destroyed.node
+                                && !view.cluster.destroyed.contains(&id)
                                 && epoch.replica(id).is_none()
                                 && n.state == NodeState::Active
                                 && n.weight > 0
@@ -3915,7 +4004,7 @@ pub fn build_force_end_review(
     let gone_strings: Vec<String> = parsed.gone.iter().map(ToString::to_string).collect();
 
     match epoch.phase {
-        Phase::Fenced => match epoch.review(&gone_nodes, view.active_generation()) {
+        Phase::Fenced => match view.review(epoch, &gone_nodes) {
             Ok(reviewed) => Ok(ShardForceEndResponse {
                 dry_run: true,
                 shard: parsed.key.shard.0,
@@ -5719,6 +5808,8 @@ mod tests {
                 cluster_version: 1,
                 generations: vec![gen1, gen2],
                 begins: vec![Slot(0), Slot(1)],
+                destroyed: BTreeSet::new(),
+                admins_only: false,
                 shard_count: 3,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,
@@ -7767,6 +7858,8 @@ mod tests {
                 cluster_version: 1,
                 generations: vec![gen2],
                 begins: vec![Slot(0)],
+                destroyed: BTreeSet::new(),
+                admins_only: false,
                 shard_count: 6,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,
@@ -8325,6 +8418,8 @@ mod tests {
                 cluster_version: 1,
                 generations: vec![gen2],
                 begins: vec![Slot(0)],
+                destroyed: BTreeSet::new(),
+                admins_only: false,
                 shard_count: 4,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,
@@ -8574,6 +8669,8 @@ mod tests {
                 cluster_version: 1,
                 generations: vec![gen2],
                 begins: vec![Slot(0)],
+                destroyed: BTreeSet::new(),
+                admins_only: false,
                 shard_count: 1,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,
@@ -9249,6 +9346,8 @@ mod tests {
                 cluster_version: 1,
                 generations: vec![gen2],
                 begins: vec![Slot(0)],
+                destroyed: BTreeSet::new(),
+                admins_only: false,
                 shard_count: 4,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,
@@ -10870,6 +10969,8 @@ mod tests {
                 cluster_version: 1,
                 generations: vec![gen1, gen2],
                 begins: vec![Slot(0), Slot(50)],
+                destroyed: BTreeSet::new(),
+                admins_only: false,
                 shard_count: 2,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,
@@ -11120,7 +11221,10 @@ mod tests {
                             reported_by: Some(Slot(56)),
                         },
                     ],
-                    stop: Some(StopEvidence::Recovery { generation: gen2 }),
+                    stop: Some(StopEvidence::Recovery {
+                        generation: gen2,
+                        was_open: false,
+                    }),
                     ..EpochEvidence::default()
                 }),
             })],
@@ -11193,7 +11297,10 @@ mod tests {
                             reported_by: Some(Slot(56)),
                         },
                     ],
-                    stop: Some(StopEvidence::Recovery { generation: gen2 }),
+                    stop: Some(StopEvidence::Recovery {
+                        generation: gen2,
+                        was_open: false,
+                    }),
                     ..EpochEvidence::default()
                 }),
             })],
@@ -11216,6 +11323,8 @@ mod tests {
                 cluster_version: 1,
                 generations: vec![gen1, gen2],
                 begins: vec![Slot(0), Slot(50)],
+                destroyed: BTreeSet::new(),
+                admins_only: false,
                 shard_count: 2,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,
@@ -11457,7 +11566,10 @@ mod tests {
                             reported_by: Some(Slot(31)),
                         },
                     ],
-                    stop: Some(StopEvidence::Recovery { generation: gen2 }),
+                    stop: Some(StopEvidence::Recovery {
+                        generation: gen2,
+                        was_open: false,
+                    }),
                     ..EpochEvidence::default()
                 }),
             })],
@@ -11512,7 +11624,10 @@ mod tests {
                         },
                         MemberEvidence::default(),
                     ],
-                    stop: Some(StopEvidence::Recovery { generation: gen2 }),
+                    stop: Some(StopEvidence::Recovery {
+                        generation: gen2,
+                        was_open: false,
+                    }),
                     ..EpochEvidence::default()
                 }),
             })],
@@ -11535,6 +11650,8 @@ mod tests {
                 cluster_version: 1,
                 generations: vec![gen1, gen2],
                 begins: vec![Slot(0), Slot(50)],
+                destroyed: BTreeSet::new(),
+                admins_only: false,
                 shard_count: 2,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,
@@ -11821,7 +11938,10 @@ mod tests {
                 },
             ],
             true,
-            Some(StopEvidence::Recovery { generation: gen2 }),
+            Some(StopEvidence::Recovery {
+                generation: gen2,
+                was_open: false,
+            }),
         );
 
         // Shard 1: running-generation recovered epoch with stopped=false ->
@@ -11873,7 +11993,10 @@ mod tests {
                 },
             ],
             true,
-            Some(StopEvidence::Recovery { generation: gen2 }),
+            Some(StopEvidence::Recovery {
+                generation: gen2,
+                was_open: false,
+            }),
         );
 
         // Shard 3: running-generation recovered epoch (stopped=false) where node 2 and
@@ -11927,7 +12050,10 @@ mod tests {
                 range: range(1, 20),
             }],
             true,
-            Some(StopEvidence::Recovery { generation: gen2 }),
+            Some(StopEvidence::Recovery {
+                generation: gen2,
+                was_open: false,
+            }),
         );
 
         // Shard 5: five healthy/out-of-scope recovered epochs that must emit ZERO
@@ -12012,7 +12138,10 @@ mod tests {
                 },
             ],
             true,
-            Some(StopEvidence::Recovery { generation: gen2 }),
+            Some(StopEvidence::Recovery {
+                generation: gen2,
+                was_open: false,
+            }),
         );
         let s5_unrelated_unviable = mk_recovered_epoch(
             EpochKey {
@@ -12042,7 +12171,10 @@ mod tests {
                 },
             ],
             true,
-            Some(StopEvidence::Recovery { generation: gen2 }),
+            Some(StopEvidence::Recovery {
+                generation: gen2,
+                was_open: false,
+            }),
         );
         let s5_trimmed = mk_recovered_epoch(
             EpochKey {
@@ -12087,6 +12219,8 @@ mod tests {
                 cluster_version: 1,
                 generations: vec![gen1, gen2],
                 begins: vec![Slot(0), Slot(50)],
+                destroyed: BTreeSet::new(),
+                admins_only: false,
                 shard_count: 6,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,
@@ -12285,13 +12419,19 @@ mod tests {
 
         let healthy_ev = Arc::new(EpochEvidence {
             members: vec![MemberEvidence::default(); 3],
-            stop: Some(StopEvidence::Recovery { generation: gen_id }),
+            stop: Some(StopEvidence::Recovery {
+                generation: gen_id,
+                was_open: false,
+            }),
             final_commit: Some(off(100)),
             ..EpochEvidence::default()
         });
         let sole_ev = Arc::new(EpochEvidence {
             members: vec![MemberEvidence::default()],
-            stop: Some(StopEvidence::Recovery { generation: gen_id }),
+            stop: Some(StopEvidence::Recovery {
+                generation: gen_id,
+                was_open: false,
+            }),
             final_commit: Some(off(50)),
             ..EpochEvidence::default()
         });
@@ -12419,6 +12559,8 @@ mod tests {
                 cluster_version: 1,
                 generations: vec![gen_id],
                 begins: vec![Slot(0)],
+                destroyed: BTreeSet::new(),
+                admins_only: false,
                 shard_count: shards.len() as u32,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,
@@ -12582,5 +12724,498 @@ mod tests {
             }
             other => panic!("expected TooLarge, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn destroyed_nodes_cut_off_was_open_admit_clients_and_info_flags() {
+        use autobus_core::id::{ClusterId, NodeKey, ReplicaId};
+        use autobus_core::registry::{ClusterView, EpochEvidence, MemberEvidence};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        // 1. ClusterAdmitClientsRequest validation.
+        let gen1 = GenerationId([0x81; 16]);
+        let gen2 = GenerationId([0x82; 16]);
+        let ok_none = ClusterAdmitClientsRequest::default()
+            .parse_and_validate()
+            .expect("empty admit-clients request");
+        assert_eq!(ok_none.generation, None);
+        assert!(!ok_none.dry_run);
+        let ok_some = ClusterAdmitClientsRequest {
+            generation: Some(gen2.to_string()),
+            dry_run: true,
+        }
+        .parse_and_validate()
+        .expect("valid generation");
+        assert_eq!(ok_some.generation, Some(gen2));
+        assert!(ok_some.dry_run);
+        let bad = ClusterAdmitClientsRequest {
+            generation: Some("not-hex".into()),
+            dry_run: false,
+        }
+        .parse_and_validate()
+        .expect_err("bad hex must fail");
+        assert!(bad.contains("32 lowercase hex"), "err={bad}");
+
+        let off = |n: u64| Offset::new(n).expect("offset");
+        let range = |a: u64, b: u64| OffsetRange::new(off(a), off(b)).expect("range");
+        let inc = |g: GenerationId, node: u64, slot: u64| Incarnation {
+            generation: g,
+            node: NodeId(node),
+            boot_slot: Slot(slot),
+        };
+        let mk_clean_tail = |tail: u64| TailReport {
+            clean: true,
+            floor: Offset::ZERO,
+            tail: off(tail),
+            beyond: Vec::new(),
+            unavailable: Vec::new(),
+            committed: off(tail / 2),
+            retained_bytes: tail * 100,
+            newest_ms: 0,
+        };
+        let mk_node = |id: u64, boot_slot: u64, up: bool, state: NodeState| NodeView {
+            replica: ReplicaId(id as u32),
+            rebind: None,
+            key: NodeKey([id as u8; 32]),
+            url: format!("wss://n{id}.example:7422"),
+            zone: None,
+            roles: Roles::ALL,
+            weight: 10,
+            state,
+            changed: Slot(50),
+            full: false,
+            up,
+            boot: Some(Slot(boot_slot)),
+            stopped: !up,
+            suspected_by: BTreeMap::new(),
+            banned: Vec::new(),
+        };
+
+        // Node 2 is destroyed in cluster recovery (Blocked + in cluster.destroyed);
+        // Node 4 is merely Blocked (not in cluster.destroyed); Nodes 1 and 3 are live.
+        let n1_g1 = inc(gen1, 1, 11);
+        let n2_g1 = inc(gen1, 2, 12);
+        let n3_g1 = inc(gen1, 3, 13);
+        let n4_g2 = inc(gen2, 4, 54);
+        let mut nodes = BTreeMap::new();
+        nodes.insert(NodeId(1), mk_node(1, 51, true, NodeState::Active));
+        nodes.insert(NodeId(2), mk_node(2, 12, false, NodeState::Blocked));
+        nodes.insert(NodeId(3), mk_node(3, 53, true, NodeState::Active));
+        nodes.insert(NodeId(4), mk_node(4, 54, false, NodeState::Blocked));
+
+        // Shard 0: cut-off Fenced epoch (was_open=true) where all members [1, 3] are clean ->
+        // review keeps full lowest clean tail (80) with NO loss.
+        let k0 = EpochKey {
+            generation: gen1,
+            shard: ShardId(0),
+            epoch: Epoch::FIRST,
+        };
+        let s0 = Arc::new(ShardView {
+            shard: ShardId(0),
+            current: None,
+            high_water: Some(Epoch::FIRST),
+            epochs: vec![Arc::new(EpochView {
+                key: k0,
+                sequencer: n1_g1,
+                replicas: vec![n1_g1, n3_g1],
+                dedup_window_ms: 120_000,
+                created: Slot(15),
+                floor: Offset::ZERO,
+                superseded: Some(Slot(50)),
+                phase: Phase::Fenced,
+                last_transition_ms: 1_000,
+                fenced: vec![NodeId(1), NodeId(3)],
+                committed_prefix: off(40),
+                durable: vec![off(40), off(40)],
+                stopped: true,
+                decision: None,
+                recovered: None,
+                locations: Vec::new(),
+                evidence: Arc::new(EpochEvidence {
+                    members: vec![
+                        MemberEvidence {
+                            fence: None,
+                            tail: Some(mk_clean_tail(100)),
+                            reported_by: Some(Slot(51)),
+                        },
+                        MemberEvidence {
+                            fence: None,
+                            tail: Some(mk_clean_tail(80)),
+                            reported_by: Some(Slot(53)),
+                        },
+                    ],
+                    stop: Some(StopEvidence::Recovery {
+                        generation: gen2,
+                        was_open: true,
+                    }),
+                    ..EpochEvidence::default()
+                }),
+            })],
+            trim: None,
+            earlier_trims: Vec::new(),
+            trim_ms: 0,
+            marks: Vec::new(),
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        });
+
+        // Shard 1: cut-off Fenced epoch (was_open=false) where all members [1, 3] are clean ->
+        // review ends at 80 with unknown tail loss 81:end.
+        let k1 = EpochKey {
+            generation: gen1,
+            shard: ShardId(1),
+            epoch: Epoch::FIRST,
+        };
+        let mut s1_ep = (*s0.epochs[0]).clone();
+        s1_ep.key = k1;
+        Arc::make_mut(&mut s1_ep.evidence).stop = Some(StopEvidence::Recovery {
+            generation: gen2,
+            was_open: false,
+        });
+        let s1 = Arc::new(ShardView {
+            shard: ShardId(1),
+            epochs: vec![Arc::new(s1_ep)],
+            ..(*s0).clone()
+        });
+
+        // Shard 2: cut-off Fenced epoch with members [1 (clean 60), 2 (in cluster.destroyed, silent),
+        // 4 (blocked, NOT in cluster.destroyed, silent)].
+        // - Plan for destroyed node 2 excludes with already_destroyed.
+        // - Plan for node 4 succeeds with gone=[node 4] WITHOUT needing node 2.
+        let k2 = EpochKey {
+            generation: gen1,
+            shard: ShardId(2),
+            epoch: Epoch::FIRST,
+        };
+        let s2 = Arc::new(ShardView {
+            shard: ShardId(2),
+            current: None,
+            high_water: Some(Epoch::FIRST),
+            epochs: vec![Arc::new(EpochView {
+                key: k2,
+                sequencer: n1_g1,
+                replicas: vec![n1_g1, n2_g1, inc(gen1, 4, 14)],
+                dedup_window_ms: 120_000,
+                created: Slot(15),
+                floor: Offset::ZERO,
+                superseded: Some(Slot(50)),
+                phase: Phase::Fenced,
+                last_transition_ms: 1_000,
+                fenced: vec![NodeId(1)],
+                committed_prefix: off(30),
+                durable: vec![off(60), Offset::ZERO, Offset::ZERO],
+                stopped: true,
+                decision: None,
+                recovered: None,
+                locations: Vec::new(),
+                evidence: Arc::new(EpochEvidence {
+                    members: vec![
+                        MemberEvidence {
+                            fence: None,
+                            tail: Some(mk_clean_tail(60)),
+                            reported_by: Some(Slot(51)),
+                        },
+                        MemberEvidence::default(),
+                        MemberEvidence::default(),
+                    ],
+                    stop: Some(StopEvidence::Recovery {
+                        generation: gen2,
+                        was_open: true,
+                    }),
+                    ..EpochEvidence::default()
+                }),
+            })],
+            trim: None,
+            earlier_trims: Vec::new(),
+            trim_ms: 0,
+            marks: Vec::new(),
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        });
+
+        // Shard 3: Closing epoch with destroyed node 2 -> plan for node 2 excludes with already_destroyed.
+        let k3 = EpochKey {
+            generation: gen1,
+            shard: ShardId(3),
+            epoch: Epoch::FIRST,
+        };
+        let s3 = Arc::new(ShardView {
+            shard: ShardId(3),
+            current: None,
+            high_water: Some(Epoch::FIRST),
+            epochs: vec![Arc::new(EpochView {
+                key: k3,
+                sequencer: n2_g1,
+                replicas: vec![n2_g1],
+                dedup_window_ms: 120_000,
+                created: Slot(15),
+                floor: Offset::ZERO,
+                superseded: Some(Slot(50)),
+                phase: Phase::Closing,
+                last_transition_ms: 1_000,
+                fenced: Vec::new(),
+                committed_prefix: Offset::ZERO,
+                durable: vec![Offset::ZERO],
+                stopped: true,
+                decision: None,
+                recovered: None,
+                locations: Vec::new(),
+                evidence: Arc::new(EpochEvidence {
+                    members: vec![MemberEvidence::default()],
+                    stop: Some(StopEvidence::Recovery {
+                        generation: gen2,
+                        was_open: true,
+                    }),
+                    ..EpochEvidence::default()
+                }),
+            })],
+            trim: None,
+            earlier_trims: Vec::new(),
+            trim_ms: 0,
+            marks: Vec::new(),
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        });
+
+        // Shard 4: Recovered epoch whose sole copy of 1..=25 is on destroyed node 2 ->
+        // declared loss of a range STILL names destroyed node 2 (both in plan and in review).
+        let k4 = EpochKey {
+            generation: gen1,
+            shard: ShardId(4),
+            epoch: Epoch::FIRST,
+        };
+        let s4 = Arc::new(ShardView {
+            shard: ShardId(4),
+            current: None,
+            high_water: Some(Epoch::FIRST),
+            epochs: vec![Arc::new(EpochView {
+                key: k4,
+                sequencer: n2_g1,
+                replicas: vec![n2_g1],
+                dedup_window_ms: 120_000,
+                created: Slot(15),
+                floor: Offset::ZERO,
+                superseded: Some(Slot(30)),
+                phase: Phase::Recovered,
+                last_transition_ms: 1_000,
+                fenced: Vec::new(),
+                committed_prefix: off(25),
+                durable: vec![off(25)],
+                stopped: true,
+                decision: Some(Decision {
+                    decided_at: Slot(32),
+                    version: 0,
+                    end: off(25),
+                    losses: Vec::new(),
+                    sources: vec![Location {
+                        node: NodeId(2),
+                        range: range(1, 25),
+                    }],
+                    retained_bytes: Some(2_500),
+                }),
+                recovered: Some(Slot(35)),
+                locations: vec![Location {
+                    node: NodeId(2),
+                    range: range(1, 25),
+                }],
+                evidence: Arc::new(EpochEvidence {
+                    members: vec![MemberEvidence::default()],
+                    stop: Some(StopEvidence::Recovery {
+                        generation: gen2,
+                        was_open: false,
+                    }),
+                    ..EpochEvidence::default()
+                }),
+            })],
+            trim: None,
+            earlier_trims: Vec::new(),
+            trim_ms: 0,
+            marks: Vec::new(),
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        });
+
+        let view = RegistryView {
+            applied: Slot(60),
+            time_ms: 100_000,
+            tick_seq: 10,
+            cluster: Arc::new(ClusterView {
+                cluster_id: ClusterId([0xcc; 16]),
+                cluster_version: 1,
+                generations: vec![gen1, gen2],
+                begins: vec![Slot(0), Slot(50)],
+                destroyed: [NodeId(2)].into_iter().collect(),
+                admins_only: true,
+                shard_count: 5,
+                max_payload: 1 << 20,
+                max_dedup_window_ms: 120_000,
+                settings: Settings::default(),
+                configured: Slot(1),
+                voters: vec![ReplicaId(1), ReplicaId(3)],
+                elected: Slot(50),
+                change: None,
+                rebalance: None,
+            }),
+            nodes: Arc::new(nodes),
+            keys: Arc::new(BTreeMap::new()),
+            tokens: Arc::new(BTreeMap::new()),
+            shards: vec![s0, s1, s2, s3, s4],
+        };
+
+        // 2. ClusterInfoResponse::admins_only and NodeInfo::destroyed.
+        let info = build_cluster_info(&view);
+        assert!(info.admins_only);
+        let info_json = serde_json::to_string(&info).expect("info json");
+        assert!(info_json.contains("\"admins_only\":true"), "{info_json}");
+
+        let node_list =
+            build_node_list(&view, &NodeListRequest::default(), 1 << 20).expect("nodes");
+        let n2_info = node_list
+            .nodes
+            .iter()
+            .find(|n| n.node_id == 2)
+            .expect("node 2");
+        let n4_info = node_list
+            .nodes
+            .iter()
+            .find(|n| n.node_id == 4)
+            .expect("node 4");
+        assert_eq!(n2_info.state, "blocked");
+        assert!(n2_info.destroyed);
+        assert_eq!(n4_info.state, "blocked");
+        assert!(!n4_info.destroyed);
+
+        // 3. Cut-off all-clean was_open=true vs was_open=false.
+        let rev0 = build_force_end_review(
+            &view,
+            &ParsedShardForceEnd {
+                request_id: None,
+                key: k0,
+                expect: ExpectedState {
+                    phase: Phase::Fenced,
+                    version: None,
+                },
+                range: None,
+                reviewed: None,
+                gone: Vec::new(),
+                reason: String::new(),
+                dry_run: true,
+            },
+        )
+        .expect("was_open=true review");
+        assert_eq!(rev0.end, Some(80));
+        assert!(rev0.losses.is_empty(), "losses={:?}", rev0.losses);
+
+        let rev1 = build_force_end_review(
+            &view,
+            &ParsedShardForceEnd {
+                request_id: None,
+                key: k1,
+                expect: ExpectedState {
+                    phase: Phase::Fenced,
+                    version: None,
+                },
+                range: None,
+                reviewed: None,
+                gone: Vec::new(),
+                reason: String::new(),
+                dry_run: true,
+            },
+        )
+        .expect("was_open=false review");
+        assert_eq!(rev1.end, Some(80));
+        assert_eq!(
+            rev1.losses,
+            vec![LossRangeInfo {
+                first: 81,
+                last: None,
+            }]
+        );
+
+        // 4. Destroyed-node plan scoping:
+        //    - For destroyed node 2: shard 2 (Fenced) and shard 3 (Closing) are excluded
+        //      as already_destroyed; shard 4 (Recovered range) STILL enters the plan.
+        let plan2 = build_force_end_plan(
+            &view,
+            &ParsedShardForceEndPlan {
+                destroyed_node: n2_g1,
+                after_shard: None,
+            },
+            1 << 20,
+        )
+        .expect("plan2");
+        assert_eq!(plan2.entries.len(), 1, "entries={:?}", plan2.entries);
+        assert_eq!(plan2.entries[0].shard, 4);
+        assert_eq!(plan2.entries[0].expected_state, "recovered");
+        assert_eq!(
+            plan2.entries[0].loss_range,
+            Some(OffsetRangeInfo { first: 1, last: 25 })
+        );
+        assert_eq!(plan2.entries[0].gone, vec![n2_g1.to_string()]);
+        assert_eq!(plan2.excluded.len(), 2, "excluded={:?}", plan2.excluded);
+        assert_eq!(plan2.excluded[0].shard, 2);
+        assert_eq!(plan2.excluded[0].reason, "already_destroyed");
+        assert_eq!(plan2.excluded[1].shard, 3);
+        assert_eq!(plan2.excluded[1].reason, "already_destroyed");
+
+        //    - For non-destroyed blocked node 4: shard 2 Fenced succeeds with ONLY node 4
+        //      in gone (view.review automatically gives up destroyed node 2).
+        let plan4 = build_force_end_plan(
+            &view,
+            &ParsedShardForceEndPlan {
+                destroyed_node: n4_g2,
+                after_shard: None,
+            },
+            1 << 20,
+        )
+        .expect("plan4");
+        assert!(plan4.excluded.is_empty(), "excluded={:?}", plan4.excluded);
+        assert_eq!(plan4.entries.len(), 1);
+        assert_eq!(plan4.entries[0].shard, 2);
+        assert_eq!(plan4.entries[0].gone, vec![n4_g2.to_string()]);
+        assert_eq!(
+            plan4.entries[0].reviewed,
+            Some(ReviewedEndInfo {
+                end: 30,
+                losses: vec![LossRangeInfo {
+                    first: 31,
+                    last: None,
+                }],
+            })
+        );
+
+        // 5. Declared loss of a range on shard 4 STILL requires naming destroyed node 2.
+        let range_missing = build_force_end_review(
+            &view,
+            &ParsedShardForceEnd {
+                request_id: None,
+                key: k4,
+                expect: ExpectedState {
+                    phase: Phase::Recovered,
+                    version: Some(0),
+                },
+                range: Some(range(1, 25)),
+                reviewed: None,
+                gone: Vec::new(),
+                reason: String::new(),
+                dry_run: true,
+            },
+        );
+        assert_eq!(
+            range_missing,
+            Err(ForceEndReviewError::MissingGone {
+                range_form: true,
+                missing: vec![MissingGoneNode {
+                    node: NodeId(2),
+                    up: false,
+                    down_boot: Some(n2_g1.to_string()),
+                }],
+            })
+        );
     }
 }

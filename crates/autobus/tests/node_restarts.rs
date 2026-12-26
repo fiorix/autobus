@@ -15,6 +15,7 @@
 //! `cargo test -p autobus --test node_restarts -- --ignored`.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -337,8 +338,8 @@ fn refused_with(data: &Path, extra: &[&str]) -> String {
         }
         if started.elapsed() > Duration::from_secs(20) {
             let _ = child.kill();
-            let _ = child.wait();
-            panic!("the node kept running where it should have refused to start");
+            let out = child.wait_with_output().expect("its output");
+            panic!("it still runs: {}", String::from_utf8_lossy(&out.stderr));
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -719,6 +720,7 @@ fn an_admin_key_left_with_a_voter_counts_from_its_next_start_and_once() {
 
 // A second node for the cluster in `dir`, and its URL.
 fn join(dir: &Path, client: &Client) -> (PathBuf, String) {
+    client.look(1, &|node| node["up"] == true);
     let token = client.run(&["token", "create", "--ttl", "10m", "--uses", "1"]);
     assert!(token.status.success(), "{token:?}");
     let token_file = dir.join("token");
@@ -746,7 +748,7 @@ fn copy(from: &Path, to: &Path) -> PathBuf {
 
 #[test]
 #[ignore = "needs real files under the target directory and free ports"]
-fn a_copy_of_a_node_does_not_start_while_the_original_answers() {
+fn a_copy_of_a_node_does_not_start_whether_the_original_answers_or_not() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("node-copy-{}", std::process::id()));
     let (first, client) = cluster(&dir);
@@ -788,8 +790,109 @@ fn a_copy_of_a_node_does_not_start_while_the_original_answers() {
         body: body.to_owned(),
     });
     assert_eq!(through.read_all(), items);
+
+    // Nobody answers there any more, and it is still no more than a copy.
+    two.stop_gracefully();
+    for _ in 0..2 {
+        let why = refused_with(&twin, &[]);
+        assert!(why.contains("has started as this node"), "{why}");
+    }
+    let two = Node::start(&second);
+    let is_after = |last: &serde_json::Value| {
+        client.look(2, &|node| node["up"] == true && node["boot_slot"] != *last)
+    };
+    let known = is_after(&known[1])["boot_slot"].clone();
+    assert_eq!(through.read_all(), items);
+    // Its store knows of this start, so what says that it may not is gone. A
+    // store that is set back alone is not let in by it.
+    let started = Instant::now();
+    while second.join("starts").exists() {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(50));
+    }
+    // The original goes on after it was killed as well.
+    two.kill();
+    let two = Node::start(&second);
+    is_after(&known);
     two.stop_gracefully();
     one.stop_gracefully();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Two histories of one cluster: its only voter was set back to a copy after
+// the other node had heard of a later start.
+#[test]
+#[ignore = "needs real files under the target directory and free ports"]
+fn a_node_does_not_go_on_from_a_snapshot_of_another_history() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("node-histories-{}", std::process::id()));
+    let (first, client) = cluster(&dir);
+    let one = Node::start(&first);
+    let (second, url) = join(&dir, &client);
+    let through = Client {
+        server: url,
+        key: client.key.clone(),
+    };
+    let two = Node::start(&second);
+    let known = through.look(1, &|node| node["up"] == true)["boot_slot"].clone();
+    client.look(2, &|node| node["up"] == true);
+    one.stop_gracefully();
+    let earlier = copy(&first, &dir.join("earlier"));
+    let one = Node::start(&first);
+    through.look(1, &|node| node["up"] == true && node["boot_slot"] != known);
+    two.kill();
+    one.kill();
+
+    // More happens in the other history than the node has seen in this one.
+    let one = Node::start(&earlier);
+    client.look(1, &|node| node["up"] == true);
+    for _ in 0..8 {
+        let token = client.run(&["token", "create", "--ttl", "10m", "--uses", "1"]);
+        assert!(token.status.success(), "{token:?}");
+    }
+    one.stop_gracefully();
+
+    let recover = |what: &str, args: &[&dyn AsRef<OsStr>]| {
+        let mut command = Command::new(BIN);
+        command.args(["local", "recover-cluster", what]);
+        command.args(args.iter().map(AsRef::as_ref));
+        let out = command.output().expect("it runs");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let made_of = |voter: &Path, name: &str| {
+        let (snapshot, bundle) = (dir.join(format!("{name}.snapshot")), dir.join(name));
+        let exported = Command::new(BIN)
+            .args(["local", "snapshot-export", "--data"])
+            .arg(voter)
+            .arg("--out")
+            .arg(&snapshot)
+            .output()
+            .expect("export runs");
+        assert!(exported.status.success(), "{exported:?}");
+        let args: [&dyn AsRef<OsStr>; 8] = [
+            &"--data",
+            &voter,
+            &"--snapshot",
+            &snapshot,
+            &"--voters",
+            &"1",
+            &"--out",
+            &bundle,
+        ];
+        let (made, why) = recover("prepare", &args);
+        assert!(made, "{why}");
+        bundle
+    };
+    let other = made_of(&earlier, "other");
+    let (installed, why) = recover("install", &[&"--data", &second, &"--bundle", &other]);
+    assert!(!installed);
+    assert!(why.contains("different starts of node 1"), "{why}");
+    let own = made_of(&first, "own");
+    let (installed, why) = recover("install", &[&"--data", &second, &"--bundle", &own]);
+    assert!(installed, "{why}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

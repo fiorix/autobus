@@ -384,6 +384,8 @@ fn build_rich_view() -> Arc<RegistryView> {
             cluster_version: 1,
             generations: vec![GEN1, GEN2],
             begins: vec![Slot(0), Slot(1)],
+            destroyed: std::collections::BTreeSet::new(),
+            admins_only: false,
             shard_count: 4,
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,
@@ -3801,6 +3803,8 @@ fn build_ops_view() -> RegistryView {
             cluster_version: 1,
             generations: vec![GEN2],
             begins: vec![Slot(0)],
+            destroyed: std::collections::BTreeSet::new(),
+            admins_only: false,
             shard_count: 2,
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,
@@ -7728,7 +7732,10 @@ async fn force_end_cut_off_epochs_and_non_member_declared_loss_end_to_end() {
                         reported_by: Some(Slot(53)),
                     },
                 ],
-                stop: Some(StopEvidence::Recovery { generation: gen2 }),
+                stop: Some(StopEvidence::Recovery {
+                    generation: gen2,
+                    was_open: false,
+                }),
                 ..EpochEvidence::default()
             }),
         })],
@@ -7800,7 +7807,10 @@ async fn force_end_cut_off_epochs_and_non_member_declared_loss_end_to_end() {
                         reported_by: Some(Slot(53)),
                     },
                 ],
-                stop: Some(StopEvidence::Recovery { generation: gen2 }),
+                stop: Some(StopEvidence::Recovery {
+                    generation: gen2,
+                    was_open: false,
+                }),
                 ..EpochEvidence::default()
             }),
         })],
@@ -7905,7 +7915,10 @@ async fn force_end_cut_off_epochs_and_non_member_declared_loss_end_to_end() {
                         reported_by: Some(Slot(31)),
                     },
                 ],
-                stop: Some(StopEvidence::Recovery { generation: gen2 }),
+                stop: Some(StopEvidence::Recovery {
+                    generation: gen2,
+                    was_open: false,
+                }),
                 ..EpochEvidence::default()
             }),
         })],
@@ -7928,6 +7941,8 @@ async fn force_end_cut_off_epochs_and_non_member_declared_loss_end_to_end() {
             cluster_version: 1,
             generations: vec![gen1, gen2],
             begins: vec![Slot(0), Slot(50)],
+            destroyed: std::collections::BTreeSet::new(),
+            admins_only: false,
             shard_count: 3,
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,
@@ -8164,6 +8179,254 @@ async fn force_end_cut_off_epochs_and_non_member_declared_loss_end_to_end() {
             first: 21,
             last: Some(40),
         }]
+    );
+
+    admin_client.close().await;
+    handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+#[tokio::test]
+async fn admit_clients_admins_only_edge_behavior_and_node_destroyed_flag() {
+    use autobus_nats::{ClusterAdmitClientsRequest, NodeListRequest};
+    use tokio_tungstenite::connect_async;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let mut view = build_ops_view();
+    {
+        let cluster = Arc::make_mut(&mut view.cluster);
+        cluster.admins_only = true;
+        cluster.destroyed.insert(NodeId(2));
+        let nodes = Arc::make_mut(&mut view.nodes);
+        let n2 = nodes.get_mut(&NodeId(2)).expect("node 2");
+        n2.state = NodeState::Blocked;
+        n2.up = false;
+    }
+
+    let backend = StubBackend::new(CLUSTER, GEN2);
+    backend.set_registry_view(Some(Arc::new(view)));
+
+    let admin_seed = NKeySeed::generate_user();
+    let client_seed = NKeySeed::generate_user();
+    let unknown_seed = NKeySeed::generate_user();
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+    grant_in_view(
+        &backend,
+        client_seed.client_key(),
+        Permissions::PUBLISH.union(Permissions::READ),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let (server, handle) =
+        Server::from_listener(listener, Arc::clone(&backend), ServerConfig::default())
+            .expect("server");
+    let addr = handle.local_addr();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    let ws_url = format!("ws://{addr}");
+
+    // 1. Raw NATS WebSocket handshake while admins_only=true: a non-admin client
+    //    gets an abrupt close WITHOUT `-ERR 'Authorization Violation'` so stock
+    //    clients treat it as retryable rather than a permanent key refusal.
+    {
+        let (mut ws, _) = connect_async(&ws_url).await.expect("ws connect");
+        let mut parser = autobus_nats::ServerParser::new(4096, 65_536);
+        let info = match next_op(&mut ws, &mut parser).await {
+            ServerOp::Info(info) => info,
+            other => panic!("expected INFO, got {other:?}"),
+        };
+        let nonce = info.nonce.expect("nonce");
+        let sig = client_seed.sign_nonce(&nonce).expect("sign");
+        let connect = autobus_nats::proto::ConnectInfo {
+            verbose: false,
+            pedantic: false,
+            nkey: Some(client_seed.public_key()),
+            sig: Some(sig),
+            headers: true,
+            name: Some("stock-client".into()),
+            lang: Some("test".into()),
+            version: Some("1".into()),
+            protocol: Some(1),
+            echo: Some(false),
+            no_responders: Some(true),
+        };
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&autobus_nats::proto::encode_connect(&connect));
+        wire.extend_from_slice(&autobus_nats::proto::encode_ping());
+        ws.send(Message::Binary(wire.into()))
+            .await
+            .expect("send connect");
+        let closed_without_err = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(frame) = ws.next().await {
+                match frame {
+                    Ok(Message::Close(_)) | Err(_) => return true,
+                    Ok(Message::Binary(data)) => {
+                        panic!(
+                            "admins_only non-admin must close without -ERR, got {:?}",
+                            String::from_utf8_lossy(&data)
+                        );
+                    }
+                    Ok(_) => {}
+                }
+            }
+            true
+        })
+        .await
+        .expect("close timeout");
+        assert!(closed_without_err);
+    }
+
+    // 2. Client::connect sees Disconnected (retryable), NOT Auth, for both a
+    //    valid non-admin key and an unknown key while admins_only=true.
+    let non_admin_err = Client::connect(ClientConfig {
+        servers: vec![ws_url.clone()],
+        seed: client_seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(3),
+        verbose: false,
+    })
+    .await
+    .err()
+    .expect("non-admin blocked while admins_only");
+    assert!(
+        matches!(non_admin_err, ClientError::Disconnected(_)),
+        "expected Disconnected (retryable), got {non_admin_err:?}"
+    );
+    let unknown_err = Client::connect(ClientConfig {
+        servers: vec![ws_url.clone()],
+        seed: unknown_seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(3),
+        verbose: false,
+    })
+    .await
+    .err()
+    .expect("unknown key waits while admins_only");
+    assert!(
+        matches!(unknown_err, ClientError::Disconnected(_)),
+        "expected Disconnected (retryable) while admins_only, got {unknown_err:?}"
+    );
+
+    // 3. Admin connects cleanly, sees admins_only=true in INFO and destroyed=true
+    //    on node 2 in NODE.LIST.
+    let admin_client = Client::connect(ClientConfig {
+        servers: vec![ws_url.clone()],
+        seed: admin_seed,
+        ca_pem: None,
+        request_timeout: Duration::from_secs(5),
+        verbose: false,
+    })
+    .await
+    .expect("admin connects during admins_only");
+
+    let info_before = admin_client.cluster_info().await.expect("info");
+    assert!(info_before.admins_only);
+
+    let nodes = admin_client
+        .node_list(&NodeListRequest::default())
+        .await
+        .expect("node list");
+    let n2 = nodes.nodes.iter().find(|n| n.node_id == 2).expect("node 2");
+    let n1 = nodes.nodes.iter().find(|n| n.node_id == 1).expect("node 1");
+    assert!(n2.destroyed);
+    assert!(!n1.destroyed);
+
+    // 4. ADMIT_CLIENTS refuses a stale/wrong generation, rehearses dry_run
+    //    without changing state, admits on active generation, and is idempotent.
+    let wrong_gen_err = admin_client
+        .admit_clients(&ClusterAdmitClientsRequest {
+            generation: Some(GEN1.to_string()),
+            dry_run: false,
+        })
+        .await
+        .expect_err("wrong generation must be refused");
+    assert!(
+        matches!(
+            wrong_gen_err,
+            ClientError::Server(ref env)
+                if env.error.code == 400 && env.error.reason == "invalid_request"
+        ),
+        "err={wrong_gen_err:?}"
+    );
+
+    let dry = admin_client
+        .admit_clients(&ClusterAdmitClientsRequest {
+            generation: Some(GEN2.to_string()),
+            dry_run: true,
+        })
+        .await
+        .expect("dry run admit");
+    assert!(dry.dry_run);
+    assert_eq!(dry.generation, GEN2.to_string());
+    assert!(
+        admin_client
+            .cluster_info()
+            .await
+            .expect("info after dry")
+            .admins_only
+    );
+
+    let admitted = admin_client
+        .admit_clients(&ClusterAdmitClientsRequest {
+            generation: Some(GEN2.to_string()),
+            dry_run: false,
+        })
+        .await
+        .expect("admit clients");
+    assert!(!admitted.dry_run);
+    assert_eq!(admitted.generation, GEN2.to_string());
+    assert!(
+        !admin_client
+            .cluster_info()
+            .await
+            .expect("info after admit")
+            .admins_only
+    );
+
+    // Second call is idempotent (done twice is done once).
+    let admitted_again = admin_client
+        .admit_clients(&ClusterAdmitClientsRequest {
+            generation: None,
+            dry_run: false,
+        })
+        .await
+        .expect("idempotent second admit");
+    assert_eq!(admitted_again.generation, GEN2.to_string());
+
+    // 5. After admit-clients, the non-admin client connects cleanly while an
+    //    unknown key now receives a permanent Auth refusal.
+    let regular_client = Client::connect(ClientConfig {
+        servers: vec![ws_url.clone()],
+        seed: client_seed,
+        ca_pem: None,
+        request_timeout: Duration::from_secs(5),
+        verbose: false,
+    })
+    .await
+    .expect("non-admin connects after admit-clients");
+    assert!(
+        !regular_client
+            .cluster_info()
+            .await
+            .expect("regular info")
+            .admins_only
+    );
+    regular_client.close().await;
+
+    let unknown_after = Client::connect(ClientConfig {
+        servers: vec![ws_url],
+        seed: unknown_seed,
+        ca_pem: None,
+        request_timeout: Duration::from_secs(3),
+        verbose: false,
+    })
+    .await
+    .err()
+    .expect("unknown key refused after admit-clients");
+    assert!(
+        matches!(unknown_after, ClientError::Auth(_)),
+        "expected permanent Auth refusal after admit-clients, got {unknown_after:?}"
     );
 
     admin_client.close().await;

@@ -33,6 +33,8 @@ pub(super) struct Contact {
     /// Numbers the proposals of this process, its client's and its own.
     pub next_proposal: Arc<AtomicU64>,
     owed: Vec<Owed>,
+    /// Whether the client was told last that new connections reach nobody.
+    dials_nobody: bool,
     /// The latest slot that each other node said to have applied. What it
     /// said once holds for good, because it was durable there.
     applied: BTreeMap<NodeId, Slot>,
@@ -167,6 +169,11 @@ impl<F: Files> Engine<F> {
         let commands = self.contact.liveness.poll(self.now, me, &view);
         for commands in commands.chunks(MAX_REPORTS) {
             self.report(me, &view, commands.to_vec());
+        }
+        let nobody = self.contact.liveness.reaches().map(|reaches| !reaches);
+        if let Some(nobody) = nobody.filter(|now| *now != self.contact.dials_nobody) {
+            self.contact.dials_nobody = nobody;
+            events.push(RegistryEvent::DialsNobody(nobody));
         }
     }
 

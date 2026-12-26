@@ -25,6 +25,7 @@ pub(crate) fn join_applied<'a>(
             }
             // They mean the same whatever state is known by then.
             RegistryEvent::Leads(_)
+            | RegistryEvent::DialsNobody(_)
             | RegistryEvent::ProbeNode { .. }
             | RegistryEvent::Refused { .. } => {}
             // And whether voters hold all depends on who votes, so it stays
