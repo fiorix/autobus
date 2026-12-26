@@ -290,6 +290,32 @@ fn who_is_busy_with_another_count_is_asked_again() {
 }
 
 #[test]
+fn a_node_waits_for_its_own_store_if_nobody_else_can_say_it() {
+    let (mut cluster, members, _) = with_an_outsider();
+    cluster
+        .publish(members[0], "orders", None)
+        .expect("acknowledged");
+    cluster.pass(1_000);
+    for other in (1..=4).filter(|node| *node != members[1]) {
+        cluster.cut(members[1], other);
+    }
+    cluster.core(members[1]).store_mut().busy_with_counts = true;
+    let about = About::Queue(queue("orders"), None);
+    cluster.core(members[1]).count(5, about);
+    for _ in 0..30 {
+        cluster.pass(10);
+    }
+    assert!(cluster.core(members[1]).take_counts().is_empty());
+    cluster.core(members[1]).store_mut().busy_with_counts = false;
+    let (result, waited) = cluster.count_ends(members[1]);
+    let Ok(Counted::Queue(info)) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!((info.records, info.uncounted), (1, 0));
+    assert!(waited <= 50, "{waited} ms more");
+}
+
+#[test]
 fn a_node_with_the_start_of_an_epoch_asks_another_for_the_rest() {
     let (mut cluster, members, _) = with_an_outsider();
     for _ in 0..3 {
