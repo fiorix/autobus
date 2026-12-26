@@ -460,13 +460,14 @@ impl Coordinator {
                 let overruled = Self::overruled(&self.view, &answer);
                 if let Some(recovery) = self.recoveries.get_mut(&answer.fence.key) {
                     // Answers can overtake each other. A later boot has seen
-                    // the store since, and a member that reported dirty
-                    // never becomes clean.
+                    // the store since, and one that reported dirty never
+                    // becomes clean.
                     let boot = answer.fence.answered_by.boot_slot;
                     let clean = answer.tail.as_ref().is_some_and(|tail| tail.clean);
                     let earlier = recovery.answers.get(&node).is_some_and(|known| {
                         let dirty = known.tail.as_ref().is_some_and(|tail| !tail.clean);
-                        boot < known.fence.answered_by.boot_slot || (dirty && clean)
+                        let by = known.fence.answered_by.boot_slot;
+                        boot < by || (boot == by && dirty && clean)
                     });
                     if !overruled && !earlier {
                         recovery.first_receipt_at.get_or_insert(now);
@@ -1307,15 +1308,17 @@ impl Coordinator {
         };
         // The handoff in one step takes every member's own clean answer,
         // and nobody verifies anything after it, so none of them may lack
-        // anything through the end. One of a boot that is over says nothing
-        // of what the store has now, and what is on a node that was blocked
-        // or removed is no copy for anybody.
+        // anything through the end, and there may be no loss to tell of. One
+        // of a boot that is over says nothing of what the store has now, and
+        // what is on a node that was blocked or removed is no copy for
+        // anybody.
         let clean_here = answers
             .iter()
             .filter(|answer| {
                 let node = self.view.nodes.get(&answer.fence.member.node);
                 let holds_all = |tail: &TailReport| {
-                    tail.clean && end.as_ref().is_some_and(|end| end.end <= tail.tail)
+                    let end = end.as_ref().filter(|end| end.losses.is_empty());
+                    tail.clean && end.is_some_and(|end| end.end <= tail.tail)
                 };
                 answer.tail.as_ref().is_some_and(holds_all)
                     && self.is_from_now(answer)
@@ -2323,6 +2326,8 @@ mod tests {
             answer_since(2, true, 100),
             answer_since(3, true, 100),
         ];
+        assert_eq!(ends(&all), "decided");
+        all[0] = answer_since(1, true, 99);
         assert_eq!(ends(&all), "decided");
         all[0] = answer_since(1, true, 100);
         assert_eq!(ends(&all), "in one step");

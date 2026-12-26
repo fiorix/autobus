@@ -2535,6 +2535,26 @@ impl Cluster {
         self.nodes().filter(holds).collect()
     }
 
+    // Another disk with what `node` has on its own at this moment, but for
+    // what is not synced. The node runs on.
+    fn copy_of(&self, node: u64) -> Memory {
+        let copy = self.members[node as usize - 1].disk.copy();
+        copy.crash();
+        copy
+    }
+
+    // Starts to use `copy` as the disk of `node`, which does not run. What is
+    // not on it was not removed by anybody.
+    fn set_back(&mut self, node: u64, copy: Memory) {
+        let at = node as usize - 1;
+        self.members[at].disk = copy;
+        let there = self.files_of(node).into_iter();
+        let there = there.filter_map(|id| Some((id, self.file(node, id)?)));
+        let there: BTreeMap<_, _> = there.collect();
+        self.newest_file[at] = there.keys().last().copied().unwrap_or(0);
+        self.files[at] = there;
+    }
+
     fn damage_one(&mut self, node: u64, dice: &mut Dice) -> bool {
         let records = self.on_its_disk(node).len() as u64;
         records > 0 && self.damage_nth(node, dice.roll(records) as usize)
@@ -2694,7 +2714,10 @@ struct Covered {
     failed: u64,
     // Records that a bad disk lost.
     damaged: u64,
-    // Of these, the ones no other disk had, which an operator gave up.
+    // How often the disk of a node was replaced by an older copy.
+    set_back: u64,
+    // Records of a bad disk or of one that was set back that no other had, and
+    // which an operator gave up.
     given_up: u64,
     // Nodes that the voters took down for their silence.
     taken_down: u64,
@@ -3070,6 +3093,9 @@ struct Setting {
     // An operator drains nodes and takes that back, and changes settings.
     // Now and then a disk is full.
     moves: bool,
+    // One of the nodes comes back from some of its crashes with a copy of its
+    // disk from before. One that is older than the last start is refused.
+    old_disk: bool,
 }
 
 // Settings under which a schedule outlives what it published first.
@@ -3089,16 +3115,19 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
         apart,
         trims,
         moves,
+        old_disk,
     } = setting;
     let nodes = count as u64;
     let pairs: Vec<(u64, u64)> = (1..=nodes)
         .flat_map(|a| (a + 1..=nodes).map(move |b| (a, b)))
         .collect();
     let mut covered = Covered::default();
-    let bad = (damage).then_some(1 + seed % count as u64);
+    let bad = (damage || old_disk).then_some(1 + seed % count as u64);
     let mut hits = Dice(seed.wrapping_mul(0xd6e8_feb8_6659_fd93) | 1);
     let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let mut operator = Dice(seed.wrapping_mul(0xa076_1d64_78bd_642f) | 1);
+    let mut keeper = Dice(seed.wrapping_mul(0xe703_7ed1_a0b4_28db) | 1);
+    let mut kept = None;
     let mut cluster = match trims {
         true => Cluster::with(count, short_retention()),
         false => Cluster::with(count, Settings::default()),
@@ -3174,6 +3203,19 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
             }
             cluster.pass(200);
         }
+        if let Some(node) = bad.filter(|node| old_disk && cluster.running(*node))
+            && keeper.roll(8) == 0
+        {
+            // Every other time the node has noted that all is quiet.
+            if keeper.roll(2) == 0 {
+                for _ in 0..35 {
+                    cluster.pass(1_000);
+                    cluster.collect(&mut seen);
+                }
+            }
+            let runs = cluster.core(node).status() == Status::Running;
+            kept = runs.then(|| cluster.copy_of(node));
+        }
         match dice.roll(100) {
             0..=54 => {
                 let node = running[dice.roll(running.len() as u64) as usize];
@@ -3207,14 +3249,22 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
                     cluster.start(*other);
                 }
                 covered.crashes += 1;
-                if bad == Some(node) && cluster.damage_one(node, &mut hits) {
+                if damage && bad == Some(node) && cluster.damage_one(node, &mut hits) {
                     covered.damaged += 1;
+                }
+                // With the power goes every process, and it is out of date.
+                if let Some(copy) = kept.take_if(|_| power || bad == Some(node))
+                    && bad == Some(node)
+                {
+                    cluster.set_back(node, copy);
+                    covered.set_back += 1;
                 }
             }
             78..=85 if whole => {
                 let node = in_service[dice.roll(in_service.len() as u64) as usize];
                 cluster.leave(node, &mut seen);
                 covered.leaves += 1;
+                kept.take_if(|_| bad == Some(node));
             }
             86..=93 => {
                 if let Some(node) = in_service.iter().find(|node| !cluster.running(**node)) {
@@ -3401,7 +3451,7 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
         cluster.check_moved(seed);
     }
     check_served(seed, &history);
-    if !damage {
+    if bad.is_none() {
         check_disks(seed, &cluster, &history);
     }
     assert_eq!(cluster.counting, BTreeMap::new(), "seed {seed}");
@@ -5183,6 +5233,33 @@ fn random_schedules_with_an_operator_and_a_short_retention_trim_nothing_too_earl
     random_schedules(5, 20, setting);
 }
 
+// A node that is started on an older copy of its disk says what that has, as if
+// it were all. What it lacks is taken from the others, or told as lost.
+#[test]
+fn random_schedules_with_an_old_disk_lose_nothing_in_silence() {
+    let setting = Setting {
+        strict: true,
+        old_disk: true,
+        ..Setting::default()
+    };
+    random_schedules(3, 20, setting);
+    random_schedules(4, 10, setting);
+}
+
+// And the power goes for all of them at once, so that nobody is left who saw
+// what came after the copy.
+#[test]
+fn random_schedules_with_an_old_disk_and_power_cuts_lose_nothing_in_silence() {
+    let setting = Setting {
+        strict: true,
+        power: true,
+        old_disk: true,
+        ..Setting::default()
+    };
+    random_schedules(3, 20, setting);
+    random_schedules(4, 10, setting);
+}
+
 fn random_schedules(count: usize, runs: u64, setting: Setting) {
     let runs = std::env::var("AUTOBUS_RANDOM_RUNS")
         .ok()
@@ -5224,6 +5301,7 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
         total.short += covered.short;
         total.taken_down += covered.taken_down;
         total.damaged += covered.damaged;
+        total.set_back += covered.set_back;
         total.given_up += covered.given_up;
         total.apart += covered.apart;
         total.whole_counts += covered.whole_counts;
@@ -5261,6 +5339,10 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
     };
     assert!(!setting.strict || total.taken_down >= cut_off, "{total:?}");
     assert!(!setting.damage || total.damaged >= runs / 10, "{total:?}");
+    assert!(
+        !setting.old_disk || total.set_back >= runs / 10,
+        "{total:?}"
+    );
     // What is lost early in a schedule that trims is trimmed by its end.
     let gaps = setting.power && !setting.trims;
     assert!(!gaps || total.gaps >= runs / 10, "{total:?}");
