@@ -1274,6 +1274,41 @@ fn a_running_hold_is_hidden_but_not_forgotten_by_a_clean_handoff() {
 }
 
 #[test]
+fn a_loss_of_a_shorter_window_never_cuts_short_what_is_left_of_a_longer_one() {
+    let mut rig = Rig::new(3, 1, 4);
+    let first = rig.current();
+    rig.registry
+        .edit(|state| state.cluster.settings.dedup_window_ms = 5_000);
+    rig.restored = rig.registry.clone();
+    rig.reseat(&[], 0).expect("reseat");
+    let second = rig.current();
+    let lose = |rig: &mut Rig, key| {
+        let members = rig.epoch(key).replicas;
+        let tails = members
+            .iter()
+            .map(|member| (member.node.0, tail(false, 0, 0)));
+        let command = rig.decided(key, &tails.collect::<Vec<_>>());
+        rig.run(command).expect("decided");
+        let command = rig.stop(key, 0);
+        rig.run(command).expect("stopped");
+        let command = rig.recovered(key, &[]);
+        rig.run(command).expect("recovered");
+        rig.shard().id_hold.expect("a loss holds IDs back")
+    };
+    let long = lose(&mut rig, first);
+    assert_eq!(long.window_ms, 120_000);
+    // The window is over by the registry's clock, and not yet by the slowest
+    // one that a sequencer can have.
+    rig.elapse(1);
+    rig.elapse(120_000);
+    rig.reseat(&[], 0).expect("reseat");
+    assert_eq!(rig.epoch(second).dedup_window_ms, 5_000);
+    let next = lose(&mut rig, second);
+    assert!(next.since > long.since);
+    assert_eq!((next.window_ms, next.base_ms), (120_000, None));
+}
+
+#[test]
 fn receipts_must_be_current_and_match_the_decision() {
     let mut s = closing(0);
     let [a, b, c] = s.members;
