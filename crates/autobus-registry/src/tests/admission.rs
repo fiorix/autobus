@@ -96,6 +96,7 @@ fn a_token_is_created_once_by_an_admin() {
     for (command, reason) in [
         (as_stranger(&good), Rejected::NotPermitted),
         (token(5_000, 0, Roles::STORAGE), Rejected::Invalid),
+        (token(5_000, 1, Roles::NONE), Rejected::Invalid),
         (token(0, 2, Roles::STORAGE), Rejected::TokenRefused),
         (token(700, 2, Roles::STORAGE), Rejected::TokenRefused),
         (
@@ -158,7 +159,7 @@ fn a_token_is_created_once_by_an_admin() {
 fn a_token_admits_as_many_nodes_as_it_says_until_it_expires() {
     let mut rig = Rig::new(1, 1, 1);
     let refused = Err(Rejected::TokenRefused);
-    assert_eq!(rig.run(admit(2, Roles::NONE)), refused, "no such token");
+    assert_eq!(rig.run(admit(2, Roles::STORAGE)), refused, "no such token");
     rig.run(token(5_000, 2, Roles::STORAGE)).expect("created");
     assert_eq!(rig.run(admit(2, Roles::ALL)), refused, "too many roles");
     assert_eq!(rig.run(admit(2, Roles::SEQUENCER)), refused, "another role");
@@ -179,7 +180,9 @@ fn a_token_admits_as_many_nodes_as_it_says_until_it_expires() {
     assert_eq!(view.tokens[&TOKEN].uses_left, 1);
 
     // Two at once share what is left, in their order.
-    let both = vec![admit(3, Roles::NONE), admit(4, Roles::STORAGE)];
+    let nothing = Err(Rejected::Invalid);
+    assert_eq!(rig.run(admit(3, Roles::NONE)), nothing, "for no role");
+    let both = vec![admit(3, Roles::STORAGE), admit(4, Roles::STORAGE)];
     let from = Some(rig.incarnation(1));
     let outcomes = rig.entry(from, both).outcomes;
     assert_eq!(outcomes, [identity(3), refused.clone()]);

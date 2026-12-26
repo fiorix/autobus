@@ -970,7 +970,7 @@ fn restore(applied: Slot, state: crate::state::State) -> Result<Registry, Snapsh
 #[test]
 fn impossible_states_are_refused() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [Edit; 85] = [
+    let edits: [Edit; 87] = [
         |s| s.cluster.shard_count += 1,
         |s| s.cluster.settings.liveness_interval_ms = s.cluster.settings.node_timeout_ms,
         |s| s.cluster.generations.clear(),
@@ -1021,6 +1021,9 @@ fn impossible_states_are_refused() {
             s.nodes.get_mut(&NodeId(5)).expect("node").rebind = None;
         },
         |s| token_of(s).uses_left = 3,
+        // Nobody has or gets no role at all.
+        |s| token_of(s).roles = Roles::NONE,
+        |s| node_of(s).roles = Roles::NONE,
         |s| token_of(s).expires_ms = s.clock.time_ms,
         |s| token_of(s).expires_ms = s.clock.time_ms + MAX_TOKEN_LIFE_MS + 1,
         |s| s.cluster.voters.clear(),

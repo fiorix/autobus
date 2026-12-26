@@ -82,7 +82,7 @@ pub(super) fn shortest(settings: &mut Settings) {
 #[test]
 fn bootstrap_refuses_values_outside_their_bounds() {
     type Edit = fn(&mut Bootstrap);
-    let edits: [Edit; 29] = [
+    let edits: [Edit; 30] = [
         |b| b.cluster_version = 0,
         |b| b.cluster_version = 2,
         |b| b.shard_count = 0,
@@ -92,6 +92,7 @@ fn bootstrap_refuses_values_outside_their_bounds() {
         |b| b.url = String::new(),
         |b| b.url = "u".repeat(2_049),
         |b| b.zone = Some(String::new()),
+        |b| b.roles = Roles::NONE,
         |b| b.weight = 0,
         |b| b.weight = 65,
         |b| b.settings.replication = 2,

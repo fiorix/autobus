@@ -560,7 +560,7 @@ pub(super) fn refused(concerns: &[Concern]) -> Outcome {
 #[test]
 fn an_operator_reads_what_speaks_against_a_drain_and_can_insist() {
     type Edit = fn(&mut Rig);
-    let cases: [(u8, u64, Edit, &[Concern]); 9] = [
+    let cases: [(u8, u64, Edit, &[Concern]); 10] = [
         (3, 4, |_| {}, &[]),
         (3, 3, |_| {}, &[too_few(2, 3)]),
         (1, 1, |_| {}, &[too_few(0, 1), Concern::NoSequencer]),
@@ -578,6 +578,8 @@ fn an_operator_reads_what_speaks_against_a_drain_and_can_insist() {
             },
             &[Concern::NoSequencer],
         ),
+        // One without weight keeps no seat by now.
+        (3, 3, |s| s.edit_node(2, |node| node.weight = 0), &[]),
         // A node that stores nothing leaves the stores as they are.
         (
             3,

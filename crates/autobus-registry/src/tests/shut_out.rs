@@ -13,6 +13,7 @@ use super::canonical::Random;
 use super::cluster::cluster;
 use super::leaving::{demote, go_on};
 use super::moves::{comes_late, drain, refused, too_few, undrain};
+use super::nodes::weight;
 use super::retention::{AGE_MS, SPACE_MS, hand_over, mark, members, release, short_lived};
 use super::voters::{self, SECOND, has_mark, ids, marked, promote};
 use super::*;
@@ -275,6 +276,35 @@ fn an_operator_reads_all_that_speaks_against_a_block() {
     assert!(concerns.contains(&no_majority), "{concerns:?}");
     // And the one that is down can be blocked.
     rig.block(2, true).expect("it is no loss");
+}
+
+/// One that is to have no seats still has them while they have nowhere to go,
+/// and nobody else can take them if it is blocked.
+#[test]
+fn a_block_weighs_the_seats_that_a_node_has_and_the_ones_it_would_get() {
+    type Edit = fn(&mut Rig);
+    let ways: [Edit; 2] = [
+        |s| drop(s.drain(2, true).expect("the operator insists")),
+        |s| drop(s.update(2, weight(0), true).expect("the operator insists")),
+    ];
+    for edit in ways {
+        let mut rig = one_votes(3, 4, 3);
+        edit(&mut rig);
+        rig.elapse(60_000);
+        assert_eq!(rig.held_by(2).len(), 4, "there is no fourth node");
+        assert_eq!(rig.block(2, false), refused(&[too_few(2, 3)]));
+
+        let mut rig = one_votes(3, 4, 4);
+        edit(&mut rig);
+        for _ in 0..4 {
+            rig.elapse(1_000);
+            rig.finish_all();
+        }
+        assert_eq!(rig.held_by(2), []);
+        rig.capacity(3, true).expect("noted");
+        rig.clone().drain(2, false).expect("it changes nothing");
+        rig.block(2, false).expect("nothing is lost by it");
+    }
 }
 
 #[test]

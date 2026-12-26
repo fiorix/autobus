@@ -390,8 +390,11 @@ pub(crate) fn is_zone(zone: Option<&String>) -> bool {
 }
 
 /// Whether a node can be entered with these.
-pub(crate) fn describes_node(url: &str, zone: Option<&String>, weight: u32) -> bool {
-    is_url(url) && is_zone(zone) && (1..=MAX_WEIGHT).contains(&weight)
+///
+/// One without a role would take part in nothing but votes, and a weight of
+/// zero says the same of a node that has one.
+pub(crate) fn describes_node(url: &str, zone: Option<&String>, roles: Roles, weight: u32) -> bool {
+    is_url(url) && is_zone(zone) && roles != Roles::NONE && (1..=MAX_WEIGHT).contains(&weight)
 }
 
 /// Whether a cluster can run with these.
@@ -443,7 +446,12 @@ fn bootstrap(slot: Slot, version: u32, request: &Bootstrap) -> Result<State, Rej
         && (1..=MAX_SHARDS).contains(&request.shard_count)
         && (1..=MAX_PAYLOAD).contains(&request.max_payload)
         && settings_are_valid(&request.settings, request.max_dedup_window_ms)
-        && describes_node(&request.url, request.zone.as_ref(), request.weight);
+        && describes_node(
+            &request.url,
+            request.zone.as_ref(),
+            request.roles,
+            request.weight,
+        );
     if !valid {
         return Err(Rejected::Invalid);
     }
