@@ -22,6 +22,7 @@ use autobus_core::time::MonoTime;
 use autobus_core::wire::{Count, RangeDone, RangeError, Request};
 use autobus_shard::reader::check_cursor;
 use autobus_shard::released::{Released, released};
+use autobus_shard::replica::Replica;
 
 use super::{
     ASK_COMMIT_AGAIN, Clock, Core, Fetching, Outbound, Question, READ_CALLS, STORE_READ_BUDGET,
@@ -354,14 +355,17 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     }
 
     // Who has to be asked what is committed in the open epoch of `shard`. A
-    // member hears of a commit a moment after it is acknowledged. For one
-    // queue the sequencer is asked all the same, and for a list it is not
-    // worth a question for each shard.
-    fn knows_best(&self, shard: ShardId, is_list: bool) -> Option<(EpochKey, NodeId)> {
-        match is_list {
-            true => self.outside(shard),
-            false => self.sequenced_elsewhere(shard),
-        }
+    // member hears of a commit a moment after it is acknowledged, and never if
+    // the sequencer is gone in between. But nothing is acknowledged that it
+    // has not stored, so as long as it knows all of that to be committed there
+    // is nothing to ask.
+    fn knows_best(&self, shard: ShardId) -> Option<(EpochKey, NodeId)> {
+        let (key, sequencer) = self.sequenced_elsewhere(shard)?;
+        let is_member = self.view.epoch(key)?.replica(self.config.node).is_some();
+        let replica = self.process.as_ref().map(|process| &process.replica);
+        let has_all = |replica: &Replica| replica.open_stored(key) <= replica.open_committed(key);
+        let knows_all = is_member && replica.is_some_and(has_all);
+        (!knows_all).then_some((key, sequencer))
     }
 
     // Repeats what is not answered, asks what there is room for, and takes
@@ -369,11 +373,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     fn ask_sequencers(&mut self, count: &mut Counting) {
         let now = self.now;
         let view = Arc::clone(&self.view);
-        let is_list = count.tally.is_list();
         let mut silent = BTreeSet::new();
         let mut waiting = BTreeMap::<NodeId, usize>::new();
         for (id, asked) in std::mem::take(&mut count.asked) {
-            match self.knows_best(asked.shard, is_list) {
+            match self.knows_best(asked.shard) {
                 Some((key, to)) if to == asked.sequencer && now < asked.until => {
                     self.send_ask(id, key, to);
                     *waiting.entry(to).or_default() += 1;
@@ -386,7 +389,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             }
         }
         for shard in std::mem::take(&mut count.open) {
-            let found = match self.knows_best(shard, is_list) {
+            let found = match self.knows_best(shard) {
                 None => self.released(shard, None),
                 Some((_, to)) if silent.contains(&to) => self.released_at_least(shard),
                 Some((key, sequencer)) => {

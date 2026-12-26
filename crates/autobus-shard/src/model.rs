@@ -261,6 +261,9 @@ impl ModelStore {
                     // survived here: that is evidence of what was lost.
                     committed: epoch.commit,
                     retained_bytes: retained_bytes(&epoch.records[..epoch.synced]),
+                    newest_ms: epoch.records[..epoch.synced]
+                        .last()
+                        .map_or(0, |last| last.timestamp_ms()),
                 };
                 epoch.report = Some(report.clone());
                 Ok(StoreReply::Sealed(report))
@@ -735,6 +738,7 @@ pub(crate) fn view(applied: u64, epochs: Vec<EpochView>) -> Arc<RegistryView> {
         high_water: epochs.last().map(|e| e.key.epoch),
         epochs: epochs.into_iter().map(Arc::new).collect(),
         trim: None,
+        earlier_trims: Vec::new(),
         trim_ms: 0,
         marks: Vec::new(),
         store_gate,
@@ -749,6 +753,7 @@ pub(crate) fn view(applied: u64, epochs: Vec<EpochView>) -> Arc<RegistryView> {
             cluster_id: ClusterId([0x22; 16]),
             cluster_version: 1,
             generations: vec![generation()],
+            begins: vec![Slot(0)],
             shard_count: 1,
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,

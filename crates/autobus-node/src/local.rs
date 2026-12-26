@@ -21,6 +21,7 @@ use crate::daemon::{Error, failed, hex, is_initialised, write_private};
 use crate::grants::Voucher;
 use crate::identity::{NodeFile, read_node_file, read_signer};
 pub use crate::rebind::{Rebound, rebind};
+pub use crate::recover::{Bundle, Installed, Preparation, Prepared, install, prepare};
 
 /// Who a node is by its own record. For all else the registry counts.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -67,10 +68,10 @@ impl Inspection {
     }
 }
 
-const UNUSED: &str = "not an initialised data directory";
-const STRANGE: &str = "it belongs to another cluster or another node";
+pub(crate) const UNUSED: &str = "not an initialised data directory";
+pub(crate) const STRANGE: &str = "it belongs to another cluster or another node";
 
-fn refusal_text(refusal: &Refusal) -> String {
+pub(crate) fn refusal_text(refusal: &Refusal) -> String {
     match refusal.place {
         Some(place) => format!("{}, in {} at {}", refusal.error, place.file, place.offset),
         None => refusal.error.to_string(),
@@ -78,15 +79,15 @@ fn refusal_text(refusal: &Refusal) -> String {
 }
 
 // What a node that does not run has on record of itself, and where.
-struct Itself {
-    node: NodeId,
+pub(crate) struct Itself {
+    pub(crate) node: NodeId,
     store_id: String,
-    meta: PathBuf,
-    file: Result<NodeFile, Error>,
+    pub(crate) meta: PathBuf,
+    pub(crate) file: Result<NodeFile, Error>,
 }
 
 impl Itself {
-    fn read(node: NodeId, store_id: [u8; 16], meta: &Path) -> Self {
+    pub(crate) fn read(node: NodeId, store_id: [u8; 16], meta: &Path) -> Self {
         let store_id = hex(&store_id);
         Self {
             node,
@@ -97,7 +98,7 @@ impl Itself {
     }
 
     // What the registry of the node holds, and whether it is that of another.
-    fn look(&self, file: &NodeFile, genesis: &Genesis) -> (Registry, bool) {
+    pub(crate) fn look(&self, file: &NodeFile, genesis: &Genesis) -> (Registry, bool) {
         let dir = file.registry_dir(&self.meta);
         let found = autobus_registry::inspect(&dir, genesis, ReplicaId(file.replica));
         let strange = found.view.as_deref().is_some_and(|view| {
@@ -212,25 +213,37 @@ const SUM: usize = 32;
 impl Export {
     /// The contents of the file.
     pub fn to_file(&self) -> Vec<u8> {
-        let mut bytes = EXPORT_MAGIC.to_vec();
-        self.encode(&mut bytes);
-        let sum: [u8; SUM] = Sha256::digest(&bytes).into();
-        bytes.extend(sum);
-        bytes
+        seal_file(EXPORT_MAGIC, self)
     }
 
     /// Reads such a file. The error says what is wrong with it.
     pub fn from_file(bytes: &[u8]) -> Result<Self, String> {
-        let rest = bytes
-            .strip_prefix(EXPORT_MAGIC)
-            .ok_or("it is no snapshot of a registry, or one of another version")?;
-        let (body, sum) = rest.split_last_chunk::<SUM>().ok_or("it ends too early")?;
-        let covered = &bytes[..EXPORT_MAGIC.len() + body.len()];
-        if <[u8; SUM]>::from(Sha256::digest(covered)) != *sum {
-            return Err("its checksum does not match".to_owned());
-        }
-        Self::from_slice(body).map_err(|error| error.to_string())
+        open_file(EXPORT_MAGIC, "snapshot of a registry", bytes)
     }
+}
+
+/// A file that an operator carries from one node to another: what it is, its
+/// contents, and the checksum of both.
+pub(crate) fn seal_file(magic: &[u8; 8], contents: &impl Encode) -> Vec<u8> {
+    let mut bytes = magic.to_vec();
+    contents.encode(&mut bytes);
+    let sum: [u8; SUM] = Sha256::digest(&bytes).into();
+    bytes.extend(sum);
+    bytes
+}
+
+/// Reads what [`seal_file`] made. The error says what is wrong with it, and
+/// calls it `name`.
+pub(crate) fn open_file<T: Decode>(magic: &[u8; 8], name: &str, bytes: &[u8]) -> Result<T, String> {
+    let rest = bytes
+        .strip_prefix(magic)
+        .ok_or_else(|| format!("it is no {name}, or one of another version"))?;
+    let (body, sum) = rest.split_last_chunk::<SUM>().ok_or("it ends too early")?;
+    let covered = &bytes[..magic.len() + body.len()];
+    if <[u8; SUM]>::from(Sha256::digest(covered)) != *sum {
+        return Err("its checksum does not match".to_owned());
+    }
+    T::from_slice(body).map_err(|error| error.to_string())
 }
 
 /// Writes the state of the registry below `data` to the new file `out`.
@@ -282,8 +295,7 @@ pub fn add_admin_key(data: &Path, key: ClientKey) -> Result<Granted, Error> {
     if !is_initialised(data) {
         return Err(refused(UNUSED.to_owned()));
     }
-    // Nobody else writes one meanwhile. With two grants for one key, the
-    // second could let it in again after it was revoked.
+    // Nobody else writes one meanwhile, and the registry stays as it is read.
     let lock = StoreLock::open(data, None, true).map_err(|error| {
         refused(match error.kind() {
             ErrorKind::WouldBlock => "a node runs there, or somebody else changes it".to_owned(),
@@ -316,7 +328,7 @@ pub fn add_admin_key(data: &Path, key: ClientKey) -> Result<Granted, Error> {
         node,
         signer: &signer,
     };
-    let grant = voucher.write(&itself.meta, key)?;
+    let grant = voucher.write(&itself.meta, key, view.applied)?;
     Ok(Granted {
         node,
         grant_id: hex(&grant.id),

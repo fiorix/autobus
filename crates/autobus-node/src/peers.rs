@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use autobus_core::id::{ClusterId, Incarnation, NodeId, NodeKey, Roles};
+use autobus_core::id::{ClusterId, NodeId, NodeKey, Roles};
 use autobus_core::ingress::Backend;
 use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::{
@@ -304,12 +304,7 @@ impl Desk {
         if !known.state.is_member() {
             return refused(JoinRefusal::Blocked);
         }
-        let last_boot = known.boot.map(|boot_slot| Incarnation {
-            generation: request.generation,
-            node,
-            boot_slot,
-        });
-        if last_boot != request.last_boot {
+        if view.incarnation(node) != request.last_boot {
             return refused(JoinRefusal::OtherBoot);
         }
         if known.up {

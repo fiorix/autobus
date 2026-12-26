@@ -5,7 +5,6 @@ use autobus_core::ingress::{QueueEntry, QueueInfo};
 use autobus_core::store::StoreOp;
 
 use super::*;
-use crate::count::{About, Counted};
 
 impl Cluster {
     // What `node` says to a question, and after how many ms.
@@ -173,18 +172,19 @@ fn what_nobody_can_tell_is_said() {
     cluster.lost.clear();
     let info = cluster.info(outsider, "orders", None);
     assert_eq!((info.records, info.uncounted), (3, 0));
-    // Without the sequencer nobody knows where the queue ends today. A
-    // member says what it has heard, and that it is not sure.
+    // Without the sequencer a node that is no member does not know where the
+    // queue ends today. A member that has heard of the commit of everything it
+    // stored does: nothing is acknowledged that it has not stored.
     cluster.cut(outsider, members[0]);
     cluster.cut(members[1], members[0]);
-    for (node, records) in [(outsider, 0), (members[1], 3)] {
+    for (node, told, wait) in [(outsider, (0, 1), 2_000), (members[1], (3, 0), 0)] {
         let about = About::Queue(queue("orders"), None);
         let (result, waited) = cluster.counted(node, about);
         let Ok(Counted::Queue(info)) = result else {
             panic!("node {node} says {result:?}");
         };
-        assert_eq!((info.records, info.uncounted), (records, 1), "node {node}");
-        assert_eq!(waited, 2_000);
+        assert_eq!((info.records, info.uncounted), told, "node {node}");
+        assert_eq!(waited, wait, "node {node}");
     }
 }
 
@@ -496,8 +496,9 @@ fn a_node_waits_for_its_own_store_if_nobody_else_can_say_it() {
     let Ok(Counted::Queue(info)) = result else {
         panic!("{result:?}");
     };
-    // It does not hear from the sequencer whether that is all.
-    assert_eq!((info.records, info.uncounted), (1, 1));
+    // The sequencer is out of reach, and has nothing that this node has not
+    // stored and heard of.
+    assert_eq!((info.records, info.uncounted), (1, 0));
     assert!(waited <= 1_750, "{waited} ms more");
 }
 
@@ -635,6 +636,37 @@ fn a_member_counts_what_was_acknowledged_a_moment_ago() {
             let info = cluster.info(*node, "orders", None);
             assert_eq!((info.records, info.uncounted), (count, 0), "node {node}");
         }
+    }
+}
+
+#[test]
+fn a_member_asks_only_if_it_has_stored_more_than_it_knows_committed() {
+    let (mut cluster, members, _) = with_orders(3);
+    let counts = |cluster: &mut Cluster| {
+        [About::Queue(queue("orders"), None), About::Names(None, 100)].map(|about| {
+            match cluster.counted(members[1], about) {
+                (Ok(Counted::Queue(info)), waited) => (info.records, info.uncounted, waited),
+                (Ok(Counted::Names(page)), waited) => {
+                    let records = page.queues.iter().map(|entry| entry.records);
+                    (records.sum(), page.uncounted, waited)
+                }
+                (other, _) => panic!("{other:?}"),
+            }
+        })
+    };
+    // Its sequencer cannot be reached, and has nothing to add.
+    cluster.cut(members[0], members[1]);
+    assert_eq!(counts(&mut cluster), [(3, 0, 0); 2]);
+    cluster.cut.clear();
+    // It has the next one, and does not hear that it is acknowledged.
+    cluster.lost.insert("Commit");
+    cluster
+        .publish(members[0], "orders", None)
+        .expect("acknowledged");
+    assert_eq!(counts(&mut cluster), [(4, 0, 0); 2]);
+    cluster.cut(members[0], members[1]);
+    for (records, uncounted, _) in counts(&mut cluster) {
+        assert!(records == 3 && uncounted > 0, "{records}, {uncounted}");
     }
 }
 

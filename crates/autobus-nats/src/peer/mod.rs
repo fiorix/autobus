@@ -635,6 +635,7 @@ mod tests {
                 cluster_id: ClusterId([0x11; 16]),
                 cluster_version: 1,
                 generations: vec![GenerationId([0x22; 16])],
+                begins: vec![Slot(0)],
                 shard_count: 1,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,

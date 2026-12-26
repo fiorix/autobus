@@ -1861,6 +1861,7 @@ async fn revoke_key_barrier_enforces_permission_changes_across_pub_read_admin_an
             cluster_id,
             cluster_version: 1,
             generations: vec![gen_id],
+            begins: vec![Slot(0)],
             shard_count: 1,
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,

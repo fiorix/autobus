@@ -15,7 +15,8 @@ use std::task::Waker;
 
 use autobus_core::hash::shard_of;
 use autobus_core::id::{
-    ClusterId, Epoch, EpochKey, Incarnation, Member, NodeId, NodeKey, Offset, Roles, Slot,
+    ClusterId, Epoch, EpochKey, GenerationId, Incarnation, Member, NodeId, NodeKey, Offset, Roles,
+    ShardId, Slot,
 };
 use autobus_core::ingress::{
     Gap, GapKind, Publish, PublishAck, PublishError, ReadBatch, ReadError, ReadItem, ReadRequest,
@@ -41,6 +42,7 @@ use bytes::Bytes;
 
 use super::{ADMIN, GENERATION, SHARDS, Stepped, TestClock, delivered, queue, storage_config};
 use crate::core::{Trace, Traced, pin_sets};
+use crate::count::{About, Counted};
 use crate::{Answer, Clock, Config, Core, Outbound, Status};
 
 mod counts;
@@ -48,8 +50,18 @@ mod epochs;
 mod moves;
 mod trims;
 
-// How many of the nodes vote. They come first.
+// How many of the nodes vote when a cluster begins. They come first.
 const VOTERS: usize = 3;
+
+// Those that vote now.
+fn voters_of(view: &RegistryView) -> Vec<u64> {
+    let voters = view.cluster.voters.iter();
+    let named = voters.flat_map(|voter| {
+        let mut nodes = view.nodes.iter();
+        nodes.find(|(_, node)| node.replica == *voter)
+    });
+    named.map(|(id, _)| id.0).collect()
+}
 
 // How long a registry waits for a proposal it cannot get decided.
 const GIVES_UP_MS: u64 = 5_000;
@@ -103,7 +115,7 @@ impl Voice {
     fn new(log: &Rc<RefCell<Log>>, node: NodeId, process: [u8; 16]) -> Self {
         let mut inner = log.borrow_mut();
         // Nodes without a vote never lead, whatever a test says.
-        let votes = node.0 <= VOTERS as u64;
+        let votes = voters_of(&inner.registry.view()).contains(&node.0);
         let leads = votes && inner.leads.unwrap_or(true);
         inner.registry.set_leads(node, leads);
         let client = inner.registry.start(node, Waker::noop().clone());
@@ -124,7 +136,8 @@ impl Log {
     fn serve(&mut self, node: NodeId) {
         if let Some(served) = &self.served {
             // The first voter that is served leads, and nobody else does.
-            let first = served.iter().find(|node| node.0 <= VOTERS as u64);
+            let voters = voters_of(&self.registry.view());
+            let first = served.iter().find(|node| voters.contains(&node.0));
             let leads = first == Some(&node);
             self.registry.set_leads(node, leads);
             if !served.contains(&node) {
@@ -147,8 +160,8 @@ impl Log {
             }
         }
         if let Some(leads) = self.leads {
-            self.registry
-                .set_leads(node, leads && node.0 <= VOTERS as u64);
+            let votes = voters_of(&self.registry.view()).contains(&node.0);
+            self.registry.set_leads(node, leads && votes);
         }
         for flight in self.registry.flights() {
             let seals = |command: &Command| {
@@ -305,6 +318,11 @@ struct Cluster {
     token: u64,
     // The kind of every request carried between two nodes, in order.
     carried: Vec<&'static str>,
+    // The counts that are under way, by the node that was asked and their
+    // number, with what was acknowledged before.
+    counting: BTreeMap<(u64, u64), Vec<(ShardId, Position)>>,
+    // How many of them ended and said that nothing is missing.
+    whole_counts: u64,
 }
 
 // Whether `record` is in what a file has, whole.
@@ -439,6 +457,8 @@ impl Cluster {
             refuse_counts: BTreeSet::new(),
             token: 0,
             carried: Vec::new(),
+            counting: BTreeMap::new(),
+            whole_counts: 0,
         };
         for node in cluster.nodes() {
             cluster.start(node);
@@ -651,10 +671,11 @@ impl Cluster {
         if !self.strict {
             return;
         }
-        let voters = 1..=VOTERS as u64;
+        let voters = voters_of(&self.view());
         let majority = |cluster: &Self, node: u64| {
             let hears = |voter: &u64| cluster.reaches(node, *voter) && !cluster.shut_out(*voter);
-            !cluster.shut_out(node) && 2 * voters.clone().filter(hears).count() > VOTERS
+            !cluster.shut_out(node)
+                && 2 * voters.iter().filter(|voter| hears(voter)).count() > voters.len()
         };
         let served: BTreeSet<NodeId> = self
             .nodes()
@@ -666,10 +687,8 @@ impl Cluster {
         for target in self.nodes() {
             let mut out_of_reach = Vec::new();
             let mut in_reach = Vec::new();
-            for voter in voters
-                .clone()
-                .filter(|voter| served.contains(&NodeId(*voter)))
-            {
+            let heard = voters.iter().copied();
+            for voter in heard.filter(|voter| served.contains(&NodeId(*voter))) {
                 if self.reaches(voter, target) {
                     self.silent.remove(&(voter, target));
                     in_reach.push(NodeId(voter));
@@ -761,14 +780,20 @@ impl Cluster {
         // with it.
         let is_trimmed = |key: EpochKey, offset: Offset| {
             let shard = view.shard(key.shard).expect("a shard");
-            shard.epochs.first().is_some_and(|oldest| {
-                let through = match oldest.trimmed() {
-                    Trimmed::Nothing => Offset::ZERO,
-                    Trimmed::Through(through) => through,
-                    Trimmed::Whole => Offset::MAX,
-                };
-                (key.epoch, offset) <= (oldest.key.epoch, through)
-            })
+            // One that the generations after it know nothing of.
+            let is_forgotten = Some(&key.generation) != view.cluster.generations.last()
+                && shard.epoch(key).is_none();
+            let mut kept = shard.epochs.iter();
+            let oldest = kept.find(|epoch| epoch.key.generation == key.generation);
+            is_forgotten
+                || oldest.is_some_and(|oldest| {
+                    let through = match oldest.trimmed() {
+                        Trimmed::Nothing => Offset::ZERO,
+                        Trimmed::Through(through) => through,
+                        Trimmed::Whole => Offset::MAX,
+                    };
+                    (key.epoch, offset) <= (oldest.key.epoch, through)
+                })
         };
         for node in self.nodes() {
             // Looking for every number there can be takes too long to do it
@@ -2356,6 +2381,71 @@ impl Cluster {
         self.nodes().filter(|node| self.running(*node)).collect()
     }
 
+    // Asks a node what "orders" has, or for all queues. What was acknowledged
+    // by now is in the answer, or the answer says that something is missing.
+    fn ask_for_a_count(&mut self, node: u64, id: u64, seen: &BTreeMap<u64, Seen>) {
+        let log = self.log.borrow();
+        let acked = seen.values().filter_map(|outcome| match outcome {
+            Seen::Acked(ack, _) => Some((ack.shard, ack.position)),
+            _ => None,
+        });
+        let name = queue("orders");
+        let is_ours = |(shard, position): &(ShardId, Position)| {
+            let record = log
+                .oracle
+                .record(position.epoch_key(*shard), position.offset());
+            record.is_some_and(|record| *record.queue() == name)
+        };
+        // One that was sent twice has one place.
+        let mut acked: Vec<_> = acked.filter(is_ours).collect();
+        acked.sort_unstable_by_key(|(_, position)| (position.epoch(), position.offset()));
+        acked.dedup();
+        drop(log);
+        self.counting.insert((node, id), acked);
+        let about = match id % 2 {
+            0 => About::Queue(name, None),
+            _ => About::Names(None, 100),
+        };
+        self.core(node).count(id, about);
+    }
+
+    fn check_count(&mut self, node: u64, id: u64, result: Result<Counted, ReadError>) {
+        let acked = self.counting.remove(&(node, id));
+        let acked = acked.expect("nothing else counts now");
+        let (records, uncounted) = match result {
+            Err(ReadError::Unavailable) => return,
+            Err(error) => panic!("node {node} does not count: {error:?}"),
+            Ok(Counted::Queue(info)) => (info.records, info.uncounted),
+            Ok(Counted::Names(page)) => {
+                assert_eq!(page.next_after, None);
+                let mut queues = page.queues.iter();
+                let orders = queues.find(|entry| entry.queue.as_str() == "orders");
+                (orders.map_or(0, |entry| entry.records), page.uncounted)
+            }
+        };
+        if uncounted > 0 {
+            return;
+        }
+        self.whole_counts += 1;
+        // Trimmed or given up since then is no reason to find fault.
+        let view = self.view();
+        let is_owed = |(shard, position): &&(ShardId, Position)| {
+            let key = position.epoch_key(*shard);
+            let shard = view.shard(*shard).expect("a shard");
+            let epoch = shard.epoch(key);
+            let lost = epoch.and_then(|epoch| epoch.decision.as_ref());
+            let mut lost = lost.into_iter().flat_map(|decision| &decision.losses);
+            let is_trimmed = shard.trim.is_some_and(|trim| position.cursor() <= trim);
+            let is_lost = lost.any(|loss| loss.contains(position.offset()));
+            epoch.is_some() && !is_trimmed && !is_lost
+        };
+        let owed = acked.iter().filter(is_owed).count() as u64;
+        assert!(
+            records >= owed,
+            "node {node} counts {records} of {owed} and says that nothing is missing"
+        );
+    }
+
     // Takes whatever outcomes the running nodes have.
     fn collect(&mut self, seen: &mut BTreeMap<u64, Seen>) {
         let now = self.clock.0.0.get();
@@ -2367,6 +2457,9 @@ impl Cluster {
                     assert_eq!(error, ReadError::Unavailable, "read {id} at node {node}");
                     self.failed_reads += 1;
                 }
+            }
+            for (id, result) in self.core(node).take_counts() {
+                self.check_count(node, id, result);
             }
             for (token, result) in self.acks(node) {
                 let outcome = match result {
@@ -2532,6 +2625,7 @@ impl Cluster {
                 *outcome = Seen::Gone;
             }
         }
+        self.counting.retain(|(asked, _), _| *asked != node);
         if lose {
             self.crash(node);
         } else {
@@ -2608,10 +2702,14 @@ struct Covered {
     removed: u64,
     // Files that were deleted since all in them was trimmed.
     files_gone: u64,
+    // Counts that ended while all this went on and said that they have
+    // everything.
+    whole_counts: u64,
 }
 
-// Where a record sits in its shard: epoch and offset.
-type Place = (u32, u64);
+// Where a record sits in its shard: the how manieth generation, epoch and
+// offset.
+type Place = (usize, u32, u64);
 
 // What a schedule asked for with one publish.
 #[derive(Clone)]
@@ -2647,19 +2745,30 @@ fn check_served(seed: u64, history: &History) {
     } = history;
     let name = queue("orders");
     let shard = shard_of(&name, SHARDS);
-    let place = |position: Position| (position.epoch().get(), position.offset().get());
+    let generations = &view.cluster.generations;
+    let generation = |of: GenerationId| {
+        let place = generations.iter().position(|known| *known == of);
+        place.unwrap_or_else(|| panic!("seed {seed}: {of} never was"))
+    };
+    let place = |position: Position| {
+        let generation = generation(position.generation());
+        (generation, position.epoch().get(), position.offset().get())
+    };
     // What is trimmed is no longer served. The oracle judged each time
     // whether it could go.
-    let trim = view.shard(shard).expect("the shard").trim;
-    let trimmed = |ack: &PublishAck| trim.is_some_and(|trim| ack.position.cursor() <= trim);
+    let state = view.shard(shard).expect("the shard");
+    let trimmed = |ack: &PublishAck| {
+        let generation = ack.position.generation();
+        let trim = state.trimmed_in(generation);
+        trim.is_some_and(|trim| ack.position.cursor() <= trim)
+    };
     // Positions only go up. A read of the oldest there is meets no trim:
     // whatever else is missing is reported as a loss.
-    let mut records: BTreeMap<(u32, u64), &Record> = BTreeMap::new();
+    let mut records: BTreeMap<Place, &Record> = BTreeMap::new();
     for item in &batch.items {
         match item {
             ReadItem::Record(record) => {
                 let at = place(record.position());
-                assert_eq!(record.position().generation(), GENERATION, "seed {seed}");
                 assert!(
                     records
                         .last_key_value()
@@ -2672,20 +2781,24 @@ fn check_served(seed: u64, history: &History) {
             ReadItem::Gap(gap) => assert_eq!(gap.kind, GapKind::Loss, "seed {seed}: {gap:?}"),
         }
     }
-    // Whether the registry recorded the loss of what `ack` names.
+    // Whether the registry recorded the loss of what `ack` names. An epoch
+    // that it knows nothing of was lost with the end of its generation.
     let recorded_lost = |ack: &PublishAck| {
-        view.epoch(ack.position.epoch_key(ack.shard))
-            .and_then(|epoch| epoch.decision.as_ref())
-            .is_some_and(|decision| {
-                decision
-                    .losses
-                    .iter()
-                    .any(|loss| loss.contains(ack.position.offset()))
-            })
+        let epoch = view.epoch(ack.position.epoch_key(ack.shard));
+        let is_old = generation(ack.position.generation()) + 1 < generations.len();
+        epoch.is_none() && is_old
+            || epoch
+                .and_then(|epoch| epoch.decision.as_ref())
+                .is_some_and(|decision| {
+                    decision
+                        .losses
+                        .iter()
+                        .any(|loss| loss.contains(ack.position.offset()))
+                })
     };
     // Whether a reader is told of a loss where `at` would have been
     // served: between the records on either side of it.
-    let gap_where = |at: (u32, u64)| {
+    let gap_where = |at: Place| {
         let mut gap = false;
         for item in &batch.items {
             match item {
@@ -2698,7 +2811,7 @@ fn check_served(seed: u64, history: &History) {
     };
     // Every record served is one that was published, as it was
     // published, and it is served once.
-    let mut places: BTreeMap<u64, (u32, u64)> = BTreeMap::new();
+    let mut places: BTreeMap<u64, Place> = BTreeMap::new();
     for (at, record) in &records {
         let payload = String::from_utf8_lossy(record.payload()).into_owned();
         let token: u64 = payload
@@ -2745,7 +2858,6 @@ fn check_served(seed: u64, history: &History) {
         let at = place(ack.position);
         let asked = &sent[token];
         assert_eq!(ack.shard, shard, "seed {seed}: publish {token}");
-        assert_eq!(ack.position.generation(), GENERATION, "seed {seed}");
         let served = records.get(&at);
         if ack.duplicate {
             // Only a message ID makes a duplicate, and only of a record
@@ -2995,6 +3107,9 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
         let in_service = cluster.in_service();
         let whole = in_service.iter().all(|node| cluster.running(*node));
         let running = cluster.running_nodes();
+        // And somebody counts, at another node.
+        let counter = running[(step as usize + 1) % running.len()];
+        cluster.ask_for_a_count(counter, 5_000 + step, &seen);
         // Somebody reads all the while, from each node in turn. Every
         // other read waits for something to deliver. The dice have no
         // part in it, so a seed stands for the same schedule as before.
@@ -3269,6 +3384,8 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     if !damage {
         check_disks(seed, &cluster, &history);
     }
+    assert_eq!(cluster.counting, BTreeMap::new(), "seed {seed}");
+    covered.whole_counts = cluster.whole_counts;
     // And every node counts what it serves.
 
     for node in &in_service {
@@ -5089,6 +5206,7 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
         total.damaged += covered.damaged;
         total.given_up += covered.given_up;
         total.apart += covered.apart;
+        total.whole_counts += covered.whole_counts;
         total.waited = total.waited.max(covered.waited);
         total.failed += covered.failed;
         total.trimmed += covered.trimmed;
@@ -5132,6 +5250,7 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
     let removes = setting.moves && setting.trims;
     assert!(!removes || total.removed >= runs / 20, "{total:?}");
     assert!(!setting.apart || total.apart >= runs / 4, "{total:?}");
+    assert!(total.whole_counts >= 5 * runs, "{total:?}");
 }
 
 // Names the seed of a schedule that panics, so that it can be run alone.

@@ -484,17 +484,25 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
                 eprintln!("autobus: its file is still there until the next start: {error}");
             }
         }
-        Notice::KeyWaits { key, reason } => {
+        Notice::KeyRefused { key, reason, error } => {
             let reason = match reason {
                 Rejected::NotVoter => "the node does not vote".to_owned(),
                 Rejected::NodeIs { state } => format!("the node is {state:?}").to_lowercase(),
+                Rejected::Changed { current } => format!(
+                    "what it may do was changed after that, in slot {}, and can have been taken \
+                     from it",
+                    current.0
+                ),
                 other => format!("{other:?}"),
             };
             eprintln!(
                 "autobus: the admin key {} that was left with this node does not count: {reason}. \
-                 It is tried again with the next start",
+                 If it still is to count, leave it again with a voter that has caught up",
                 encode_user_public_key(key)
             );
+            if let Some(error) = error {
+                eprintln!("autobus: its file is still there, and tried again: {error}");
+            }
         }
         Notice::KeyIgnored(error) => eprintln!("autobus: an admin key is left out: {error}"),
         Notice::Ready(true) => eprintln!("autobus: ready: clients are admitted"),

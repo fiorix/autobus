@@ -1,16 +1,17 @@
 //! The commands for a node that does not run: `local inspect`,
-//! `local snapshot-export`, `local add-admin-key` and `local rebind-registry`.
+//! `local snapshot-export`, `local add-admin-key`, `local rebind-registry` and
+//! `local recover-cluster`.
 
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use autobus_core::id::ReplicaId;
+use autobus_core::id::{NodeId, Permissions, ReplicaId};
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::{NodeState, RegistryView, Trimmed};
 use autobus_core::store::{Marker, Survivor};
-use autobus_nats::nkey::decode_user_public_key;
+use autobus_nats::nkey::{decode_user_public_key, encode_user_public_key};
 use autobus_node::local::inspect::{Checked, DataFile, EpochOnRecord, Look, Repair, Trouble};
-use autobus_node::local::{self, Inspection};
+use autobus_node::local::{self, Inspection, Preparation};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
@@ -38,6 +39,20 @@ enum LocalCommand {
     /// its ID, its key and its records, and gets a new member ID and the
     /// registry from another node. A voter has to be demoted first.
     RebindRegistry(RebindArgs),
+    /// Begin a new generation of a cluster that has lost most of its voters
+    /// for good. Every node that is left has to be stopped, and none that is
+    /// lost may ever start again.
+    #[command(subcommand)]
+    RecoverCluster(RecoverCommand),
+}
+
+#[derive(Subcommand, Debug)]
+enum RecoverCommand {
+    /// Make the new generation, once for the whole cluster, from the latest
+    /// state that any node has left. It changes nothing in the cluster.
+    Prepare(PrepareArgs),
+    /// Take it in on every node that is left, before any of them starts.
+    Install(InstallArgs),
 }
 
 #[derive(Args, Debug)]
@@ -85,6 +100,44 @@ struct RebindArgs {
     seed: String,
 }
 
+#[derive(Args, Debug)]
+struct PrepareArgs {
+    /// The data directory of a node that is left.
+    #[arg(long, value_name = "DIR")]
+    data: PathBuf,
+    /// The latest state of the registry, from `local snapshot-export`.
+    #[arg(long, value_name = "FILE")]
+    snapshot: PathBuf,
+    /// The new file for what every node has to install.
+    #[arg(long, value_name = "BUNDLE")]
+    out: PathBuf,
+    /// The nodes that vote from now on, the first one leads.
+    #[arg(long, value_name = "NODE_ID", value_delimiter = ',', required = true)]
+    voters: Vec<u64>,
+    /// The nodes that are destroyed. What only they had is lost, and they are
+    /// kept out from now on.
+    #[arg(long, value_name = "NODE_ID", value_delimiter = ',')]
+    confirm_destroyed_voters: Vec<u64>,
+    /// Go on although the registry in DIR cannot be read to its end, or a new
+    /// generation was made there before. Two of them are two clusters.
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Args, Debug)]
+struct InstallArgs {
+    /// The data directory of the node.
+    #[arg(long, value_name = "DIR")]
+    data: PathBuf,
+    /// The file that `prepare` made.
+    #[arg(long, value_name = "BUNDLE")]
+    bundle: PathBuf,
+    /// Go on although the registry of the node cannot be read to its end, or
+    /// another new generation was made there.
+    #[arg(long)]
+    force: bool,
+}
+
 /// Runs one of the commands.
 pub async fn run(global: &GlobalOpts, args: LocalArgs) -> u8 {
     match args.command {
@@ -92,6 +145,8 @@ pub async fn run(global: &GlobalOpts, args: LocalArgs) -> u8 {
         LocalCommand::SnapshotExport(args) => run_export(global, args),
         LocalCommand::AddAdminKey(args) => run_grant(global, args),
         LocalCommand::RebindRegistry(args) => run_rebind(global, args).await,
+        LocalCommand::RecoverCluster(RecoverCommand::Prepare(args)) => run_prepare(global, args),
+        LocalCommand::RecoverCluster(RecoverCommand::Install(args)) => run_install(global, args),
     }
 }
 
@@ -176,6 +231,131 @@ async fn run_rebind(global: &GlobalOpts, args: RebindArgs) -> u8 {
     }
     for dir in &rebound.unused {
         eprintln!("autobus: nothing uses {} any more", dir.display());
+    }
+    EXIT_OK
+}
+
+fn run_prepare(global: &GlobalOpts, args: PrepareArgs) -> u8 {
+    let prepared = local::prepare(&Preparation {
+        data: args.data,
+        snapshot: args.snapshot,
+        out: args.out.clone(),
+        voters: args.voters.into_iter().map(NodeId).collect(),
+        destroyed: args
+            .confirm_destroyed_voters
+            .into_iter()
+            .map(NodeId)
+            .collect(),
+        force: args.force,
+    });
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            eprintln!("autobus: local recover-cluster prepare: {error}");
+            return EXIT_ERR;
+        }
+    };
+    let view = &prepared.view;
+    let admins = view.keys.iter();
+    let admins = admins.filter(|(_, known)| known.permissions.contains(Permissions::ADMIN));
+    let admins: Vec<String> = admins
+        .map(|(key, _)| encode_user_public_key(*key))
+        .collect();
+    let blocked = view.nodes.iter();
+    let blocked = blocked.filter(|(_, node)| node.state == NodeState::Blocked);
+    let blocked: Vec<NodeId> = blocked.map(|(node, _)| *node).collect();
+    let mut out = io::stdout().lock();
+    let written = match global.json {
+        true => writeln!(
+            out,
+            "{}",
+            json!({
+                "file": args.out.display().to_string(),
+                "generation": prepared.generation.to_string(),
+                "source_generation": prepared.source_generation.to_string(),
+                "slot": prepared.through.0,
+                "whole": prepared.is_whole,
+                "old_voters": prepared.old_voters.iter().map(|node| node.0).collect::<Vec<_>>(),
+                "others": prepared.others.iter().map(|node| node.0).collect::<Vec<_>>(),
+                "blocked": blocked.iter().map(|node| node.0).collect::<Vec<_>>(),
+                "admin_keys": admins,
+            })
+        ),
+        false => writeln!(
+            out,
+            "file: {}\ngeneration: {}\nsource_generation: {}\nslot: {}\nwhole: {}\n\
+             old_voters: {}\nblocked: {}\nadmin_keys: {}",
+            args.out.display(),
+            prepared.generation,
+            prepared.source_generation,
+            prepared.through,
+            prepared.is_whole,
+            join(&prepared.old_voters),
+            join(&blocked),
+            join(&admins),
+        ),
+    };
+    if let Err(error) = written.and_then(|()| out.flush()) {
+        eprintln!("autobus: local recover-cluster prepare: cannot write: {error}");
+        return EXIT_ERR;
+    }
+    if !prepared.is_whole {
+        eprintln!(
+            "autobus: the registry that the snapshot was taken from does not open: more can have \
+             been decided than what is in it"
+        );
+    }
+    eprintln!(
+        "autobus: keys, tokens and blocks are as they were at slot {}: whatever was revoked or \
+         blocked after it is not any more",
+        prepared.through
+    );
+    for node in &prepared.old_voters {
+        eprintln!(
+            "autobus: node {node} voted and is neither destroyed nor to vote: it must not run \
+             before it has this installed"
+        );
+    }
+    for node in &prepared.others {
+        eprintln!(
+            "autobus: node {node} is neither destroyed nor to vote: it goes on once it has this \
+             installed, and nobody may prepare another new generation from it"
+        );
+    }
+    EXIT_OK
+}
+
+fn run_install(global: &GlobalOpts, args: InstallArgs) -> u8 {
+    let installed = match local::install(&args.data, &args.bundle, args.force) {
+        Ok(installed) => installed,
+        Err(error) => {
+            eprintln!("autobus: local recover-cluster install: {error}");
+            return EXIT_ERR;
+        }
+    };
+    let registry = installed.registry.display();
+    let mut out = io::stdout().lock();
+    let written = match global.json {
+        true => writeln!(
+            out,
+            "{}",
+            json!({
+                "node": installed.node.0,
+                "generation": installed.generation.to_string(),
+                "replica": installed.replica.0,
+                "registry": registry.to_string(),
+                "repeat": installed.is_repeat,
+            })
+        ),
+        false => writeln!(
+            out,
+            "node: {}\ngeneration: {}\nreplica: {}\nregistry: {registry}\nrepeat: {}",
+            installed.node, installed.generation, installed.replica, installed.is_repeat,
+        ),
+    };
+    if let Err(error) = written.and_then(|()| out.flush()) {
+        eprintln!("autobus: local recover-cluster install: cannot write: {error}");
+        return EXIT_ERR;
     }
     EXIT_OK
 }
