@@ -296,9 +296,9 @@ fn a_clock_that_is_set_back_hides_nothing_that_is_trimmed() {
     let mut others = members.iter().map(|member| member.node.0);
     let other = others.find(|node| *node != sequencer);
     cluster.leave(other.expect("another member"), &mut BTreeMap::new());
-    while cluster.current("orders").is_none_or(|epoch| epoch == 1) {
-        cluster.pass(500);
-    }
+    cluster.pass_until(500, 10_000, "a second epoch", |cluster| {
+        cluster.current("orders").is_some_and(|epoch| epoch > 1)
+    });
     // The first mark of that epoch is for what was before it.
     cluster.pass(3_000);
     let later = cluster.publish(sequencer, "orders", None);
@@ -455,12 +455,7 @@ fn an_outage_of_the_registry_makes_no_record_older_that_is_released_late() {
         if is_released {
             // It ends between the release and the tick that follows it.
             cluster.unsent.clear();
-            for _ in 0..600 {
-                if mark(&cluster).is_some() {
-                    break;
-                }
-                cluster.pass(100);
-            }
+            cluster.pass_until(100, 3_000, "a mark", |cluster| mark(cluster).is_some());
             assert_eq!(mark(&cluster).map(|mark| mark.since_ms), Some(None));
         }
 

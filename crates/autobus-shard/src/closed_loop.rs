@@ -487,7 +487,9 @@ impl Rig {
     // Completes store IO and carries the replica's replies onward.
     fn pump(&mut self, mut out: Vec<replica::Output>) {
         let now = self.now;
+        let mut turns = 0..10;
         loop {
+            assert!(turns.next().is_some(), "the store does not come to rest");
             let mut events = std::mem::take(&mut self.stray);
             events.extend(self.store.run());
             if events.is_empty() {

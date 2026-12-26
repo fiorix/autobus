@@ -245,7 +245,9 @@ impl Cluster {
     pub(super) fn end_of_shift(&mut self) {
         // What was asked through a node that was shut out itself can still
         // be done once that one is in again. So this looks more than once.
+        let mut turns = 0..10;
         while let Some(node) = self.blocked().first().copied() {
+            assert!(turns.next().is_some(), "node {node} stays blocked");
             self.insist(|cluster| cluster.unblock_of(node));
             self.pass(1_000);
         }

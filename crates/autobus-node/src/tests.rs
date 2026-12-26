@@ -961,7 +961,9 @@ fn contact_is_proved_at_the_interval_the_cluster_sets() {
     let asked = |machine: &Machine| machine.durable.borrow().barriers;
     // From one proof to the next it is one interval, to the millisecond.
     let before = asked(&machine);
+    let mut turns = 0..200;
     while asked(&machine) == before {
+        assert!(turns.next().is_some(), "it asks for no proof");
         machine.pass(1);
     }
     let first = asked(&machine);
@@ -1145,7 +1147,9 @@ fn pages_of_ids_that_come_at_once_leave_the_node_its_turn() {
     // read at once with the next one: 33 pages for 33 offsets.
     machine.instant_ids = true;
     machine.make();
+    let mut turns = 0..10;
     while machine.core().status() == Status::Booting {
+        assert!(turns.next().is_some(), "it never boots");
         machine.core().poll();
         if let Some(errand) = machine.core().take_errand() {
             machine.unsettled.carry_out(errand);
@@ -2230,7 +2234,9 @@ fn a_node_whose_errand_never_returns_ends_after_a_minute() {
     for hangs in [is_note as fn(&Errand) -> bool, is_last] {
         let mut machine = Machine::created();
         machine.make();
+        let mut turns = 0..10;
         loop {
+            assert!(turns.next().is_some(), "it goes on without that errand");
             machine.core().poll();
             if hangs(&machine.core().take_errand().expect("an errand")) {
                 break;
