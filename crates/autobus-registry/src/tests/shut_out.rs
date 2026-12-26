@@ -278,6 +278,18 @@ fn an_operator_reads_all_that_speaks_against_a_block() {
     rig.block(2, true).expect("it is no loss");
 }
 
+/// New epochs can need a node that has no seat yet.
+#[test]
+fn a_block_weighs_the_seats_that_a_node_does_not_have_yet() {
+    let mut rig = one_votes(3, 1, 5);
+    let spare = idle(&rig);
+    for full in members(&rig, rig.current()).into_iter().take(2) {
+        rig.clone().block(spare, false).expect("three are left");
+        rig.capacity(full, true).expect("noted");
+    }
+    assert_eq!(rig.block(spare, false), refused(&[too_few(2, 3)]));
+}
+
 /// One that is to have no seats still has them while they have nowhere to go,
 /// and nobody else can take them if it is blocked.
 #[test]
@@ -304,6 +316,20 @@ fn a_block_weighs_the_seats_that_a_node_has_and_the_ones_it_would_get() {
         rig.capacity(3, true).expect("noted");
         rig.clone().drain(2, false).expect("it changes nothing");
         rig.block(2, false).expect("nothing is lost by it");
+
+        // The same goes for the only one that can sequence.
+        let mut first = bootstrap(1, 1);
+        first.roles = Roles::STORAGE;
+        let mut second = plain_node();
+        second.roles = Roles::SEQUENCER;
+        let mut rig = Rig::cold(first, vec![second]);
+        rig.boot(1);
+        rig.boot(2);
+        rig.hand_votes(&[1]);
+        edit(&mut rig);
+        rig.elapse(60_000);
+        assert_eq!(rig.epoch(rig.current()).sequencer.node, NodeId(2));
+        assert_eq!(rig.block(2, false), refused(&[Concern::NoSequencer]));
     }
 }
 
