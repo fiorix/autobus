@@ -2459,8 +2459,7 @@ pub struct MemberEvidence {
     /// Its report of the tail it holds.
     pub tail: Option<TailReport>,
     /// The boot that gave this report, if there is one. A store gives one
-    /// report in each boot, so the latest boot knows best what is held. The
-    /// member itself stays here if a later boot says the same.
+    /// report in each boot, so the latest boot knows best what is held.
     pub reported_by: Option<Slot>,
 }
 

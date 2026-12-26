@@ -222,14 +222,16 @@ impl MemberEvidence {
     /// The first fence stays: the refusal is permanent and a repeat adds
     /// nothing. Of the tails that of the latest boot stays, whichever comes
     /// first. An earlier one can say more, where a record was lost since,
-    /// and less, where one could not be read for a while. Only where a later
-    /// boot is as clean as the member itself was, the word of the member
-    /// stays, which counts for more. Whether the answer counts at all is not
-    /// looked at: that takes the epoch's members, their boots and the bans.
+    /// and less, where one could not be read for a while. Whether the answer
+    /// counts at all is not looked at: that takes the epoch's members, their
+    /// boots and the bans.
     ///
     /// A later boot can say that it is clean with less than there was, or
     /// after a dirty tail, as its disk can be a copy from before. That is what
-    /// the node has now, so it stands, and [`end_of`] weighs it.
+    /// the node has now, so it stands, and [`end_of`] weighs it. It also
+    /// stands if it says the same as the member itself did, whose word counts
+    /// for more. Otherwise the word of a boot between the two could come late
+    /// and pass for the latest.
     ///
     /// # Errors
     ///
@@ -257,15 +259,16 @@ impl MemberEvidence {
         };
         let said = sound(floor, proven, said).ok_or(refused.clone())?;
         // Both have to be true, each in its boot, whichever comes first.
-        let takes_over = match &self.tail {
-            None => Some(true),
-            Some(known) => match boot.cmp(&self.reported_by) {
-                Ordering::Greater => takes_over(known, is_own(self.reported_by), &said),
-                Ordering::Less => takes_over(&said, is_own(boot), known).map(|over| !over),
-                Ordering::Equal => can_be_of_one(known, &said).then_some(false),
-            },
-        };
-        if takes_over.ok_or(refused)? {
+        let order = boot.cmp(&self.reported_by);
+        let is_true = self.tail.as_ref().is_none_or(|known| match order {
+            Ordering::Greater => can_follow(known, is_own(self.reported_by), &said),
+            Ordering::Less => can_follow(&said, is_own(boot), known),
+            Ordering::Equal => can_be_of_one(known, &said),
+        });
+        if !is_true {
+            return Err(refused);
+        }
+        if self.tail.is_none() || order.is_gt() {
             merged.tail = Some(said);
             merged.reported_by = boot;
         }
@@ -535,28 +538,26 @@ fn sound(floor: Offset, proven: Offset, said: &TailReport) -> Option<TailReport>
     })
 }
 
-// Whether what a later boot of a member said stands instead of what an
-// `earlier` one did, which was the member itself if `is_own`. `None` if not
-// both can be true.
+// Whether a later boot of a member can have said this after an `earlier` one,
+// which was the member itself if `is_own`.
 //
 // A fenced member accepts nothing more, so no later boot has more than a clean
 // tail of the member. It can have less, on a damaged disk or on a copy of it,
 // and be clean on a copy where the member was not. A copy holds nobody to what
-// it said before. Whatever the later boot says is what the node has now, and
-// nobody may count on more. If it is all that the member had, it is no news.
-fn takes_over(earlier: &TailReport, is_own: bool, later: &TailReport) -> Option<bool> {
-    if !(is_own && earlier.clean) {
-        return Some(true);
-    }
-    (last_held(later) <= earlier.tail).then(|| !later.clean || later.tail < earlier.tail)
+// it said before.
+fn can_follow(earlier: &TailReport, is_own: bool, later: &TailReport) -> bool {
+    !(is_own && earlier.clean) || last_held(later) <= earlier.tail
 }
 
 // Whether one boot can have said both. Nothing says in which order it did.
+//
+// One that was clean has no more after that, but it can come to lack what is
+// trimmed since. Its tail is then the floor.
 fn can_be_of_one(one: &TailReport, other: &TailReport) -> bool {
     match (one.clean, other.clean) {
         (true, true) => one.tail == other.tail,
-        (true, false) => last_held(other) <= one.tail,
-        (false, true) => last_held(one) <= other.tail,
+        (true, false) => last_held(other) <= one.tail.max(other.floor),
+        (false, true) => last_held(one) <= other.tail.max(one.floor),
         (false, false) => true,
     }
 }
@@ -1206,22 +1207,56 @@ mod tests {
     }
 
     #[test]
-    fn what_a_member_said_itself_is_not_forgotten_when_it_says_so_again() {
-        let clean = report(true, 5);
-        let (own, later) = (answer(1, Some(clean.clone())), answer_of(1, 5, clean));
-        let none = BTreeSet::new();
-        let active = Some(key().generation);
-        for said in [[&own, &later], [&later, &own]] {
-            let epoch = fenced(&[said[0].clone(), said[1].clone()]);
-            assert!(epoch.evidence.members[0].is_own(boot(1, 1)));
-            assert_eq!(epoch.end_with([], &none, active), Ok(kept(5)));
+    fn the_latest_boot_has_the_word_in_whatever_order_they_come() {
+        // The member itself, a copy of its disk, and its disk again.
+        let own = answer(1, Some(report(true, 5)));
+        let copy = answer_of(1, 5, report(true, 2));
+        let back = answer_of(1, 6, report(true, 5));
+        for said in [
+            [&own, &copy, &back],
+            [&own, &back, &copy],
+            [&copy, &own, &back],
+            [&copy, &back, &own],
+            [&back, &own, &copy],
+            [&back, &copy, &own],
+        ] {
+            let epoch = fenced(&said.map(Clone::clone));
+            let known = &epoch.evidence.members[0];
+            assert_eq!(known.reported_by, Some(Slot(6)));
+            assert_eq!(known.tail, Some(report(true, 5)));
         }
-        // A later boot by itself waits for the others.
+        // By itself the member says the end, and a later boot waits.
+        let none = BTreeSet::new();
+        let end =
+            |answers: &[SealAnswer]| fenced(answers).end_with([], &none, Some(key().generation));
+        assert_eq!(end(std::slice::from_ref(&own)), Ok(kept(5)));
         let missing = vec![NodeId(2), NodeId(3)];
         assert_eq!(
-            fenced(&[later]).end_with([], &none, active),
+            end(&[own, back]),
             Err(Rejected::IncompleteEvidence { missing })
         );
+    }
+
+    #[test]
+    fn a_boot_that_was_clean_can_lack_what_is_trimmed_since() {
+        let clean = answer_of(1, 5, report(true, 1));
+        let after = |floor: u64, tail: u64| {
+            let mut said = report(false, tail);
+            said.floor = offset(floor);
+            said.retained_bytes = u64::from(tail > floor);
+            let said = answer_of(1, 5, said);
+            let merged = |first, second| {
+                let known = MemberEvidence::default().merged(offset(floor), Offset::ZERO, first)?;
+                known.merged(offset(floor), Offset::ZERO, second)
+            };
+            let (one, other) = (merged(&clean, &said), merged(&said, &clean));
+            assert_eq!(one.is_ok(), other.is_ok());
+            one.is_ok()
+        };
+        assert!(after(3, 3));
+        // It got nothing above that.
+        assert!(!after(3, 4));
+        assert!(!after(0, 3));
     }
 
     #[test]
