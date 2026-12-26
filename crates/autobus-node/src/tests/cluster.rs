@@ -1593,6 +1593,34 @@ fn a_publish_that_no_sequencer_had_is_counted_by_the_reason() {
 }
 
 #[test]
+fn a_node_that_is_shut_out_says_so() {
+    let mut cluster = Cluster::new();
+    let (admin, blocked) = (1, 3);
+    let reasons = |cluster: &mut Cluster| counted(cluster, blocked, "autobus_node_not_ready");
+    assert_eq!(reasons(&mut cluster), []);
+    let block = Command::Block {
+        by: ADMIN,
+        node: NodeId(blocked),
+        expect: cluster.view().nodes[&NodeId(blocked)].changed,
+        force: true,
+    };
+    {
+        let mut log = cluster.log.borrow_mut();
+        log.registry
+            .propose(NodeId(admin), vec![block])
+            .expect("a process that may propose");
+        log.serve(NodeId(admin));
+    }
+    cluster.core(blocked).poll();
+    let state = cluster.view().nodes[&NodeId(blocked)].state;
+    let outcome = cluster.log.borrow().applied.last().cloned();
+    let expected = autobus_core::registry::NodeState::Blocked;
+    assert_eq!(state, expected, "{outcome:?}");
+    assert_eq!(reasons(&mut cluster), [("blocked".to_owned(), 1)]);
+    assert!(!cluster.core(blocked).is_ready());
+}
+
+#[test]
 fn a_sequencer_that_gives_up_on_a_replica_is_counted() {
     let mut cluster = Cluster::new();
     let (sequencer, member, _) = others(&cluster, "orders");
@@ -6437,6 +6465,33 @@ mod hosts {
         };
         let line = "autobus_node_late_publishes_total 1";
         assert!(page.lines().any(|found| found == line), "{page}");
+    }
+
+    #[tokio::test]
+    async fn a_publish_that_the_loop_gets_to_too_late_is_refused_and_counted() {
+        let local = tokio::task::LocalSet::new();
+        let done = local.run_until(async {
+            let (host, handle) = solo(|_| Vec::new());
+            let outcome = handle.enqueue(message("early")).expect("room");
+            // The loop only begins when its time for admission is over.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let running = tokio::task::spawn_local(host.run());
+            assert_eq!(
+                outcome.await.expect("an answer"),
+                Err(PublishError::CapacityExhausted)
+            );
+            ready(&handle).await;
+            let page = handle.metrics().await.expect("a page").into_text();
+            for line in [
+                "autobus_node_late_publishes_total 1",
+                "autobus_node_publish_wait_seconds_count 1",
+            ] {
+                assert!(page.lines().any(|found| found == line), "{line}\n{page}");
+            }
+            handle.stop();
+            running.await.expect("a stop in order");
+        });
+        done.await;
     }
 
     #[tokio::test]
