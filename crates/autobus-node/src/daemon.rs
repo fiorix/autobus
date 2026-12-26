@@ -1272,7 +1272,7 @@ pub async fn run(
     // A look that was missed is not made up for: the next one finds the
     // same state.
     look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let granting = hand_in(grants, |id, key| handle.grant(id, key), &notify);
+    let granting = hand_in(grants, |grant| handle.grant(grant), &notify);
     let mut granted = false;
     tokio::pin!(shutdown, granting);
     let ended = loop {
@@ -1679,13 +1679,15 @@ pub enum Notice {
         /// Why its file is still there. The next start removes it.
         error: Option<String>,
     },
-    /// An admin key that an operator left with this node does not count. It
-    /// stays where it is for the next start.
-    KeyWaits {
+    /// An admin key that an operator left with this node does not count, also
+    /// not with the next start.
+    KeyRefused {
         /// The key.
         key: ClientKey,
         /// What speaks against it.
         reason: Rejected,
+        /// Why its file is still there. The next start tries it once more.
+        error: Option<String>,
     },
     /// A file with an admin key was not read, or is not one that this node
     /// wrote. It stays where it is.

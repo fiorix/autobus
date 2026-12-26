@@ -44,7 +44,7 @@ use autobus_core::wire::{JoinRequest, RebindRequest, RegistryMessage};
 
 use crate::core::{Alert, Answer, Clock, Core, Outbound, Probe};
 use crate::count::{About, Counted};
-use crate::grants::Fate;
+use crate::grants::{Fate, Grant};
 
 /// The longest the loop sleeps. The store's own timers, such as its flush
 /// interval, run on calls from the loop.
@@ -88,7 +88,7 @@ enum Call {
     Propose(Option<ClientKey>, Command, OutcomeReply),
     Rehearse(ClientKey, Command, OutcomeReply),
     // An admin key that an operator left with this node, and its ID.
-    Grant([u8; 16], ClientKey, OutcomeReply),
+    Grant(Grant, OutcomeReply),
 }
 
 type ViewReply = oneshot::Sender<Result<Arc<RegistryView>, NotReady>>;
@@ -309,9 +309,9 @@ impl Handle {
     }
 
     /// Proposes an admin key on the word of this node, once.
-    pub(crate) async fn grant(&self, id: [u8; 16], key: ClientKey) -> Fate {
+    pub(crate) async fn grant(&self, grant: Grant) -> Fate {
         let (reply, outcome) = oneshot::channel();
-        if self.calls.send(Call::Grant(id, key, reply)).await.is_err() {
+        if self.calls.send(Call::Grant(grant, reply)).await.is_err() {
             return Fate::Open;
         }
         match outcome.await.unwrap_or(Err(AdminError::UnknownOutcome)) {
@@ -949,7 +949,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                         Some(
                             Call::Propose(_, _, reply)
                             | Call::Rehearse(_, _, reply)
-                            | Call::Grant(_, _, reply),
+                            | Call::Grant(_, reply),
                         ) if stopping => {
                             let _ = reply.send(Err(AdminError::NotReady));
                         }
@@ -1004,16 +1004,15 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                             asks.insert(next_id, Asker::Outcome(reply));
                             self.core.rehearse(next_id, caller, command);
                         }
-                        Some(Call::Grant(grant, key, reply)) => {
+                        Some(Call::Grant(grant, reply)) => {
                             if let Some(from) = self.core.boot() {
                                 next_id += 1;
                                 asks.insert(next_id, Asker::Outcome(reply));
                                 let command = Command::NodeGrant {
                                     from,
-                                    grant,
-                                    key,
-                                    // The file does not say it yet.
-                                    seen: Slot(u64::MAX),
+                                    grant: grant.id,
+                                    key: grant.key,
+                                    seen: grant.seen,
                                 };
                                 self.core.propose(next_id, command);
                             } else {
