@@ -66,6 +66,23 @@ fn write_seed_file(dir: &Path, name: &str, seed: &NKeySeed) -> std::path::PathBu
     path
 }
 
+fn grant_in_view(backend: &StubBackend, key: autobus_core::id::ClientKey, perms: Permissions) {
+    backend.grant_key(key, perms);
+    if let Some(view) = backend.registry_view_snapshot() {
+        let mut updated = (*view).clone();
+        Arc::make_mut(&mut updated.keys).insert(
+            key,
+            autobus_core::registry::KeyView {
+                permissions: perms,
+                name: None,
+                by: None,
+                changed: autobus_core::id::Slot(1),
+            },
+        );
+        backend.set_registry_view(Some(Arc::new(updated)));
+    }
+}
+
 async fn run_cli(args: &[&str], stdin_data: Option<&[u8]>) -> Output {
     let owned_args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
     let owned_stdin = stdin_data.map(|b| b.to_vec());
@@ -3240,7 +3257,26 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
             rebalance: None,
         }),
         nodes: Arc::new(nodes),
-        keys: Arc::new(BTreeMap::new()),
+        keys: Arc::new(BTreeMap::from([
+            (
+                admin_seed.client_key(),
+                autobus_core::registry::KeyView {
+                    permissions: Permissions::ALL,
+                    name: None,
+                    by: None,
+                    changed: Slot(1),
+                },
+            ),
+            (
+                read_seed.client_key(),
+                autobus_core::registry::KeyView {
+                    permissions: Permissions::READ,
+                    name: None,
+                    by: None,
+                    changed: Slot(1),
+                },
+            ),
+        ])),
         tokens: Arc::new(BTreeMap::new()),
         shards: vec![shard0, shard1],
     })));
@@ -4332,7 +4368,26 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
             rebalance: None,
         }),
         nodes: Arc::new(nodes),
-        keys: Arc::new(BTreeMap::new()),
+        keys: Arc::new(BTreeMap::from([
+            (
+                admin_seed.client_key(),
+                autobus_core::registry::KeyView {
+                    permissions: Permissions::ALL,
+                    name: None,
+                    by: None,
+                    changed: Slot(1),
+                },
+            ),
+            (
+                read_seed.client_key(),
+                autobus_core::registry::KeyView {
+                    permissions: Permissions::READ,
+                    name: None,
+                    by: None,
+                    changed: Slot(1),
+                },
+            ),
+        ])),
         tokens: Arc::new(BTreeMap::new()),
         shards: vec![shard0, shard1],
     })));
@@ -5115,7 +5170,15 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
             id_hold: None,
         })],
         tokens: Arc::default(),
-        keys: Arc::default(),
+        keys: Arc::new(BTreeMap::from([(
+            admin_seed.client_key(),
+            autobus_core::registry::KeyView {
+                permissions: Permissions::ALL,
+                name: None,
+                by: None,
+                changed: Slot(1),
+            },
+        )])),
     })));
 
     let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
@@ -5839,7 +5902,26 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
         nodes: Arc::new(nodes),
         shards: vec![s0, s1, s2, s3, s4],
         tokens: Arc::default(),
-        keys: Arc::default(),
+        keys: Arc::new(BTreeMap::from([
+            (
+                admin_seed.client_key(),
+                autobus_core::registry::KeyView {
+                    permissions: Permissions::ALL,
+                    name: None,
+                    by: None,
+                    changed: Slot(1),
+                },
+            ),
+            (
+                read_seed.client_key(),
+                autobus_core::registry::KeyView {
+                    permissions: Permissions::READ,
+                    name: None,
+                    by: None,
+                    changed: Slot(1),
+                },
+            ),
+        ])),
     })));
 
     let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
@@ -8096,9 +8178,9 @@ async fn ops_cli_commands_text_json_dry_run_concerns_force_listings_and_exit_cod
     let admin_seed = NKeySeed::generate_user();
     let read_seed = NKeySeed::generate_user();
     let pub_seed = NKeySeed::generate_user();
-    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
-    backend.grant_key(read_seed.client_key(), Permissions::READ);
-    backend.grant_key(pub_seed.client_key(), Permissions::PUBLISH);
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+    grant_in_view(&backend, read_seed.client_key(), Permissions::READ);
+    grant_in_view(&backend, pub_seed.client_key(), Permissions::PUBLISH);
 
     let admin_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
     let read_path = write_seed_file(dir.path(), "read.nk", &read_seed);
@@ -8928,7 +9010,7 @@ async fn ops_cli_lost_answer_retries_with_same_pinned_slot_for_every_command() {
     backend.set_registry_view(Some(Arc::new(build_cli_ops_view(cluster, gen_id))));
 
     let admin_seed = NKeySeed::generate_user();
-    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
     let admin_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
     let admin = admin_path.to_str().expect("utf8");
 
@@ -9364,7 +9446,7 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
     backend.set_registry_view(Some(Arc::new(build_cli_ops_view(cluster, gen_id))));
 
     let admin_seed = NKeySeed::generate_user();
-    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
     let admin_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
     let admin = admin_path.to_str().expect("utf8");
 

@@ -53,6 +53,23 @@ const CLUSTER: ClusterId = ClusterId([0x41; 16]);
 const GEN1: GenerationId = GenerationId([0x11; 16]);
 const GEN2: GenerationId = GenerationId([0x22; 16]);
 
+fn grant_in_view(backend: &StubBackend, key: ClientKey, perms: Permissions) {
+    backend.grant_key(key, perms);
+    if let Some(view) = backend.registry_view_snapshot() {
+        let mut updated = (*view).clone();
+        Arc::make_mut(&mut updated.keys).insert(
+            key,
+            KeyView {
+                permissions: perms,
+                name: None,
+                by: None,
+                changed: Slot(1),
+            },
+        );
+        backend.set_registry_view(Some(Arc::new(updated)));
+    }
+}
+
 fn build_rich_view() -> Arc<RegistryView> {
     let mut nodes = BTreeMap::new();
     for id in 1u64..=6 {
@@ -405,8 +422,10 @@ async fn next_op(
 #[tokio::test]
 async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permissions() {
     let backend = StubBackend::new(CLUSTER, GEN2);
+    let admin_seed = NKeySeed::generate_user();
     let read_seed = NKeySeed::generate_user();
     let pub_only_seed = NKeySeed::generate_user();
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
     backend.grant_key(read_seed.client_key(), Permissions::READ);
     backend.grant_key(pub_only_seed.client_key(), Permissions::PUBLISH);
 
@@ -459,13 +478,49 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
         matches!(err_shard, ClientError::Server(ref env) if env.error.code == 503 && env.error.retryable)
     );
 
-    // Install applied registry view.
-    backend.set_registry_view(Some(build_rich_view()));
+    // Install applied registry view with the real test keys replacing the
+    // first three synthetic entries so fresh-view permission checks match
+    // CONNECT while keeping five keys across all permission shapes.
+    let mut rich = (*build_rich_view()).clone();
+    {
+        let keys = Arc::make_mut(&mut rich.keys);
+        keys.remove(&ClientKey([0x10; 32]));
+        keys.remove(&ClientKey([0x20; 32]));
+        keys.remove(&ClientKey([0x30; 32]));
+        keys.insert(
+            admin_seed.client_key(),
+            KeyView {
+                permissions: Permissions::ALL,
+                name: Some("bootstrap".into()),
+                by: None,
+                changed: Slot(1),
+            },
+        );
+        keys.insert(
+            pub_only_seed.client_key(),
+            KeyView {
+                permissions: Permissions::PUBLISH,
+                name: Some("writer".into()),
+                by: Some(admin_seed.client_key()),
+                changed: Slot(10),
+            },
+        );
+        keys.insert(
+            read_seed.client_key(),
+            KeyView {
+                permissions: Permissions::READ,
+                name: None,
+                by: Some(admin_seed.client_key()),
+                changed: Slot(11),
+            },
+        );
+    }
+    backend.set_registry_view(Some(Arc::new(rich)));
 
     // 2. PUBLISH-only key is refused with 403 on all four read endpoints.
     let pub_client = Client::connect(ClientConfig {
         servers: vec![format!("ws://{addr}")],
-        seed: pub_only_seed,
+        seed: pub_only_seed.clone(),
         ca_pem: None,
         request_timeout: Duration::from_secs(3),
         verbose: false,
@@ -721,8 +776,6 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
         .expect_err("read-only cannot promote");
     assert!(matches!(non_admin_promote, ClientError::Server(ref env) if env.error.code == 403));
 
-    let admin_seed = NKeySeed::generate_user();
-    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
     let admin_client = Client::connect(ClientConfig {
         servers: vec![format!("ws://{addr}")],
         seed: admin_seed.clone(),
@@ -875,11 +928,32 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
     assert_eq!(seen_tokens[2].uses_left, 0);
     assert_eq!(seen_tokens[2].roles, vec!["sequencer"]);
 
-    // Explicit limit pagination for $AB.API.KEY.LIST.
-    let expected_keys: Vec<String> = [0x10u8, 0x20, 0x30, 0x40, 0x50]
-        .into_iter()
-        .map(|b| encode_user_public_key(ClientKey([b; 32])))
-        .collect();
+    // Explicit limit pagination for $AB.API.KEY.LIST (ordered by raw ClientKey).
+    let mut expected_entries: Vec<(ClientKey, String, Vec<&'static str>)> = vec![
+        (
+            admin_seed.client_key(),
+            admin_seed.public_key(),
+            vec!["publish", "read", "admin"],
+        ),
+        (
+            pub_only_seed.client_key(),
+            pub_only_seed.public_key(),
+            vec!["publish"],
+        ),
+        (read_seed.client_key(), read_seed.public_key(), vec!["read"]),
+        (
+            ClientKey([0x40; 32]),
+            encode_user_public_key(ClientKey([0x40; 32])),
+            vec!["publish", "read"],
+        ),
+        (
+            ClientKey([0x50; 32]),
+            encode_user_public_key(ClientKey([0x50; 32])),
+            vec!["admin"],
+        ),
+    ];
+    expected_entries.sort_by_key(|(raw, _, _)| *raw);
+    let expected_keys: Vec<String> = expected_entries.iter().map(|(_, k, _)| k.clone()).collect();
     let mut seen_keys = Vec::new();
     let mut k_cursor = None;
     let mut k_pages = 0;
@@ -905,11 +979,9 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
         seen_keys.iter().map(|k| k.key.clone()).collect::<Vec<_>>(),
         expected_keys
     );
-    assert_eq!(seen_keys[0].permissions, vec!["publish", "read", "admin"]);
-    assert_eq!(seen_keys[1].permissions, vec!["publish"]);
-    assert_eq!(seen_keys[2].permissions, vec!["read"]);
-    assert_eq!(seen_keys[3].permissions, vec!["publish", "read"]);
-    assert_eq!(seen_keys[4].permissions, vec!["admin"]);
+    for (got, (_, _, expected_perms)) in seen_keys.iter().zip(expected_entries.iter()) {
+        assert_eq!(got.permissions, *expected_perms);
+    }
 
     // Invalid cursors and zero limits return 400.
     assert!(matches!(
@@ -1035,10 +1107,11 @@ async fn shard_confirm_stop_api_enforces_permissions_validation_and_rejections()
     let other_seed = NKeySeed::generate_user();
     let read_seed = NKeySeed::generate_user();
     let pub_read_seed = NKeySeed::generate_user();
-    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
-    backend.grant_key(other_seed.client_key(), Permissions::ALL);
-    backend.grant_key(read_seed.client_key(), Permissions::READ);
-    backend.grant_key(
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+    grant_in_view(&backend, other_seed.client_key(), Permissions::ALL);
+    grant_in_view(&backend, read_seed.client_key(), Permissions::READ);
+    grant_in_view(
+        &backend,
         pub_read_seed.client_key(),
         Permissions::PUBLISH.union(Permissions::READ),
     );
@@ -1430,6 +1503,27 @@ async fn shard_info_and_list_evidence_redacts_operator_details_for_read_and_show
     let op_nkey = encode_user_public_key(op_key);
     backend.grant_key(op_key, Permissions::ALL);
     backend.grant_key(read_seed.client_key(), Permissions::READ);
+    {
+        let keys = Arc::make_mut(&mut view.keys);
+        keys.insert(
+            op_key,
+            KeyView {
+                permissions: Permissions::ALL,
+                name: None,
+                by: None,
+                changed: Slot(1),
+            },
+        );
+        keys.insert(
+            read_seed.client_key(),
+            KeyView {
+                permissions: Permissions::READ,
+                name: None,
+                by: None,
+                changed: Slot(1),
+            },
+        );
+    }
 
     let inc = |node: u64, slot: u64| Incarnation {
         generation: GEN2,
@@ -1761,9 +1855,9 @@ async fn shard_abandon_epoch_enforces_admin_flags_author_binding_idempotency_and
     let admin_seed = NKeySeed::generate_user();
     let other_seed = NKeySeed::generate_user();
     let read_seed = NKeySeed::generate_user();
-    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
-    backend.grant_key(other_seed.client_key(), Permissions::ALL);
-    backend.grant_key(read_seed.client_key(), Permissions::READ);
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+    grant_in_view(&backend, other_seed.client_key(), Permissions::ALL);
+    grant_in_view(&backend, read_seed.client_key(), Permissions::READ);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let (server, handle) =
@@ -2434,9 +2528,9 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
     let admin_seed = NKeySeed::generate_user();
     let other_seed = NKeySeed::generate_user();
     let read_seed = NKeySeed::generate_user();
-    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
-    backend.grant_key(other_seed.client_key(), Permissions::ALL);
-    backend.grant_key(read_seed.client_key(), Permissions::READ);
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+    grant_in_view(&backend, other_seed.client_key(), Permissions::ALL);
+    grant_in_view(&backend, read_seed.client_key(), Permissions::READ);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let (server, handle) =
@@ -3414,15 +3508,35 @@ async fn shard_force_end_plan_api_enforces_admin_dry_run_live_guard_and_exclusio
             }),
         })];
     }
-    // Start at time_ms = 20_000 (10 s after last_transition_ms = 10_000, less than
-    // recovery_takeover_timeout_ms = 15_000) so shard 2 is initially held out.
-    view.time_ms = 20_000;
-    backend.set_registry_view(Some(Arc::new(view.clone())));
-
     let admin_seed = NKeySeed::generate_user();
     let read_seed = NKeySeed::generate_user();
     backend.grant_key(admin_seed.client_key(), Permissions::ALL);
     backend.grant_key(read_seed.client_key(), Permissions::READ);
+    {
+        let keys = Arc::make_mut(&mut view.keys);
+        keys.insert(
+            admin_seed.client_key(),
+            KeyView {
+                permissions: Permissions::ALL,
+                name: None,
+                by: None,
+                changed: Slot(1),
+            },
+        );
+        keys.insert(
+            read_seed.client_key(),
+            KeyView {
+                permissions: Permissions::READ,
+                name: None,
+                by: None,
+                changed: Slot(1),
+            },
+        );
+    }
+    // Start at time_ms = 20_000 (10 s after last_transition_ms = 10_000, less than
+    // recovery_takeover_timeout_ms = 15_000) so shard 2 is initially held out.
+    view.time_ms = 20_000;
+    backend.set_registry_view(Some(Arc::new(view.clone())));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let (server, handle) =
@@ -3686,10 +3800,10 @@ async fn ops_endpoints_enforce_permissions_expect_dry_run_concerns_and_all_setti
     let other_seed = NKeySeed::generate_user();
     let read_seed = NKeySeed::generate_user();
     let pub_seed = NKeySeed::generate_user();
-    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
-    backend.grant_key(other_seed.client_key(), Permissions::ALL);
-    backend.grant_key(read_seed.client_key(), Permissions::READ);
-    backend.grant_key(pub_seed.client_key(), Permissions::PUBLISH);
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+    grant_in_view(&backend, other_seed.client_key(), Permissions::ALL);
+    grant_in_view(&backend, read_seed.client_key(), Permissions::READ);
+    grant_in_view(&backend, pub_seed.client_key(), Permissions::PUBLISH);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let (server, handle) =
@@ -4495,9 +4609,9 @@ async fn block_unblock_remove_endpoints_enforce_permissions_expect_dry_run_conce
     let admin_seed = NKeySeed::generate_user();
     let read_seed = NKeySeed::generate_user();
     let pub_seed = NKeySeed::generate_user();
-    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
-    backend.grant_key(read_seed.client_key(), Permissions::READ);
-    backend.grant_key(pub_seed.client_key(), Permissions::PUBLISH);
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+    grant_in_view(&backend, read_seed.client_key(), Permissions::READ);
+    grant_in_view(&backend, pub_seed.client_key(), Permissions::PUBLISH);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let (server, handle) =
@@ -6103,6 +6217,667 @@ async fn update_roles_keys_tokens_rebalance_and_multipage_lists_at_edge() {
     second_admin_client.close().await;
     admin_client.close().await;
     read_client.close().await;
+    handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+#[tokio::test]
+async fn revoked_key_cannot_read_admin_lists_from_fresh_view() {
+    let backend = StubBackend::new(CLUSTER, GEN2);
+    let admin_seed = NKeySeed::generate_user();
+    let mut view = build_ops_view();
+    Arc::make_mut(&mut view.keys).insert(
+        admin_seed.client_key(),
+        KeyView {
+            permissions: Permissions::ALL,
+            name: Some("admin".into()),
+            by: None,
+            changed: Slot(1),
+        },
+    );
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    backend.set_registry_view(Some(Arc::new(view.clone())));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let (server, handle) =
+        Server::from_listener(listener, Arc::clone(&backend), ServerConfig::default())
+            .expect("server");
+    let addr = handle.local_addr();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+
+    let client = Client::connect(ClientConfig {
+        servers: vec![format!("ws://{addr}")],
+        seed: admin_seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(3),
+        verbose: false,
+    })
+    .await
+    .expect("connect");
+
+    // Simulate the race where the key is revoked in the fresh view returned by
+    // the read barrier before the connection is dropped.
+    let mut revoked_view = view;
+    Arc::make_mut(&mut revoked_view.keys).remove(&admin_seed.client_key());
+    backend.set_registry_view(Some(Arc::new(revoked_view)));
+
+    assert!(matches!(
+        client.key_list(&KeyListRequest::default()).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 403
+                && env.error.err_code == ERR_CODE_PERMISSION_DENIED
+                && env.error.reason == "permission_denied"
+    ));
+    assert!(matches!(
+        client.token_list(&TokenListRequest::default()).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 403
+                && env.error.err_code == ERR_CODE_PERMISSION_DENIED
+                && env.error.reason == "permission_denied"
+    ));
+
+    client.close().await;
+    handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+#[tokio::test]
+async fn fresh_view_permissions_govern_every_view_backed_api_subject() {
+    use autobus_nats::ShardForceEndPlanRequest;
+
+    let backend = StubBackend::new(CLUSTER, GEN2);
+    let mut view = (*build_rich_view()).clone();
+    let inc = |node: u64, slot: u64| Incarnation {
+        generation: GEN2,
+        node: NodeId(node),
+        boot_slot: Slot(slot),
+    };
+    let off = |v: u64| Offset::new(v).expect("offset");
+
+    let admin_seed = NKeySeed::generate_user();
+    let reader_seed = NKeySeed::generate_user();
+    let revoked_seed = NKeySeed::generate_user();
+    let demoted_read_seed = NKeySeed::generate_user();
+    let lost_read_seed = NKeySeed::generate_user();
+    let target_key_seed = NKeySeed::generate_user();
+
+    let op_nkey = admin_seed.public_key();
+    let stop_secret = "fresh-view-stop-secret";
+    let forced_secret = "fresh-view-forced-secret";
+    let abandon_secret = "fresh-view-abandon-secret";
+
+    // Make node 4 down at boot 14 and give shard 0 epoch 1 both rich operator
+    // evidence (so admin vs reader SHARD.INFO differs) and a fenced state that
+    // admits both SHARD.FORCE_END plan and dry-run review.
+    {
+        let nm = Arc::make_mut(&mut view.nodes);
+        let n4 = nm.get_mut(&NodeId(4)).expect("node 4");
+        n4.boot = Some(Slot(14));
+        n4.state = NodeState::Blocked;
+        n4.up = false;
+    }
+    let s0_k1 = EpochKey {
+        generation: GEN2,
+        shard: ShardId(0),
+        epoch: Epoch::FIRST,
+    };
+    {
+        let s0 = Arc::make_mut(&mut view.shards[0]);
+        s0.current = None;
+        s0.high_water = Some(Epoch::FIRST);
+        s0.epochs = vec![Arc::new(EpochView {
+            key: s0_k1,
+            sequencer: inc(1, 11),
+            replicas: vec![inc(1, 11), inc(2, 12), inc(4, 14)],
+            dedup_window_ms: 120_000,
+            created: Slot(20),
+            floor: Offset::ZERO,
+            superseded: Some(Slot(25)),
+            phase: Phase::Fenced,
+            last_transition_ms: 10_000,
+            fenced: vec![NodeId(1), NodeId(2)],
+            committed_prefix: off(50),
+            durable: vec![off(70), off(50), off(40)],
+            decision: None,
+            stopped: true,
+            recovered: None,
+            locations: Vec::new(),
+            evidence: Arc::new(EpochEvidence {
+                members: vec![
+                    MemberEvidence {
+                        fence: Some(FenceReceipt {
+                            key: s0_k1,
+                            member: inc(1, 11),
+                            answered_by: inc(1, 11),
+                            applied: Slot(26),
+                        }),
+                        tail: Some(TailReport {
+                            clean: false,
+                            floor: Offset::ZERO,
+                            tail: off(70),
+                            beyond: Vec::new(),
+                            unavailable: Vec::new(),
+                            committed: off(70),
+                            retained_bytes: 7_000,
+                        }),
+                        ..MemberEvidence::default()
+                    },
+                    MemberEvidence {
+                        fence: Some(FenceReceipt {
+                            key: s0_k1,
+                            member: inc(2, 12),
+                            answered_by: inc(2, 12),
+                            applied: Slot(26),
+                        }),
+                        tail: Some(TailReport {
+                            clean: false,
+                            floor: Offset::ZERO,
+                            tail: off(50),
+                            beyond: Vec::new(),
+                            unavailable: Vec::new(),
+                            committed: off(50),
+                            retained_bytes: 5_000,
+                        }),
+                        ..MemberEvidence::default()
+                    },
+                    MemberEvidence::default(),
+                ],
+                reported_bytes: Some(12_000),
+                stop: Some(StopEvidence::Operator {
+                    key: admin_seed.client_key(),
+                    reason: stop_secret.into(),
+                }),
+                final_commit: Some(off(70)),
+                receipts: Vec::new(),
+                forced: vec![ForcedLoss {
+                    slot: Slot(27),
+                    by: admin_seed.client_key(),
+                    range: None,
+                    gone: vec![inc(4, 14)],
+                    reason: forced_secret.into(),
+                }],
+                abandoned: Some(Abandoned {
+                    slot: Slot(28),
+                    by: admin_seed.client_key(),
+                    banned: vec![inc(4, 14)],
+                    reason: abandon_secret.into(),
+                }),
+            }),
+        })];
+    }
+    view.time_ms = 50_000;
+
+    let initial_keys = [
+        (admin_seed.client_key(), Permissions::ALL),
+        (reader_seed.client_key(), Permissions::READ),
+        (revoked_seed.client_key(), Permissions::ALL),
+        (demoted_read_seed.client_key(), Permissions::ALL),
+        (lost_read_seed.client_key(), Permissions::ALL),
+    ];
+    for (key, perms) in initial_keys {
+        backend.grant_key(key, perms);
+        Arc::make_mut(&mut view.keys).insert(
+            key,
+            KeyView {
+                permissions: perms,
+                name: None,
+                by: None,
+                changed: Slot(1),
+            },
+        );
+    }
+    backend.set_registry_view(Some(Arc::new(view.clone())));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let (server, handle) =
+        Server::from_listener(listener, Arc::clone(&backend), ServerConfig::default())
+            .expect("server");
+    let addr = handle.local_addr();
+    let url = format!("ws://{addr}");
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+
+    let connect = |seed: NKeySeed| {
+        let url = url.clone();
+        async move {
+            Client::connect(ClientConfig {
+                servers: vec![url],
+                seed,
+                ca_pem: None,
+                request_timeout: Duration::from_secs(3),
+                verbose: false,
+            })
+            .await
+            .expect("connect")
+        }
+    };
+    let connect_raw = |seed: NKeySeed| {
+        let url = url.clone();
+        async move {
+            let (mut ws, _) = connect_async(&url).await.expect("raw ws connect");
+            let mut parser = ServerParser::new(64 * 1024, 1 << 20);
+            let ServerOp::Info(wire_info) = next_op(&mut ws, &mut parser).await else {
+                panic!("expected INFO");
+            };
+            let nonce = wire_info.nonce.expect("nonce");
+            let conn = ConnectInfo {
+                verbose: false,
+                pedantic: false,
+                nkey: Some(seed.public_key()),
+                sig: Some(seed.sign_nonce(&nonce).expect("sig")),
+                protocol: Some(1),
+                headers: true,
+                ..ConnectInfo::default()
+            };
+            ws.send(Message::Binary(encode_connect(&conn)))
+                .await
+                .expect("connect");
+            ws.send(Message::Binary(encode_sub("_INBOX.fv.*", "1")))
+                .await
+                .expect("sub");
+            (ws, parser)
+        }
+    };
+
+    let admin_client = connect(admin_seed.clone()).await;
+    let reader_client = connect(reader_seed.clone()).await;
+    let revoked_client = connect(revoked_seed.clone()).await;
+    let demoted_read_client = connect(demoted_read_seed.clone()).await;
+    let lost_read_client = connect(lost_read_seed.clone()).await;
+
+    let (mut admin_ws, mut admin_parser) = connect_raw(admin_seed.clone()).await;
+    let (mut reader_ws, mut reader_parser) = connect_raw(reader_seed.clone()).await;
+    let (mut revoked_ws, mut revoked_parser) = connect_raw(revoked_seed.clone()).await;
+    let (mut demoted_ws, mut demoted_parser) = connect_raw(demoted_read_seed.clone()).await;
+    let (mut lost_read_ws, mut lost_read_parser) = connect_raw(lost_read_seed.clone()).await;
+
+    // Now downgrade/revoke keys ONLY in the fresh RegistryView without closing
+    // any live connections, simulating a read barrier that observes a newer
+    // view before the edge closes or updates the connection.
+    {
+        let keys = Arc::make_mut(&mut view.keys);
+        keys.remove(&revoked_seed.client_key());
+        keys.get_mut(&demoted_read_seed.client_key())
+            .expect("demoted")
+            .permissions = Permissions::READ;
+        keys.get_mut(&lost_read_seed.client_key())
+            .expect("lost_read")
+            .permissions = Permissions::ADMIN;
+    }
+    backend.set_registry_view(Some(Arc::new(view)));
+
+    let plan_req = ShardForceEndPlanRequest {
+        destroyed_node: format!("{GEN2}:4:14"),
+        dry_run: true,
+        after_shard: None,
+    };
+    let review_req = ShardForceEndRequest {
+        shard: 0,
+        generation: GEN2.to_string(),
+        epoch: 1,
+        expected_state: "fenced".into(),
+        decision_version: None,
+        loss_range: None,
+        reviewed: None,
+        gone: vec![format!("{GEN2}:4:14")],
+        accept_loss: true,
+        dry_run: true,
+        reason: "fresh-view review check".into(),
+        request_id: None,
+    };
+
+    fn assert_403<T: std::fmt::Debug>(res: Result<T, ClientError>, label: &str) {
+        assert!(
+            matches!(
+                res,
+                Err(ClientError::Server(ref env))
+                    if env.error.code == 403
+                        && env.error.err_code == ERR_CODE_PERMISSION_DENIED
+                        && env.error.reason == "permission_denied"
+            ),
+            "expected 403 permission_denied for {label}, got {res:?}"
+        );
+    }
+
+    // Helper to query the suffix form `$AB.API.SHARD.INFO.0` on a raw socket.
+    async fn query_shard_info_suffix(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        parser: &mut ServerParser,
+        inbox: &str,
+    ) -> Bytes {
+        ws.send(Message::Binary(encode_pub(
+            "$AB.API.SHARD.INFO.0",
+            Some(inbox),
+            b"",
+        )))
+        .await
+        .expect("pub suffix");
+        let ServerOp::Msg { payload, .. } = next_op(ws, parser).await else {
+            panic!("expected MSG");
+        };
+        payload
+    }
+
+    // 1. Baselines: admin sees operator details; reader sees redacted SHARD.INFO.
+    let admin_info = admin_client.shard_info(ShardId(0)).await.expect("admin s0");
+    let reader_info = reader_client
+        .shard_info(ShardId(0))
+        .await
+        .expect("reader s0");
+    let admin_json = serde_json::to_string(&admin_info).expect("admin json");
+    let reader_json = serde_json::to_string(&reader_info).expect("reader json");
+    assert!(admin_json.contains(&op_nkey));
+    assert!(admin_json.contains(stop_secret));
+    assert!(admin_json.contains(forced_secret));
+    assert!(admin_json.contains(abandon_secret));
+    assert!(!reader_json.contains(&op_nkey));
+    assert!(!reader_json.contains(stop_secret));
+    assert!(!reader_json.contains(forced_secret));
+    assert!(!reader_json.contains(abandon_secret));
+    assert_ne!(admin_info, reader_info);
+
+    let admin_suffix: ShardInfoResponse = serde_json::from_slice(
+        &query_shard_info_suffix(&mut admin_ws, &mut admin_parser, "_INBOX.fv.a").await,
+    )
+    .expect("admin suffix");
+    let reader_suffix: ShardInfoResponse = serde_json::from_slice(
+        &query_shard_info_suffix(&mut reader_ws, &mut reader_parser, "_INBOX.fv.r").await,
+    )
+    .expect("reader suffix");
+    assert_eq!(admin_suffix, admin_info);
+    assert_eq!(reader_suffix, reader_info);
+
+    // 2. Revoked key (NONE in fresh view): 403 on EVERY read view, admin view,
+    //    and omitted-expect admin subject, touching neither admin() nor rehearse().
+    assert_403(revoked_client.cluster_info().await, "revoked INFO");
+    assert_403(
+        revoked_client.node_list(&NodeListRequest::default()).await,
+        "revoked NODE.LIST",
+    );
+    assert_403(
+        revoked_client
+            .shard_list(&ShardListRequest::default())
+            .await,
+        "revoked SHARD.LIST",
+    );
+    assert_403(
+        revoked_client.shard_info(ShardId(0)).await,
+        "revoked SHARD.INFO",
+    );
+    let revoked_suffix_err: ErrorEnvelope = serde_json::from_slice(
+        &query_shard_info_suffix(&mut revoked_ws, &mut revoked_parser, "_INBOX.fv.rev").await,
+    )
+    .expect("revoked suffix err");
+    assert_eq!(revoked_suffix_err.error.code, 403);
+    assert_eq!(
+        revoked_suffix_err.error.err_code,
+        ERR_CODE_PERMISSION_DENIED
+    );
+    assert_eq!(revoked_suffix_err.error.reason, "permission_denied");
+
+    // 3. Key that lost ONLY ADMIN (READ in fresh view):
+    //    - Read views succeed.
+    //    - SHARD.INFO (both payload and suffix forms) matches the reader baseline
+    //      exactly and omits all admin-only operator keys and reasons.
+    demoted_read_client
+        .cluster_info()
+        .await
+        .expect("demoted INFO");
+    demoted_read_client
+        .node_list(&NodeListRequest::default())
+        .await
+        .expect("demoted NODE.LIST");
+    demoted_read_client
+        .shard_list(&ShardListRequest::default())
+        .await
+        .expect("demoted SHARD.LIST");
+    let demoted_info = demoted_read_client
+        .shard_info(ShardId(0))
+        .await
+        .expect("demoted SHARD.INFO");
+    assert_eq!(demoted_info, reader_info);
+    let demoted_suffix: ShardInfoResponse = serde_json::from_slice(
+        &query_shard_info_suffix(&mut demoted_ws, &mut demoted_parser, "_INBOX.fv.dem").await,
+    )
+    .expect("demoted suffix");
+    assert_eq!(demoted_suffix, reader_info);
+
+    // 4. Both revoked (NONE) and demoted-to-READ (READ only) get 403 on every
+    //    admin view and every omitted-expect admin subject, without invoking
+    //    Backend::admin or Backend::rehearse.
+    for (tag, client) in [
+        ("revoked", &revoked_client),
+        ("demoted_read", &demoted_read_client),
+    ] {
+        assert_403(
+            client.token_list(&TokenListRequest::default()).await,
+            &format!("{tag} TOKEN.LIST"),
+        );
+        assert_403(
+            client.key_list(&KeyListRequest::default()).await,
+            &format!("{tag} KEY.LIST"),
+        );
+        assert_403(
+            client.force_end_plan(&plan_req).await,
+            &format!("{tag} SHARD.FORCE_END plan"),
+        );
+        assert_403(
+            client.force_end(&review_req).await,
+            &format!("{tag} SHARD.FORCE_END review"),
+        );
+        assert_403(
+            client
+                .config_set(&ConfigSetRequest {
+                    trickle_rebalance_rate: Some(2),
+                    ..ConfigSetRequest::default()
+                })
+                .await,
+            &format!("{tag} CONFIG.SET"),
+        );
+        assert_403(
+            client
+                .update_node(&NodeUpdateRequest {
+                    node: 1,
+                    weight: Some(20),
+                    ..NodeUpdateRequest::default()
+                })
+                .await,
+            &format!("{tag} NODE.UPDATE"),
+        );
+        assert_403(
+            client
+                .set_node_roles(&NodeRolesRequest {
+                    node: 1,
+                    roles: vec!["storage".into()],
+                    expect: None,
+                    force: false,
+                    dry_run: false,
+                })
+                .await,
+            &format!("{tag} NODE.ROLES"),
+        );
+        assert_403(
+            client
+                .drain_node(&NodeDrainRequest {
+                    node: 1,
+                    expect: None,
+                    force: false,
+                    dry_run: false,
+                })
+                .await,
+            &format!("{tag} NODE.DRAIN"),
+        );
+        assert_403(
+            client
+                .undrain_node(&NodeUndrainRequest {
+                    node: 1,
+                    expect: None,
+                    dry_run: false,
+                })
+                .await,
+            &format!("{tag} NODE.UNDRAIN"),
+        );
+        assert_403(
+            client
+                .block_node(&NodeBlockRequest {
+                    node: 1,
+                    expect: None,
+                    force: false,
+                    dry_run: false,
+                })
+                .await,
+            &format!("{tag} NODE.BLOCK"),
+        );
+        assert_403(
+            client
+                .unblock_node(&NodeUnblockRequest {
+                    node: 1,
+                    expect: None,
+                    dry_run: false,
+                })
+                .await,
+            &format!("{tag} NODE.UNBLOCK"),
+        );
+        assert_403(
+            client
+                .remove_node(&NodeRemoveRequest {
+                    node: 4,
+                    expect: None,
+                    force: false,
+                    dry_run: false,
+                })
+                .await,
+            &format!("{tag} NODE.REMOVE"),
+        );
+        assert_403(
+            client
+                .add_key(&KeyAddRequest {
+                    key: target_key_seed.public_key(),
+                    permissions: vec!["read".into()],
+                    name: Some("k".into()),
+                    expect: None,
+                    dry_run: false,
+                })
+                .await,
+            &format!("{tag} KEY.ADD"),
+        );
+        assert_403(
+            client
+                .revoke_key(&KeyRevokeRequest {
+                    key: target_key_seed.public_key(),
+                    expect: None,
+                    dry_run: false,
+                })
+                .await,
+            &format!("{tag} KEY.REVOKE"),
+        );
+        assert_403(
+            client
+                .rebalance_shards(&ShardRebalanceRequest {
+                    expect: None,
+                    dry_run: false,
+                })
+                .await,
+            &format!("{tag} SHARD.REBALANCE"),
+        );
+        assert_403(
+            client
+                .promote_nodes(&NodePromoteRequest {
+                    nodes: vec![5],
+                    expect: None,
+                    dry_run: false,
+                })
+                .await,
+            &format!("{tag} NODE.PROMOTE"),
+        );
+        assert_403(
+            client
+                .demote_node(&NodeDemoteRequest {
+                    node: 3,
+                    expect: None,
+                    dry_run: false,
+                })
+                .await,
+            &format!("{tag} NODE.DEMOTE"),
+        );
+        assert_403(
+            client
+                .cancel_voters(&ClusterCancelVotersRequest {
+                    requested: None,
+                    dry_run: false,
+                })
+                .await,
+            &format!("{tag} CLUSTER.CANCEL_VOTERS"),
+        );
+    }
+    assert!(backend.recorded_admin_commands().is_empty());
+    assert!(backend.recorded_rehearse_commands().is_empty());
+
+    // 5. Key that lost ONLY READ (ADMIN in fresh view):
+    //    - 403 on all five read view subjects (including both SHARD.INFO forms).
+    //    - 200 on all admin view subjects.
+    assert_403(lost_read_client.cluster_info().await, "lost_read INFO");
+    assert_403(
+        lost_read_client
+            .node_list(&NodeListRequest::default())
+            .await,
+        "lost_read NODE.LIST",
+    );
+    assert_403(
+        lost_read_client
+            .shard_list(&ShardListRequest::default())
+            .await,
+        "lost_read SHARD.LIST",
+    );
+    assert_403(
+        lost_read_client.shard_info(ShardId(0)).await,
+        "lost_read SHARD.INFO",
+    );
+    let lost_read_suffix_err: ErrorEnvelope = serde_json::from_slice(
+        &query_shard_info_suffix(&mut lost_read_ws, &mut lost_read_parser, "_INBOX.fv.lr").await,
+    )
+    .expect("lost_read suffix err");
+    assert_eq!(lost_read_suffix_err.error.code, 403);
+    assert_eq!(
+        lost_read_suffix_err.error.err_code,
+        ERR_CODE_PERMISSION_DENIED
+    );
+    assert_eq!(lost_read_suffix_err.error.reason, "permission_denied");
+
+    lost_read_client
+        .token_list(&TokenListRequest::default())
+        .await
+        .expect("lost_read TOKEN.LIST");
+    lost_read_client
+        .key_list(&KeyListRequest::default())
+        .await
+        .expect("lost_read KEY.LIST");
+    let plan = lost_read_client
+        .force_end_plan(&plan_req)
+        .await
+        .expect("lost_read FORCE_END plan");
+    assert_eq!(plan.entries.len(), 1);
+    let review = lost_read_client
+        .force_end(&review_req)
+        .await
+        .expect("lost_read FORCE_END review");
+    assert!(review.dry_run);
+
+    let _ = admin_ws.close(None).await;
+    let _ = reader_ws.close(None).await;
+    let _ = revoked_ws.close(None).await;
+    let _ = demoted_ws.close(None).await;
+    let _ = lost_read_ws.close(None).await;
+    admin_client.close().await;
+    reader_client.close().await;
+    revoked_client.close().await;
+    demoted_read_client.close().await;
+    lost_read_client.close().await;
     handle.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
 }
