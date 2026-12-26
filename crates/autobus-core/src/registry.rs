@@ -670,7 +670,8 @@ pub enum Command {
     /// nothing, for as long as the token exists, used up or not. Once
     /// registry time has reached `expires_ms` the command creates nothing
     /// and is refused, so a copy that arrives late never gives a token a
-    /// second life with all its uses.
+    /// second life with all its uses. It is also refused if the token was
+    /// revoked before.
     TokenCreate {
         /// The admin who asks.
         by: ClientKey,
@@ -683,7 +684,7 @@ pub enum Command {
         /// The registry time at which the token stops admitting. Whoever
         /// issues the command fixes it once, from the registry time a
         /// node reports plus the lifetime wanted, and repeats it
-        /// unchanged.
+        /// unchanged. At most [`MAX_TOKEN_LIFE_MS`] ahead.
         expires_ms: u64,
         /// How many nodes it admits.
         uses: u32,
@@ -947,6 +948,10 @@ pub enum Command {
     },
     /// Makes a token admit nobody any more. It stays on record until it
     /// expires, so that a late copy of its creation does not bring it back.
+    ///
+    /// One that the registry does not hold is recorded as revoked for
+    /// [`MAX_TOKEN_LIFE_MS`], because its creation can still be on its way.
+    /// So the answer does not say whether there ever was such a token.
     RevokeToken {
         /// The admin who asks.
         by: ClientKey,
@@ -955,7 +960,8 @@ pub enum Command {
     },
     /// Moves every shard that lies elsewhere than a placement from nothing
     /// would put it. Goes once through all shards, as fast as the limits of
-    /// planned moves allow. One that runs starts over.
+    /// planned moves allow, and then once more from the first one that it
+    /// passed over because that had failed lately. One that runs starts over.
     Rebalance {
         /// The admin who asks.
         by: ClientKey,
@@ -1397,7 +1403,7 @@ pub enum Rejected {
     /// The token is unknown, expired or used up, it holds another secret
     /// or another expiry than the one the seed checked, or it does not
     /// allow the roles asked for. Also the answer to a creation at or
-    /// after its own expiry.
+    /// after its own expiry, or of a token that was revoked before.
     TokenRefused,
     /// A change of the voters is recorded and not yet in effect. Changes
     /// never overlap.
@@ -1760,9 +1766,14 @@ pub struct Rebalance {
     pub expected: Slot,
     /// The slot at which it began.
     pub started: Slot,
-    /// The next shard to look at, or `None` once it went through all.
+    /// The next shard to look at, or `None` once it went through all. It
+    /// goes back once if it passed over shards that had failed lately.
     pub next: Option<ShardId>,
 }
+
+/// How long a join token can be good for, in milliseconds: 365 days. A bound
+/// on it is also one on how long a revocation has to be remembered.
+pub const MAX_TOKEN_LIFE_MS: u64 = 365 * 24 * 3_600_000;
 
 /// The longest name of a client key, in bytes.
 pub const MAX_KEY_NAME: usize = 64;
