@@ -1014,3 +1014,33 @@ fn a_dry_run_says_what_would_be_and_changes_nothing() {
         panic!("{answers:?}");
     };
 }
+
+#[test]
+fn after_a_block_publishes_with_an_id_go_on_within_a_moment() {
+    let mut cluster = Cluster::strict(4);
+    let names = one_queue_per_shard();
+    let node = cluster.sequencer("orders").expect("an epoch");
+    let through = 1 + node % 4;
+    let mut last: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut longest = 0;
+    for round in 0..100 {
+        if round == 20 {
+            let block = cluster.block_of(node);
+            assert!(matches!(cluster.ask(through, block, false), Ok(Ok(_))));
+        }
+        for name in &names {
+            // The new sequencer has to know the IDs of the epoch before, and
+            // takes none until that is recovered.
+            let id = format!("{name}-{round}");
+            if cluster.publish(through, name, Some(&id)).is_ok() {
+                let now = cluster.clock.0.0.get();
+                let before = last.insert(name, now).unwrap_or(now);
+                longest = longest.max(now - before);
+            }
+        }
+        cluster.pass(10);
+    }
+    assert_eq!(cluster.seats(node), 0);
+    // A node that has yet to hear of the decision is asked again soon.
+    assert!(longest <= 100, "{longest} ms");
+}

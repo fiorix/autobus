@@ -802,7 +802,12 @@ impl Coordinator {
                                 | RangeError::Busy
                                 | RangeError::Behind { .. })
                         );
-                        let mut pause = ASK_AGAIN;
+                        // The one that finds a decision is often the first
+                        // to hear of it, and the others are there soon.
+                        let mut pause = match other {
+                            Err(RangeError::Behind { .. }) => BEHIND_AGAIN,
+                            _ => ASK_AGAIN,
+                        };
                         if let Some(Asked {
                             source: Some(source),
                             at,
@@ -4076,7 +4081,11 @@ mod tests {
         let later = booted(handoff(1, Phase::Decided, 31, decided(40, Vec::new(), 38)));
         out.clear();
         coordinator.on_view(at(2), later, &mut out);
-        coordinator.on_timeout(at(501), &mut out);
+        coordinator.on_timeout(at(50), &mut out);
+        assert!(verifications(&out).is_empty(), "{out:?}");
+        // It hears of the decision soon, and is not left alone for longer.
+        assert_eq!(coordinator.next_deadline(), Some(at(51)));
+        coordinator.on_timeout(at(51), &mut out);
         let [again] = verifications(&out)[..] else {
             panic!("expected the verification again, got {out:?}");
         };
