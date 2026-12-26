@@ -6,37 +6,12 @@ use autobus_core::registry::{ExpectedState, Phase};
 use super::retention::{abandon, cursor, hand_over, members, restore_with, short_lived, trim};
 use super::*;
 use crate::SnapshotError;
-
-/// Goes on with `state`, which is that of `slot`, in the generation `id`, once
-/// everybody is stopped.
-pub(super) fn go_on(state: &mut State, slot: Slot, id: GenerationId) {
-    let begins = Slot(slot.0 + 1);
-    state.cluster.generations.push(Generation { id, begins });
-    for shard in (0..state.cluster.shard_count).map(ShardId) {
-        state.supersede(slot, shard);
-    }
-    let window_ms = state.cluster.max_dedup_window_ms;
-    for shard in state.shards.iter_mut() {
-        shard.high_water = None;
-        shard.exclusions.clear();
-        shard.reseats.clear();
-        shard.owe_id_hold(window_ms);
-        shard.settle(slot);
-    }
-    for node in state.nodes.values_mut() {
-        node.stopped = node.boot.is_some();
-        node.up = false;
-        node.full = false;
-        node.reports.clear();
-        node.record = Record::default();
-    }
-    state.check(slot).expect("as it could have come to be");
-}
+use crate::testing::next_generation;
 
 /// Goes on with `rig` in another generation, of which nobody has booted.
 fn begin(rig: &mut Rig, id: u8) -> GenerationId {
     let (slot, id) = (rig.applied(), GenerationId([id; 16]));
-    rig.edit(|state| go_on(state, slot, id));
+    rig.edit(|state| next_generation(state, slot, id));
     id
 }
 
