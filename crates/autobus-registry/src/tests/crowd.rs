@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use autobus_core::hash::rendezvous_ticket;
 use autobus_core::id::{Permissions, TokenId};
 use autobus_core::registry::{
-    Concern, Moves, NodeChange, NodeView, Phase, STALLED_AFTER_MS, SettingsChange,
+    Concern, KeyAuthor, KeyView, Moves, NodeChange, NodeView, Phase, STALLED_AFTER_MS,
+    SettingsChange,
 };
 
 use super::canonical::Random;
@@ -44,6 +45,8 @@ struct Crowd {
     /// What operators asked for and what is still on its way.
     late: Vec<Command>,
     tokens: u8,
+    /// What nodes brought in from their disks, whose files may still be there.
+    grants: BTreeSet<(u64, [u8; 16])>,
     /// When a shard was moved without anybody asking for it.
     trickled_ms: u64,
     /// What the schedule got to.
@@ -135,6 +138,7 @@ impl Crowd {
             random,
             late: Vec::new(),
             tokens: 0,
+            grants: BTreeSet::new(),
             trickled_ms: 0,
             seen: BTreeSet::new(),
         }
@@ -192,6 +196,7 @@ impl Crowd {
                 self.submit(command);
             }
             17 => self.revoke_on_the_way(id),
+            22 => self.grant(id),
             20 | 21 => self.several(),
             18 | 19 => self.reseat(id),
             _ => {
@@ -516,6 +521,62 @@ impl Crowd {
         assert_eq!(outcomes[1], Err(Rejected::NotPermitted));
         assert_eq!(self.rig.state_bytes(), other.state_bytes());
         self.seen.insert("revoked on the way");
+    }
+
+    /// Has node `id` bring in a key from its disk, or one again that it brought
+    /// in before.
+    fn grant(&mut self, id: u64) {
+        let key = self.one_of(&KEYS);
+        let own = self.grants.iter().filter(|(node, _)| *node == id);
+        let own: Vec<_> = own.map(|(_, grant)| *grant).collect();
+        let is_used = !own.is_empty() && self.random.below(2) == 0;
+        // Two nodes can draw the same.
+        let grant = match is_used {
+            true => self.one_of(&own),
+            false => [own.len() as u8; 16],
+        };
+        let node = self.node(id);
+        let from = self.rig.incarnation(id);
+        let (before, bytes) = (self.rig.view(), self.rig.state_bytes());
+        let outcome = self
+            .rig
+            .apply(Some(from), Command::NodeGrant { from, grant, key });
+        let votes = before.cluster.voters.contains(&node.replica);
+        let known = before.keys.get(&key).cloned();
+        let was_admin = before.permissions(&key).contains(Permissions::ADMIN);
+        let refusal = match node.state {
+            state if !state.is_member() => Some(Rejected::NotPermitted),
+            _ if is_used => Some(Rejected::GrantUsed),
+            state if state != NodeState::Active => Some(Rejected::NodeIs { state }),
+            _ => (!votes).then_some(Rejected::NotVoter),
+        };
+        if let Some(refusal) = refusal {
+            self.seen.insert(match refusal {
+                Rejected::GrantUsed => "a grant again",
+                _ => "a grant that waits",
+            });
+            assert_eq!(outcome, Err(refusal));
+            assert_eq!(self.rig.state_bytes(), bytes);
+            return;
+        }
+        let now = self.rig.view().keys[&key].clone();
+        let changed = now.changed;
+        assert_eq!(outcome, Ok(Applied::NodeGrant { changed }));
+        self.grants.insert((id, grant));
+        if was_admin {
+            assert_eq!(Some(now), known);
+            return;
+        }
+        self.seen.insert("a grant");
+        let node = NodeId(id);
+        let had = before.permissions(&key);
+        let expected = KeyView {
+            permissions: had.union(Permissions::ADMIN),
+            name: known.and_then(|known| known.name),
+            by: Some(KeyAuthor::Node { node, grant }),
+            changed: self.rig.applied(),
+        };
+        assert_eq!(now, expected);
     }
 
     /// Has the sequencer of some shard hand it over, because node `id` timed
@@ -868,6 +929,9 @@ fn every_schedule_of_operators_and_failures_ends_in_place() {
     }
     let all = [
         "a change in the same slot",
+        "a grant",
+        "a grant again",
+        "a grant that waits",
         "a late copy",
         "a late request for voters",
         "a move beside a stall",

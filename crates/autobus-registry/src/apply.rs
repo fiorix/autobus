@@ -337,6 +337,16 @@ pub(crate) fn apply(
             let order = Order::new(by, *expect, false);
             state.begin_rebalance(slot, order, changes)
         }
+        Command::NodeGrant {
+            from: named,
+            grant,
+            key,
+        } => {
+            if from != *named {
+                return Err(Rejected::NotPermitted);
+            }
+            state.node_grant(slot, from.node, *grant, *key, changes)
+        }
     }
 }
 

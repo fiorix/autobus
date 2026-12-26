@@ -3,7 +3,7 @@
 
 use autobus_core::id::{Permissions, TokenId};
 use autobus_core::registry::{
-    ExpectedState, KeyView, MAX_TOKEN_LIFE_MS, NodeChange, SettingsChange, StopEvidence,
+    ExpectedState, KeyAuthor, KeyView, MAX_TOKEN_LIFE_MS, NodeChange, SettingsChange, StopEvidence,
 };
 
 use super::leaving::{cancel, demote};
@@ -85,6 +85,16 @@ impl Rig {
         self.view().keys[&key].clone()
     }
 
+    /// Has the current boot of `node` bring in `key` with the grant `id`.
+    pub(super) fn grant(&mut self, node: u64, id: u8, key: ClientKey) -> Outcome {
+        let command = Command::NodeGrant {
+            from: self.incarnation(node),
+            grant: [id; 16],
+            key,
+        };
+        self.by(node, command)
+    }
+
     /// Has `by` let `key` do what `permissions` says.
     pub(super) fn set_key(
         &mut self,
@@ -130,7 +140,7 @@ fn a_key_may_do_what_was_said_last() {
         let view = KeyView {
             permissions,
             name: shown.map(str::to_owned),
-            by: Some(ADMIN),
+            by: Some(KeyAuthor::Admin(ADMIN)),
             changed,
         };
         assert_eq!(rig.key(SECOND), view);
@@ -193,13 +203,13 @@ fn some_key_always_belongs_to_an_admin() {
     rig.set_key(ADMIN, SECOND, Permissions::ADMIN).expect("set");
     rig.set_key(ADMIN, ADMIN, Permissions::NONE)
         .expect("another is there");
-    assert_eq!(rig.key(ADMIN).by, Some(ADMIN));
+    assert_eq!(rig.key(ADMIN).by, Some(KeyAuthor::Admin(ADMIN)));
     let outcome = rig.set_key(SECOND, SECOND, but_admin);
     assert_eq!(outcome, Err(Rejected::LastAdmin));
     let outcome = rig.set_key(ADMIN, ADMIN, Permissions::ALL);
     assert_eq!(outcome, Err(Rejected::NotPermitted));
     rig.set_key(SECOND, ADMIN, Permissions::ALL).expect("set");
-    assert_eq!(rig.key(ADMIN).by, Some(SECOND));
+    assert_eq!(rig.key(ADMIN).by, Some(KeyAuthor::Admin(SECOND)));
 }
 
 #[test]
@@ -396,4 +406,147 @@ fn a_token_that_is_revoked_before_it_is_made_admits_nobody() {
         let refused = rig.run(creation.clone());
         assert_eq!(refused, Err(Rejected::TokenRefused));
     }
+}
+
+#[test]
+fn a_voter_makes_a_key_from_its_disk_one_of_an_admin() {
+    let mut rig = Rig::new(1, 1, 1);
+    let expect = Slot(0);
+    let name = Some("reports".to_owned());
+    let command = set_key(ADMIN, SECOND, expect, Permissions::READ, name.clone());
+    rig.run(command).expect("set");
+    let by = |id| {
+        let (node, grant) = (NodeId(1), [id; 16]);
+        Some(KeyAuthor::Node { node, grant })
+    };
+
+    // One that nobody knew may do nothing else, and lets itself do that.
+    let changed = rig.registry.next_slot();
+    let granted = rig.grant(1, 1, THIRD);
+    assert_eq!(granted, Ok(Applied::NodeGrant { changed }));
+    let view = KeyView {
+        permissions: Permissions::ADMIN,
+        name: None,
+        by: by(1),
+        changed,
+    };
+    assert_eq!(rig.key(THIRD), view);
+    rig.set_key(THIRD, THIRD, Permissions::ALL).expect("set");
+    assert_eq!(rig.key(THIRD).by, Some(KeyAuthor::Admin(THIRD)));
+
+    // One that is known keeps what it has.
+    let changed = rig.registry.next_slot();
+    let granted = rig.grant(1, 2, SECOND);
+    assert_eq!(granted, Ok(Applied::NodeGrant { changed }));
+    let permissions = Permissions::ADMIN.union(Permissions::READ);
+    let view = KeyView {
+        permissions,
+        name,
+        by: by(2),
+        changed,
+    };
+    assert_eq!(rig.key(SECOND), view);
+
+    // And one of an admin stays as it is, while the grant is used up.
+    let before = rig.view().keys.clone();
+    let granted = rig.grant(1, 3, SECOND);
+    assert_eq!(granted, Ok(Applied::NodeGrant { changed }));
+    assert_eq!(rig.view().keys, before);
+    assert_eq!(rig.grant(1, 3, SECOND), Err(Rejected::GrantUsed));
+
+    // The keys that are lost can go now.
+    rig.set_key(SECOND, ADMIN, Permissions::NONE)
+        .expect("revoked");
+    rig.set_key(SECOND, THIRD, Permissions::NONE)
+        .expect("revoked");
+    let refused = rig.set_key(SECOND, SECOND, Permissions::READ);
+    assert_eq!(refused, Err(Rejected::LastAdmin));
+}
+
+#[test]
+fn a_grant_counts_once_whatever_becomes_of_its_key() {
+    let mut rig = super::voters::rig(3, 4);
+    let used = |rig: &mut Rig| {
+        let before = rig.state_bytes();
+        // Whatever key it names now.
+        for key in [SECOND, THIRD] {
+            assert_eq!(rig.grant(2, 1, key), Err(Rejected::GrantUsed));
+        }
+        assert_eq!(rig.state_bytes(), before);
+    };
+    rig.grant(2, 1, SECOND).expect("granted");
+    used(&mut rig);
+    rig.set_key(ADMIN, SECOND, Permissions::NONE)
+        .expect("revoked");
+    used(&mut rig);
+    assert_eq!(rig.view().permissions(&SECOND), Permissions::NONE);
+    rig.boot(2);
+    used(&mut rig);
+    // The node wants to know this also when it could bring in no other.
+    rig.set_state(2, NodeState::Draining);
+    used(&mut rig);
+    rig.set_state(2, NodeState::Active);
+    rig.hand_votes(&[1, 3, 4]);
+    used(&mut rig);
+    assert_eq!(rig.grant(2, 2, SECOND), Err(Rejected::NotVoter));
+
+    // Another node can have drawn the same, and another grant brings the key
+    // back.
+    rig.grant(3, 1, THIRD).expect("another grant");
+    rig.grant(3, 2, SECOND).expect("another grant");
+    assert_eq!(rig.view().permissions(&SECOND), Permissions::ADMIN);
+
+    // It is still told who did it once the node is gone.
+    rig.hand_votes(&[1, 4]);
+    rig.set_key(ADMIN, SECOND, Permissions::NONE)
+        .expect("revoked");
+    rig.block(3, true).expect("blocked");
+    rig.finish_all();
+    rig.remove(3, true).expect("removed");
+    let (node, grant) = (NodeId(3), [1; 16]);
+    assert_eq!(rig.key(THIRD).by, Some(KeyAuthor::Node { node, grant }));
+}
+
+#[test]
+fn only_an_active_voter_brings_a_key_in() {
+    let mut rig = super::voters::rig(3, 5);
+    let before = rig.view().keys.clone();
+    let hold = |rig: &mut Rig, node, refusal: Rejected| {
+        assert_eq!(rig.grant(node, 1, SECOND), Err(refusal));
+    };
+    hold(&mut rig, 4, Rejected::NotVoter);
+    // One that is to vote soon does not yet.
+    let expect = rig.view().cluster.elected;
+    rig.run(promote(expect.0, &[4])).expect("recorded");
+    hold(&mut rig, 4, Rejected::NotVoter);
+    rig.decide(&[1, 2, 3, 4]);
+    rig.set_state(3, NodeState::Draining);
+    let state = NodeState::Draining;
+    hold(&mut rig, 3, Rejected::NodeIs { state });
+    rig.block(2, true).expect("blocked");
+    hold(&mut rig, 2, Rejected::NotPermitted);
+
+    // Nobody speaks for another node or an earlier boot of its own.
+    let command = |from| Command::NodeGrant {
+        from,
+        grant: [1; 16],
+        key: SECOND,
+    };
+    let earlier = rig.incarnation(4);
+    let refused = rig.by(1, command(earlier));
+    assert_eq!(refused, Err(Rejected::NotPermitted));
+    let current = rig.boot(4);
+    let refused = rig.apply(Some(current), command(earlier));
+    assert_eq!(refused, Err(Rejected::NotPermitted));
+    let refused = rig.apply(Some(earlier), command(earlier));
+    let stale = Rejected::StaleIncarnation {
+        current: Some(current.boot_slot),
+    };
+    assert_eq!(refused, Err(stale));
+    assert_eq!(
+        rig.apply(None, command(current)),
+        Err(Rejected::NotPermitted)
+    );
+    assert_eq!(rig.view().keys, before);
+    rig.apply(Some(current), command(current)).expect("granted");
 }

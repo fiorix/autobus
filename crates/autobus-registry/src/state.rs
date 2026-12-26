@@ -16,7 +16,7 @@ use autobus_core::id::{
 use autobus_core::position::Cursor;
 use autobus_core::range::{LossRange, OffsetRange, retained};
 use autobus_core::registry::{
-    Applied, Mark, NodeState, Phase, Settings, StopEvidence, TailReport, keeps_seat,
+    Applied, KeyAuthor, Mark, NodeState, Phase, Settings, StopEvidence, TailReport, keeps_seat,
 };
 
 use crate::apply::settings_are_valid;
@@ -79,7 +79,7 @@ pub(crate) struct Key {
     pub permissions: Permissions,
     pub name: Option<String>,
     /// Who set it last. Nobody set the first one.
-    pub by: Option<ClientKey>,
+    pub by: Option<KeyAuthor>,
     pub changed: Slot,
 }
 
@@ -246,6 +246,9 @@ pub(crate) struct Node {
     /// The nonces of all earlier boots. A nonce names one process, so none
     /// may come back.
     pub used_nonces: BTreeSet<[u8; 16]>,
+    /// The admin keys it brought in, by the IDs of their grants. They stay for
+    /// good, or a revoked key could come back from its disk.
+    pub used_grants: BTreeSet<[u8; 16]>,
     /// The boots that were given up together with an epoch they held, all of
     /// the active generation. The next one can use the slot of a boot again,
     /// so before a ban may outlive its generation, whatever compares the
@@ -271,6 +274,7 @@ codec_struct!(Node {
     stopped,
     reports,
     used_nonces,
+    used_grants,
     banned,
     record
 });
@@ -301,6 +305,7 @@ impl Node {
             stopped: false,
             reports: BTreeMap::new(),
             used_nonces: BTreeSet::new(),
+            used_grants: BTreeSet::new(),
             banned: BTreeSet::new(),
             record: Record::default(),
         }
