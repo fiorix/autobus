@@ -15,9 +15,19 @@
 //!
 //! A voter that waits for this proof looks for it, with one more dial per
 //! second. First it tries others that nothing speaks against until one
-//! answers, and then again the ones that failed before that. If there is
-//! nobody left to try, no new connection works to anybody, and an operator has
-//! to know: the links that are up hide it until something restarts.
+//! answers, and then again the ones that failed before that.
+//!
+//! One that is reached shows that this voter can open connections, but not that
+//! each of the others is itself at fault. Certificates can expire one after the
+//! other, and a node whose own has expired still reaches the rest. If one good
+//! node were enough, all the others would be down in the end, although every
+//! link lives. So failed dials count only as long as this voter reaches at
+//! least half of the nodes whose links live. Below that they count against
+//! nobody, not even against whom it reported before, and an operator has to
+//! know: the links that are up hide it until something restarts. They count
+//! again once half were reached for a whole interval, and only those that fail
+//! after that. Without this pause the nodes that fail would come and go with
+//! every dial of one that is reached now and then.
 //!
 //! What failed while this voter was cut off from the majority shows nothing of
 //! the others. So all of this counts only if there was no cut since the first
@@ -32,8 +42,9 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use autobus_core::id::{NodeId, Slot};
+use autobus_core::id::{NodeId, Paths, Slot};
 use autobus_core::peer::PeerId;
+use autobus_core::registry::Reached;
 use autobus_core::time::MonoTime;
 
 /// How often a node is tried that is suspected and was not reached since.
@@ -55,8 +66,30 @@ pub(crate) struct Dials {
     reached: Option<MonoTime>,
     /// When somebody was last dialed for a proof.
     looked: Option<MonoTime>,
-    /// Whether new connections reach anybody, once that has shown.
-    reaches: Option<bool>,
+    /// Whether too few are reached for a failure to count.
+    is_void: bool,
+    /// Since when it is enough again, if it is not over yet.
+    enough: Option<MonoTime>,
+}
+
+/// How many nodes new connections reach, of those whose links live.
+#[derive(Debug, Default)]
+struct Reach {
+    /// The last dial to these was answered.
+    reached: u32,
+    /// The last two to these were not.
+    missed: u32,
+    of: u32,
+}
+
+impl Reach {
+    fn is_enough(&self) -> bool {
+        self.of > 0 && u64::from(self.reached) * 2 >= self.of.into()
+    }
+
+    fn is_too_few(&self) -> bool {
+        u64::from(self.missed) * 2 > self.of.into()
+    }
 }
 
 #[derive(Debug)]
@@ -74,8 +107,12 @@ struct Dialed {
     again: bool,
     /// When the last dial began that this boot answered.
     worked: Option<MonoTime>,
+    /// Whether another boot than this one answered the last dial.
+    is_other: bool,
     /// Since when this voter suspects the node.
     suspected: Option<MonoTime>,
+    /// Whether a link to it is silent.
+    is_silent: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -101,7 +138,9 @@ impl Dialed {
             failed: None,
             again: false,
             worked: None,
+            is_other: false,
             suspected: None,
+            is_silent: false,
         }
     }
 
@@ -124,6 +163,7 @@ impl Dialed {
     fn fail(&mut self) {
         let began = self.last.unwrap_or(self.since);
         self.open = None;
+        self.is_other = false;
         self.again = self.failed.is_none();
         self.failed = Some(match self.failed {
             None => Failed {
@@ -150,7 +190,9 @@ impl Dialed {
     /// Since when it fails, if nothing shows whose fault that is and no answer
     /// is on its way that could.
     fn unproven(&self) -> Option<MonoTime> {
-        let failed = self.failed.filter(|_| self.open.is_none())?;
+        let failed = self
+            .failed
+            .filter(|_| self.open.is_none() && !self.is_other)?;
         let is_open = failed.second.is_some() && failed.proven.is_none();
         is_open.then_some(failed.first)
     }
@@ -178,11 +220,12 @@ impl Dials {
         self.nodes = nodes.collect();
     }
 
-    /// Notes whether this voter suspects `id` by any path.
-    pub fn suspect(&mut self, now: MonoTime, id: NodeId, is_suspected: bool) {
+    /// Notes by which paths this voter suspects `id`.
+    pub fn suspect(&mut self, now: MonoTime, id: NodeId, paths: Paths) {
         if let Some(node) = self.nodes.get_mut(&id) {
             let since = node.suspected.unwrap_or(now);
-            node.suspected = is_suspected.then_some(since);
+            node.suspected = (paths != Paths::NONE).then_some(since);
+            node.is_silent = paths.contains(Paths::HEARTBEAT) || paths.contains(Paths::PROBE);
         }
     }
 
@@ -194,6 +237,7 @@ impl Dials {
             && node.failed.is_some_and(|failed| failed.first < start)
         {
             (node.failed, node.worked, node.again) = (None, None, false);
+            node.is_other = false;
         }
     }
 
@@ -208,20 +252,56 @@ impl Dials {
         }
     }
 
-    /// Takes in that the last round that a majority answered left at `end`,
-    /// and says whether new connections reach anybody. They do not if all
-    /// nodes failed twice in a row and none was reached since the last of them
-    /// began to. If neither shows it is as it was, and `None` if it never did.
-    pub fn reaches(&mut self, end: MonoTime) -> Option<bool> {
-        let failed = self.nodes.values().map(|node| {
-            let failed = node.failed?;
-            (failed.second? <= end).then_some(failed.first)
-        });
-        let since: Option<Vec<MonoTime>> = failed.collect();
-        if since.is_some_and(|since| since.into_iter().max() > self.reached) {
-            self.reaches = Some(false);
+    /// Judges whether enough nodes are reached for a failure to count. The last
+    /// round that a majority answered left at `end`.
+    pub fn weigh(&mut self, now: MonoTime, end: MonoTime) {
+        let reach = self.reach(end);
+        if reach.is_too_few() {
+            (self.is_void, self.enough) = (true, None);
         }
-        self.reaches
+        if !self.is_void {
+            return;
+        }
+        if !reach.is_enough() {
+            self.enough = None;
+        } else if *self.enough.get_or_insert(now) + self.interval <= now {
+            (self.is_void, self.enough) = (false, None);
+            for node in self.nodes.values_mut() {
+                if let Some(failed) = &mut node.failed {
+                    (failed.is_vouched, failed.proven) = (false, None);
+                }
+            }
+        }
+    }
+
+    /// Whether a dial that fails counts against the node.
+    pub fn count(&self) -> bool {
+        !self.is_void
+    }
+
+    /// How many are reached if they are too few, and otherwise `Some(None)`.
+    /// `None` if neither has shown.
+    pub fn too_few(&self, end: MonoTime) -> Option<Option<Reached>> {
+        let reach = self.reach(end);
+        let few = self.is_void.then_some(Reached {
+            nodes: reach.reached,
+            of: reach.of,
+        });
+        (self.is_void || reach.is_enough()).then_some(few)
+    }
+
+    fn reach(&self, end: MonoTime) -> Reach {
+        let mut reach = Reach::default();
+        for node in self.nodes.values().filter(|node| !node.is_silent) {
+            reach.of += 1;
+            let second = node.failed.and_then(|failed| failed.second);
+            if node.is_other || node.failed.is_none() && node.worked.is_some() {
+                reach.reached += 1;
+            } else if second.is_some_and(|second| second <= end) {
+                reach.missed += 1;
+            }
+        }
+        reach
     }
 
     /// Begins every dial that is due. `ask` puts the question and names it.
@@ -268,8 +348,8 @@ impl Dials {
         };
         node.open = None;
         self.reached = self.reached.max(node.last);
-        self.reaches = Some(true);
-        if peer.node == *id && peer.boot == Some(node.boot) {
+        node.is_other = peer.node != *id || peer.boot != Some(node.boot);
+        if !node.is_other {
             node.failed = None;
             node.worked = node.last;
         }

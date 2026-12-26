@@ -22,7 +22,8 @@
 //! them. What came after the last of those rounds has to wait for the next
 //! ones to count: they may show that there was a cut, and that what came over
 //! the other path was before it. And a new connection has to have worked that
-//! was begun after the node was suspected.
+//! was begun after the node was suspected, unless so few nodes are reached by
+//! those that they show nothing of any single one.
 //!
 //! All times in here are of a clock that stops when a round is due and goes
 //! on once it leaves. A process that stands still hears nobody and lets no
@@ -63,7 +64,7 @@ use std::time::Duration;
 
 use autobus_core::id::{Incarnation, NodeId, Paths, Slot};
 use autobus_core::peer::PeerId;
-use autobus_core::registry::{Command, NodeView, RegistryView};
+use autobus_core::registry::{Command, NodeView, Reached, RegistryView};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::Health;
 
@@ -72,9 +73,9 @@ use crate::view::is_banned;
 use crate::voters::LEAD_TIME;
 
 /// The paths that have to work before a report is taken back.
-const ALL: Paths = Paths::HEARTBEAT
-    .union(Paths::PROBE)
-    .union(Paths::FRESH_DIAL);
+const ALL: Paths = LINKS.union(Paths::FRESH_DIAL);
+/// The ones among them if failed dials count for nothing.
+const LINKS: Paths = Paths::HEARTBEAT.union(Paths::PROBE);
 
 /// Measures the silence of other nodes.
 ///
@@ -225,8 +226,13 @@ impl Watched {
     /// The paths that count as failed and the ones that work, by the rounds
     /// of `window` and by whether new connections work. If those show nothing
     /// of a path it is neither, unless it was `reported`: then it is as it
-    /// was.
-    fn judge(&mut self, window: Window, dials: Option<bool>, reported: Paths) -> (Paths, Paths) {
+    /// was. Only the paths in `counted` can have failed.
+    fn judge(
+        &mut self,
+        window: Window,
+        dials: Option<bool>,
+        (reported, counted): (Paths, Paths),
+    ) -> (Paths, Paths) {
         self.judged = Some(window);
         // With a longer timeout they can start before the ones that showed
         // that a path has failed.
@@ -245,7 +251,7 @@ impl Watched {
         ] {
             if shown == Some(true) {
                 works = works.union(path);
-            } else if shown == Some(false) || reported.contains(path) {
+            } else if counted.contains(path) && (shown == Some(false) || reported.contains(path)) {
                 failed = failed.union(path);
             }
         }
@@ -371,16 +377,20 @@ impl Liveness {
         self.dials.answered(question, answer);
     }
 
-    /// Whether new connections of this voter reach anybody, by the rounds that
-    /// [`poll`](Self::poll) judged the nodes by. `None` if that never showed,
-    /// as for one that does not vote.
-    pub fn reaches(&mut self) -> Option<bool> {
+    /// How many nodes new connections of this voter reach if those are too few
+    /// to hold a failure against one, and otherwise `Some(None)`. `None` if
+    /// neither has shown, as for one that does not vote.
+    pub fn too_few(&self) -> Option<Option<Reached>> {
+        self.dials.too_few(self.judged_through())
+    }
+
+    /// When the last round left by which [`poll`](Self::poll) has judged every
+    /// node. Nothing left before the start of time, so if one was not judged
+    /// yet no failure counts.
+    fn judged_through(&self) -> MonoTime {
         let judged = self.watched.values().map(|watched| watched.judged);
         let ends = judged.map(|window| window.map(|window| window.end));
-        // Nothing left before the start of time, so if one was not judged yet
-        // no failure counts.
-        let end = ends.min().flatten().unwrap_or(MonoTime::ZERO);
-        self.dials.reaches(end)
+        ends.min().flatten().unwrap_or(MonoTime::ZERO)
     }
 
     /// The nodes that this voter probes.
@@ -513,6 +523,8 @@ impl Liveness {
         let all = self.proofs.iter().map(|proof| proof.took);
         let patience = all.max().unwrap_or_default();
         let mut commands = Vec::new();
+        self.dials.weigh(now, self.judged_through());
+        let counted = if self.dials.count() { ALL } else { LINKS };
         let mut others = std::mem::take(&mut self.watched);
         for (id, watched) in &mut others {
             let own = watched.took.front().map(|(_, took)| *took);
@@ -528,10 +540,9 @@ impl Liveness {
             let reported = standing.map_or(Paths::NONE, |report| report.failed);
             self.dials.forget(*id, watched.in_contact(window));
             let dials = self.dials.works(*id, window.end);
-            let (failed, works) = watched.judge(window, dials, reported);
-            let is_suspected = failed.union(reported) != Paths::NONE;
-            self.dials.suspect(now, *id, is_suspected);
-            if failed == reported || failed == Paths::NONE && works != ALL {
+            let (failed, works) = watched.judge(window, dials, (reported, counted));
+            self.dials.suspect(now, *id, failed.union(reported));
+            if failed == reported || failed == Paths::NONE && !works.contains(counted) {
                 continue;
             }
             let waits =

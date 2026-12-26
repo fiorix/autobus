@@ -926,7 +926,7 @@ fn a_newer_state_is_joined_past_what_does_not_depend_on_one() {
     };
     let request = RequestId(1);
     assert!(is_joined(RegistryEvent::Leads(true)));
-    assert!(is_joined(RegistryEvent::DialsNobody(true)));
+    assert!(is_joined(RegistryEvent::DialsFew(None)));
     assert!(!is_joined(RegistryEvent::VotersHoldAll(true)));
     assert!(!is_joined(RegistryEvent::Unknown { request }));
 }
