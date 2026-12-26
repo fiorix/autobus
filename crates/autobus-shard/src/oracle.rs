@@ -1563,7 +1563,7 @@ mod tests {
     use autobus_core::ingress::Gap;
     use autobus_core::range::OffsetRange;
     use autobus_core::record::RecordFields;
-    use autobus_core::registry::{Decision, window_over_ms};
+    use autobus_core::registry::{Decision, Mark, window_over_ms};
 
     use super::*;
     use crate::model::{epoch_view, incarnation, key, offset, queue, view};
@@ -2590,6 +2590,39 @@ mod tests {
         };
         assert_eq!(judged(1_000 + over), Ok(()));
         assert!(judged(999 + over).is_err());
+    }
+
+    #[test]
+    fn a_mark_is_never_older_than_what_it_covers_was_readable_for() {
+        for (through, since) in [
+            (at(1, 1), 1_000),
+            (at(1, 3), 1_000),
+            (at(1, 4), 5_000),
+            (at(1, 6), 5_000),
+            // It covers all before it as well, and that was not whole earlier.
+            (at(2, 1), 9_000),
+        ] {
+            let judged = |early_ms: u64| {
+                let (mut oracle, state) = aged();
+                let mut state = (*state).clone();
+                state.applied = Slot(15);
+                state.time_ms = 50_000;
+                let shard = Arc::make_mut(&mut state.shards[0]);
+                shard.marks.push(Mark {
+                    through: LogPoint {
+                        generation: through.generation(),
+                        epoch: through.epoch(),
+                        offset: through.offset(),
+                    },
+                    since_ms: Some(40_000 - early_ms),
+                    newest_ms: BASE + 6,
+                });
+                oracle.applied(&state, since + 10_000)
+            };
+            assert_eq!(judged(0), Ok(()), "{through}");
+            let error = failure(judged(1));
+            assert!(error.contains("a mark through"), "{through}: {error}");
+        }
     }
 
     #[test]
