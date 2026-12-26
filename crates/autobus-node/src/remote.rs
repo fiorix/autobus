@@ -4,6 +4,8 @@
 //! be released it knows from the registry and from the sequencer of the
 //! open epoch. Where the records are, the registry says too.
 
+use std::collections::BTreeSet;
+
 use autobus_core::id::{Incarnation, NodeId, Offset};
 use autobus_core::range::{OffsetRange, union};
 use autobus_core::registry::{EpochView, NodeState, Phase, RegistryView};
@@ -75,6 +77,20 @@ pub(crate) fn holders(
     }
     found.sort_by_key(|(rank, holder)| (*rank, holder.boot.node));
     found.into_iter().map(|(_, holder)| holder).collect()
+}
+
+/// Where in `wanted` the next copy begins, if nobody has its first offset.
+/// Those of the nodes in `failed` do not count.
+pub(crate) fn next_copy(
+    epoch: &EpochView,
+    wanted: OffsetRange,
+    failed: &BTreeSet<NodeId>,
+) -> Option<Offset> {
+    let copies = epoch.locations.iter();
+    let copies = copies.filter(|copy| !failed.contains(&copy.node));
+    let starts = copies.map(|copy| copy.range.first());
+    let within = starts.filter(|at| *at > wanted.first() && *at <= wanted.last());
+    within.min().filter(|_| epoch.phase == Phase::Recovered)
 }
 
 /// Whether `page` can be an answer to `op`. A page of the own store is

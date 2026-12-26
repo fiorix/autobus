@@ -1436,8 +1436,8 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
         Slot, TokenId,
     };
     use autobus_core::registry::{
-        ClusterView, Command as RegCommand, EpochView, KeyView, NodeState, NodeView, Phase,
-        RegistryView, Rejected, Settings, ShardView, TokenView,
+        ClusterView, Command as RegCommand, EpochView, KeyAuthor, KeyView, NodeState, NodeView,
+        Phase, Rebind, RegistryView, Rejected, Settings, ShardView, TokenView,
     };
     use autobus_nats::{
         ClusterInfoResponse, KeyListResponse, NodeListResponse, NodePromoteResponse,
@@ -1464,6 +1464,7 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
             NodeId(id),
             NodeView {
                 replica: ReplicaId(id as u32),
+                rebind: None,
                 key: NodeKey([id as u8; 32]),
                 url: format!("wss://n{id}.example.com:7422"),
                 zone: Some(format!("z{id}")),
@@ -1552,7 +1553,7 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
         KeyView {
             permissions: Permissions::READ,
             name: Some("reader".into()),
-            by: Some(admin_seed.client_key()),
+            by: Some(KeyAuthor::Admin(admin_seed.client_key())),
             changed: Slot(5),
         },
     );
@@ -1561,7 +1562,7 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
         KeyView {
             permissions: Permissions::PUBLISH,
             name: None,
-            by: Some(admin_seed.client_key()),
+            by: Some(KeyAuthor::Admin(admin_seed.client_key())),
             changed: Slot(6),
         },
     );
@@ -1627,6 +1628,31 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
     assert_eq!(info.voters, vec![1]);
     assert_eq!(info.node_count, 4);
 
+    let mut nl_rebound = (*backend.registry_view_snapshot().expect("view")).clone();
+    {
+        let n4 = Arc::make_mut(&mut nl_rebound.nodes)
+            .get_mut(&NodeId(4))
+            .expect("node 4");
+        n4.replica = ReplicaId(9);
+        n4.rebind = Some(Rebind {
+            operation: [0x55; 16],
+            previous: ReplicaId(4),
+        });
+        Arc::make_mut(&mut nl_rebound.keys).insert(
+            ClientKey([0x88; 32]),
+            KeyView {
+                permissions: Permissions::ALL,
+                name: None,
+                by: Some(KeyAuthor::Node {
+                    node: NodeId(3),
+                    grant: [0x44; 16],
+                }),
+                changed: Slot(7),
+            },
+        );
+    }
+    backend.set_registry_view(Some(Arc::new(nl_rebound)));
+
     // 2. autobus node list --json (force multi-page pagination under 800B cap)
     backend.set_max_payload(800);
     let nl_out = run_cli(
@@ -1646,7 +1672,15 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
         nl.nodes.iter().map(|n| n.node_id).collect::<Vec<_>>(),
         vec![1, 2, 3, 4]
     );
+    assert_eq!(nl.nodes[0].previous_replica, None);
+    assert_eq!(nl.nodes[3].replica_id, 9);
+    assert_eq!(nl.nodes[3].previous_replica, Some(4));
     assert_eq!(nl.next_cursor, None);
+    let nl_json_raw = String::from_utf8_lossy(&nl_out.stdout);
+    assert!(
+        nl_json_raw.contains("\"previous_replica\":4"),
+        "{nl_json_raw}"
+    );
 
     // 3. autobus node promote 3 2 --json (multi-node promote sorted ascending)
     let pr_out = run_cli(
@@ -1844,23 +1878,31 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
         String::from_utf8_lossy(&kl_out.stderr)
     );
     let kl: KeyListResponse = serde_json::from_slice(&kl_out.stdout).expect("key list json");
-    assert_eq!(kl.keys.len(), 3);
+    assert_eq!(kl.keys.len(), 4);
     assert_eq!(kl.next_cursor, None);
-    assert!(
-        kl.keys.iter().any(|k| k.key == admin_seed.public_key()
-            && k.permissions == vec!["publish", "read", "admin"])
-    );
-    assert!(
-        kl.keys
-            .iter()
-            .any(|k| k.key == read_seed.public_key() && k.permissions == vec!["read"])
-    );
+    assert!(kl.keys.iter().any(|k| k.key == admin_seed.public_key()
+        && k.permissions == vec!["publish", "read", "admin"]
+        && k.by.is_none()
+        && k.by_node.is_none()));
+    assert!(kl.keys.iter().any(|k| k.key == read_seed.public_key()
+        && k.permissions == vec!["read"]
+        && k.by.as_deref() == Some(admin_seed.public_key().as_str())
+        && k.by_node.is_none()));
     assert!(
         kl.keys
             .iter()
             .any(|k| k.key == encode_user_public_key(ClientKey([0x77; 32]))
                 && k.permissions == vec!["publish"])
     );
+    let disk_pub = encode_user_public_key(ClientKey([0x88; 32]));
+    assert!(kl.keys.iter().any(|k| {
+        k.key == disk_pub
+            && k.permissions == vec!["publish", "read", "admin"]
+            && k.by.is_none()
+            && k.by_node == Some(3)
+    }));
+    let kl_json_raw = String::from_utf8_lossy(&kl_out.stdout);
+    assert!(kl_json_raw.contains("\"by_node\":3"), "{kl_json_raw}");
 
     let kl_denied = run_cli(&["--server", &url, "--key", read_key, "key", "list"], None).await;
     assert_eq!(kl_denied.status.code(), Some(4));
@@ -1870,6 +1912,10 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
     let kl_plain_out = String::from_utf8_lossy(&kl_plain.stdout);
     assert!(kl_plain_out.contains("KEY\tPERMISSIONS"));
     assert!(kl_plain_out.contains(&format!("{}\tpublish,read,admin", admin_seed.public_key())));
+    assert!(
+        kl_plain_out.contains(&format!("{disk_pub}\tpublish,read,admin\t-\tnode 3\t7")),
+        "out={kl_plain_out}"
+    );
 
     handle.shutdown();
     task.await.expect("server stopped");
@@ -2394,6 +2440,7 @@ async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
             NodeId(id),
             NodeView {
                 replica: ReplicaId(id as u32),
+                rebind: None,
                 key: NodeKey([id as u8; 32]),
                 url: format!("ws://127.0.0.1:{}", 17_000 + id),
                 zone: None,
@@ -3047,6 +3094,7 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
             NodeId(id),
             NodeView {
                 replica: ReplicaId(id as u32),
+                rebind: None,
                 key: NodeKey([id as u8; 32]),
                 url: format!("ws://127.0.0.1:{}", 18_000 + id),
                 zone: None,
@@ -4168,6 +4216,7 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
             NodeId(id),
             NodeView {
                 replica: ReplicaId(id as u32),
+                rebind: None,
                 key: NodeKey([id as u8; 32]),
                 url: format!("ws://127.0.0.1:{}", 19_000 + id),
                 zone: None,
@@ -4951,6 +5000,7 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
             NodeId(id),
             NodeView {
                 replica: ReplicaId(id as u32),
+                rebind: None,
                 key: NodeKey([id as u8; 32]),
                 url: format!("ws://127.0.0.1:{}", 19_600 + id),
                 zone: None,
@@ -4971,6 +5021,7 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
         NodeId(4),
         NodeView {
             replica: ReplicaId(4),
+            rebind: None,
             key: NodeKey([4; 32]),
             url: "ws://127.0.0.1:19604".into(),
             zone: None,
@@ -4990,6 +5041,7 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
         NodeId(5),
         NodeView {
             replica: ReplicaId(5),
+            rebind: None,
             key: NodeKey([5; 32]),
             url: "ws://127.0.0.1:19605".into(),
             zone: None,
@@ -5009,6 +5061,7 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
         NodeId(6),
         NodeView {
             replica: ReplicaId(6),
+            rebind: None,
             key: NodeKey([6; 32]),
             url: "ws://127.0.0.1:19606".into(),
             zone: None,
@@ -5571,6 +5624,7 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
             NodeId(id),
             NodeView {
                 replica: ReplicaId(id as u32),
+                rebind: None,
                 key: NodeKey([id as u8; 32]),
                 url: format!("ws://127.0.0.1:{}", 19_500 + id),
                 zone: None,
@@ -8050,6 +8104,7 @@ fn build_cli_ops_view(
             NodeId(id),
             NodeView {
                 replica: ReplicaId(id as u32),
+                rebind: None,
                 key: NodeKey([id as u8; 32]),
                 url: format!("wss://node-{id}.example:7422"),
                 zone: Some(format!("az-{id}")),
@@ -9880,7 +9935,7 @@ async fn cli_node_update_roles_keys_tokens_rebalance_and_multipage_lists() {
 
     use autobus_core::id::{NodeId, NodeKey, ReplicaId, Roles, Slot, TokenId};
     use autobus_core::ingress::AdminError;
-    use autobus_core::registry::{KeyView, NodeState, NodeView, Rebalance, TokenView};
+    use autobus_core::registry::{KeyAuthor, KeyView, NodeState, NodeView, Rebalance, TokenView};
     use autobus_nats::{
         ClusterInfoResponse, KeyAddResponse, KeyListResponse, KeyRevokeResponse, NodeListResponse,
         NodeRolesResponse, NodeUpdateResponse, ShardListResponse, ShardRebalanceResponse,
@@ -9972,6 +10027,7 @@ async fn cli_node_update_roles_keys_tokens_rebalance_and_multipage_lists() {
             NodeId(5),
             NodeView {
                 replica: ReplicaId(5),
+                rebind: None,
                 key: NodeKey([5; 32]),
                 url: "ws://127.0.0.1:7425".into(),
                 zone: Some("z3".into()),
@@ -10002,7 +10058,7 @@ async fn cli_node_update_roles_keys_tokens_rebalance_and_multipage_lists() {
             KeyView {
                 permissions: Permissions::READ,
                 name: Some("readonly".into()),
-                by: Some(admin_seed.client_key()),
+                by: Some(KeyAuthor::Admin(admin_seed.client_key())),
                 changed: Slot(2),
             },
         );
@@ -10886,7 +10942,11 @@ async fn cli_queue_list_and_info_text_json_paging_uncounted_errors_and_retries()
         assert_eq!(out.status.code(), Some(0));
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("7") && stderr.contains("too low") && stderr.contains("no holder"),
+            stderr.contains("7")
+                && stderr.contains("too low")
+                && stderr.contains("no holder")
+                && stderr.contains("not recovered")
+                && stderr.contains("ask again"),
             "missing uncounted warning: {stderr}"
         );
         if is_json {
@@ -10945,7 +11005,9 @@ async fn cli_queue_list_and_info_text_json_paging_uncounted_errors_and_retries()
     assert!(
         lt_stderr.contains("warning: 7 offset(s)")
             && lt_stderr.contains("too low")
-            && lt_stderr.contains("no holder"),
+            && lt_stderr.contains("no holder")
+            && lt_stderr.contains("not recovered")
+            && lt_stderr.contains("ask again"),
         "stderr={lt_stderr}"
     );
     assert_eq!(
@@ -11156,7 +11218,7 @@ async fn cli_queue_list_and_info_text_json_paging_uncounted_errors_and_retries()
 async fn ops_cli_uncertain_retry_changed_and_no_answer_messages() {
     use autobus_core::id::{ReplicaId, Slot};
     use autobus_core::ingress::AdminError;
-    use autobus_core::registry::{KeyView, Rejected, VoterChange};
+    use autobus_core::registry::{KeyAuthor, KeyView, Rejected, VoterChange};
 
     let dir = tempdir().expect("tempdir");
     let cluster = ClusterId([0x95; 16]);
@@ -11379,7 +11441,7 @@ async fn ops_cli_uncertain_retry_changed_and_no_answer_messages() {
             KeyView {
                 permissions: Permissions::ALL,
                 name: Some("temp-admin".into()),
-                by: Some(admin_seed.client_key()),
+                by: Some(KeyAuthor::Admin(admin_seed.client_key())),
                 changed: Slot(2),
             },
         );
@@ -11426,7 +11488,7 @@ async fn ops_cli_uncertain_retry_changed_and_no_answer_messages() {
             KeyView {
                 permissions: Permissions::ALL,
                 name: Some("third-admin".into()),
-                by: Some(admin_seed.client_key()),
+                by: Some(KeyAuthor::Admin(admin_seed.client_key())),
                 changed: Slot(3),
             },
         );

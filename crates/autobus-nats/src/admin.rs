@@ -14,7 +14,7 @@ use autobus_core::queue::QueueName;
 use autobus_core::range::{LossRange, OffsetRange, retained, union, without};
 use autobus_core::registry::{
     Abandoned, Concern, Decision, EpochView, ExpectedState, FenceReceipt, ForcedLoss, IdHold,
-    KeyView, Location, MAX_KEY_NAME, NodeChange, NodeState, NodeView, Phase, Rebalance,
+    KeyAuthor, KeyView, Location, MAX_KEY_NAME, NodeChange, NodeState, NodeView, Phase, Rebalance,
     RegistryView, Rejected, RepairReceipt, ReviewedEnd, Settings, SettingsChange, ShardView,
     StopEvidence, TailReport, TokenView, Trimmed, VoterChange, WriteCap, keeps_seat,
 };
@@ -1446,6 +1446,10 @@ pub struct NodeInfo {
     pub node_id: u64,
     /// Consensus member replica ID.
     pub replica_id: u32,
+    /// Previous consensus member replica ID if the node was rebound after
+    /// losing its registry, omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_replica: Option<u32>,
     /// Pinned Ed25519 node public key (64 lowercase hex characters).
     pub key: String,
     /// Advertised peer/client URL.
@@ -1622,6 +1626,7 @@ fn build_node_info(view: &RegistryView, node_id: NodeId, node: &NodeView) -> Nod
     NodeInfo {
         node_id: node_id.0,
         replica_id: node.replica.0,
+        previous_replica: node.rebind.map(|r| r.previous.0),
         key: node.key.to_string(),
         url: node.url.clone(),
         zone: node.zone.clone(),
@@ -1821,9 +1826,13 @@ pub struct KeyInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Admin NKey (`U...`) that last changed this key, omitted for the
-    /// bootstrap key.
+    /// bootstrap key and for keys granted from a voter's disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+    /// Voter node ID that brought this key in from its disk
+    /// (`Command::NodeGrant`), omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_node: Option<u64>,
     /// Registry slot that created or last changed this key (`KeyView::changed`).
     pub changed_slot: u64,
 }
@@ -1934,11 +1943,17 @@ pub fn build_key_list(
 }
 
 fn build_key_info(key: ClientKey, key_view: &KeyView) -> KeyInfo {
+    let (by, by_node) = match key_view.by {
+        Some(KeyAuthor::Admin(by)) => (Some(encode_user_public_key(by)), None),
+        Some(KeyAuthor::Node { node, .. }) => (None, Some(node.0)),
+        None => (None, None),
+    };
     KeyInfo {
         key: encode_user_public_key(key),
         permissions: permissions_to_strings(key_view.permissions),
         name: key_view.name.clone(),
-        by: key_view.by.map(encode_user_public_key),
+        by,
+        by_node,
         changed_slot: key_view.changed.0,
     }
 }
@@ -5184,6 +5199,7 @@ mod tests {
                 NodeId(id),
                 NodeView {
                     replica: ReplicaId(id as u32),
+                    rebind: None,
                     key: NodeKey([id as u8; 32]),
                     url: format!("wss://n{id}.example.com:7422"),
                     zone: Some(format!("z{}", (id % 3) + 1)),
@@ -5384,7 +5400,7 @@ mod tests {
             KeyView {
                 permissions: Permissions::PUBLISH,
                 name: Some("writer".into()),
-                by: Some(ClientKey([0x11; 32])),
+                by: Some(KeyAuthor::Admin(ClientKey([0x11; 32]))),
                 changed: Slot(10),
             },
         );
@@ -5393,7 +5409,7 @@ mod tests {
             KeyView {
                 permissions: Permissions::READ,
                 name: None,
-                by: Some(ClientKey([0x11; 32])),
+                by: Some(KeyAuthor::Admin(ClientKey([0x11; 32]))),
                 changed: Slot(11),
             },
         );
@@ -5402,7 +5418,7 @@ mod tests {
             KeyView {
                 permissions: Permissions::PUBLISH.union(Permissions::READ),
                 name: Some("worker".into()),
-                by: Some(ClientKey([0x11; 32])),
+                by: Some(KeyAuthor::Admin(ClientKey([0x11; 32]))),
                 changed: Slot(12),
             },
         );
@@ -5411,7 +5427,7 @@ mod tests {
             KeyView {
                 permissions: Permissions::ADMIN,
                 name: Some("ops".into()),
-                by: Some(ClientKey([0x11; 32])),
+                by: Some(KeyAuthor::Admin(ClientKey([0x11; 32]))),
                 changed: Slot(13),
             },
         );
@@ -7105,6 +7121,7 @@ mod tests {
                 NodeId(id),
                 NodeView {
                     replica: ReplicaId(id as u32),
+                    rebind: None,
                     key: NodeKey([id as u8; 32]),
                     url: format!("ws://127.0.0.1:{}", 17_000 + id),
                     zone: None,
@@ -7716,6 +7733,7 @@ mod tests {
             NodeId(1),
             NodeView {
                 replica: ReplicaId(1),
+                rebind: None,
                 key: NodeKey([1; 32]),
                 url: "ws://127.0.0.1:17101".into(),
                 zone: None,
@@ -7735,6 +7753,7 @@ mod tests {
             NodeId(2),
             NodeView {
                 replica: ReplicaId(2),
+                rebind: None,
                 key: NodeKey([2; 32]),
                 url: "ws://127.0.0.1:17102".into(),
                 zone: None,
@@ -7754,6 +7773,7 @@ mod tests {
             NodeId(3),
             NodeView {
                 replica: ReplicaId(3),
+                rebind: None,
                 key: NodeKey([3; 32]),
                 url: "ws://127.0.0.1:17103".into(),
                 zone: None,
@@ -7773,6 +7793,7 @@ mod tests {
             NodeId(4),
             NodeView {
                 replica: ReplicaId(4),
+                rebind: None,
                 key: NodeKey([4; 32]),
                 url: "ws://127.0.0.1:17104".into(),
                 zone: None,
@@ -8109,6 +8130,7 @@ mod tests {
                 NodeId(id),
                 NodeView {
                     replica: ReplicaId(id as u32),
+                    rebind: None,
                     key: NodeKey([id as u8; 32]),
                     url: format!("ws://127.0.0.1:{}", 17_200 + id),
                     zone: None,
@@ -8420,6 +8442,7 @@ mod tests {
                        boot: Option<Slot>,
                        banned: Vec<Incarnation>| NodeView {
             replica: ReplicaId(id as u32),
+            rebind: None,
             key: NodeKey([id as u8; 32]),
             url: format!("ws://127.0.0.1:{}", 17_300 + id),
             zone: None,
@@ -9906,7 +9929,7 @@ mod tests {
                 KeyView {
                     permissions: Permissions::NONE,
                     name: Some("retired-mid".into()),
-                    by: Some(admin_key),
+                    by: Some(KeyAuthor::Admin(admin_key)),
                     changed: Slot(22),
                 },
             );
@@ -9915,7 +9938,7 @@ mod tests {
                 KeyView {
                     permissions: Permissions::NONE,
                     name: Some("retired-last".into()),
-                    by: Some(admin_key),
+                    by: Some(KeyAuthor::Admin(admin_key)),
                     changed: Slot(29),
                 },
             );
@@ -10258,5 +10281,97 @@ mod tests {
         let bytes_4096 = make_ordinary_page(MAX_QUEUE_LIST_LIMIT as u64);
         assert_eq!(bytes_1000.len(), 144_264);
         assert_eq!(bytes_4096.len(), 596_280);
+    }
+
+    #[test]
+    fn key_list_reports_by_node_and_node_list_reports_previous_replica() {
+        use crate::envelope::ErrorEnvelope;
+        use autobus_core::registry::Rebind;
+
+        let mut view = sample_view();
+        let disk_key = ClientKey([0x99; 32]);
+        Arc::make_mut(&mut view.keys).insert(
+            disk_key,
+            KeyView {
+                permissions: Permissions::ALL,
+                name: None,
+                by: Some(KeyAuthor::Node {
+                    node: NodeId(3),
+                    grant: [0xab; 16],
+                }),
+                changed: Slot(42),
+            },
+        );
+        let rebound_node = Arc::make_mut(&mut view.nodes)
+            .get_mut(&NodeId(4))
+            .expect("node 4");
+        rebound_node.replica = ReplicaId(9);
+        rebound_node.rebind = Some(Rebind {
+            operation: [0xcd; 16],
+            previous: ReplicaId(4),
+        });
+
+        let key_resp = build_key_list(&view, &KeyListRequest::default(), 1 << 20).expect("keys");
+        let disk_encoded = encode_user_public_key(disk_key);
+        let disk_entry = key_resp
+            .keys
+            .iter()
+            .find(|k| k.key == disk_encoded)
+            .expect("disk key");
+        assert_eq!(disk_entry.by, None);
+        assert_eq!(disk_entry.by_node, Some(3));
+        let disk_json = serde_json::to_string(disk_entry).expect("json");
+        assert!(disk_json.contains("\"by_node\":3"), "{disk_json}");
+        assert!(!disk_json.contains("\"by\":"), "{disk_json}");
+
+        let admin_entry = key_resp
+            .keys
+            .iter()
+            .find(|k| k.name.as_deref() == Some("writer"))
+            .expect("writer key");
+        assert!(admin_entry.by.is_some());
+        assert_eq!(admin_entry.by_node, None);
+        let admin_json = serde_json::to_string(admin_entry).expect("json");
+        assert!(!admin_json.contains("\"by_node\""), "{admin_json}");
+
+        let node_resp =
+            build_node_list(&view, &NodeListRequest::default(), 1 << 20).expect("nodes");
+        let n4 = node_resp
+            .nodes
+            .iter()
+            .find(|n| n.node_id == 4)
+            .expect("node 4");
+        assert_eq!(n4.replica_id, 9);
+        assert_eq!(n4.previous_replica, Some(4));
+        let n4_json = serde_json::to_string(n4).expect("json");
+        assert!(n4_json.contains("\"previous_replica\":4"), "{n4_json}");
+
+        let n1 = node_resp
+            .nodes
+            .iter()
+            .find(|n| n.node_id == 1)
+            .expect("node 1");
+        assert_eq!(n1.previous_replica, None);
+        let n1_json = serde_json::to_string(n1).expect("json");
+        assert!(!n1_json.contains("previous_replica"), "{n1_json}");
+
+        // The four new node/seed refusals map to distinct 409 envelopes.
+        for (rejected, expected_reason) in [
+            (
+                Rejected::Rebound {
+                    replica: ReplicaId(9),
+                    operation: Some([0x11; 16]),
+                },
+                "rebound",
+            ),
+            (Rejected::StillRuns, "still_runs"),
+            (Rejected::GrantUsed, "grant_used"),
+            (Rejected::NotVoter, "not_voter"),
+        ] {
+            let env = ErrorEnvelope::from_rejected(rejected);
+            assert_eq!(env.error.code, 409);
+            assert_eq!(env.error.reason, expected_reason);
+            assert!(!env.error.description.is_empty());
+        }
     }
 }

@@ -14,21 +14,21 @@ use autobus_core::id::{EpochKey, NodeId, Offset, ShardId};
 use autobus_core::ingress::ReadError;
 use autobus_core::peer::{LinkClass, PeerMessage};
 use autobus_core::range::OffsetRange;
-use autobus_core::registry::{CommitReport, RegistryClient};
+use autobus_core::registry::{CommitReport, Phase, RegistryClient};
 use autobus_core::store::{
     CountOf, CountOp, CountPage, LocalStore, Started, StoreError, StoreOp, StoreReply, Ticket,
 };
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{Count, RangeDone, RangeError, Request};
 use autobus_shard::reader::check_cursor;
-use autobus_shard::released::stretches;
+use autobus_shard::released::{Released, released};
 
 use super::{
     ASK_COMMIT_AGAIN, Clock, Core, Fetching, Outbound, READ_CALLS, STORE_READ_BUDGET, Status,
     call_of,
 };
 use crate::count::{About, Counted, Stretch, Tally};
-use crate::remote::holders;
+use crate::remote::{holders, next_copy};
 
 /// Names one count between the host and the core.
 pub type CountId = u64;
@@ -41,20 +41,48 @@ const COUNT_FOR: Duration = Duration::from_secs(30);
 const MAX_COUNTS: usize = 16;
 const MAX_LISTS: usize = 2;
 
-/// How long a node that has no time for a count is left alone.
+/// How long a node that has no time for a count is left alone, and so is a
+/// stretch that nobody can tell for the moment.
 const BUSY_FOR: Duration = Duration::from_millis(50);
+
+/// How often all who have a stretch are asked, if what they say may pass.
+/// While an epoch closes its members turn everybody away, for as long as it
+/// takes to find that a node is gone.
+const MAX_ROUNDS: u32 = 200;
+
+/// How many stretches that only a busy node can tell are passed over in the
+/// search for one to ask a free node for.
+const LOOK_AHEAD: usize = if cfg!(test) { 2 } else { 64 };
+
+/// How long a sequencer has to say what is committed. Then the count goes on
+/// without it and says so.
+const SAYS_WITHIN: Duration = Duration::from_secs(2);
+
+/// About how many shards a sequencer is asked at a time. These questions
+/// share their links with the publishes.
+const MAX_ASKED: usize = if cfg!(test) { 1 } else { 256 };
 
 /// One count under way.
 pub(super) struct Counting {
     tally: Tally,
-    // The shards for which it is not known yet what is committed.
+    // The shards for which it is not known yet what is committed, and
+    // nobody has been asked.
     open: BTreeSet<ShardId>,
-    // The questions for that, and when they are asked again.
-    asked: BTreeMap<u64, ShardId>,
+    // Those for which the sequencer was asked, by the number of the question,
+    // and when that is repeated.
+    asked: BTreeMap<u64, Asked>,
     again: MonoTime,
     // What each node was asked for. A store counts for one at a time.
     out: BTreeMap<NodeId, (Fetching, Stretch, CountOf)>,
     busy: BTreeMap<NodeId, MonoTime>,
+    // Stretches that nobody can tell for the moment.
+    paused: Vec<(MonoTime, Stretch)>,
+    until: MonoTime,
+}
+
+struct Asked {
+    shard: ShardId,
+    sequencer: NodeId,
     until: MonoTime,
 }
 
@@ -72,9 +100,11 @@ impl Counting {
 
     /// When something is to be done without any answer.
     pub fn due(&self) -> MonoTime {
-        let again = (!self.open.is_empty()).then_some(self.again);
+        let asks = !self.open.is_empty() || !self.asked.is_empty();
         let late = self.out.values().map(|(from, ..)| from.until());
-        let busy = self.busy.values().copied();
+        let paused = self.paused.iter().map(|(until, _)| *until);
+        let busy = self.busy.values().copied().chain(paused);
+        let again = asks.then_some(self.again);
         let times = late.chain(busy).chain(again).chain([self.until]);
         times.min().unwrap_or(self.until)
     }
@@ -120,6 +150,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             again: self.now,
             out: BTreeMap::new(),
             busy: BTreeMap::new(),
+            paused: Vec::new(),
             until: self.now + COUNT_FOR,
         };
         self.counts.insert(id, count);
@@ -174,9 +205,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         // One about an epoch that is over does not say where it ends today.
         if self.view.shard(shard).and_then(|shard| shard.current) == Some(report.key) {
             let found = self.released(shard, Some((report.key, report.committed)));
-            if let Some(count) = self.counts.get_mut(&id)
-                && count.open.remove(&shard)
-            {
+            if let Some(count) = self.counts.get_mut(&id) {
+                count.asked.remove(&asked);
                 count.tally.add(&self.view.cluster.generations, found);
             }
             self.step_count(id);
@@ -208,25 +238,50 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 count.busy.insert(node, self.now + BUSY_FOR);
                 count.tally.todo.push_front(stretch);
             }
-            Err(_) => {
-                stretch.failed.insert(node);
+            Err(error) => {
+                let epoch = self.view.epoch(stretch.key);
+                let is_over = epoch.is_none_or(|epoch| epoch.phase == Phase::Recovered);
+                // It may only be ahead of this node or behind it, or on its
+                // way from one epoch to the next.
+                let passes = match error {
+                    RangeError::Behind { .. } | RangeError::Stale | RangeError::Unfinished => true,
+                    RangeError::Unavailable(_) => !is_over,
+                    _ => false,
+                };
+                let turned = match passes {
+                    true => &mut stretch.turned,
+                    false => &mut stretch.failed,
+                };
+                turned.insert(node);
                 count.tally.todo.push_front(stretch);
             }
+        }
+        // The store of this node takes one question at a time. Whoever it
+        // turned away goes first, or a list would keep it to the end.
+        if node == self.config.node {
+            let waits = |(other, count): (&CountId, &mut Counting)| {
+                (*other != id && count.busy.remove(&node).is_some()).then_some(*other)
+            };
+            let waiting: Vec<CountId> = self.counts.iter_mut().filter_map(waits).collect();
+            waiting.into_iter().for_each(|other| self.step_count(other));
         }
         self.step_count(id);
     }
 
-    // What is released of a shard, as a read would find it.
-    fn released(
-        &self,
-        shard: ShardId,
-        reported: Option<(EpochKey, Offset)>,
-    ) -> Vec<(EpochKey, OffsetRange)> {
+    // What is released of a shard, as a read would find it, and what waits.
+    fn released(&self, shard: ShardId, reported: Option<(EpochKey, Offset)>) -> Released {
         let committed = self.committed_for(shard, reported);
         let found = self.view.shard(shard);
-        found.map_or_else(Vec::new, |shard| {
-            stretches(shard, committed, &self.vouched(shard))
+        found.map_or_else(Released::default, |shard| {
+            released(shard, committed, &self.vouched(shard))
         })
+    }
+
+    // The same, if its sequencer does not say what is committed.
+    fn released_at_least(&self, shard: ShardId) -> Released {
+        let mut found = self.released(shard, None);
+        found.waiting += 1;
+        found
     }
 
     fn step_count(&mut self, id: CountId) {
@@ -235,32 +290,99 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         };
         let now = self.now;
         if now >= count.until {
-            self.counted.push((id, Err(ReadError::Unavailable)));
+            self.counted.push((id, Ok(self.cut_short(count))));
             return;
         }
-        let view = Arc::clone(&self.view);
-        let known = count.open.iter().copied();
-        let known: Vec<ShardId> = known
-            .filter(|shard| self.outside(*shard).is_none())
-            .collect();
-        for shard in known {
-            count.open.remove(&shard);
-            let found = self.released(shard, None);
-            count.tally.add(&view.cluster.generations, found);
+        let is_next = count.asked.is_empty() && !count.open.is_empty();
+        if is_next || now >= count.again {
+            self.ask_sequencers(&mut count);
         }
-        if !count.open.is_empty() && now >= count.again {
-            let open = count.open.iter();
-            count.asked = open
-                .map(|shard| (self.ask_commit(*shard), *shard))
-                .collect();
-            count.again = now + ASK_COMMIT_AGAIN;
-        }
+        let paused = count.paused.extract_if(.., |(until, _)| now >= *until);
+        count.tally.todo.extend(paused.map(|(_, stretch)| stretch));
         self.ask_stores(&mut count);
-        if count.open.is_empty() && count.out.is_empty() && count.tally.todo.is_empty() {
+        let knows_all = count.open.is_empty() && count.asked.is_empty();
+        let has_all = count.out.is_empty() && count.paused.is_empty();
+        if knows_all && has_all && count.tally.todo.is_empty() {
             self.counted.push((id, Ok(count.tally.finish())));
             return;
         }
         self.counts.insert(id, count);
+    }
+
+    // What was counted when the time was up. The rest is said to be missing.
+    fn cut_short(&self, mut count: Counting) -> Counted {
+        let asked = count.asked.into_values().map(|asked| asked.shard);
+        for shard in asked.chain(count.open) {
+            let found = self.released_at_least(shard);
+            count.tally.add(&self.view.cluster.generations, found);
+        }
+        let out = count.out.into_values().map(|(_, stretch, _)| stretch);
+        let paused = count.paused.into_iter().map(|(_, stretch)| stretch);
+        let left = std::mem::take(&mut count.tally.todo).into_iter();
+        for stretch in left.chain(out).chain(paused) {
+            count.tally.give_up(&stretch);
+        }
+        count.tally.finish()
+    }
+
+    // Who has to be asked what is committed in the open epoch of `shard`. A
+    // member hears of a commit a moment after it is acknowledged. For one
+    // queue the sequencer is asked all the same, and for a list it is not
+    // worth a question for each shard.
+    fn knows_best(&self, shard: ShardId, is_list: bool) -> Option<(EpochKey, NodeId)> {
+        match is_list {
+            true => self.outside(shard),
+            false => self.sequenced_elsewhere(shard),
+        }
+    }
+
+    // Repeats what is not answered, asks what there is room for, and takes
+    // in the shards of which this node knows enough by now.
+    fn ask_sequencers(&mut self, count: &mut Counting) {
+        let now = self.now;
+        let view = Arc::clone(&self.view);
+        let is_list = count.tally.is_list();
+        let mut silent = BTreeSet::new();
+        let mut waiting = BTreeMap::<NodeId, usize>::new();
+        for (id, asked) in std::mem::take(&mut count.asked) {
+            match self.knows_best(asked.shard, is_list) {
+                Some((key, to)) if to == asked.sequencer && now < asked.until => {
+                    self.send_ask(id, key, to);
+                    *waiting.entry(to).or_default() += 1;
+                    count.asked.insert(id, asked);
+                }
+                known => {
+                    silent.extend(known.map(|(_, to)| to).filter(|to| *to == asked.sequencer));
+                    count.open.insert(asked.shard);
+                }
+            }
+        }
+        for shard in std::mem::take(&mut count.open) {
+            let found = match self.knows_best(shard, is_list) {
+                None => self.released(shard, None),
+                Some((_, to)) if silent.contains(&to) => self.released_at_least(shard),
+                Some((key, sequencer)) => {
+                    let asked = waiting.entry(sequencer).or_default();
+                    if *asked == MAX_ASKED {
+                        count.open.insert(shard);
+                        continue;
+                    }
+                    *asked += 1;
+                    self.read_seq += 1;
+                    self.send_ask(self.read_seq, key, sequencer);
+                    let until = now + SAYS_WITHIN;
+                    let asked = Asked {
+                        shard,
+                        sequencer,
+                        until,
+                    };
+                    count.asked.insert(self.read_seq, asked);
+                    continue;
+                }
+            };
+            count.tally.add(&view.cluster.generations, found);
+        }
+        count.again = now + ASK_COMMIT_AGAIN;
     }
 
     // Asks every node that has something to tell and nothing else to do.
@@ -271,7 +393,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let shards = view.cluster.shard_count;
         count.busy.retain(|_, until| now < *until);
         let mut later = Vec::new();
-        while count.out.len() + count.busy.len() < view.nodes.len()
+        while later.len() < LOOK_AHEAD
+            && count.out.len() + count.busy.len() < view.nodes.len()
             && let Some(mut stretch) = count.tally.todo.pop_front()
         {
             // An epoch that the cluster has forgotten is trimmed.
@@ -279,13 +402,35 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             let Some((shard, epoch)) = shard.and_then(|s| Some((s, s.epoch(stretch.key)?))) else {
                 continue;
             };
+            // What was trimmed in the meantime is gone, and so are the copies
+            // that were on record.
+            if epoch.floor >= stretch.range.first() {
+                let Some(rest) = OffsetRange::after(epoch.floor, stretch.range.last()) else {
+                    continue;
+                };
+                stretch = stretch.part(rest);
+            }
             let saved = self.saved_commits.get(&stretch.key).copied();
             let found = holders(&view, epoch, stretch.range, me, saved);
             let found = self.slow.last(found, now);
-            let mut left = found.filter(|holder| !stretch.failed.contains(&holder.boot.node));
-            let mut left = left.by_ref().peekable();
+            let is_out =
+                |node: &NodeId| stretch.failed.contains(node) || stretch.turned.contains(node);
+            let mut left = found.filter(|holder| !is_out(&holder.boot.node)).peekable();
             if left.peek().is_none() {
-                count.tally.give_up(&stretch);
+                if !stretch.turned.is_empty() && stretch.rounds < MAX_ROUNDS {
+                    stretch.turned.clear();
+                    stretch.rounds += 1;
+                    count.paused.push((now + BUSY_FOR, stretch));
+                } else if let Some(at) = next_copy(epoch, stretch.range, &stretch.failed)
+                    && let Some(rest) = OffsetRange::new(at, stretch.range.last())
+                    && let Some(end) = Offset::new(at.get() - 1)
+                    && let Some(front) = OffsetRange::new(stretch.range.first(), end)
+                {
+                    count.tally.give_up(&stretch.part(front));
+                    count.tally.todo.push_front(stretch.part(rest));
+                } else {
+                    count.tally.give_up(&stretch);
+                }
                 continue;
             }
             let is_free = |node| !count.out.contains_key(&node) && !count.busy.contains_key(&node);
@@ -362,9 +507,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 }
             }
         }
-        for stretch in later.into_iter().rev() {
-            count.tally.todo.push_front(stretch);
-        }
+        // Behind the others, so that the next search looks at new ones.
+        count.tally.todo.extend(later);
     }
 
     // The count that waits for the store's answer to `ticket`.

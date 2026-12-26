@@ -351,9 +351,12 @@ pub struct QueueInfo {
     /// all of them otherwise.
     pub records: u64,
     /// How many offsets of its shard are not counted, because nobody who has
-    /// them answers now. They can belong to any queue. Unless this is zero,
-    /// there can be more records than it says, before the first one and
-    /// after the last one too.
+    /// them answers now, or because an epoch has ended and is not recovered
+    /// yet. They can belong to any queue, and where nobody knows how many
+    /// there are it counts one. Unless this is zero, there can be more
+    /// records than it says, before the first one and after the last one
+    /// too. If it is zero, everything counts that was acknowledged by then
+    /// and is neither trimmed nor declared lost.
     pub uncounted: u64,
 }
 
@@ -383,9 +386,10 @@ pub struct QueuePage {
     /// last one. A page can have fewer queues than were asked for, or none,
     /// and still not be the last.
     pub next_after: Option<QueueName>,
-    /// How many offsets are not counted, over all shards, because nobody who
-    /// has them answers now. Unless this is zero, queues can be missing and
-    /// others can have more records than it says.
+    /// How many offsets are not counted, over all shards, for the reasons
+    /// that [`QueueInfo::uncounted`] gives. Unless this is zero, queues can
+    /// be missing and others can have more records than it says. What was
+    /// acknowledged a moment ago can be missing either way.
     pub uncounted: u64,
 }
 
