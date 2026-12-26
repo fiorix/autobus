@@ -69,6 +69,9 @@ pub struct Reader {
     items: Vec<ReadItem>,
     bytes: u64,
     // Skip records stamped before this, until the first one that is not.
+    // While it is set the read is a search. It ends with a record or at the
+    // end of what is released, and nowhere else: whoever goes on from there
+    // does so without the time.
     since_ms: Option<u64>,
     failed: Option<ReadError>,
     // The store had nothing to add to the last stretch asked for.
@@ -211,7 +214,7 @@ impl Reader {
             self.restart();
         }
         loop {
-            if self.items.len() >= self.request.max_items as usize {
+            if self.is_full() && self.since_ms.is_none() {
                 return Step::Done(Ok(self.batch()));
             }
             // A read that still looks for its starting time has missed
@@ -231,11 +234,7 @@ impl Reader {
             {
                 self.at = trim;
                 self.stalled = false;
-                self.items.push(ReadItem::Gap(Gap {
-                    kind: GapKind::Trimmed,
-                    next_after: trim,
-                    reason: None,
-                }));
+                self.tell_gap(GapKind::Trimmed, None);
                 continue;
             }
             // Bring the cursor into the form "after an offset of an epoch".
@@ -274,11 +273,7 @@ impl Reader {
                             generation: epoch.key.generation,
                             epoch: epoch.key.epoch,
                         };
-                        self.items.push(ReadItem::Gap(Gap {
-                            kind: GapKind::Loss,
-                            next_after: self.at,
-                            reason: None,
-                        }));
+                        self.tell_gap(GapKind::Loss, None);
                         continue;
                     }
                     match next_in_generation(shard, index) {
@@ -291,11 +286,7 @@ impl Reader {
                 Ahead::Loss { last } => {
                     self.reach(epoch.key, last.get());
                     self.at = at(epoch, last);
-                    self.items.push(ReadItem::Gap(Gap {
-                        kind: GapKind::Loss,
-                        next_after: self.at,
-                        reason: None,
-                    }));
+                    self.tell_gap(GapKind::Loss, None);
                 }
                 Ahead::Records { through } => {
                     if self.stalled {
@@ -310,7 +301,11 @@ impl Reader {
                         through,
                         select: Select::Queue(self.request.queue.clone()),
                         start_ms: self.since_ms,
-                        max_items: self.request.max_items - self.items.len() as u32,
+                        // One at least: a search with a batch full of gaps
+                        // still has to find where it ends.
+                        max_items: (self.request.max_items as usize)
+                            .saturating_sub(self.items.len())
+                            .max(1) as u32,
                         max_bytes: self.request.max_bytes.saturating_sub(self.bytes),
                         deadline,
                     });
@@ -362,12 +357,26 @@ impl Reader {
         }
         self.at = next_after;
         self.stalled = false;
-        self.items.push(ReadItem::Gap(Gap {
-            kind: GapKind::Loss,
-            next_after,
-            reason: Some(GapReason::ClusterRecovery),
-        }));
+        self.tell_gap(GapKind::Loss, Some(GapReason::ClusterRecovery));
         true
+    }
+
+    fn is_full(&self) -> bool {
+        self.items.len() >= self.request.max_items as usize
+    }
+
+    // Puts the gap that ends where the read stands now into the batch. A
+    // search goes on behind it, however many there are. The last ones stay:
+    // each says that something in front of it may be missing.
+    fn tell_gap(&mut self, kind: GapKind, reason: Option<GapReason>) {
+        if self.is_full() {
+            self.items.remove(0);
+        }
+        self.items.push(ReadItem::Gap(Gap {
+            kind,
+            next_after: self.at,
+            reason,
+        }));
     }
 
     // Whether everything the batch covered still agrees with `shard`.
@@ -492,7 +501,7 @@ impl Reader {
     ) {
         // Every page the store was asked for counts, taken or not.
         self.pages += 1;
-        let ReadItems::Records(records) = page.items else {
+        let ReadItems::Records(mut records) = page.items else {
             self.failed = Some(ReadError::Unavailable);
             return;
         };
@@ -510,19 +519,29 @@ impl Reader {
             self.stalled = false;
             return;
         };
-        let scanned = page.scanned_through.min(allowed);
+        let mut scanned = page.scanned_through.min(allowed);
         let cut = page.scanned_through > allowed;
+        // What the search was for. If the gaps before it leave no room, the
+        // batch ends right in front of it.
+        let found = records.first().map(|record| record.position().offset());
+        if let Some(found) = found.filter(|found| *found <= allowed)
+            && self.since_ms.take().is_some()
+            && self.is_full()
+        {
+            scanned = Offset::new(found.get() - 1).unwrap_or(op.after);
+            records.clear();
+        }
         self.reach(op.key, scanned.get());
         // The scan made no progress: the store holds no more of this
         // stretch than was already seen.
-        self.stalled = !cut && records.is_empty() && scanned <= op.after;
+        self.stalled = !cut && found.is_none() && scanned <= op.after;
+        if self.stalled && self.since_ms.is_some() {
+            self.failed = Some(ReadError::Unavailable);
+        }
         for record in records {
             if record.position().offset() > allowed {
                 break;
             }
-            // Timestamps can step back across epochs, so the time bound
-            // only finds where to start.
-            self.since_ms = None;
             self.bytes += record.encoded_len() as u64;
             self.items.push(ReadItem::Record(record));
         }
@@ -537,14 +556,17 @@ impl Reader {
 
     /// Takes the failure the store returned for the last [`Step::Read`].
     pub fn on_error(&mut self, error: StoreError) {
+        // A search that is cut short has nothing to hand over, whatever gaps
+        // it met.
+        let nothing = self.items.is_empty() || self.since_ms.is_some();
         match error {
             // The first record alone does not fit the byte limit. With
             // something already in the batch, the batch simply ends here.
-            StoreError::TooLarge { required } if self.items.is_empty() => {
+            StoreError::TooLarge { required } if nothing => {
                 self.failed = Some(ReadError::TooLarge { required });
             }
             StoreError::TooLarge { .. } => self.stalled = true,
-            _ if self.items.is_empty() => self.failed = Some(ReadError::Unavailable),
+            _ if nothing => self.failed = Some(ReadError::Unavailable),
             // What was read so far is still a correct prefix.
             _ => self.stalled = true,
         }
@@ -738,8 +760,8 @@ fn check_cursor(view: &RegistryView, shard: &ShardView, cursor: &Cursor) -> Resu
     let tail_lost = decision.is_some_and(|d| d.losses.iter().any(|loss| loss.last().is_none()));
     match (offset, decision) {
         // The decision that this one goes back to can be among what the
-        // cluster has forgotten. The next one tells.
-        (None, None) if !active => Ok(()),
+        // cluster has forgotten, and another one can stand in its place.
+        (None, _) if !active => Ok(()),
         // The cursor after an unknown tail exists only once the epoch is
         // recovered with one.
         (None, _) if !tail_lost => Err(ReadError::InvalidCursor),
@@ -2339,5 +2361,627 @@ mod tests {
         // next one is trimmed.
         assert_eq!(batch.items.len(), 5);
         assert_eq!(batch.next_after, later_cursor("1:2"));
+    }
+
+    fn one(view: &RegistryView, start: ReadStart, max: u32) -> Result<ReadBatch, ReadError> {
+        run(&mut filled_across(), view, 4, request(start, max))
+    }
+
+    const LATE: u64 = 1_800_000_000_000;
+
+    // `--since X --limit 1` as the command line does it: one item, and on
+    // from there without the time.
+    #[test]
+    fn a_search_by_time_goes_on_behind_a_generation() {
+        let view = taken_over(vec![old_epoch(Phase::Recovered, Vec::new())], true);
+        // The model stamps base + offset in both generations. From offset 3
+        // on, only 1:3' and later of the next one are wanted, but 1:3 and 1:5
+        // of the first match as well, so ask for what only comes last.
+        let first = one(&view, ReadStart::Time(LATE + 7), 1).expect("batch");
+        let second = one(&view, ReadStart::After(first.next_after), 1).expect("batch");
+        if let Some(ReadItem::Record(record)) = second.items.first() {
+            assert!(
+                record.timestamp_ms() >= LATE + 7,
+                "asked from {} on, got one of {}",
+                LATE + 7,
+                record.timestamp_ms()
+            );
+        }
+    }
+
+    // The same with a loss inside one generation.
+    #[test]
+    fn a_search_by_time_goes_on_behind_a_loss() {
+        let hole = LossRange::bounded(OffsetRange::new(offset(1), offset(2)).expect("range"));
+        let view = two_epochs(Phase::Recovered, 6, Some((6, vec![hole])));
+        let read = |start| run(&mut two_filled(), &view, 4, request(start, 1)).expect("batch");
+        let first = read(ReadStart::Time(LATE + 5));
+        let second = read(ReadStart::After(first.next_after));
+        if let Some(ReadItem::Record(record)) = second.items.first() {
+            assert!(
+                record.timestamp_ms() >= LATE + 5,
+                "asked from {} on, got one of {}",
+                LATE + 5,
+                record.timestamp_ms()
+            );
+        }
+    }
+
+    // The store has an error behind the gap while the time is searched. Who
+    // got the gap alone would go on without the time.
+    #[test]
+    fn a_search_by_time_that_is_cut_short_has_nothing_to_tell() {
+        let view = taken_over(vec![old_epoch(Phase::Recovered, Vec::new())], true);
+        let shard = view.shard(autobus_core::id::ShardId(0)).expect("shard");
+        for (error, expected) in [
+            (StoreError::Io, ReadError::Unavailable),
+            (
+                StoreError::TooLarge { required: 9 },
+                ReadError::TooLarge { required: 9 },
+            ),
+        ] {
+            let mut store = filled_across();
+            let request = request(ReadStart::Time(LATE + 7), 100);
+            let mut reader = Reader::new(request, &view, shard, offset(4)).expect("read");
+            let result = loop {
+                match reader.step(shard, offset(4), MonoTime::ZERO) {
+                    Step::Read(op) if op.key.generation == next_generation() => {
+                        assert!(reader.has_items(), "the gap is met");
+                        reader.on_error(error);
+                    }
+                    Step::Read(op) => {
+                        let (op, page) = page_for(&mut store, Step::Read(op));
+                        reader.on_page(shard, offset(4), &op, page);
+                    }
+                    Step::Idle => break reader.finish(),
+                    Step::Done(result) => break result,
+                }
+            };
+            assert_eq!(result, Err(expected));
+        }
+    }
+
+    // `1:end` was given out while the first decision held. It is forgotten,
+    // and the epoch ends without a loss this time.
+    #[test]
+    fn the_end_of_an_old_epoch_is_a_cursor_also_if_it_is_decided_again() {
+        let view = taken_over(vec![old_epoch(Phase::Recovered, Vec::new())], true);
+        one(&view, ReadStart::After(cursor("1:end")), 100).expect("it goes on");
+    }
+
+    struct Dice(u64);
+    impl Dice {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) % n
+        }
+    }
+
+    // Generation, epoch, offset. `u64::MAX` is after an unknown tail.
+    type Spot = (usize, u32, u64);
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Told {
+        Record(Spot),
+        Loss(Spot),
+        Trimmed(Spot),
+        Boundary(usize),
+    }
+
+    fn gen_of(n: usize) -> GenerationId {
+        GenerationId([0x20 + n as u8; 16])
+    }
+
+    fn spot(cursor: Cursor) -> Spot {
+        let g = (0..9)
+            .find(|n| gen_of(*n) == cursor.generation())
+            .expect("known");
+        match cursor {
+            Cursor::GenerationStart(_) => (g, 0, 0),
+            Cursor::At { epoch, offset, .. } => (g, epoch.get(), offset.get()),
+            Cursor::EpochEnd { epoch, .. } => (g, epoch.get(), u64::MAX),
+        }
+    }
+
+    fn cursor_of((g, e, o): Spot) -> Cursor {
+        let generation = gen_of(g);
+        if e == 0 {
+            return Cursor::GenerationStart(generation);
+        }
+        let epoch = Epoch::new(e).expect("epoch");
+        match o {
+            u64::MAX => Cursor::EpochEnd { generation, epoch },
+            _ => Cursor::At {
+                generation,
+                epoch,
+                offset: offset(o),
+            },
+        }
+    }
+
+    const MOST: u64 = 4;
+
+    fn everything(gens: usize) -> ModelStore {
+        let mut store = booted();
+        for g in 0..gens {
+            for e in 1..=3 {
+                let mut m = member(e);
+                m.key.generation = gen_of(g);
+                let records = (1..=MOST)
+                    .map(|at| {
+                        record(
+                            m.key,
+                            at,
+                            if at % 2 == 1 { "orders" } else { "other" },
+                            None,
+                        )
+                    })
+                    .collect();
+                let append = StoreOp::Append(Append {
+                    member: m,
+                    required_slot: Slot(8),
+                    records,
+                    committed: Offset::ZERO,
+                });
+                store.submit(append, MonoTime::ZERO).expect("accepted");
+                store.settle();
+                while store.poll().is_some() {}
+            }
+        }
+        store
+    }
+
+    // A state of a shard, and how far its open epoch is committed.
+    fn some_state(dice: &mut Dice, gens: usize) -> (Vec<EpochView>, u64) {
+        let seq = incarnation(1, 5);
+        let mut epochs = Vec::new();
+        for g in 0..gens {
+            let count = dice.below(4) as u32;
+            for e in 1..=count {
+                let is_open = g + 1 == gens && e == count;
+                let phase = match dice.below(8) {
+                    _ if is_open => Phase::Open,
+                    0 => Phase::Closing,
+                    1 => Phase::Decided,
+                    _ => Phase::Recovered,
+                };
+                let mut epoch = epoch_view(e, seq, &[seq], 8, phase);
+                epoch.key.generation = gen_of(g);
+                let end = dice.below(MOST + 1);
+                epoch.committed_prefix = offset(dice.below(end + 1));
+                if matches!(phase, Phase::Decided | Phase::Recovered) {
+                    let mut losses = Vec::new();
+                    if end >= 2 && dice.below(3) == 0 {
+                        let first = 1 + dice.below(end);
+                        let last = first + dice.below(end - first + 1);
+                        let range = OffsetRange::new(offset(first), offset(last));
+                        losses.push(LossRange::bounded(range.expect("range")));
+                    }
+                    if dice.below(3) == 0 {
+                        losses.push(LossRange::unknown_tail(offset(end + 1)).expect("tail"));
+                    }
+                    epoch.decision = Some(Decision {
+                        decided_at: Slot(12),
+                        version: 0,
+                        end: offset(end),
+                        losses,
+                        sources: Vec::new(),
+                        retained_bytes: Some(0),
+                    });
+                }
+                epochs.push(epoch);
+            }
+        }
+        (epochs, dice.below(MOST + 1))
+    }
+
+    fn released(epoch: &EpochView, committed: u64) -> u64 {
+        match (epoch.phase, &epoch.decision) {
+            (Phase::Open, _) => committed,
+            (Phase::Recovered, Some(d)) => d.end.get(),
+            _ => unrecovered_limit(epoch).get(),
+        }
+    }
+
+    // What a reader of "orders" is owed from the very beginning, and the
+    // place behind all of it.
+    fn owed(epochs: &[EpochView], committed: u64, gens: usize) -> (Vec<Told>, Spot) {
+        let mut told = Vec::new();
+        let mut tip = (0, 0, 0);
+        for g in 0..gens {
+            for epoch in epochs.iter().filter(|e| e.key.generation == gen_of(g)) {
+                let e = epoch.key.epoch.get();
+                let limit = released(epoch, committed);
+                let is_whole = epoch.phase == Phase::Recovered;
+                let none = Vec::new();
+                let losses = epoch.decision.as_ref().filter(|_| is_whole);
+                let losses = losses.map_or(&none, |d| &d.losses);
+                tip = (g, e, limit);
+                for at in 1..=limit {
+                    let hole = losses.iter().find(|l| l.contains(offset(at)));
+                    match hole.and_then(|l| l.last()) {
+                        Some(last) if last.get() == at => told.push(Told::Loss((g, e, at))),
+                        Some(_) => {}
+                        None if at % 2 == 1 => told.push(Told::Record((g, e, at))),
+                        None => {}
+                    }
+                }
+                if losses.iter().any(|l| l.last().is_none()) {
+                    tip = (g, e, u64::MAX);
+                    told.push(Told::Loss(tip));
+                }
+                if epoch.phase != Phase::Recovered {
+                    return (told, tip);
+                }
+            }
+            if g + 1 < gens {
+                tip = (g + 1, 0, 0);
+                told.push(Told::Boundary(g + 1));
+            }
+        }
+        (told, tip)
+    }
+
+    fn place_of(told: &Told) -> Spot {
+        match *told {
+            Told::Record(at) | Told::Loss(at) | Told::Trimmed(at) => at,
+            Told::Boundary(g) => (g, 0, 0),
+        }
+    }
+
+    // Trims at a random place that is released.
+    fn trimmed_somewhere(
+        dice: &mut Dice,
+        epochs: &[EpochView],
+        committed: u64,
+        gens: usize,
+    ) -> (RegistryView, Option<Spot>) {
+        let mut left = epochs.to_vec();
+        let mut trim = None;
+        let barrier = left.iter().position(|e| e.phase != Phase::Recovered);
+        let reach = barrier.map_or(left.len(), |b| b + 1) as u64;
+        if reach > 0 && dice.below(3) > 0 {
+            let at = dice.below(reach) as usize;
+            for gone in left.drain(..at) {
+                let d = gone.decision.as_ref().expect("recovered");
+                let spot = (spot(start_of(&gone)).0, gone.key.epoch.get());
+                if d.losses.iter().any(|l| l.last().is_none()) {
+                    trim = Some((spot.0, spot.1, u64::MAX));
+                } else if d.end > Offset::ZERO {
+                    trim = Some((spot.0, spot.1, d.end.get()));
+                }
+            }
+            let floor = dice.below(released(&left[0], committed) + 1);
+            left[0].floor = offset(floor);
+            if floor > 0 {
+                trim = Some((spot(start_of(&left[0])).0, left[0].key.epoch.get(), floor));
+            }
+        }
+        (view_of(left, trim, gens), trim)
+    }
+
+    fn view_of(epochs: Vec<EpochView>, trim: Option<Spot>, gens: usize) -> RegistryView {
+        let mut view = (*view(13, epochs)).clone();
+        let mut cluster = (*view.cluster).clone();
+        cluster.generations = (0..gens).map(gen_of).collect();
+        view.cluster = Arc::new(cluster);
+        let mut shard = (*view.shards[0]).clone();
+        shard.trim = trim.map(cursor_of);
+        let last = shard.epochs.last();
+        shard.high_water = last
+            .filter(|e| e.key.generation == gen_of(gens - 1))
+            .map(|e| e.key.epoch);
+        view.shards = vec![Arc::new(shard)];
+        view
+    }
+
+    fn told_of(batch: &ReadBatch) -> Vec<Told> {
+        let items = batch.items.iter();
+        items
+            .map(|item| match item {
+                ReadItem::Record(r) => Told::Record(spot(r.position().cursor())),
+                ReadItem::Gap(gap) => match (gap.kind, gap.reason) {
+                    (GapKind::Trimmed, None) => Told::Trimmed(spot(gap.next_after)),
+                    (GapKind::Loss, None) => Told::Loss(spot(gap.next_after)),
+                    (GapKind::Loss, Some(_)) => Told::Boundary(spot(gap.next_after).0),
+                    other => panic!("{other:?}"),
+                },
+            })
+            .collect()
+    }
+
+    fn read_from(
+        store: &mut ModelStore,
+        view: &RegistryView,
+        committed: u64,
+        from: ReadStart,
+        max: u32,
+    ) -> Result<(Vec<Told>, Cursor), ReadError> {
+        let batch = run(store, view, committed, request(from, max))?;
+        Ok((told_of(&batch), batch.next_after))
+    }
+
+    // From every cursor that a cluster can have given out, also in a time of
+    // an old generation that is forgotten: a read brings all that is owed
+    // after it and ends at the tip, or it waits in front of what is not
+    // recovered.
+    #[test]
+    fn every_cursor_ever_given_out_reads_all_that_is_owed() {
+        const GENS: usize = 3;
+        let mut store = everything(GENS);
+        let (mut cursors, mut waits, mut untold) = (0, 0, 0);
+        for seed in 1..=2_500_u64 {
+            let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let (epochs, committed) = some_state(&mut dice, GENS);
+            let (all, tip) = owed(&epochs, committed, GENS);
+            let (view, trim) = trimmed_somewhere(&mut dice, &epochs, committed, GENS);
+            let mut starts = Vec::new();
+            for g in 0..GENS {
+                starts.push((g, 0, 0));
+                for e in 1..=5_u32 {
+                    let known = epochs
+                        .iter()
+                        .find(|x| x.key.generation == gen_of(g) && x.key.epoch.get() == e);
+                    let is_old = g + 1 < GENS;
+                    let decision = known
+                        .filter(|x| x.phase == Phase::Recovered)
+                        .and_then(|x| x.decision.as_ref());
+                    let tail =
+                        decision.is_some_and(|d| d.losses.iter().any(|l| l.last().is_none()));
+                    let most = match (known, decision) {
+                        (Some(_), Some(d)) if !tail => d.end.get(),
+                        (Some(x), _) if !is_old => released(x, committed),
+                        (None, _) if !is_old => continue,
+                        _ => MOST + 2,
+                    };
+                    starts.extend((0..=most).map(|o| (g, e, o)));
+                    if tail || is_old {
+                        starts.push((g, e, u64::MAX));
+                    }
+                }
+            }
+            for start in starts {
+                cursors += 1;
+                let max = 1 + dice.below(4) as u32;
+                let (mut found, mut from) = (Vec::new(), cursor_of(start));
+                let mut rounds = 0;
+                loop {
+                    let read = ReadStart::After(from);
+                    let read = read_from(&mut store, &view, committed, read, max);
+                    let (items, next) = match read {
+                        Ok(read) => read,
+                        Err(error) => {
+                            panic!("seed {seed}: {start:?} at {from}: {error:?}\n{epochs:#?}");
+                        }
+                    };
+                    assert!(
+                        spot(next) >= spot(from),
+                        "seed {seed}: back from {from} to {next}"
+                    );
+                    let is_end = items.is_empty();
+                    found.extend(items);
+                    if is_end && next == from {
+                        break;
+                    }
+                    from = next;
+                    rounds += 1;
+                    assert!(rounds < 200, "seed {seed}: no end from {start:?}");
+                }
+                // What is owed: a trim in the generation of the reader, or in
+                // one that it comes to, takes the place of what it covers. Of
+                // a generation before that nobody can tell yet.
+                let mut expected = Vec::new();
+                match trim {
+                    Some(trim) if start < trim => {
+                        for g in start.0 + 1..=trim.0 {
+                            expected.push(Told::Boundary(g));
+                        }
+                        expected.push(Told::Trimmed(trim));
+                        untold += usize::from(start.0 < trim.0);
+                        expected.extend(all.iter().filter(|t| place_of(t) > trim));
+                    }
+                    _ => expected.extend(all.iter().filter(|t| place_of(t) > start)),
+                }
+                assert_eq!(
+                    found, expected,
+                    "seed {seed} from {start:?}, trim {trim:?}, tip {tip:?}, max {max}\n{epochs:#?}"
+                );
+                if start > tip {
+                    waits += 1;
+                    assert_eq!(spot(from), start, "seed {seed}: moved while it waits");
+                } else {
+                    assert!(
+                        spot(from) >= tip.min(trim.unwrap_or(tip)),
+                        "seed {seed}: stops at {from}"
+                    );
+                }
+            }
+        }
+        println!("{cursors} cursors, {waits} wait, {untold} over a trimmed old one");
+    }
+
+    // From every time: the first record that is not older and all that follow
+    // it, however small the batches. Of the gaps in front of it the last ones
+    // are told, as many as there is room for.
+    #[test]
+    fn a_read_by_time_brings_all_from_the_first_that_is_not_older() {
+        const GENS: usize = 3;
+        let mut store = everything(GENS);
+        let (mut full, mut empty) = (0, 0);
+        for seed in 1..=2_500_u64 {
+            let mut dice = Dice(seed.wrapping_mul(0xA076_1D64_78BD_642F) | 1);
+            let (epochs, committed) = some_state(&mut dice, GENS);
+            let (all, _) = owed(&epochs, committed, GENS);
+            let (mut view, trim) = trimmed_somewhere(&mut dice, &epochs, committed, GENS);
+            if trim.is_some() {
+                let mut shard = (*view.shards[0]).clone();
+                shard.trim_ms = LATE + MOST;
+                view.shards = vec![Arc::new(shard)];
+            }
+            let behind = trim.unwrap_or((0, 0, 0));
+            for since in 1..=MOST + 1 {
+                let mut owed: Vec<Told> = Vec::new();
+                if let Some(trim) = trim
+                    && since <= MOST
+                {
+                    owed.extend((1..=trim.0).map(Told::Boundary));
+                    owed.push(Told::Trimmed(trim));
+                }
+                owed.extend(all.iter().filter(|told| place_of(told) > behind));
+                let is_due = |told: &Told| matches!(told, Told::Record((.., at)) if *at >= since);
+                let due = owed.iter().position(is_due).unwrap_or(owed.len());
+                let max = 1 + dice.below(4) as usize;
+                let mut expected = owed[..due].to_vec();
+                expected.retain(|told| !matches!(told, Told::Record(_)));
+                full += usize::from(expected.len() > max);
+                expected.drain(..expected.len().saturating_sub(max));
+                expected.extend(&owed[due..]);
+                empty += usize::from(expected.is_empty());
+
+                let (mut found, mut start) = (Vec::new(), ReadStart::Time(LATE + since));
+                loop {
+                    let read = read_from(&mut store, &view, committed, start, max as u32);
+                    let (items, next) = read.expect("a batch");
+                    assert!(items.len() <= max, "seed {seed}: {items:?}");
+                    if items.is_empty() && start == ReadStart::After(next) {
+                        break;
+                    }
+                    found.extend(items);
+                    start = ReadStart::After(next);
+                }
+                assert_eq!(
+                    found, expected,
+                    "seed {seed} since {since}, trim {trim:?}, max {max}\n{epochs:#?}"
+                );
+            }
+        }
+        assert!(
+            full > 100 && empty > 100,
+            "{full} full of gaps, {empty} empty"
+        );
+    }
+
+    // The same while things go on: a batch begins under one state and ends
+    // under a later one, in which more is recovered, trimmed and committed.
+    #[test]
+    fn a_read_skips_nothing_while_the_state_moves_on() {
+        const GENS: usize = 3;
+        let mut store = everything(GENS);
+        let (mut reads, mut passed, mut unavailable) = (0, 0, 0);
+        for seed in 1..=60_000_u64 {
+            let mut dice = Dice(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+            let (later, committed) = some_state(&mut dice, GENS);
+            let more_committed = committed + dice.below(MOST - committed + 1);
+            // Go back in time: some recovered epoch was not yet recovered.
+            let first = {
+                let mut first = later.clone();
+                if let Some(at) = first.iter().position(|e| e.phase == Phase::Recovered)
+                    && dice.below(2) == 0
+                {
+                    let end = first[at].decision.as_ref().expect("decided").end.get();
+                    let clean = first[at]
+                        .decision
+                        .as_ref()
+                        .expect("decided")
+                        .losses
+                        .is_empty();
+                    first[at].phase = Phase::Closing;
+                    first[at].decision = None;
+                    first[at].committed_prefix =
+                        offset(if clean { dice.below(end + 1) } else { 0 });
+                }
+                first
+            };
+            let (old, old_trim) = trimmed_somewhere(&mut dice, &first, committed, GENS);
+            let (new, new_trim) = trimmed_somewhere(&mut dice, &later, more_committed, GENS);
+            if new_trim < old_trim {
+                continue;
+            }
+            let (all, _) = owed(&later, more_committed, GENS);
+            let start = if dice.below(2) == 0 {
+                ReadStart::Oldest
+            } else {
+                let g = dice.below(3) as usize;
+                let e = dice.below(4) as u32;
+                let o = if e == 0 { 0 } else { dice.below(MOST + 1) };
+                ReadStart::After(cursor_of((g, e, o)))
+            };
+            let from = match start {
+                ReadStart::After(c) => spot(c),
+                _ => old_trim.unwrap_or((0, 0, 0)),
+            };
+            let shard = |view: &RegistryView| Arc::clone(&view.shards[0]);
+            let (before, after) = (shard(&old), shard(&new));
+            let max = 1 + dice.below(12) as u32;
+            let Ok(mut reader) = Reader::new(request(start, max), &old, &before, offset(committed))
+            else {
+                continue;
+            };
+            reads += 1;
+            let mut turns = dice.below(6);
+            let batch = loop {
+                let (now, commit) = if turns > 0 {
+                    turns -= 1;
+                    (&before, committed)
+                } else {
+                    (&after, more_committed)
+                };
+                match reader.step(now, offset(commit), MonoTime::ZERO) {
+                    Step::Read(op) => {
+                        let read = store.submit(StoreOp::Read(op.clone()), MonoTime::ZERO);
+                        let Ok(Started::Ready(StoreReply::Page(page))) = read else {
+                            panic!("a page");
+                        };
+                        let (now, commit) = if turns > 0 {
+                            turns -= 1;
+                            (&before, committed)
+                        } else {
+                            (&after, more_committed)
+                        };
+                        reader.on_page(now, offset(commit), &op, page);
+                    }
+                    Step::Idle if turns > 0 => turns -= 1,
+                    Step::Idle => break reader.finish(),
+                    Step::Done(result) => break result,
+                }
+            };
+            let Ok(batch) = batch else {
+                unavailable += 1;
+                continue;
+            };
+            let found = told_of(&batch);
+            let end = spot(batch.next_after);
+            let places: Vec<Spot> = found.iter().map(place_of).collect();
+            assert!(places.is_sorted_by(|a, b| a < b), "seed {seed}: {found:?}");
+            assert!(
+                places.iter().all(|p| *p > from && *p <= end),
+                "seed {seed}: {from:?} {found:?} {end:?}"
+            );
+            // Whatever is owed between the start and the end is there, or a
+            // trim that is told covers it, or its whole generation is gone.
+            for entry in all
+                .iter()
+                .filter(|t| place_of(t) > from && place_of(t) <= end)
+            {
+                let at = place_of(entry);
+                let covered = found
+                    .iter()
+                    .any(|t| matches!(t, Told::Trimmed(trim) if *trim >= at && trim.0 == at.0));
+                let gone = new_trim.is_some_and(|trim| at.0 < trim.0 && at.1 > 0);
+                if gone && !found.contains(entry) && !covered {
+                    passed += 1;
+                    continue;
+                }
+                assert!(
+                    found.contains(entry) || covered,
+                    "seed {seed}: {entry:?} is skipped from {from:?} to {end:?}: {found:?}\ntrims {old_trim:?} {new_trim:?}\n{later:#?}"
+                );
+            }
+        }
+        println!(
+            "{reads} reads, {passed} entries of a trimmed old generation not told, {unavailable} given up"
+        );
     }
 }
