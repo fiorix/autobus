@@ -518,6 +518,7 @@ fn a_registry_fits_the_store_that_is_there() {
     let booted = state_of(|node| {
         let boot = node.boot.as_mut().expect("booted");
         boot.slot = Slot(boot.slot.0 + 1);
+        node.to_compare = Some(boot.slot);
     });
     refused(&admitted, &booted, "as another boot");
 }

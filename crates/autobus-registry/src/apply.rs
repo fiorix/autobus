@@ -192,19 +192,24 @@ pub(crate) fn apply(
             key,
             commits,
             durable,
-        } => state.advance_proven(*key, commits, durable, changes),
+        } => state.advance_proven(slot, *key, commits, durable, changes),
         Command::StopSequencer {
             key,
             sequencer,
             evidence,
-        } => state.stop_sequencer(*key, *sequencer, evidence, changes),
+        } => state.stop_sequencer(slot, *key, *sequencer, evidence, changes),
         Command::Recovered {
             key,
             decided_at,
             version,
             receipts,
         } => state.recovered(slot, *key, *decided_at, *version, receipts, changes),
-        Command::Repaired { key, receipts } => state.repaired(*key, receipts, changes),
+        Command::Repaired { key, receipts } => state.repaired(slot, *key, receipts, changes),
+        Command::Compared {
+            holder,
+            epochs,
+            whole,
+        } => state.compared(slot, from, *holder, epochs, *whole, changes),
         Command::Released { commits } => state.released(from, commits, changes),
         Command::ForceEnd { .. } => state.force_end(slot, command, changes),
         Command::AbandonEpoch { .. } => state.abandon_epoch(slot, command, changes),
@@ -609,6 +614,7 @@ impl State {
 
         let replaced = node.boot.replace(boot);
         node.used_nonces.extend(replaced.map(|boot| boot.nonce));
+        node.to_compare = Some(slot);
         node.record = Record::default();
         node.stopped = false;
         node.full = false;
@@ -845,6 +851,7 @@ impl State {
             recovered: None,
             receipts: Vec::new(),
             locations: Vec::new(),
+            lacking: Vec::new(),
             forced: Vec::new(),
             abandoned: None,
         })

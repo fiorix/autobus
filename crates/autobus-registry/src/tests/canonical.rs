@@ -11,6 +11,7 @@ use autobus_core::registry::{
 use sha2::{Digest, Sha256};
 
 use super::keys::set_key;
+use super::lacks::Said;
 use super::leaving::{cancel, demote};
 use super::nodes::update;
 use super::rebalance::rebalance;
@@ -272,6 +273,25 @@ fn trace(mut arrange: impl FnMut(&mut Command)) -> (Rig, Vec<Outcome>) {
     let commits = commits.to_vec();
     run(&mut rig, sequencer.node.0, Command::Released { commits }).expect("told");
 
+    // Two nodes tell what they lack of the first epochs, and one of them has
+    // told everything then.
+    let words: [(u64, [Said<'_>; 2], bool); 2] = [
+        (
+            c,
+            [(first, &[range(4, 4), range(9, 9)]), (second, &[])],
+            true,
+        ),
+        (
+            4,
+            [(second, &[range(1, 2)]), (first, &[range(5, 5)])],
+            false,
+        ),
+    ];
+    for (node, said, is_whole) in words {
+        let command = rig.compared(node, &said, is_whole);
+        run(&mut rig, node, command).expect("told");
+    }
+
     // The change of the voters is called off, and one of them is to leave.
     let change = rig.view().cluster.change.clone().expect("recorded");
     let command = cancel(change.requested);
@@ -431,8 +451,9 @@ fn the_trace_covers_every_command() {
         .collect();
     kinds.sort_unstable();
     kinds.dedup();
-    // Every tag but 0 and 2: the rig bootstraps and boots by itself.
-    let all: Vec<u8> = (1..=35).filter(|kind| *kind != 2).collect();
+    // Every tag but 0 and 2: the rig bootstraps and boots by itself. And no
+    // binary of a release can switch to a later version yet.
+    let all: Vec<u8> = (1..=37).filter(|kind| ![2, 36].contains(kind)).collect();
     assert_eq!(kinds, all);
 }
 
@@ -483,6 +504,7 @@ fn the_order_of_evidence_lists_changes_nothing() {
             }
             Command::AbandonEpoch { members, .. } => random.shuffle(members),
             Command::Released { commits } => random.shuffle(commits),
+            Command::Compared { epochs, .. } => random.shuffle(epochs),
             _ => {}
         });
         assert_eq!(shuffled, outcomes, "seed {seed}");
@@ -580,19 +602,20 @@ const SNAPSHOT: &str = "0100000001010000000000000001c1c1c1c1c1c1c1c1c1c1c1c1c1c1
     010014730f00000000c0d4010000000000e803000000000000e8030000000000008813000000000000b8\
     0b0000000000003075000000000000c80000000000000060ea0000000000003075000000000000010000\
     00983a00000000000060ea0000000000001027000000000000f401000000000000080000000800000000\
-    00000400000000c02709000000000000000000000000000100000001000000000000000000000000000000\
-    000000000000000000000000000000010000000100000000000000010000000001010101010101010101\
-    010101010101010101010101010101010101010101011300000068747470733a2f2f6e6f64652d312e74\
-    657374000301000000000000000000000000000001010100000000000000000100000000000000010000\
-    000000000005000000302e312e3001000000000000000000000000000000000000000000000000020000\
-    00000000000200000001000000adadadadadadadadadadadadadadadadadadadadadadadadadadadadad\
-    adadad070000000000000000000000000000000000000000000000000000000000000001000000010100\
-    000001000000111111111111111111111111111111110000000001000000111111111111111111111111\
-    111111110100000000000000010000000000000001000000111111111111111111111111111111110100\
-    00000000000001000000000000000000000000000000000000c0d4010000000000010000000000000000\
+    00000400000000c027090000000000000000000000000001000000010000000000000000000000000000\
+    000000000000000000000000000000000100000001000000000000000100000000010101010101010101\
+    01010101010101010101010101010101010101010101011300000068747470733a2f2f6e6f64652d312e\
+    746573740003010000000000000000000000000000010101000000000000000001000000000000000100\
+    00000000000005000000302e312e30010000000101000000000000000000000000000000000000000000\
+    0000000000000002000000000000000200000001000000adadadadadadadadadadadadadadadadadadad\
+    adadadadadadadadadadadadad0700000000000000000000000000000000000000000000000000000000\
+    000000010000000101000000010000001111111111111111111111111111111100000000010000001111\
+    111111111111111111111111111101000000000000000100000000000000010000001111111111111111\
+    1111111111111111010000000000000001000000000000000000000000000000000000c0d40100000000\
+    000100000000000000000000000000000000000000000000000000000000000000000000000000000000\
     000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
-    000000000000000000000000000000000000000000000000000000000000";
-const SNAPSHOT_DIGEST: &str = "f3ca0ce6e0a813ea7479d909d328e842e341eb37a3945ac20935c1c9ea4b1a3a";
+    0000";
+const SNAPSHOT_DIGEST: &str = "d34698373b03fb8dd6896d3be5ba2f4e3ce02aebe18220c6dbf4f0f1a6761161";
 
 #[test]
 fn a_fixed_record_has_fixed_bytes() {
@@ -636,9 +659,9 @@ fn a_fixed_trace_has_a_fixed_digest() {
 }
 
 const TRACE_DIGESTS: [&str; 3] = [
-    "5baae2633ba110845e4cc798d3374cc863e782b0fd9ef08670ddd4fe1c338d98",
-    "01adf4ddd33413fc7dc5ebbdb06e59541e59ea6dc32f15cc92c2336c027409c6",
-    "45580316d443cbd74616f87f30c7ec74bb385f723c5157021b38a2cf551fdf0f",
+    "fcdda3c240aadda85d44c65eafc97fac3c64e6a29581e18648a2f86d7b777850",
+    "e16e2be972dcc2d2e4148b03a1dc584b15c58c113bd35f55884c3525989a8064",
+    "55af700359a23fb79014b1462206a8084c9d5fd416cc9d02373c06a245d19f92",
 ];
 
 /// Copies that are told of after the recovery, by a member that was never
@@ -737,7 +760,7 @@ fn what_is_told_after_the_recovery_has_a_fixed_digest_in_any_order() {
     }
 }
 
-const TOLD_DIGEST: &str = "9a8075324077111c75221bf58c5a37660ad938eeb59187868954166c3a9c1809";
+const TOLD_DIGEST: &str = "ccee2ed56f5e98e51b673e50cf8ce124f7eab8bea515b483dc826e610ea1beb0";
 
 fn outcomes_bytes(outcomes: &[Outcome]) -> Vec<u8> {
     let mut out = Vec::new();

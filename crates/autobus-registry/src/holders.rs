@@ -1,12 +1,11 @@
 //! Deterministic apply: who has a copy of what is retained, for an operator
 //! who takes a node away.
 
-use std::collections::BTreeMap;
-use std::iter;
+use std::collections::BTreeSet;
 
 use autobus_core::id::{NodeId, Offset};
-use autobus_core::range::{OffsetRange, intersect, union, without};
-use autobus_core::registry::{Location, Mark, Phase};
+use autobus_core::range::{OffsetRange, union, without};
+use autobus_core::registry::{EpochView, Mark};
 
 use crate::operator::count;
 use crate::state::{EpochState, Shard, State};
@@ -17,11 +16,11 @@ use crate::view::epoch_view;
 pub(crate) struct Holdings {
     /// How many shards have a copy of a retained record there.
     pub shards: u32,
-    /// How many of them have one of which no other node that is up has a
-    /// copy.
+    /// How many of them have one of which no other node that is up surely has
+    /// a copy.
     pub last: u32,
-    /// How many other nodes that are up have a copy of the record there that
-    /// the fewest have. Means nothing if there is none.
+    /// How many other nodes that are up surely have a copy of the record there
+    /// that the fewest have. Means nothing if there is none.
     pub fewest: u32,
     /// How many shards have an epoch that is not recovered and that the
     /// node has a part in.
@@ -32,9 +31,9 @@ pub(crate) struct Holdings {
 }
 
 impl State {
-    /// What is on record of the copies that `node` has. Any of them can be
-    /// gone by now, and a node that is down may still have its own. Nobody
-    /// can say so of either, so the one counts and the other does not.
+    /// What is on record of the copies that `node` has, and of the others that
+    /// are surely there without it. A node that is down may still have its
+    /// own, and one that has not compared yet as well, but nobody can say so.
     pub(crate) fn holdings(&self, node: NodeId) -> Holdings {
         let mut holdings = Holdings {
             shards: 0,
@@ -54,22 +53,19 @@ impl State {
                 if !epoch.may_have(node) {
                     continue;
                 }
-                let copies = epoch.known_copies().into_iter();
-                let (mut own, others): (Vec<_>, Vec<_>) = copies.partition(|c| c.node == node);
-                own.extend(epoch.untold_copies(node));
-                let ranges = |copies: Vec<Location>| {
-                    union(copies.into_iter().map(|copy| copy.range).collect())
-                };
-                let own = ranges(own);
+                let view = epoch_view(epoch);
+                let own = epoch.possible_copies(&view, node);
                 let Some(end) = own.last().map(OffsetRange::last) else {
                     continue;
                 };
-                let is_up = |copy: &Location| self.nodes.get(&copy.node).is_some_and(|n| n.up);
-                let mut by_node = BTreeMap::<NodeId, Vec<OffsetRange>>::new();
-                for copy in others.into_iter().filter(is_up) {
-                    by_node.entry(copy.node).or_default().push(copy.range);
-                }
-                fewest = fewest.min(fewest_copies(&own, by_node.into_values()));
+                let others = epoch.holders().into_iter().filter(|id| *id != node);
+                let others = others.filter(|id| {
+                    let other = self.nodes.get(id);
+                    other.is_some_and(|other| other.up && other.has_compared())
+                });
+                let boots = others.filter_map(|id| self.incarnation(id));
+                let sure = boots.map(|boot| epoch.sure_copies(&view, boot));
+                fewest = fewest.min(fewest_copies(&own, sure));
                 newest = Some((at, end));
             }
             if let Some((at, end)) = newest {
@@ -130,49 +126,35 @@ pub(crate) fn fewest_copies(
 }
 
 impl EpochState {
+    /// Every node that is a member or has a copy on record.
+    pub(crate) fn holders(&self) -> BTreeSet<NodeId> {
+        let members = self.members.iter().map(|member| member.replica.node);
+        let copies = self.locations.iter().map(|copy| copy.node);
+        members.chain(copies).collect()
+    }
+
     /// Whether `node` is or was given anything of the epoch.
     fn may_have(&self, node: NodeId) -> bool {
         self.names(node) || self.locations.iter().any(|copy| copy.node == node)
     }
 
-    /// What `node` can have of what is retained if nobody ever heard from it
-    /// since the epoch was closed. The end was fixed without it then, and it
-    /// may have everything.
-    fn untold_copies(&self, node: NodeId) -> impl Iterator<Item = Location> {
-        let silent = self.member(node).filter(|member| member.tail.is_none());
-        let stretches = silent.map(|_| self.retained()).into_iter().flatten();
-        stretches.map(move |range| Location { node, range })
-    }
-
-    /// The copies on record of what is retained. While the end is not fixed,
-    /// a member that has not said what it holds counts as one that has
-    /// everything: what it stored since its last word is on record nowhere.
-    fn known_copies(&self) -> Vec<Location> {
-        if self.phase >= Phase::Decided {
-            // What was declared lost can still be somewhere, and nobody
-            // waits for it any more.
-            let stretches = self.retained();
-            let copies = epoch_view(self).copies().into_iter();
-            let kept = copies.flat_map(|copy| {
-                let parts = stretches
-                    .iter()
-                    .filter_map(move |s| intersect(copy.range, *s));
-                parts.map(move |range| Location { range, ..copy })
-            });
-            return kept.collect();
+    /// What `node` can have of what is retained, by what is on record. One
+    /// that nobody ever heard from since the epoch was closed may have
+    /// everything: the end was fixed without it, or is not fixed yet. What the
+    /// node says that it lacks counts as well, because it can be wrong. `view`
+    /// is the view of this epoch.
+    fn possible_copies(&self, view: &EpochView, node: NodeId) -> Vec<OffsetRange> {
+        if self
+            .member(node)
+            .is_some_and(|member| member.tail.is_none())
+        {
+            return view.kept(Vec::from_iter(OffsetRange::after(
+                Offset::ZERO,
+                Offset::MAX,
+            )));
         }
-        let Some(kept) = OffsetRange::after(self.floor, Offset::MAX) else {
-            return Vec::new();
-        };
-        let held = self.members.iter().flat_map(|member| {
-            let told = member.tail.as_ref();
-            let held = told.map_or_else(|| vec![kept], |tail| tail.held());
-            iter::repeat(member.replica.node).zip(held)
-        });
-        let kept = held.filter_map(|(node, range)| {
-            let range = intersect(range, kept)?;
-            Some(Location { node, range })
-        });
-        kept.collect()
+        let copies = view.copies().into_iter();
+        let own = copies.filter(|copy| copy.node == node);
+        view.kept(own.map(|copy| copy.range).collect())
     }
 }

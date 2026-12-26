@@ -4,13 +4,22 @@
 //! than the one that was lost. One of the nodes can come back with a copy of
 //! its disk from before. In the end no shard may be left without a way on, and
 //! nothing that was acknowledged may be missing without a word.
+//!
+//! Records go bad on the disks at any time, and a store finds that later. The
+//! nodes say what they lack, and what they say comes late, twice or in another
+//! order. Whoever is taken to surely have a record must have had it when it
+//! looked last.
 
 use autobus_core::id::Paths;
-use autobus_core::range::{union, without};
-use autobus_core::registry::{ExpectedState, Release, StopEvidence};
+use autobus_core::range::{joined, union, without};
+use autobus_core::registry::{
+    ExpectedState, Lacks, MAX_LACKS, MemberEvidence, Release, StopEvidence,
+};
 
+use super::super::lacks::without_words;
 use super::super::model::{Clean, clean_end};
 use super::*;
+use crate::view::epoch_view;
 use crate::voters::{Decided, LEAD_TIME};
 
 /// What the stores hold of an epoch.
@@ -26,6 +35,14 @@ struct Held {
     words: BTreeMap<u64, TailReport>,
     /// What nodes copied from others once it had an end.
     repaired: BTreeMap<u64, Vec<OffsetRange>>,
+    /// The records that went bad on the disk of a node, by node and offset,
+    /// and the moment in which its store found that.
+    bad: BTreeMap<(u64, u64), Option<u64>>,
+    /// What the store of a node ever found bad. A member does not tell of it any
+    /// more when the epoch is closed, even if it has a copy again.
+    holes: BTreeSet<(u64, u64)>,
+    /// How far each member once had it, whatever its disk is now.
+    synced: BTreeMap<u64, u64>,
     /// The floor that a copy of a disk still has it with.
     floors: BTreeMap<u64, u64>,
     /// What consumers can have got once it had an end and its copies. That
@@ -34,12 +51,67 @@ struct Held {
 }
 
 impl Held {
-    /// Whether the record at `at` is on the disk of node `id`.
+    /// Whether the record at `at` is on the disk of node `id`, be it good or
+    /// bad by now.
     fn is_on(&self, id: u64, at: Offset) -> bool {
         let is_stored = self.tails.get(&id).is_some_and(|tail| at.get() <= *tail);
         let copied = self.repaired.get(&id).into_iter().flatten();
         is_stored || copied.into_iter().any(|range| range.contains(at))
     }
+
+    /// Whether node `id` can read the record at `at`.
+    fn is_good(&self, id: u64, at: Offset) -> bool {
+        self.is_on(id, at) && !self.bad.contains_key(&(id, at.get()))
+    }
+
+    /// What of `ranges` is not there, as far as the store of node `id` knows,
+    /// and what else it found.
+    fn lacks(&self, id: u64, ranges: &[OffsetRange]) -> Vec<OffsetRange> {
+        let is_missing = |at: &Offset| {
+            let found = self.bad.get(&(id, at.get())).copied().flatten();
+            found.is_some() || !self.is_on(id, *at)
+        };
+        let missing = offsets(ranges).filter(is_missing);
+        let own = self.bad.range((id, 0)..(id + 1, 0));
+        let found = own.filter(|(_, found)| found.is_some());
+        let found = found.map(|((_, at), _)| offset(*at));
+        union(missing.chain(found).map(one).collect())
+    }
+
+    /// `word` of node `id` without what is gone from its disk since.
+    fn without_holes(&self, id: u64, word: &TailReport) -> TailReport {
+        let holes = self.holes.range((id, 0)..(id + 1, 0));
+        let holes: Vec<_> = holes.map(|(_, at)| one(offset(*at))).collect();
+        let left = without(&word.held(), &holes);
+        if left == word.held() {
+            return word.clone();
+        }
+        let is_first = |range: &&OffsetRange| Some(range.first()) == word.floor.next();
+        let tail = left.first().filter(is_first).map(|range| range.last());
+        let (tail, beyond) = (tail.unwrap_or(word.floor), left.into_iter());
+        let beyond: Vec<_> = beyond.filter(|range| range.first() > tail).collect();
+        let gone = without(&word.held(), &beyond).into_iter();
+        let gone = gone.filter(|range| range.first() > tail);
+        let mut gone: Vec<_> = gone.chain(word.unavailable.clone()).collect();
+        gone.sort_unstable();
+        TailReport {
+            clean: false,
+            tail,
+            beyond,
+            unavailable: union(gone),
+            retained_bytes: 100 * (tail.get() - word.floor.get()),
+            ..word.clone()
+        }
+    }
+}
+
+fn one(at: Offset) -> OffsetRange {
+    OffsetRange::new(at, at).expect("one")
+}
+
+fn offsets(ranges: &[OffsetRange]) -> impl Iterator<Item = Offset> {
+    let all = ranges.iter().flat_map(|r| r.first().get()..=r.last().get());
+    all.map(offset)
 }
 
 /// What was on the disk of `node` when somebody copied it.
@@ -62,6 +134,26 @@ struct OnCopy {
     is_dirty: bool,
     word: Option<TailReport>,
     repaired: Vec<OffsetRange>,
+    bad: Vec<u64>,
+    holes: Vec<u64>,
+}
+
+/// What a node said that it lacks, on its way to the registry.
+#[derive(Clone)]
+struct Letter {
+    from: Incarnation,
+    command: Command,
+    /// The moment in which it looked at its disk.
+    made: u64,
+}
+
+/// The moments in which a node looked last, by the words that count.
+#[derive(Clone, Default)]
+struct Looked {
+    /// At everything that was on record for it.
+    whole: Option<u64>,
+    /// At some epochs.
+    epochs: BTreeMap<EpochKey, u64>,
 }
 
 /// What the registry was told of an epoch by its members.
@@ -69,8 +161,10 @@ struct OnCopy {
 struct Told {
     /// What the latest boot of each node said that spoke.
     words: BTreeMap<u64, (Slot, TailReport)>,
-    /// The most that a node ever had by its words.
+    /// The most that a node ever had, by its words and by its sequencer's.
     most: BTreeMap<u64, u64>,
+    /// The highest commit that any of them knew of.
+    committed: Offset,
 }
 
 type AllTold = BTreeMap<EpochKey, Told>;
@@ -82,7 +176,17 @@ impl Told {
         let boot = answer.fence.answered_by.boot_slot;
         let most = self.most.entry(id).or_default();
         *most = word.tail.get().max(*most);
-        if self.words.get(&id).is_none_or(|(latest, _)| boot > *latest) {
+        self.committed = self.committed.max(word.committed);
+        // In one boot a store can only find more that is gone.
+        let has_less = |known: &TailReport| {
+            let (known, said) = (known.held(), word.held());
+            known != said && without(&said, &known).is_empty()
+        };
+        let is_latest = self.words.get(&id).is_none_or(|(latest, known)| {
+            let is_later = !word.clean && (known.clean || has_less(known));
+            boot > *latest || boot == *latest && is_later
+        });
+        if is_latest {
             self.words.insert(id, (boot, word.clone()));
         }
     }
@@ -107,6 +211,11 @@ struct Stores {
     cut_off: BTreeMap<EpochKey, bool>,
     /// The nodes that were destroyed in any disaster.
     destroyed: BTreeSet<u64>,
+    /// Numbers what happens to the disks and who looks at them.
+    moment: u64,
+    /// What nodes said that they lack and is still on its way, or comes again.
+    letters: Vec<Letter>,
+    looked: BTreeMap<u64, Looked>,
     /// Numbers what voters say, and names what nodes ask for.
     asked: u64,
     seen: BTreeMap<&'static str, u32>,
@@ -129,6 +238,9 @@ impl Stores {
             saved: None,
             cut_off: BTreeMap::new(),
             destroyed: BTreeSet::new(),
+            moment: 0,
+            letters: Vec::new(),
+            looked: BTreeMap::new(),
             asked: 0,
             seen: BTreeMap::new(),
         }
@@ -195,6 +307,186 @@ impl Stores {
             }
         }
         self.crowd.rig.boot(id);
+        self.look_anew(id);
+    }
+
+    /// A process of node `id` has just begun. It reads the whole disk.
+    fn look_anew(&mut self, id: u64) {
+        self.looked.remove(&id);
+        self.find(id);
+    }
+
+    /// The store of node `id` finds all that went bad.
+    fn find(&mut self, id: u64) {
+        self.moment += 1;
+        for held in self.held.values_mut() {
+            for ((_, at), found) in held.bad.range_mut((id, 0)..(id + 1, 0)) {
+                if found.is_none() {
+                    *found = Some(self.moment);
+                    held.holes.insert((id, *at));
+                }
+            }
+        }
+    }
+
+    /// A record goes bad on one of the disks. Often nobody finds it before the
+    /// next start.
+    fn damage(&mut self) {
+        // One that is about to end matters most.
+        let any = |_: &EpochView| true;
+        let ending = self.some_epoch(is_unresolved);
+        let ending = ending.filter(|_| self.below(2) == 0);
+        let Some(epoch) = ending.or_else(|| self.some_epoch(any)) else {
+            return;
+        };
+        let id = 1 + self.below(NODES);
+        let Some(held) = self.held.get(&epoch.key) else {
+            return;
+        };
+        let most = held.synced.values().max().copied().unwrap_or(0);
+        let good = (epoch.floor.get() + 1..=most).filter(|at| held.is_good(id, offset(*at)));
+        let good: Vec<u64> = good.collect();
+        if good.is_empty() {
+            return;
+        }
+        let at = self.crowd.one_of(&good);
+        let held = self.held.entry(epoch.key).or_default();
+        held.bad.insert((id, at), None);
+        self.note("a record went bad");
+        if self.below(3) > 0 && self.speaks(id) {
+            self.find(id);
+        }
+    }
+
+    /// What node `id` has to say of what it lacks, by what is on record now.
+    fn lacks(&self, id: u64) -> Vec<Lacks> {
+        let (view, node) = (self.view(), NodeId(id));
+        let epochs = view.shards.iter().flat_map(|shard| &shard.epochs);
+        let words = epochs.filter_map(|epoch| {
+            let ranges = epoch.on_record(node);
+            let held = self.held.get(&epoch.key);
+            let lacks = held.map_or_else(|| ranges.clone(), |held| held.lacks(id, &ranges));
+            let ranges = joined(epoch.kept(lacks), MAX_LACKS);
+            (ranges != epoch.lacks(node)).then_some(Lacks {
+                key: epoch.key,
+                ranges,
+                seen: epoch.lacks_said(node),
+            })
+        });
+        words.collect()
+    }
+
+    /// Node `id` compares, and says all that there is to say or a part of it.
+    fn compare(&mut self, id: u64, is_whole: bool) -> Letter {
+        self.moment += 1;
+        let mut epochs = self.lacks(id);
+        if !is_whole {
+            self.crowd.random.shuffle(&mut epochs);
+            epochs.truncate(1 + epochs.len() / 2);
+        }
+        let from = self.crowd.rig.incarnation(id);
+        Letter {
+            from,
+            command: Command::Compared {
+                holder: from,
+                epochs,
+                whole: is_whole.then(|| self.crowd.rig.applied()),
+            },
+            made: self.moment,
+        }
+    }
+
+    /// What a node said gets there. It changes nothing but what the node lacks
+    /// and whether it has compared.
+    fn deliver(&mut self, letter: &Letter) {
+        let Command::Compared { epochs, whole, .. } = &letter.command else {
+            unreachable!("nothing else is a letter")
+        };
+        let node = letter.from.node;
+        self.begin_voters();
+        let before = self.view();
+        let was = without_words(&self.crowd.rig.registry);
+        let command = letter.command.clone();
+        let outcome = self.crowd.rig.apply(Some(letter.from), command);
+        let slot = self.crowd.rig.applied();
+        match outcome {
+            Ok(Applied::Compared) => {}
+            Err(Rejected::StaleIncarnation { .. }) => {
+                return self.note("a word of a process that is over");
+            }
+            Err(Rejected::NotPermitted) => return self.note("a word that nobody hears"),
+            other => panic!("{other:?} of {:?}", letter.command),
+        }
+        let is = without_words(&self.crowd.rig.registry);
+        assert!(is == was, "{:?} changed more", letter.command);
+        let after = self.view();
+        let looked = self.looked.entry(node.0).or_default();
+        let mut is_late = false;
+        for said in epochs {
+            match after.epoch(said.key) {
+                Some(epoch) if epoch.lacks_said(node) == slot => {
+                    looked.epochs.insert(said.key, letter.made);
+                }
+                Some(_) => is_late = true,
+                None => {}
+            }
+        }
+        let is_new = !before.nodes[&node].compared && after.nodes[&node].compared;
+        if is_new {
+            assert!(whole.is_some() && !is_late, "{:?}", letter.command);
+            looked.whole = Some(letter.made);
+        }
+        let is_waiting = whole.is_some() && !after.nodes[&node].compared;
+        for (is_there, what) in [
+            (is_late, "a word that came late"),
+            (is_new, "a node that has compared"),
+            (is_waiting, "a comparison that came late"),
+        ] {
+            if is_there {
+                self.note(what);
+            }
+        }
+    }
+
+    /// Whoever counts as surely having a record had it when it looked last.
+    fn check_sure(&mut self) {
+        let state = self.crowd.rig.registry.state().expect("a cluster");
+        let (mut sure_ones, mut excused) = (0, 0);
+        for (node, _) in state.nodes.iter().filter(|(_, n)| n.up && n.has_compared()) {
+            let boot = state.incarnation(*node).expect("it runs");
+            let looked = self.looked.get(&node.0);
+            for epoch in state.shards.iter().flat_map(|shard| &shard.epochs) {
+                let view = epoch_view(epoch);
+                let mut sure = epoch.sure_copies(&view, boot);
+                let held = self.held.get(&epoch.key);
+                if view.decision.is_none() {
+                    // What was not acknowledged need not be there.
+                    let most = held.map_or(0, |held| held.committed);
+                    let rest = OffsetRange::after(offset(most), Offset::MAX);
+                    sure = without(&sure, &Vec::from_iter(rest));
+                }
+                let last = looked.and_then(|looked| {
+                    let of_this = looked.epochs.get(&epoch.key).copied();
+                    of_this.max(looked.whole)
+                });
+                for at in offsets(&sure) {
+                    let held = held.expect("somebody has it");
+                    let found = held.bad.get(&(node.0, at.get())).copied().flatten();
+                    let is_fine = held.is_on(node.0, at) && (found.is_none() || found > last);
+                    assert!(is_fine, "{node} has no {at:?} of {view:?}: {held:?}");
+                    excused += u32::from(found.is_some());
+                    sure_ones += 1;
+                }
+            }
+        }
+        for (count, what) in [
+            (sure_ones, "a copy that is surely there"),
+            (excused, "a copy that went bad since"),
+        ] {
+            if count > 0 {
+                *self.seen.entry(what).or_default() += count;
+            }
+        }
     }
 
     fn apply(&mut self, command: Command) -> Outcome {
@@ -236,7 +528,12 @@ impl Stores {
         for id in ids {
             let held = self.held.entry(key).or_default();
             if let Some(word) = held.words.get(id) {
-                words.push((*id, word.clone()));
+                let word = held.without_holes(*id, word);
+                let last = held.words.insert(*id, word.clone());
+                if last.is_some_and(|last| last != word) {
+                    self.note("damage that was found after a word");
+                }
+                words.push((*id, word));
                 continue;
             }
             // A copy need not have heard yet of what was trimmed since.
@@ -259,6 +556,7 @@ impl Stores {
                 retained_bytes: 100 * (tail - floor),
                 newest_ms: if tail > floor { tail } else { 0 },
             };
+            let word = held.without_holes(*id, &word);
             held.words.insert(*id, word.clone());
             words.push((*id, word));
             let now = self.crowd.rig.applied();
@@ -297,11 +595,11 @@ impl Stores {
             let tail = word.tail.get();
             let at = epoch.replicas.iter().position(|m| m.node.0 == *id);
             let durable = epoch.durable[at.expect("a member")].get();
-            let all = epoch.committed_prefix.get().max(epoch.floor.get());
+            let all = epoch.committed_prefix.max(epoch.floor).max(told.committed);
             Clean {
                 is_own: *is_own,
                 tail,
-                is_copy: !is_own && tail < all.max(durable).max(told.most[id]),
+                is_copy: !is_own && tail < all.get().max(durable).max(told.most[id]),
             }
         });
         clean.collect()
@@ -329,6 +627,8 @@ impl Stores {
                 is_dirty: held.dirty.contains(&id) || was_busy,
                 word: held.words.get(&id).cloned(),
                 repaired: held.repaired.get(&id).cloned().unwrap_or_default(),
+                bad: of_node(held.bad.keys(), id),
+                holes: of_node(held.holes.iter(), id),
             };
             (*key, on_copy)
         });
@@ -361,7 +661,13 @@ impl Stores {
                 is_dirty: false,
                 word: None,
                 repaired: Vec::new(),
+                bad: Vec::new(),
+                holes: Vec::new(),
             });
+            held.bad.retain(|(node, _), _| *node != id);
+            held.bad.extend(was.bad.iter().map(|at| ((id, *at), None)));
+            held.holes.retain(|(node, _)| *node != id);
+            held.holes.extend(was.holes.iter().map(|at| (id, *at)));
             held.tails.insert(id, was.tail);
             held.floors.insert(id, was.floor);
             held.repaired.insert(id, was.repaired);
@@ -381,6 +687,7 @@ impl Stores {
         self.replaced = Some(id);
         self.begin_voters();
         self.crowd.rig.boot(id);
+        self.look_anew(id);
         self.note("a node on a copy of its disk");
     }
 
@@ -470,7 +777,7 @@ impl Stores {
             if end.is_some_and(is_there) {
                 assert!(outcome.is_ok(), "{outcome:?} of {epoch:?}");
                 self.tell(&answers);
-                return self.check_end(key, &BTreeSet::new());
+                return self.check_end(epoch, &BTreeSet::new());
             }
             let is_refused = matches!(outcome, Err(Rejected::IncompleteEvidence { .. }));
             assert!(is_refused, "{outcome:?} of {epoch:?}");
@@ -495,7 +802,7 @@ impl Stores {
         match outcome {
             Ok(_) => {
                 self.tell(&answers);
-                self.check_end(key, &BTreeSet::new());
+                self.check_end(epoch, &BTreeSet::new());
             }
             Err(Rejected::IncompleteEvidence { .. }) => {}
             Err(_) => panic!("{outcome:?} of {epoch:?}"),
@@ -507,8 +814,10 @@ impl Stores {
     ///
     /// One that a disaster cut off ends like that if it was open and all of its
     /// members are left, as nobody has ended it before then. Otherwise somebody
-    /// can have, and what follows the end is told as lost.
-    fn check_end(&mut self, key: EpochKey, gone: &BTreeSet<NodeId>) {
+    /// can have, and what follows the end is told as lost. `before` is what was
+    /// on record of it before then: what is behind the end is not any more.
+    fn check_end(&mut self, before: &EpochView, gone: &BTreeSet<NodeId>) {
+        let key = before.key;
         let epoch = self.crowd.rig.epoch(key);
         let decision = epoch.decision.as_ref().expect("it has just got one");
         let (end, floor) = (decision.end.get(), epoch.floor.get());
@@ -523,10 +832,22 @@ impl Stores {
         let words = Self::words(&epoch, &told, &gone);
         let members = epoch.replicas.len();
         let is_whole = words.len() == members;
-        let clean = Self::clean(&epoch, &told, &words);
+        let clean = Self::clean(before, &told, &words);
         let by_clean = clean_end(&clean, members).map(|end| end.max(floor));
-        let highest = words.iter().map(|(.., word)| word.tail.get()).max();
+        let last = |word: &TailReport| word.held().last().map_or(0, |range| range.last().get());
+        let highest = words.iter().map(|(.., word)| last(word)).max();
         let highest = highest.unwrap_or(0).max(floor);
+        // Whatever somebody still has is not told as lost, and what nobody has
+        // only if none is clean.
+        let anywhere = union(words.iter().flat_map(|(.., word)| word.held()).collect());
+        for at in floor + 1..=end {
+            let is_held = anywhere.iter().any(|range| range.contains(offset(at)));
+            assert!(!is_told(at) || !is_held, "{at} is told as lost: {epoch:?}");
+            assert!(
+                is_told(at) || is_held || by_clean.is_some(),
+                "{at} of {epoch:?}"
+            );
+        }
         let committed = self.held.get(&key).map_or(0, |held| held.committed);
         let committed = committed.max(floor);
         let is_copy = |word: &&Clean| !word.is_own && word.tail < committed;
@@ -614,7 +935,7 @@ impl Stores {
         };
         self.apply(command).expect("as it was shown");
         self.tell(&answers);
-        self.check_end(key, &gone);
+        self.check_end(epoch, &gone);
         self.note("an end without some members");
     }
 
@@ -650,7 +971,7 @@ impl Stores {
             return;
         }
         let held = self.held.entry(epoch.key).or_default();
-        let is_there = |at: Offset| current.iter().any(|id| held.is_on(*id, at));
+        let is_there = |at: Offset| current.iter().any(|id| held.is_good(*id, at));
         let ranges = missing.iter();
         let mut records = ranges.flat_map(|range| range.first().get()..=range.last().get());
         if let Some(at) = records.find(|at| !is_there(offset(*at))) {
@@ -672,6 +993,9 @@ impl Stores {
         for id in &holders {
             let copied = held.repaired.entry(*id).or_default();
             copied.extend(&missing);
+            for at in offsets(&missing) {
+                held.bad.remove(&(*id, at.get()));
+            }
         }
         // They have it from a member, which does not serve before it knows of
         // the end.
@@ -708,7 +1032,9 @@ impl Stores {
         let more: Vec<u64> = more.collect();
         let held = self.held.entry(epoch.key).or_default();
         for (member, more) in epoch.replicas.iter().zip(more) {
-            *held.tails.entry(member.node.0).or_default() += more;
+            let tail = held.tails.entry(member.node.0).or_default();
+            *tail += more;
+            held.synced.insert(member.node.0, *tail);
         }
         let least = held.tails.values().min().copied().unwrap_or(0);
         held.committed += self.crowd.random.below(least - held.committed + 1);
@@ -727,6 +1053,92 @@ impl Stores {
             }];
             self.apply_as(epoch.sequencer, Command::Released { commits })
                 .expect("noted");
+        }
+    }
+
+    /// The sequencer says how far some members once had it, which can be more
+    /// than they have now. Often some of them have started again since.
+    fn advance(&mut self) {
+        let view = self.view();
+        let is_over = |member: &Incarnation| {
+            let known = view.nodes.get(&member.node);
+            known.is_some_and(|node| node.boot != Some(member.boot_slot))
+        };
+        let has_older = |epoch: &EpochView| epoch.replicas.iter().any(is_over);
+        let older = self.some_epoch(|epoch| is_unresolved(epoch) && has_older(epoch));
+        let Some(epoch) = older.or_else(|| self.some_epoch(is_unresolved)) else {
+            return;
+        };
+        let held = self.held.entry(epoch.key).or_default().clone();
+        let mut durable = Vec::new();
+        for member in &epoch.replicas {
+            let id = member.node.0;
+            let synced = held.synced.get(&id).copied().unwrap_or(0);
+            // What is on record of the member itself says how much that was.
+            let known = epoch.evidence_of(member.node);
+            let own = known.filter(|known| known.reported_by == Some(member.boot_slot));
+            let own = own.and_then(|MemberEvidence { tail, .. }| tail.as_ref());
+            let most = own.map_or(synced, |own| synced.min(own.tail.get()));
+            if self.below(3) > 0 {
+                let through = self.below(most + 1);
+                durable.push(self.crowd.rig.durable(epoch.key, id, through));
+            }
+        }
+        let is_shut_out = |member: &Incarnation| {
+            let state = self.crowd.rig.registry.state().expect("a cluster");
+            state.is_shut_out(*member)
+        };
+        durable.retain(|report| !is_shut_out(&report.member.replica));
+        let before = self.view();
+        let command = Command::AdvanceProven {
+            key: epoch.key,
+            commits: Vec::new(),
+            durable: durable.clone(),
+        };
+        self.apply(command).expect("they had it");
+        let told = self.told.entry(epoch.key).or_default();
+        for report in &durable {
+            let most = told.most.entry(report.member.replica.node.0).or_default();
+            *most = report.through.get().max(*most);
+        }
+        let after = self.view();
+        let mut nodes = before.nodes.iter();
+        if nodes.any(|(id, node)| node.compared && !after.nodes[id].compared) {
+            self.note("an older process had more");
+        }
+    }
+
+    /// A node copies again what it lacks of an epoch that is recovered, if
+    /// somebody can still read it.
+    fn mend(&mut self) {
+        let view = self.view();
+        let epochs = view.shards.iter().flat_map(|shard| &shard.epochs);
+        let ended = epochs.filter(|epoch| epoch.phase == Phase::Recovered);
+        let lacking = ended.flat_map(|epoch| {
+            let nodes = epoch.lacking.iter().map(|said| said.node.0);
+            let nodes = nodes.filter(|id| self.speaks(*id) && !epoch.lacks(NodeId(*id)).is_empty());
+            nodes.map(|id| (id, epoch.clone()))
+        });
+        let lacking: Vec<_> = lacking.collect();
+        if lacking.is_empty() {
+            return;
+        }
+        let (id, epoch) = self.crowd.one_of(&lacking);
+        let lacks = epoch.kept(epoch.lacks(NodeId(id)).to_vec());
+        let others: Vec<u64> = (1..=NODES).filter(|other| self.speaks(*other)).collect();
+        let held = self.held.entry(epoch.key).or_default();
+        let mut mended = Vec::new();
+        for at in offsets(&lacks) {
+            if others.iter().any(|other| held.is_good(*other, at)) {
+                held.bad.remove(&(id, at.get()));
+                mended.push(one(at));
+            }
+        }
+        if !mended.is_empty() {
+            held.repaired.entry(id).or_default().extend(&mended);
+            let command = self.crowd.rig.repaired(epoch.key, &[(id, &union(mended))]);
+            self.apply(command).expect("it has them");
+            self.note("a copy in place of a bad one");
         }
     }
 
@@ -781,7 +1193,7 @@ impl Stores {
         let is_open = |epoch: &EpochView| epoch.phase == Phase::Open;
         let id = 1 + self.below(NODES);
         let node = self.crowd.node(id);
-        match self.below(44) {
+        match self.below(60) {
             0..=4 => {
                 let delta_ms = self.crowd.one_of(&[SECOND_MS, 20_000, MINUTE_MS]);
                 self.tick(delta_ms);
@@ -851,8 +1263,37 @@ impl Stores {
             41 => self.save(),
             42 => self.copy_disk(id),
             43 => self.start_on_copy(),
+            44..=46 => self.damage(),
+            47 if self.speaks(id) => self.find(id),
+            48..=52 if self.speaks(id) => {
+                let is_whole = self.below(4) > 0;
+                let letter = self.compare(id, is_whole);
+                if self.below(2) == 0 {
+                    self.deliver(&letter);
+                }
+                // It is still on its way then, or comes again, and more can
+                // happen meanwhile.
+                if self.below(2) == 0 {
+                    if self.below(3) == 0 {
+                        self.advance();
+                        self.deliver(&letter);
+                    }
+                    self.letters.push(letter);
+                }
+            }
+            53..=55 if !self.letters.is_empty() => {
+                let which = self.below(self.letters.len() as u64) as usize;
+                let letter = self.letters.swap_remove(which);
+                self.deliver(&letter);
+                if self.below(4) == 0 {
+                    self.letters.push(letter);
+                }
+            }
+            56 => self.advance(),
+            57..=59 => self.mend(),
             _ => {}
         }
+        self.check_sure();
     }
 
     fn save(&mut self) {
@@ -1031,6 +1472,7 @@ impl Stores {
         self.end_all();
         self.tell_copies();
         self.check_records();
+        self.compare_all();
 
         let running = (1..=NODES).filter(|id| self.speaks(*id)).count();
         let view = self.view();
@@ -1046,6 +1488,46 @@ impl Stores {
         let has_one = |shard: &Arc<ShardView>| shard.current().is_some();
         assert!(view.shards.iter().all(has_one), "nobody writes: {view:?}");
         self.note("all in place");
+    }
+
+    /// Whatever is still on its way gets there. Then every node that runs says
+    /// what it lacks, and one word each is enough.
+    fn compare_all(&mut self) {
+        for letter in std::mem::take(&mut self.letters) {
+            self.deliver(&letter);
+        }
+        for id in (1..=NODES)
+            .filter(|id| self.speaks(*id))
+            .collect::<Vec<_>>()
+        {
+            let letter = self.compare(id, true);
+            self.deliver(&letter);
+            assert!(self.lacks(id).is_empty(), "node {id} has more to say");
+            let state = self.crowd.rig.registry.state().expect("a cluster");
+            let node = &state.nodes[&NodeId(id)];
+            if !node.up {
+                continue;
+            }
+            assert!(node.has_compared(), "node {id} is not through");
+            // All that it can read and is on record counts, unless too much was
+            // joined.
+            let boot = state.incarnation(NodeId(id)).expect("it runs");
+            for epoch in state.shards.iter().flat_map(|shard| &shard.epochs) {
+                let view = epoch_view(epoch);
+                let sure = epoch.sure_copies(&view, boot);
+                let Some(held) = self.held.get(&epoch.key) else {
+                    continue;
+                };
+                let is_joined = view.lacks(boot.node).len() == MAX_LACKS;
+                let missing = without(&view.on_record(boot.node), &sure);
+                let mut missing = offsets(&missing).filter(|at| held.is_good(id, *at));
+                assert!(
+                    is_joined || missing.next().is_none(),
+                    "{view:?} of {held:?}"
+                );
+            }
+        }
+        self.check_sure();
     }
 
     /// Nothing holds up the end of one of the epochs that wait for it.
@@ -1074,15 +1556,16 @@ impl Stores {
             let held = self.held.get(&epoch.key);
             let members = epoch.replicas.iter().map(|member| member.node.0);
             let news = members.filter(|id| self.speaks(*id)).filter_map(|id| {
-                let tail = held?.words.get(&id)?.tail;
-                let kept = retained.iter().filter(|range| range.first() <= tail);
-                let kept = kept.map(|range| {
-                    let last = range.last().min(tail);
-                    OffsetRange::new(range.first(), last).expect("not empty")
+                let held = held?;
+                let word = held.words.get(&id)?.held();
+                let kept = offsets(&retained).filter(|at| {
+                    let is_told = word.iter().any(|range| range.contains(*at));
+                    is_told && held.is_good(id, *at)
                 });
+                let kept = union(kept.map(one).collect());
                 let listed = epoch.locations.iter().filter(|copy| copy.node.0 == id);
                 let listed: Vec<_> = listed.map(|copy| copy.range).collect();
-                let news = without(&kept.collect::<Vec<_>>(), &union(listed));
+                let news = without(&kept, &union(listed));
                 (!news.is_empty()).then_some((id, news))
             });
             let news: Vec<(u64, Vec<OffsetRange>)> = news.collect();
@@ -1134,6 +1617,12 @@ impl Stores {
             }
         }
     }
+}
+
+/// The offsets of node `id` in `all`.
+fn of_node<'a>(all: impl Iterator<Item = &'a (u64, u64)>, id: u64) -> Vec<u64> {
+    let own = all.filter(|(node, _)| *node == id);
+    own.map(|(_, at)| *at).collect()
 }
 
 fn is_unresolved(epoch: &EpochView) -> bool {
@@ -1193,8 +1682,14 @@ pub(in crate::tests) fn each_seed(
         }
     }
     println!("{seen:?}");
-    let is_there = |what: &&str| seen.contains_key(*what);
-    assert!(from.or(count).is_some() || all.iter().all(is_there));
+    let missing: Vec<_> = all
+        .iter()
+        .filter(|what| !seen.contains_key(**what))
+        .collect();
+    assert!(
+        from.or(count).is_some() || missing.is_empty(),
+        "never: {missing:?}"
+    );
 }
 
 #[test]
@@ -1211,15 +1706,26 @@ fn every_epoch_ends_whatever_was_going_on() {
         "cut off, and nothing is lost",
         "cut off, and only what is proved is kept",
         "given up as a whole",
+        "a comparison that came late",
+        "a copy in place of a bad one",
+        "a copy that is surely there",
+        "a copy that went bad since",
         "a clean copy that is known as one",
         "a clean copy that nobody knows of",
         "a clean handoff that needs a copy",
         "a node on a copy of its disk",
+        "a node that has compared",
         "a record that nobody can copy",
+        "a record went bad",
+        "a word of a process that is over",
+        "a word that came late",
+        "a word that nobody hears",
         "all have crashed",
+        "an older process had more",
+        "damage that was found after a word",
         "nothing is lost",
     ];
-    each_seed(24, &all, |seed| {
+    each_seed(40, &all, |seed| {
         let mut stores = Stores::new(seed);
         for next in 0..stores.below(4) as u8 {
             (0..stores.below(220)).for_each(|_| stores.step());
