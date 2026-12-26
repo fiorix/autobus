@@ -8,7 +8,7 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
 use std::task::Waker;
 use std::time::Duration;
 
@@ -39,7 +39,7 @@ use autobus_registry::{
 use autobus_shard::sequencer::Limits;
 use autobus_storage::{ProvisionLock, StoreLock};
 
-use crate::core::{Alert, Config, Core, Errand, Status};
+use crate::core::{Alert, Config, Core, Status};
 use crate::disk::SILENT;
 use crate::grants::{Voucher, hand_in};
 use crate::host::{Edge, Handle, Host, Readiness, SystemClock, Wakeup};
@@ -49,7 +49,7 @@ use crate::identity::{
 };
 use crate::peers::{self, Wire};
 use crate::rebind;
-use crate::starts;
+use crate::starts::{self, Record};
 
 // The node key while it is being written. The store knows this name too.
 const NODE_KEY_TMP: &str = "node.key.tmp";
@@ -1262,20 +1262,11 @@ pub async fn run(
         said,
         Arc::clone(&refused),
     );
-    let unrecorded = Arc::new(Mutex::new(None));
+    let record = Arc::new(Record::new(&meta));
     let host = host.with_links(Box::new(links), events);
     let host = host.with_records({
-        let (meta, unrecorded) = (meta.clone(), Arc::clone(&unrecorded));
-        Arc::new(move |errand| {
-            let done = match errand {
-                Errand::Note(start) => starts::note(&meta, start),
-                Errand::Forget => starts::forget(&meta),
-            };
-            let failed = done.err();
-            let is_done = failed.is_none();
-            *unrecorded.lock().unwrap_or_else(PoisonError::into_inner) = failed;
-            is_done
-        })
+        let record = Arc::clone(&record);
+        Arc::new(move |errand| record.carry_out(errand))
     });
     let edge = ServerConfig {
         peer: Some(acceptor),
@@ -1422,11 +1413,13 @@ pub async fn run(
     // time before something is waited for: what it holds already, then
     // what the registry found while the node was stopping, once the
     // registry has ended. Neither waits for the store.
+    let recorded = Arc::clone(&record);
     let close = move |say: &dyn Fn(Vec<Alert>)| {
         let mut core = core;
         say(core.take_alerts());
         say(core.last_alerts());
         drop(core);
+        recorded.close();
         drop(lock);
     };
     let (wait, cause) = teardown(status);
@@ -1447,11 +1440,7 @@ pub async fn run(
         }));
     }
     // What the node had to have on record says more than that it stopped.
-    let unrecorded = unrecorded
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take();
-    if let Some(error) = unrecorded {
+    if let Some(error) = record.failure() {
         return Err(error);
     }
     match (status, edge_failure) {

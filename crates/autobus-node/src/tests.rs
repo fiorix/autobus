@@ -515,6 +515,7 @@ impl Unsettled {
     fn carry_out(&mut self, errand: Errand) {
         match errand {
             Errand::Note(start) => self.0.push(start),
+            Errand::TakeBack(start) => self.0.retain(|other| *other != start),
             Errand::Forget => self.0.clear(),
         }
     }
@@ -2059,6 +2060,44 @@ fn a_copy_never_goes_on_from_a_boot_of_its_own() {
 }
 
 #[test]
+fn a_start_is_taken_back_only_if_its_boot_can_never_be_on_record() {
+    // The boot of somebody else is on record.
+    let (mut machine, by) = left_behind();
+    let ended = Status::Halted(HaltReason::Superseded { by });
+    machine.start();
+    assert_eq!(machine.core().status(), ended);
+    assert!(machine.unsettled.0.is_empty());
+    machine.kill();
+    // Nobody knows what became of the first request.
+    machine.durable.borrow_mut().answer_next = Some(Answer::Lose);
+    machine.start();
+    assert_eq!(machine.core().status(), Status::Booting);
+    machine.pass(60_000);
+    assert_eq!(machine.core().status(), ended);
+    assert_eq!(machine.unsettled.0.len(), 1);
+
+    // The disk does not answer: that holds up the end for as long as a stop
+    // may take, and no longer.
+    let (mut machine, by) = left_behind();
+    machine.make();
+    machine.core().poll();
+    assert!(matches!(
+        machine.core().take_errand(),
+        Some(Errand::Note(_))
+    ));
+    machine.core().recorded(true);
+    machine.core().poll();
+    let errand = machine.core().take_errand();
+    assert!(matches!(errand, Some(Errand::TakeBack(_))), "{errand:?}");
+    machine.core().stop();
+    assert_eq!(machine.core().status(), Status::Booting);
+    machine.set_ms(60_000);
+    machine.core().poll();
+    let ended = Status::Halted(HaltReason::Superseded { by });
+    assert_eq!(machine.core().status(), ended);
+}
+
+#[test]
 fn another_boot_of_the_node_halts_this_process() {
     let mut machine = Machine::init();
     machine.publish(1, "orders", None).expect("acknowledged");
@@ -2149,6 +2188,8 @@ fn a_binary_that_is_too_old_for_the_cluster_says_so_and_ends() {
     machine.start();
     let ended = Status::Halted(HaltReason::UnsupportedVersion { needed: 1 });
     assert_eq!(machine.core().status(), ended);
+    // It can be started over and over like that, and leaves nothing.
+    assert!(machine.unsettled.0.is_empty());
 }
 
 #[test]

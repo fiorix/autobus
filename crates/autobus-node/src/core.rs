@@ -261,6 +261,9 @@ const MAX_ASKS: usize = 1_024;
 pub enum Errand {
     /// Add this start. Its boot is asked for after that.
     Note(Start),
+    /// Take this start out again: its boot was refused, and will never be on
+    /// record.
+    TakeBack(Start),
     /// Forget them all, as the store has begun a boot or is a copy. A node
     /// takes part only after that.
     Forget,
@@ -2403,7 +2406,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 request, outcomes, ..
             } if Some(request) == self.boot_request => {
                 self.boot_request = None;
-                self.boot_ambiguous = false;
+                // Nobody knows what became of an earlier one without an answer.
+                let is_certain = !std::mem::take(&mut self.boot_ambiguous);
                 let current = self
                     .view
                     .nodes
@@ -2447,9 +2451,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     Some(Err(Rejected::StaleBoot {
                         current: Some(current),
                         ..
-                    })) => self.halt(HaltReason::Superseded { by: *current }),
+                    })) => {
+                        let reason = HaltReason::Superseded { by: *current };
+                        self.boot_refused(reason, is_certain);
+                    }
                     Some(Err(Rejected::VersionTooOld { need })) => {
-                        self.halt(HaltReason::UnsupportedVersion { needed: *need });
+                        let reason = HaltReason::UnsupportedVersion { needed: *need };
+                        self.boot_refused(reason, is_certain);
                     }
                     // The registry has lost the boot of the store, or takes
                     // none from this process: there is nothing to run as.
@@ -2675,6 +2683,19 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         };
         self.boot_request = Some(self.registry.submit(vec![command.clone()]));
         self.boot_command = Some(command);
+    }
+
+    // The registry refused the boot, for a reason that does not go away again.
+    // If such starts stayed on record, a node that is started over and over
+    // would push out the one that its store needs. This one stays only if an
+    // earlier request of it may have been granted.
+    fn boot_refused(&mut self, reason: HaltReason, is_certain: bool) {
+        if is_certain {
+            let start = self.start_with(self.config.nonce);
+            self.end_after(Errand::TakeBack(start), reason);
+        } else {
+            self.halt(reason);
+        }
     }
 
     fn end_after(&mut self, errand: Errand, reason: HaltReason) {

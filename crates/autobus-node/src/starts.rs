@@ -14,18 +14,19 @@
 
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use autobus_core::id::{Incarnation, Slot};
 
-use crate::core::Start;
+use crate::core::{Errand, Start};
 use crate::daemon::{Error, failed, hex, replace, sync_dir, unhex};
 
 const FILE: &str = "starts";
 const STAGED: &str = "starts.tmp";
 
 // More starts in a row that got no further are not all on record. Each of them
-// had reached a majority of the voters.
+// had reached a majority of the voters, and none was refused its boot.
 const KEPT: usize = 256;
 
 // What stands for the last boot of a store that has begun none.
@@ -63,6 +64,20 @@ pub(crate) fn note(meta: &Path, start: Start) -> Result<(), Error> {
     let mut known = read(meta)?;
     known.drain(..(known.len() + 1).saturating_sub(KEPT));
     known.push(start);
+    write(meta, &known)
+}
+
+/// Takes `start` out again. Its boot was refused.
+fn take_back(meta: &Path, start: Start) -> Result<(), Error> {
+    let mut known = read(meta)?;
+    known.retain(|other| *other != start);
+    if known.is_empty() {
+        return forget(meta);
+    }
+    write(meta, &known)
+}
+
+fn write(meta: &Path, known: &[Start]) -> Result<(), Error> {
     let text: String = known.iter().map(line).collect();
     replace(&meta.join(STAGED), &meta.join(FILE), text.as_bytes())
 }
@@ -93,11 +108,74 @@ pub(crate) fn forget(meta: &Path) -> Result<(), Error> {
     }
 }
 
+/// The record of a node that runs. It is written for as long as the node has
+/// the locks of its directories, and by one errand at a time.
+pub(crate) struct Record {
+    meta: PathBuf,
+    kept: Mutex<Kept>,
+}
+
+#[derive(Default)]
+struct Kept {
+    is_closed: bool,
+    failed: Option<Error>,
+}
+
+impl Record {
+    pub fn new(meta: &Path) -> Self {
+        Self {
+            meta: meta.to_owned(),
+            kept: Mutex::default(),
+        }
+    }
+
+    /// Carries out `errand` and tells whether that is done. Blocks on the disk.
+    pub fn carry_out(&self, errand: Errand) -> bool {
+        let mut kept = self.kept();
+        if kept.is_closed {
+            return false;
+        }
+        let done = match errand {
+            Errand::Note(start) => note(&self.meta, start),
+            // The node ends anyway, and why it does matters more. One that
+            // stays only takes up room.
+            Errand::TakeBack(start) => {
+                let _ = take_back(&self.meta, start);
+                Ok(())
+            }
+            Errand::Forget => forget(&self.meta),
+        };
+        let is_done = done.is_ok();
+        kept.failed = done.err();
+        is_done
+    }
+
+    /// Waits for the errand under way and has none carried out from now on.
+    /// Once the locks are gone, the files can be those of the next process.
+    pub fn close(&self) {
+        self.kept().is_closed = true;
+    }
+
+    /// Why the last errand could not be carried out.
+    pub fn failure(&self) -> Option<Error> {
+        self.kept().failed.take()
+    }
+
+    fn kept(&self) -> MutexGuard<'_, Kept> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+    use std::thread;
+    use std::time::Duration;
+
     use autobus_core::id::{GenerationId, NodeId};
 
     use super::*;
+    use crate::scratch::Scratch;
 
     #[test]
     fn a_start_is_known_until_the_store_has_begun_a_boot() {
@@ -160,5 +238,54 @@ mod tests {
             assert!(error.contains("if it is deleted"), "{error}");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_start_that_was_refused_leaves_the_others_and_no_trace() {
+        let place = Scratch::empty("starts-refused");
+        let record = Record::new(&place.0);
+        let start = |nonce| Start {
+            after: Some(Slot(9)),
+            nonce: [nonce; 16],
+        };
+        assert!(record.carry_out(Errand::Note(start(0))));
+        for refused in 1..=3 {
+            assert!(record.carry_out(Errand::Note(start(refused))));
+            assert!(record.carry_out(Errand::TakeBack(start(refused))));
+            assert_eq!(read(&place.0).expect("readable"), [start(0)]);
+        }
+        // The last one takes the file with it.
+        assert!(record.carry_out(Errand::TakeBack(start(0))));
+        assert!(!place.0.join(FILE).exists());
+        assert!(record.failure().is_none());
+    }
+
+    #[test]
+    fn what_is_being_written_is_waited_for_and_nothing_comes_after_it() {
+        let place = Scratch::empty("starts-closed");
+        let start = |nonce| Start {
+            after: None,
+            nonce: [nonce; 16],
+        };
+        // A disk that does not answer: what is there cannot be read before
+        // somebody writes it.
+        let file = place.0.join(FILE);
+        let made = Command::new("mkfifo").arg(&file).status();
+        assert!(made.expect("mkfifo runs").success());
+        let record = Record::new(&place.0);
+        thread::scope(|scope| {
+            let writing = scope.spawn(|| record.carry_out(Errand::Note(start(1))));
+            while record.kept.try_lock().is_ok() {
+                assert!(!writing.is_finished());
+                thread::yield_now();
+            }
+            let closing = scope.spawn(|| record.close());
+            thread::sleep(Duration::from_millis(50));
+            assert!(!closing.is_finished() && !writing.is_finished());
+            fs::write(&file, "").expect("somebody reads it");
+            assert!(writing.join().expect("no panic"));
+        });
+        assert!(!record.carry_out(Errand::Note(start(2))));
+        assert_eq!(read(&place.0).expect("readable"), [start(1)]);
     }
 }

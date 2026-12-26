@@ -11,13 +11,17 @@ use crate::daemon::{InitOptions, init};
 pub(crate) struct Scratch(pub PathBuf);
 
 impl Scratch {
-    /// One with a cluster of one node, which never ran.
-    pub fn with_a_node(name: &str) -> Self {
+    pub fn empty(name: &str) -> Self {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
         let dir = root.join(format!("autobus-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("a directory");
-        let place = Self(dir);
+        Self(dir)
+    }
+
+    /// One with a cluster of one node, which never ran.
+    pub fn with_a_node(name: &str) -> Self {
+        let place = Self::empty(name);
         let made = init(&InitOptions {
             data: place.data(),
             meta: None,
