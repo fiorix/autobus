@@ -277,6 +277,10 @@ pub struct TailReport {
     /// be more than that, as nobody reads what goes. It is zero exactly
     /// when there is none.
     pub retained_bytes: u64,
+    /// No record of the epoch that the member has is stamped later. Zero
+    /// when it has none. The sequencer of the next epoch can have a clock
+    /// that is behind.
+    pub newest_ms: u64,
 }
 
 codec_struct!(TailReport {
@@ -286,7 +290,8 @@ codec_struct!(TailReport {
     beyond,
     unavailable,
     committed,
-    retained_bytes
+    retained_bytes,
+    newest_ms
 });
 
 /// One member's answer to a seal: its fence receipt and, once the tail is
@@ -2678,6 +2683,7 @@ mod tests {
                 unavailable: Vec::new(),
                 committed: offset(tail),
                 retained_bytes: 4_096,
+                newest_ms: 0,
             }),
         }
     }
