@@ -21,6 +21,9 @@ struct Held {
     dirty: BTreeSet<u64>,
     /// What members said when they closed it. That is final.
     words: BTreeMap<u64, TailReport>,
+    /// What consumers can have got once it had an end and its copies. That
+    /// can be more than was acknowledged.
+    read: BTreeSet<u64>,
 }
 
 #[derive(Clone)]
@@ -128,19 +131,21 @@ impl Stores {
     }
 
     fn tick(&mut self, delta_ms: u64) {
-        let view = self.view();
-        let votes = |id: &u64| {
-            let replica = view.nodes[&NodeId(*id)].replica;
-            view.cluster.voters.contains(&replica)
+        let voter = loop {
+            // Others can vote from the next slot on.
+            self.begin_voters();
+            let view = self.view();
+            let votes = |id: &u64| {
+                let replica = view.nodes[&NodeId(*id)].replica;
+                view.cluster.voters.contains(&replica)
+            };
+            let voters: Vec<u64> = (1..=NODES).filter(votes).collect();
+            if let Some(voter) = voters.iter().find(|id| self.speaks(**id)) {
+                break *voter;
+            }
+            let voter = voters.iter().find(|id| self.is_member(**id));
+            self.boot(*voter.expect("most voters are"));
         };
-        let voter = (1..=NODES).filter(votes).find(|id| self.speaks(*id));
-        let voter = voter.unwrap_or_else(|| {
-            let voter = (1..=NODES).filter(votes).find(|id| self.is_member(*id));
-            let voter = voter.expect("most voters are");
-            self.boot(voter);
-            voter
-        });
-        self.begin_voters();
         let base_seq = self.view().tick_seq;
         let from = self.crowd.rig.incarnation(voter);
         self.apply_as(from, Command::Tick { base_seq, delta_ms })
@@ -329,24 +334,38 @@ impl Stores {
         self.note("given up as a whole");
     }
 
-    /// Everybody who runs gets the copies that are missing, if there are
+    /// Some of those that run get the copies that are missing, if there are
     /// enough of them.
     fn repair(&mut self, epoch: &EpochView) {
         let state = self.crowd.rig.registry.state().expect("a cluster");
         let shard = &state.shards[epoch.key.shard.0 as usize];
         let decided_at = epoch.decision.as_ref().expect("it has an end").decided_at;
         let missing = shard.epochs[shard.position(epoch.key).expect("kept")].repair();
-        let current: Vec<u64> = (1..=NODES).filter(|id| self.speaks(*id)).collect();
+        let mut current: Vec<u64> = (1..=NODES).filter(|id| self.speaks(*id)).collect();
         if !missing.is_empty() && current.len() < epoch.replicas.len() {
             return;
         }
+        self.crowd.random.shuffle(&mut current);
+        current.truncate(epoch.replicas.len());
         let mut receipts: Vec<_> = current.iter().map(|id| (*id, &missing[..])).collect();
         receipts.retain(|(_, ranges)| !ranges.is_empty());
         let command = self.crowd.rig.recovered(epoch.key, &receipts);
         let holders: Vec<u64> = receipts.iter().map(|(id, _)| *id).collect();
         self.apply(command).expect("copied");
-        for id in holders {
+        // They have it from a member, which does not serve before it knows of
+        // the end.
+        let tails = self.held.get(&epoch.key).map(|held| &held.tails);
+        let most = tails.and_then(|tails| tails.iter().max_by_key(|(_, tail)| **tail));
+        let source = most.map(|(id, _)| *id).filter(|_| !holders.is_empty());
+        for id in holders.into_iter().chain(source) {
             self.learn(id, decided_at);
+        }
+        let epoch = self.crowd.rig.epoch(epoch.key);
+        if let (Phase::Recovered, Some(decision)) = (epoch.phase, &epoch.decision) {
+            let there = epoch.floor.get() + 1..=decision.end.get();
+            let is_lost = |at: u64| decision.losses.iter().any(|loss| loss.contains(offset(at)));
+            let held = self.held.entry(epoch.key).or_default();
+            held.read.extend(there.filter(|at| !is_lost(*at)));
         }
     }
 
@@ -439,7 +458,6 @@ impl Stores {
         self.speaker();
         self.begin_voters();
         let is_open = |epoch: &EpochView| epoch.phase == Phase::Open;
-        let is_waiting = |epoch: &EpochView| !matches!(epoch.phase, Phase::Open | Phase::Recovered);
         let id = 1 + self.below(NODES);
         let node = self.crowd.node(id);
         match self.below(42) {
@@ -449,8 +467,10 @@ impl Stores {
             }
             5 => (0..6).for_each(|_| self.tick(MINUTE_MS)),
             6..=10 => {
-                if let Some(epoch) = self.some_epoch(is_open) {
-                    self.write(&epoch);
+                for shard in &self.view().shards {
+                    if let Some(epoch) = shard.current().filter(|_| self.below(2) == 0) {
+                        self.write(epoch);
+                    }
                 }
             }
             11..=13 => {
@@ -459,7 +479,7 @@ impl Stores {
                 }
             }
             14..=23 => {
-                if let Some(epoch) = self.some_epoch(is_waiting) {
+                if let Some(epoch) = self.some_epoch(is_unresolved) {
                     self.go_on(epoch.key, false);
                 }
             }
@@ -610,7 +630,25 @@ impl Stores {
             generation: GenerationId([generation; 16]),
             ..plan(&voters, &destroyed)
         };
+        let ended = self.view().active_generation();
         self.crowd.rig = recovered(&self.crowd.rig, &plan).0;
+        let view = self.view();
+        let epochs = view.shards.iter().flat_map(|shard| &shard.epochs);
+        let is_undone = |epoch: &&Arc<EpochView>| {
+            let held = self.held.get(&epoch.key);
+            let last = held.and_then(|held| Some((held.read.last()?, held.committed)));
+            epoch.decision.is_none() && last.is_some_and(|(last, committed)| *last > committed)
+        };
+        let undone: Vec<GenerationId> = epochs
+            .filter(is_undone)
+            .map(|epoch| epoch.key.generation)
+            .collect();
+        for generation in undone {
+            self.note(match Some(generation) == ended {
+                true => "an end that was read up to is undone",
+                false => "an end after a disaster is undone by the next one",
+            });
+        }
     }
 
     /// Everybody who is left comes back and does what it can. Then every shard
@@ -670,6 +708,13 @@ impl Stores {
         self.note("all in place");
     }
 
+    /// Nothing holds up the end of one of the epochs that wait for it.
+    fn end_one(&mut self) {
+        if let Some(epoch) = self.some_epoch(is_unresolved) {
+            (0..6).for_each(|_| self.go_on(epoch.key, true));
+        }
+    }
+
     fn end_all(&mut self) {
         for shard in &self.view().shards {
             for epoch in shard.unresolved() {
@@ -678,20 +723,26 @@ impl Stores {
         }
     }
 
-    /// Whatever was acknowledged in an epoch that is still on record is within
-    /// its end, or told as lost. A reader never gets less without a word.
+    /// Whatever was acknowledged or read in an epoch that is still on record is
+    /// within its end, or told as lost. This holds also if it was read by an
+    /// end that a disaster has undone.
     fn check_records(&self) {
         let view = self.view();
         for epoch in view.shards.iter().flat_map(|shard| &shard.epochs) {
             let (Some(held), Some(decision)) = (self.held.get(&epoch.key), &epoch.decision) else {
                 continue;
             };
-            for at in (epoch.floor.get() + 1..=held.committed).map(offset) {
+            let known = (1..=held.committed).chain(held.read.iter().copied());
+            for at in known.filter(|at| *at > epoch.floor.get()).map(offset) {
                 let is_told = decision.losses.iter().any(|loss| loss.contains(at));
                 assert!(at <= decision.end || is_told, "{at:?} of {epoch:?}");
             }
         }
     }
+}
+
+fn is_unresolved(epoch: &EpochView) -> bool {
+    !matches!(epoch.phase, Phase::Open | Phase::Recovered)
 }
 
 fn short_retention() -> SettingsChange {
@@ -752,14 +803,22 @@ fn every_epoch_ends_whatever_was_going_on() {
     let all = [
         "a record without a copy",
         "all in place",
+        "an end after a disaster is undone by the next one",
+        "an end that was read up to is undone",
         "an end without some members",
         "back to an earlier state",
         "given up as a whole",
     ];
-    each_seed(12, &all, |seed| {
+    each_seed(24, &all, |seed| {
         let mut stores = Stores::new(seed);
         for next in 0..stores.below(4) as u8 {
             (0..stores.below(220)).for_each(|_| stores.step());
+            if stores.below(2) == 0 {
+                // A copy is often not much older than the disaster.
+                stores.saved = Some(stores.crowd.rig.clone());
+                (0..stores.below(60)).for_each(|_| stores.end_one());
+                (0..stores.below(20)).for_each(|_| stores.step());
+            }
             stores.lose_nodes(0x22 + next);
         }
         (0..stores.below(250)).for_each(|_| stores.step());

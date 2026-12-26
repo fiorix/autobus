@@ -635,6 +635,10 @@ fn too_few_are_reached_also_if_one_fails_after_the_other() {
     let works = [2, 3, 4].map(|node| caller.works(node));
     assert_eq!(works, [Some(false), None, Some(true)]);
     assert!(caller.calls.len() - before < 20, "nobody is in doubt");
+    // Once that one fails as well it is nobody again.
+    caller.ends(&[3], End::Nobody);
+    caller.pass(MINUTE * 3);
+    assert_eq!(caller.are_too_few(), Some(true));
 }
 
 #[test]
