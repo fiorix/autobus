@@ -5,9 +5,9 @@
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use autobus_core::id::{NodeId, Permissions, ReplicaId};
+use autobus_core::id::{NodeId, Permissions, ReplicaId, Roles};
 use autobus_core::range::OffsetRange;
-use autobus_core::registry::{NodeState, RegistryView, Trimmed};
+use autobus_core::registry::{NodeState, RegistryView, Trimmed, keeps_seat};
 use autobus_core::store::{Marker, Survivor};
 use autobus_nats::nkey::{decode_user_public_key, encode_user_public_key};
 use autobus_node::local::inspect::{Checked, DataFile, EpochOnRecord, Look, Repair, Trouble};
@@ -310,6 +310,25 @@ fn run_prepare(global: &GlobalOpts, args: PrepareArgs) -> u8 {
          blocked after it is not any more",
         prepared.through
     );
+    let voters = view.cluster.voters.len();
+    if voters < 3 {
+        eprintln!(
+            "autobus: with fewer than three voters (here: {voters}) none of them may fail: join \
+             more nodes and let them vote as soon as the cluster runs"
+        );
+    }
+    let copies = view.cluster.settings.replication;
+    let nodes = view.nodes.values();
+    let store = nodes
+        .filter(|node| keeps_seat(node.state, node.roles, node.weight, Roles::STORAGE))
+        .count();
+    if store < usize::from(copies) {
+        eprintln!(
+            "autobus: {store} of the nodes that are left take new records, and there are {copies} \
+             copies of each: no shard accepts anything before more nodes have joined, and what \
+             was not on {copies} disks before is not repaired either"
+        );
+    }
     for node in &prepared.old_voters {
         eprintln!(
             "autobus: node {node} voted and is neither destroyed nor to vote: it must not run \
