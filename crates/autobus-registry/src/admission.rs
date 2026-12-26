@@ -93,7 +93,8 @@ impl State {
                 Err(Rejected::Invalid)
             };
         }
-        if request.uses == 0 {
+        // One that admits for no role would admit nobody.
+        if request.uses == 0 || request.roles == Roles::NONE {
             return Err(Rejected::Invalid);
         }
         // An expired token leaves nothing behind that would tell a late copy
@@ -165,7 +166,14 @@ impl State {
                 Err(Rejected::NotPermitted)
             };
         }
-        if !describes_node(candidate.url, candidate.zone, candidate.weight) {
+        let Candidate {
+            url,
+            zone,
+            roles,
+            weight,
+            ..
+        } = candidate;
+        if !describes_node(url, zone, roles, weight) {
             return Err(Rejected::Invalid);
         }
         let token = self.tokens.get_mut(&checked.token);
@@ -279,7 +287,10 @@ impl Token {
     /// Whether the registry can hold it at `now_ms`, if none that is made now
     /// can last beyond `last_ms`.
     pub(crate) fn is_possible(&self, now_ms: u64, last_ms: u64) -> bool {
-        now_ms < self.expires_ms && self.expires_ms <= last_ms && self.uses_left <= self.uses
+        now_ms < self.expires_ms
+            && self.expires_ms <= last_ms
+            && self.uses_left <= self.uses
+            && (self.uses == 0 || self.roles != Roles::NONE)
     }
 
     /// Whether it is what `request` asked for, by the terms it began with.

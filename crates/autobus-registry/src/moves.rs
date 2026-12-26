@@ -10,7 +10,7 @@
 //! things bring them to where a placement from nothing would put them: a
 //! rebalance that an operator asks for goes through all shards, and a second
 //! time for those that had failed lately, and a cluster at rest moves one
-//! every now and then.
+//! every now and then. That one leaves out nodes that failed lately.
 
 use autobus_core::id::{NodeId, Roles, ShardId, Slot};
 use autobus_core::registry::{Moves, STALLED_AFTER_MS};
@@ -24,6 +24,12 @@ use crate::state::{Left, Node, Shard, State};
 const COMPARED_PER_TICK: u32 = 256;
 
 const MINUTE_MS: u64 = 60_000;
+
+/// For how long after a reseat no shard goes by itself to a node that it gave
+/// up on. A disk or a link can be too slow for a shard and still answer
+/// everybody who asks whether the node runs. Each shard that goes back there
+/// takes no writes until the next reseat.
+const NOT_BACK_MS: u64 = 60 * MINUTE_MS;
 
 impl State {
     /// Starts the planned moves that may start now. One that has nowhere to
@@ -84,6 +90,20 @@ impl State {
         })
     }
 
+    /// Whether `seats` give a seat in a shard to a node that a reseat gave up
+    /// on, and that does not have it now.
+    fn goes_back(&self, id: ShardId, seats: &Seats) -> bool {
+        let is_out = |id: &NodeId| {
+            let node = self.nodes.get(id);
+            node.is_some_and(|node| node.given_up_ms.is_some())
+        };
+        let open = self.shards[id.0 as usize].open();
+        let holds = |id: &NodeId| open.is_some_and(|epoch| epoch.member(*id).is_some());
+        let sequences = open.is_some_and(|epoch| epoch.sequencer.node == seats.sequencer);
+        !sequences && is_out(&seats.sequencer)
+            || seats.replicas.iter().any(|id| !holds(id) && is_out(id))
+    }
+
     /// Goes on with a rebalance that has `left` to look at, with `free` moves
     /// to start. It waits for a shard that is handed off, because that one
     /// lies elsewhere for now, but not for one that does not get on.
@@ -137,7 +157,9 @@ impl State {
 
     /// Moves one shard to where a placement from nothing would put it, if
     /// that is due and nothing else is going on. The failures and joins of
-    /// nodes leave shards elsewhere, and nobody has to ask for this.
+    /// nodes leave shards elsewhere, and nobody has to ask for this. So nobody
+    /// watches it either, and a shard whose place is with a node that failed
+    /// lately is passed over.
     ///
     /// Once every shard is in its place, nothing is compared until something
     /// changes. A cluster at rest has little else to do in a tick.
@@ -159,6 +181,7 @@ impl State {
         let end = count.min(self.in_place.saturating_add(COMPARED_PER_TICK));
         for id in (self.in_place..end).map(ShardId) {
             if let Some(seats) = self.better_seats(id)
+                && !self.goes_back(id, &seats)
                 && self.hand_off(slot, id, &seats, changes)
             {
                 self.trickled_ms = now;
@@ -174,6 +197,27 @@ impl State {
     pub(crate) fn look_again(&mut self, changes: &Changes) {
         if changes.cluster || !changes.nodes.is_empty() {
             self.in_place = 0;
+        }
+    }
+
+    /// Notes that a reseat gave up on the node `id`. It is of the node and
+    /// not of the shard: with many shards there would always be one more that
+    /// has yet to fail there.
+    pub(crate) fn give_up(&mut self, id: NodeId) {
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.given_up_ms = Some(self.clock.time_ms);
+        }
+    }
+
+    /// Forgets that a node was given up on, once that is long enough ago.
+    pub(crate) fn forgive(&mut self) {
+        let now = self.clock.time_ms;
+        for node in self.nodes.values_mut() {
+            if node.given_up_ms.is_some_and(|at| !counts_still(at, now)) {
+                node.given_up_ms = None;
+                // Any shard can have its place there.
+                self.in_place = 0;
+            }
         }
     }
 
@@ -211,6 +255,12 @@ impl State {
                 || !members.all(|member| keeps(member.replica.node, Roles::STORAGE))
         })
     }
+}
+
+/// Whether a reseat at `at` still keeps shards away from a node that it gave
+/// up on.
+pub(crate) fn counts_still(at: u64, now: u64) -> bool {
+    now.checked_sub(at).is_some_and(|ago| ago < NOT_BACK_MS)
 }
 
 impl Shard {

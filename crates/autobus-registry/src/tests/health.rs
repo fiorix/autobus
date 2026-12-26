@@ -13,6 +13,8 @@ use autobus_core::registry::{HaltReason, RegistryEvent};
 use autobus_core::wire::{Health, RegistryMessage};
 
 use super::cluster::{Cluster, LONG, cluster, cluster_of};
+use super::commands::shortest;
+use super::moves::{limits, set_config};
 use super::voters::{Lone, lone_voter};
 use super::*;
 use crate::testing::Weather;
@@ -773,23 +775,23 @@ fn a_cut_of_any_length_between_all_voters_takes_nobody_down() {
 
 #[test]
 fn a_dead_node_is_found_however_long_messages_take() {
-    // Each round takes 100 ms, and silence counts after three.
+    // Each round takes 400 ms, and silence counts after three.
     let mut quick = bootstrap(3, 4);
-    quick.settings.liveness_interval_ms = 100;
-    quick.settings.node_timeout_ms = 300;
-    quick.settings.store_timeout_ms = 50;
-    for delay in [1, 40, 80, 110, 145].map(Duration::from_millis) {
+    quick.settings.liveness_interval_ms = 400;
+    quick.settings.node_timeout_ms = 1_200;
+    quick.settings.store_timeout_ms = 200;
+    for delay in [4, 160, 320, 440, 580].map(Duration::from_millis) {
         let mut network = cluster_of(quick.clone(), 3, 2, 2);
         network.boot_all();
-        network.pass(3 * SECOND);
+        network.pass(12 * SECOND);
         network.set_weather(Weather {
             delay: (delay, delay),
             ..Weather::default()
         });
-        network.pass(3 * SECOND);
+        network.pass(12 * SECOND);
         assert_well(&mut network);
         network.crash(OTHER);
-        network.pass(2 * SECOND);
+        network.pass(8 * SECOND);
         for voter in [1, 2, 3].map(NodeId) {
             let view = network.view(voter);
             assert!(!view.nodes[&OTHER].up, "{delay:?}");
@@ -798,6 +800,53 @@ fn a_dead_node_is_found_however_long_messages_take() {
             assert!(others.all(|(_, node)| node.up), "{delay:?}");
         }
     }
+}
+
+/// Whoever set them can set others, with a third of a second there and back.
+#[test]
+fn a_cluster_works_with_the_shortest_times_that_can_be_set() {
+    let mut quick = bootstrap(3, 4);
+    shortest(&mut quick.settings);
+    for delay in [1, 20, 80, 160].map(Duration::from_millis) {
+        let mut network = cluster_of(quick.clone(), 3, 2, 2);
+        network.set_weather(Weather {
+            delay: (delay / 2, delay),
+            ..Weather::default()
+        });
+        network.boot_all();
+        network.pass(LONG);
+        assert_well(&mut network);
+        for node in [1, 5].map(NodeId) {
+            network.catch_up(node);
+            let configured = network.view(node).cluster.configured;
+            let command = set_config(configured, limits(1, node.0 as u32), false);
+            let outcome = network.submit(node, command);
+            assert!(outcome.is_ok(), "{delay:?}: {outcome:?}");
+        }
+        let view = network.view(FIRST);
+        assert!(view.shards.iter().all(|shard| shard.current.is_some()));
+    }
+}
+
+/// A node asks for a barrier with every interval. So it shuts nobody out if
+/// it hardly ever asks for news.
+#[test]
+fn a_barrier_brings_a_node_what_it_has_not_heard_of() {
+    let mut slow = bootstrap(3, 4);
+    slow.settings.follow_interval_ms = 86_400_000;
+    let mut network = cluster_of(slow, 3, 2, 2);
+    for (node, nonce) in network.up().into_iter().zip(1..) {
+        network.boot(node, nonce);
+    }
+    let configured = network.view(FIRST).cluster.configured;
+    let outcome = network.submit(FIRST, set_config(configured, limits(1, 1), false));
+    assert!(outcome.is_ok(), "{outcome:?}");
+    network.pass(LONG);
+    let settings = |network: &mut Cluster, node| network.view(node).cluster.settings.clone();
+    let is = settings(&mut network, FIRST);
+    assert_ne!(settings(&mut network, OTHER), is);
+    network.catch_up(OTHER);
+    assert_eq!(settings(&mut network, OTHER), is);
 }
 
 #[test]
