@@ -3944,10 +3944,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
 //
 // A member's node may have booted again since the member was assigned: a
 // later boot holds the same store and answers for the earlier ones, in its
-// own name. Which of two reports counts goes by the boots that gave them.
+// own name. Which of two reports counts goes by the boots that gave them. The
+// earlier one can be of an earlier generation. Slots go on from there, so
+// they still say which was first.
 pub(crate) fn speaks_for(sender: Incarnation, reply: &Reply) -> bool {
-    let same_node =
-        |other: Incarnation| other.node == sender.node && other.generation == sender.generation;
+    let same_node = |other: Incarnation| other.node == sender.node;
     let in_order = |earlier: Incarnation, later: Incarnation| {
         same_node(earlier) && same_node(later) && earlier.boot_slot <= later.boot_slot
     };
