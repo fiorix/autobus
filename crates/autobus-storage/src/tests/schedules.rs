@@ -1036,12 +1036,15 @@ impl Rig {
 
     fn step(&mut self) {
         for _ in 0..self.dice.roll(12) {
-            let worker = match self.dice.roll(6) {
+            let worker = match self.dice.roll(7) {
                 0..=2 => Worker::Flusher,
                 3 => Worker::Cold(self.dice.roll(2) as usize),
+                4 => Worker::Checker,
                 _ => Worker::Remover,
             };
-            self.s.step(worker);
+            if self.s.step(worker) && worker == Worker::Checker {
+                self.note("looked for damage");
+            }
             if self.dice.roll(3) == 0 {
                 self.listen();
             }
@@ -1406,7 +1409,14 @@ fn schedule(seed: u64) -> BTreeMap<&'static str, u32> {
             16..=18 => rig.read(),
             19 => rig.wait(1_000),
             20 => rig.wait(40_000),
-            21 => rig.wait(3_600_000),
+            21 => {
+                rig.wait(3_600_000);
+                if rig.dice.roll(2) == 0 {
+                    // No read waits for that long.
+                    rig.settle();
+                    rig.wait(200 * 3_600_000);
+                }
+            }
             22 => rig = rig.stop(false),
             23 => rig = rig.stop(true),
             24 => rig.settle(),
@@ -1446,7 +1456,7 @@ fn nothing_goes_that_is_still_needed_and_all_that_is_not_goes() {
     });
     println!("{seen:?}");
     // A run in which hardly anything went proves nothing.
-    assert_eq!(seen.len(), 41, "{seen:?}");
+    assert_eq!(seen.len(), 42, "{seen:?}");
     let least = |what: &str| match what {
         "a start met a header that ends in a torn page" => 5,
         _ if what.starts_with("a start ") => 10,

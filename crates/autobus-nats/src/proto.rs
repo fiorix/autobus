@@ -51,12 +51,45 @@ pub struct EdgeLimits {
     pub default_read_batch: u32,
     /// Maximum item count allowed on `$AB.API.READ`.
     pub max_read_batch: u32,
-    /// Default byte limit when `$AB.API.READ` omits `max_bytes`.
+    /// Minimum default byte limit when `$AB.API.READ` omits `max_bytes`.
+    /// Raised automatically by [`Self::effective_default_read_bytes`] when
+    /// needed so one maximum accepted record (payload, headers, and delivery
+    /// overhead) always fits.
     pub default_read_bytes: u64,
-    /// Maximum byte limit allowed on `$AB.API.READ`.
+    /// Minimum upper byte limit allowed on `$AB.API.READ`. Raised automatically
+    /// by [`Self::effective_max_read_bytes`] if a single maximum accepted
+    /// record exceeds it.
     pub max_read_bytes: u64,
     /// Maximum follow wait allowed on `$AB.API.READ`, in milliseconds.
     pub max_read_wait_ms: u64,
+}
+
+impl EdgeLimits {
+    /// Minimum byte budget guaranteed to fit any single record accepted by a
+    /// server running with `max_payload` and these edge limits, including the
+    /// longest queue name, longest message ID, maximum header bytes (plus
+    /// canonical `: ` normalization per header), and NATS delivery overhead.
+    pub fn min_single_record_read_bytes(&self, max_payload: u32) -> u64 {
+        let max_body = (max_payload as usize)
+            .saturating_add(self.max_header_bytes)
+            .saturating_add(self.max_headers);
+        (autobus_core::record::Record::max_encoded_len(max_body) as u64)
+            .saturating_add(crate::headers::MAX_RECORD_DELIVERY_OVERHEAD)
+    }
+
+    /// Effective default `max_bytes` when `$AB.API.READ` omits `max_bytes` on a
+    /// server advertising `max_payload`.
+    pub fn effective_default_read_bytes(&self, max_payload: u32) -> u64 {
+        self.default_read_bytes
+            .max(self.min_single_record_read_bytes(max_payload))
+    }
+
+    /// Effective maximum `max_bytes` allowed on `$AB.API.READ` on a server
+    /// advertising `max_payload`.
+    pub fn effective_max_read_bytes(&self, max_payload: u32) -> u64 {
+        self.max_read_bytes
+            .max(self.min_single_record_read_bytes(max_payload))
+    }
 }
 
 impl Default for EdgeLimits {

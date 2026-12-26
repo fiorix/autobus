@@ -505,8 +505,11 @@ impl Rig {
         let (floor, proven) = (off(known.floor), off(known.durable));
         let merged = known.evidence.merged(floor, proven, &answer);
         known.evidence = merged.unwrap_or_else(|e| panic!("{e:?} for {key}: {said:?}"));
+        // A later word of a boot never has more than an earlier one.
         let on_record = known.evidence.tail.as_ref().unwrap();
-        assert_eq!(on_record.clean, said.clean, "{key}: {said:?}");
+        let above = |of: &TailReport| crate::trim::above(floor, &of.held());
+        let words = [on_record, said].map(|of| (of.clean, above(of)));
+        assert_eq!(words[0], words[1], "{key}: {said:?}");
         known.lacks.extend(&lost);
         known.unclean |= !said.clean;
         let is_new = !lost.is_empty() && known.member.replica == boot(self.boot);
@@ -519,12 +522,17 @@ impl Rig {
 
     // Has everything read. What the store says after that is the truth.
     fn look_through(&mut self) {
+        let by_itself = self.one_in(2);
+        if by_itself {
+            self.check(u64::MAX);
+            self.note("looked by itself");
+        }
         for key in self.epochs.keys().copied().collect::<Vec<_>>() {
             self.seal(key);
             let known = &self.epochs[&key];
             // Behind damage there can be some that nobody was told of.
             let (mut next, end) = (known.floor + 1, known.accepted);
-            while next <= end {
+            while !by_itself && next <= end {
                 let checked = self.call(StoreOp::Verify {
                     key,
                     decided_at: Slot(35),
@@ -542,6 +550,28 @@ impl Rig {
             let said = self.seal(key);
             self.compare(key, &said.held(), &said.unavailable);
         }
+    }
+
+    // Lets the store look by itself, for so many pieces.
+    fn check(&mut self, most: u64) {
+        // It takes stock once a second. From there on it counts for how long
+        // nothing was read.
+        self.now = self.now + Duration::from_secs(1);
+        self.s.advance(self.now, 0);
+        self.now = self.now + Duration::from_secs(8 * 24 * 3600);
+        self.s.advance(self.now, 0);
+        self.flush();
+        if self.one_in(2) {
+            self.glitch();
+        }
+        for _ in 0..most {
+            // Nobody has asked for it, so there is nobody to be told.
+            assert_eq!(self.s.poll(), None);
+            if !self.s.step(Worker::Checker) {
+                break;
+            }
+        }
+        self.d.disarm();
     }
 
     fn compare(&self, key: EpochKey, held: &[OffsetRange], lost: &[OffsetRange]) {
@@ -708,7 +738,7 @@ impl Rig {
 fn schedule(seed: u64) -> BTreeMap<&'static str, u32> {
     let mut rig = Rig::new(seed);
     for _ in 0..90 {
-        match rig.dice.roll(40) {
+        match rig.dice.roll(41) {
             0..=13 => rig.append(),
             14..=18 => rig.flush(),
             19..=23 => rig.damage(),
@@ -720,6 +750,10 @@ fn schedule(seed: u64) -> BTreeMap<&'static str, u32> {
                 }
             }
             35 => rig.wait(),
+            40 => {
+                let most = rig.dice.roll(8);
+                rig.check(most);
+            }
             36..=37 => rig.fail(),
             _ => rig.restart(),
         }
@@ -775,6 +809,7 @@ fn whatever_a_store_says_of_an_epoch_is_what_its_disk_has() {
         "written twice",
         "written again beside what is good",
         "started",
+        "looked by itself",
     ] {
         let n = seen.get(what).copied().unwrap_or(0);
         assert!(n >= 10, "{what}: {n} of {seen:?}");

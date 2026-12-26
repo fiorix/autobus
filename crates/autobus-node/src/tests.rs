@@ -479,7 +479,8 @@ impl LocalStore for Stepped {
             let stepped = self.store.step(Worker::Flusher)
                 || self.store.step(Worker::Cold(0))
                 || self.store.step(Worker::Cold(1))
-                || self.store.step(Worker::Remover);
+                || self.store.step(Worker::Remover)
+                || self.store.step(Worker::Checker);
             if !stepped {
                 return None;
             }

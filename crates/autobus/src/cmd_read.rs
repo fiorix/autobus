@@ -9,7 +9,7 @@ use autobus_core::position::Cursor;
 use autobus_core::queue::QueueName;
 use autobus_nats::envelope::{ERR_CODE_INVALID_CURSOR, ERR_CODE_INVALID_REQUEST};
 use autobus_nats::{
-    Client, ClientConfig, ClientError, ReadRequestPayload, VerifiedBatch, VerifiedItem,
+    Client, ClientConfig, ClientError, EdgeLimits, ReadRequestPayload, VerifiedBatch, VerifiedItem,
     VerifiedRecord,
 };
 use base64::Engine;
@@ -59,8 +59,9 @@ pub struct ReadArgs {
     pub batch: u32,
 
     /// Maximum bytes requested per batch (headers and gaps included).
-    #[arg(long, default_value = "1MiB", value_name = "SIZE")]
-    pub max_bytes: String,
+    /// Omit to use the server default, which always fits any accepted record.
+    #[arg(long, value_name = "SIZE")]
+    pub max_bytes: Option<String>,
 
     /// Wait up to this duration for records when none are ready (e.g. `1s`).
     /// Defaults to `1s` with `--follow` and `0` without.
@@ -209,16 +210,19 @@ pub async fn run(global: &GlobalOpts, args: ReadArgs) -> u8 {
         return EXIT_INVALID_ARG;
     }
 
-    let max_bytes = match parse_byte_size(&args.max_bytes) {
-        Ok(n) if n > 0 => n,
-        Ok(_) => {
-            eprintln!("autobus read: --max-bytes must be greater than 0");
-            return EXIT_INVALID_ARG;
-        }
-        Err(err) => {
-            eprintln!("autobus read: invalid --max-bytes: {err}");
-            return EXIT_INVALID_ARG;
-        }
+    let explicit_max_bytes = match args.max_bytes.as_deref() {
+        Some(raw) => match parse_byte_size(raw) {
+            Ok(n) if n > 0 => Some(n),
+            Ok(_) => {
+                eprintln!("autobus read: --max-bytes must be greater than 0");
+                return EXIT_INVALID_ARG;
+            }
+            Err(err) => {
+                eprintln!("autobus read: invalid --max-bytes: {err}");
+                return EXIT_INVALID_ARG;
+            }
+        },
+        None => None,
     };
 
     let wait_duration = match &args.wait {
@@ -376,11 +380,14 @@ pub async fn run(global: &GlobalOpts, args: ReadArgs) -> u8 {
 
         let was_tail = pending_tail;
         let prev_after = current_after;
+        let verifier_max_bytes = explicit_max_bytes.unwrap_or_else(|| {
+            EdgeLimits::default().effective_max_read_bytes(client.max_payload())
+        });
         let request = if let Some(cursor) = current_after {
             ReadRequestPayload {
                 after: Some(cursor.to_string()),
                 batch: Some(req_batch),
-                max_bytes: Some(max_bytes),
+                max_bytes: explicit_max_bytes,
                 wait_ms: Some(req_wait_ms),
                 ..Default::default()
             }
@@ -388,7 +395,7 @@ pub async fn run(global: &GlobalOpts, args: ReadArgs) -> u8 {
             ReadRequestPayload {
                 tail: Some(true),
                 batch: Some(req_batch),
-                max_bytes: Some(max_bytes),
+                max_bytes: explicit_max_bytes,
                 wait_ms: Some(0),
                 ..Default::default()
             }
@@ -396,14 +403,14 @@ pub async fn run(global: &GlobalOpts, args: ReadArgs) -> u8 {
             ReadRequestPayload {
                 start_time: Some(since_ts.clone()),
                 batch: Some(req_batch),
-                max_bytes: Some(max_bytes),
+                max_bytes: explicit_max_bytes,
                 wait_ms: Some(req_wait_ms),
                 ..Default::default()
             }
         } else {
             ReadRequestPayload {
                 batch: Some(req_batch),
-                max_bytes: Some(max_bytes),
+                max_bytes: explicit_max_bytes,
                 wait_ms: Some(req_wait_ms),
                 ..Default::default()
             }
@@ -418,7 +425,7 @@ pub async fn run(global: &GlobalOpts, args: ReadArgs) -> u8 {
                     &request,
                     current_after,
                     req_batch,
-                    max_bytes,
+                    verifier_max_bytes,
                     op_timeout,
                     args.follow,
                     global.verbose,
@@ -440,7 +447,7 @@ pub async fn run(global: &GlobalOpts, args: ReadArgs) -> u8 {
                 &request,
                 current_after,
                 req_batch,
-                max_bytes,
+                verifier_max_bytes,
                 op_timeout,
                 args.follow,
                 global.verbose,
