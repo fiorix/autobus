@@ -71,7 +71,7 @@ impl Inspection {
 pub(crate) const UNUSED: &str = "not an initialised data directory";
 pub(crate) const STRANGE: &str = "it belongs to another cluster or another node";
 
-fn refusal_text(refusal: &Refusal) -> String {
+pub(crate) fn refusal_text(refusal: &Refusal) -> String {
     match refusal.place {
         Some(place) => format!("{}, in {} at {}", refusal.error, place.file, place.offset),
         None => refusal.error.to_string(),

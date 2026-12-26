@@ -4,24 +4,31 @@
 //! is left takes in the same file. What a node promised about records stays in
 //! its store. So a node that knows of anything later than that state is not
 //! let in: the new generation would deny what it promised since.
+//!
+//! Two of these made from one state are two clusters that both have its name
+//! and its history. Nobody can see that from one directory. What the commands
+//! do is to leave a mark where one was made, to name every node that could
+//! begin another one, and to take in none beside another.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::pending::{Plan, recover, rewrite, view_of};
 use autobus_core::codec_struct;
-use autobus_core::id::{GenerationId, NodeId, NodeKey, ReplicaId, Slot};
+use autobus_core::id::{GenerationId, Incarnation, NodeId, NodeKey, ReplicaId, Slot};
 use autobus_core::registry::{Genesis, RegistryView};
 use autobus_core::wire::Digest;
 use autobus_storage::inspect::{Look, Report};
 use autobus_storage::{Config, StoreLock};
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 
-use crate::daemon::{Error, failed, is_initialised, random, write_private};
+use crate::daemon::{Error, failed, is_initialised, random, replace, sync_dir, write_private};
 use crate::identity::{NodeFile, read_signer};
-use crate::local::{Export, Itself, Registry, STRANGE, UNUSED, open_file, seal_file};
+use crate::local::{Export, Itself, Registry, STRANGE, UNUSED, open_file, refusal_text, seal_file};
 
 const BUNDLE_MAGIC: &[u8; 8] = b"ABNEWGEN";
 
@@ -58,6 +65,37 @@ codec_struct!(Bundle {
 });
 
 impl Bundle {
+    // Whether the parts belong together. The sum in the file only says that
+    // they are as they were written.
+    fn check(&self) -> Result<(Source<'_>, Arc<RegistryView>), String> {
+        let source = Source::open(
+            &self.original,
+            &self.source_genesis,
+            self.source,
+            &self.digests,
+        )?;
+        let made = view_of(&self.snapshot, &self.genesis);
+        let (state, view) = made.map_err(|error| format!("the registry in it: {error}"))?;
+        if state != self.state || state.through != self.source.through {
+            return Err("the registry in it is not the one it names".to_owned());
+        }
+        let (old, new) = (&source.view.cluster, &view.cluster);
+        let generations = old.generations.iter().chain([&self.genesis.generation]);
+        let follows = !old.generations.contains(&self.genesis.generation)
+            && new.generations.iter().eq(generations);
+        if new.cluster_id != old.cluster_id || !follows {
+            return Err("the registry in it does not follow the one that it names".to_owned());
+        }
+        let is_out = |node: &NodeId| {
+            let node = view.nodes.get(node);
+            node.is_none_or(|node| !node.state.is_member())
+        };
+        if !self.destroyed.iter().all(is_out) {
+            return Err("a node that is destroyed takes part in it".to_owned());
+        }
+        Ok((source, view))
+    }
+
     /// The contents of the file.
     pub fn to_file(&self) -> Vec<u8> {
         seal_file(BUNDLE_MAGIC, self)
@@ -83,6 +121,9 @@ pub struct Preparation {
     pub voters: Vec<NodeId>,
     /// The nodes that will never come back.
     pub destroyed: Vec<NodeId>,
+    /// Goes on although the registry of the node cannot be read to its end, or
+    /// another new generation was made here before.
+    pub force: bool,
 }
 
 /// What was prepared, and what an operator has to look at before it is
@@ -98,9 +139,13 @@ pub struct Prepared {
     /// Whether the registry that the state was taken from would have opened.
     /// If not, more can have been decided than what is known.
     pub is_whole: bool,
-    /// Old voters that nobody declared destroyed and that are not to vote. The
-    /// new generation must not start while one of them runs in the old one.
+    /// Old voters that nobody declared destroyed and that are not to vote,
+    /// also those of a change that was under way. The new generation must not
+    /// start while one of them runs in the old one.
     pub old_voters: Vec<NodeId>,
+    /// The other nodes that nobody declared destroyed and that are not to vote.
+    /// From each of them another new generation could be made.
+    pub others: Vec<NodeId>,
     /// The registry that the new generation begins with. Of every key, token
     /// and block it has what was known at that slot, and not what was changed
     /// after it.
@@ -111,7 +156,8 @@ pub struct Prepared {
 /// a new file.
 ///
 /// It has an ID that no other one has. So this is done once for a cluster, and
-/// every node that is left installs the same file.
+/// every node that is left installs the same file. The node below `data` keeps
+/// in mind that it was done.
 pub fn prepare(options: &Preparation) -> Result<Prepared, Error> {
     let Preparation { data, snapshot, .. } = options;
     let bytes = fs::read(snapshot).map_err(|error| failed("read", snapshot, error))?;
@@ -131,7 +177,20 @@ pub fn prepare(options: &Preparation) -> Result<Prepared, Error> {
     let refused = |why: String| failed("prepare a new generation in", data, why);
     let file = stopped.itself.file.as_ref();
     let file = file.map_err(|error| refused(error.to_string()))?;
-    stopped.fits(&source, file).map_err(refused)?;
+    let ours = export.genesis.generation;
+    stopped
+        .fits(&source, file, options.force)
+        .map_err(refused)?;
+    let meta = &stopped.itself.meta;
+    let mark = Mark::find(meta)?.filter(|mark| mark.is_of(ours));
+    if let Some(mark) = mark.filter(|_| !options.force) {
+        return Err(refused(format!(
+            "generation {} was made here from the same one, in {}. Every node has to install \
+             that one, and two of them are two clusters. With --force another one is made, if \
+             the first is installed nowhere",
+            mark.generation, mark.bundle
+        )));
+    }
 
     let plan = Plan {
         generation: GenerationId(random()?),
@@ -140,7 +199,13 @@ pub fn prepare(options: &Preparation) -> Result<Prepared, Error> {
     };
     let made = rewrite(&export.snapshot, &export.genesis, &plan);
     let made = made.map_err(|error| unfit(error.to_string()))?;
-    let old_voters = source.voters_beside(&plan);
+    let node = stopped.itself.node;
+    let known = made.view.nodes.get(&node);
+    if known.is_none_or(|known| !known.state.is_member()) {
+        return Err(refused(OUT.to_owned()));
+    }
+    let (old_voters, others) = source.beside(&plan);
+    drop(source);
     let bundle = Bundle {
         source_genesis: export.genesis,
         source: export.state,
@@ -151,13 +216,25 @@ pub fn prepare(options: &Preparation) -> Result<Prepared, Error> {
         state: made.state,
         snapshot: made.snapshot,
     };
-    write_private(&options.out, &bundle.to_file())?;
+    bundle.check().map_err(unfit)?;
+    // The mark comes first: without it nobody would know of the file.
+    let before = Mark::find(meta)?;
+    let mark = Mark::new(ours, plan.generation, &options.out);
+    mark.write(meta)?;
+    if let Err(error) = write_private(&options.out, &bundle.to_file()) {
+        match before {
+            Some(before) => before.write(meta)?,
+            None => Mark::remove(meta)?,
+        }
+        return Err(error);
+    }
     Ok(Prepared {
         generation: plan.generation,
         source_generation: bundle.source_genesis.generation,
         through: bundle.source.through,
         is_whole: export.is_whole,
         old_voters,
+        others,
         view: made.view,
     })
 }
@@ -179,12 +256,16 @@ pub struct Installed {
 
 /// Has the node below `data`, which does not run, go on in the generation of
 /// `bundle`. Cut off at any point, this is finished by the next one.
-pub fn install(data: &Path, bundle: &Path) -> Result<Installed, Error> {
+///
+/// With `force` it does so although the registry of the node cannot be read to
+/// its end, or another new generation was made there.
+pub fn install(data: &Path, bundle: &Path, force: bool) -> Result<Installed, Error> {
     let bytes = fs::read(bundle).map_err(|error| failed("read", bundle, error))?;
     let unfit = |why: String| failed("install", bundle, why);
     let made = Bundle::from_file(&bytes).map_err(unfit)?;
     drop(bytes);
     let generation = made.genesis.generation;
+    let (source, view) = made.check().map_err(unfit)?;
 
     let stopped = Stopped::open(data, "install a new generation in")?;
     let refused = |why: String| failed("install a new generation in", data, why);
@@ -200,33 +281,85 @@ pub fn install(data: &Path, bundle: &Path) -> Result<Installed, Error> {
         is_repeat,
     };
     if file.generation == generation.to_string() {
+        stopped.has(&made, view, &file).map_err(refused)?;
         return Ok(installed(&file, true));
     }
 
-    let source = Source::open(
-        &made.original,
-        &made.source_genesis,
-        made.source,
-        &made.digests,
-    );
-    stopped
-        .fits(&source.map_err(unfit)?, &file)
-        .map_err(refused)?;
-    let (state, view) = view_of(&made.snapshot, &made.genesis)
-        .map_err(|error| unfit(format!("the registry in it: {error}")))?;
-    if state != made.state {
-        return Err(unfit("the registry in it is not the one it names".into()));
+    stopped.fits(&source, &file, force).map_err(refused)?;
+    let mark = Mark::find(&meta)?.filter(|mark| mark.is_of(made.source_genesis.generation));
+    let mark = mark.filter(|mark| mark.generation != generation.to_string());
+    if let Some(mark) = mark.filter(|_| !force) {
+        return Err(refused(format!(
+            "generation {} was made here from the same one, in {}, and this is another: the two \
+             are two clusters. With --force this one is installed, if the other is so nowhere",
+            mark.generation, mark.bundle
+        )));
     }
     let known = view.nodes.get(&node);
-    let known = known.filter(|known| known.state.is_member());
-    let known = known.ok_or_else(|| {
-        refused("the node takes no part in the new generation: it is blocked or destroyed".into())
-    })?;
+    let known = known.filter(|known| known.state.is_member() && known.key == stopped.key);
+    let known = known.ok_or_else(|| refused(OUT.to_owned()))?;
     file.move_to(&meta, &made.genesis, known.replica, |dir| {
         let recovered = recover(dir, &made.genesis, &made.snapshot, known.replica);
         recovered.map_err(|error| error.to_string())
     })?;
     Ok(installed(&file, false))
+}
+
+const OUT: &str = "the node takes no part in the new generation: it is blocked or destroyed";
+
+const MARK_FILE: &str = "recovery.json";
+const MARK_FILE_TMP: &str = "recovery.json.tmp";
+const MARK_FORMAT: u32 = 1;
+
+// That a new generation was made in this directory, and where it was put.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct Mark {
+    format: u32,
+    source_generation: String,
+    generation: String,
+    bundle: String,
+}
+
+impl Mark {
+    fn new(source: GenerationId, generation: GenerationId, bundle: &Path) -> Self {
+        Self {
+            format: MARK_FORMAT,
+            source_generation: source.to_string(),
+            generation: generation.to_string(),
+            bundle: bundle.display().to_string(),
+        }
+    }
+
+    fn is_of(&self, source: GenerationId) -> bool {
+        self.source_generation == source.to_string()
+    }
+
+    fn find(meta: &Path) -> Result<Option<Self>, Error> {
+        let path = meta.join(MARK_FILE);
+        let bytes = match fs::read(&path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            bytes => bytes.map_err(|error| failed("read", &path, error))?,
+        };
+        let mark: Self =
+            serde_json::from_slice(&bytes).map_err(|error| failed("parse", &path, error))?;
+        match mark.format {
+            MARK_FORMAT => Ok(Some(mark)),
+            other => Err(failed("read", &path, format!("unsupported format {other}"))),
+        }
+    }
+
+    fn write(&self, meta: &Path) -> Result<(), Error> {
+        let path = meta.join(MARK_FILE);
+        let json = serde_json::to_vec_pretty(self);
+        let json = json.map_err(|error| failed("write", &path, error))?;
+        replace(&meta.join(MARK_FILE_TMP), &path, &json)
+    }
+
+    fn remove(meta: &Path) -> Result<(), Error> {
+        let path = meta.join(MARK_FILE);
+        fs::remove_file(&path).map_err(|error| failed("remove", &path, error))?;
+        sync_dir(meta)
+    }
 }
 
 // The state that a new generation is made of.
@@ -254,14 +387,23 @@ impl<'a> Source<'a> {
         })
     }
 
-    fn voters_beside(&self, plan: &Plan) -> Vec<NodeId> {
-        let named: BTreeSet<NodeId> = plan.voters.iter().chain(&plan.destroyed).copied().collect();
-        let voters = &self.view.cluster.voters;
-        let nodes = self.view.nodes.iter();
-        nodes
-            .filter(|(id, node)| voters.contains(&node.replica) && !named.contains(id))
-            .map(|(id, _)| *id)
-            .collect()
+    // The nodes that the plan does not name: those that can have voted, and the
+    // others that are in the cluster.
+    fn beside(&self, plan: &Plan) -> (Vec<NodeId>, Vec<NodeId>) {
+        let cluster = &self.view.cluster;
+        let next = cluster.change.iter().flat_map(|change| &change.voters);
+        let voters: BTreeSet<ReplicaId> = cluster.voters.iter().chain(next).copied().collect();
+        let is_named = |id: &NodeId| plan.voters.contains(id) || plan.destroyed.contains(id);
+        let left = self.view.nodes.iter().filter(|(id, _)| !is_named(id));
+        let (old, others): (Vec<_>, Vec<_>) =
+            left.partition(|(_, node)| voters.contains(&node.replica));
+        let others = others
+            .into_iter()
+            .filter(|(_, node)| node.state.is_member());
+        (
+            old.into_iter().map(|(id, _)| *id).collect(),
+            others.map(|(id, _)| *id).collect(),
+        )
     }
 
     // Whether what a node has comes from the history that ends in this state,
@@ -285,19 +427,30 @@ impl<'a> Source<'a> {
         if known.key != key {
             return Err("the cluster of the snapshot knows the node by another key".to_owned());
         }
-        if store.highest_slot > through {
-            return later("its store", store.highest_slot);
+        // A copy can name a later one than the journal, if the last run ended
+        // before it was put on record. The next start would find it.
+        let found = store.checked.as_ref();
+        let found = found.map_or(Slot(0), |found| found.startup.highest_slot);
+        let highest = found.max(store.highest_slot);
+        if highest > through {
+            return later("its store", highest);
         }
-        let last = store.last_boot.map(|boot| boot.boot_slot);
-        if last > Some(through) {
-            return later("its store", last.unwrap_or(through));
+        let last = store.last_boot;
+        if let Some(last) = last.filter(|last| last.boot_slot > through) {
+            return later("its store", last.boot_slot);
         }
-        if last != known.boot {
+        let generation = self.state.generation;
+        let known = known.boot.map(|boot_slot| Incarnation {
+            generation,
+            node,
+            boot_slot,
+        });
+        if last != known {
             return Err(format!(
-                "its store ran last in the start of slot {}, and the cluster knows that of slot \
-                 {}: it was set back, or it is of another history",
+                "its store ran last in {}, and the last start that the cluster knows is {}: it \
+                 was set back, or it is of another history",
                 or_none(last),
-                or_none(known.boot)
+                or_none(known)
             ));
         }
         let Some(registry) = registry else {
@@ -335,8 +488,11 @@ impl<'a> Source<'a> {
     }
 }
 
-fn or_none(slot: Option<Slot>) -> String {
-    slot.map_or_else(|| "none".to_owned(), |slot| slot.to_string())
+fn or_none(boot: Option<Incarnation>) -> String {
+    boot.map_or_else(
+        || "none".to_owned(),
+        |boot| format!("slot {} of generation {}", boot.boot_slot, boot.generation),
+    )
 }
 
 // A node that does not run and is about to change.
@@ -354,7 +510,7 @@ impl Stopped {
         }
         let lock = StoreLock::open(data, None, true).map_err(|error| failed(doing, data, error))?;
         let itself = Itself::read(lock.node_id(), lock.store_id(), lock.meta_dir());
-        let store = lock.inspect(Config::default(), Look::Headers);
+        let store = lock.inspect(Config::default(), Look::Records);
         Ok(Self {
             key: read_signer(&itself.meta)?.node_key(),
             store: store.map_err(|error| failed("read the store in", data, error))?,
@@ -364,28 +520,70 @@ impl Stopped {
     }
 
     // Whether this node can go on from `source`.
-    fn fits(&self, source: &Source<'_>, file: &NodeFile) -> Result<(), String> {
-        if !file.is_of(&source.view) {
-            return Err(
-                "it is of another cluster than the snapshot, or in a later generation".to_owned(),
-            );
+    fn fits(&self, source: &Source<'_>, file: &NodeFile, force: bool) -> Result<(), String> {
+        let cluster = &source.view.cluster;
+        if file.cluster_id != cluster.cluster_id.to_string() {
+            return Err("it is of another cluster than the snapshot".to_owned());
         }
+        // Slots go on from one generation to the next. So those of a node that
+        // missed one say nothing of what it knows and the others do not.
+        let generation = source.state.generation;
+        if file.generation != generation.to_string() {
+            return Err(format!(
+                "it is in generation {}, and the snapshot is of {generation}. If that followed \
+                 this one, the node has to install it first. If this one was made from the same \
+                 state as another, the two are two clusters",
+                file.generation
+            ));
+        }
+        let registry = self.registry(file)?;
+        // As far as it goes it is compared all the same.
+        if let Some(refusal) = registry.refusal.as_ref().filter(|_| !force) {
+            return Err(format!(
+                "its registry cannot be read to its end ({}), so nobody knows whether it has \
+                 something later than the snapshot. With --force what can be read has to do",
+                refusal_text(refusal)
+            ));
+        }
+        source.covers(self.itself.node, self.key, &self.store, Some(&registry))
+    }
+
+    // Whether this node, which is in the generation of `made`, got it from
+    // there.
+    fn has(&self, made: &Bundle, view: Arc<RegistryView>, file: &NodeFile) -> Result<(), String> {
+        let registry = self.registry(file)?;
+        if let Some(refusal) = &registry.refusal {
+            return Err(format!(
+                "it is in this generation, and its registry does not open: {}. autobus local \
+                 rebind-registry has it go on with another one, if it does not vote",
+                refusal_text(refusal)
+            ));
+        }
+        let begun = Source {
+            state: made.state,
+            digests: &[],
+            view,
+        };
+        match begun.differs(registry.digests.iter().copied()) {
+            None => Ok(()),
+            Some(_) => Err("it is in a generation of this name that began otherwise".to_owned()),
+        }
+    }
+
+    fn registry(&self, file: &NodeFile) -> Result<Registry, String> {
         let genesis = file.genesis();
         let genesis = genesis.ok_or("the generation of the node is not one")?;
-        // What is left of a registry that does not open counts as far as it
-        // goes. The node gets another one.
-        let registry = match self.itself.look(file, &genesis) {
-            (_, true) => return Err(format!("its registry: {STRANGE}")),
-            (registry, false) => registry,
-        };
-        source.covers(self.itself.node, self.key, &self.store, Some(&registry))
+        match self.itself.look(file, &genesis) {
+            (_, true) => Err(format!("its registry: {STRANGE}")),
+            (registry, false) => Ok(registry),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use autobus_core::id::{ClientKey, ClusterId, Incarnation, Roles};
-    use autobus_core::registry::{Bootstrap, Settings};
+    use autobus_core::id::{ClientKey, ClusterId, Roles};
+    use autobus_core::registry::{Bootstrap, Settings, VoterChange};
     use autobus_registry::{ScriptedRegistry, TestNode};
 
     use super::*;
@@ -530,22 +728,39 @@ mod tests {
     }
 
     #[test]
-    fn an_old_voter_that_nobody_names_is_told() {
+    fn a_node_that_nobody_names_is_told() {
         let source = Source {
             state: digest(Slot(100), 0),
             digests: &[],
             view: view(),
         };
         let beside = |voters: &[u64], destroyed: &[u64]| {
-            source.voters_beside(&Plan {
+            source.beside(&Plan {
                 generation: GenerationId([9; 16]),
                 voters: voters.iter().copied().map(NodeId).collect(),
                 destroyed: destroyed.iter().copied().map(NodeId).collect(),
             })
         };
-        assert_eq!(beside(&[4], &[2, 3]), [NodeId(1)]);
-        assert_eq!(beside(&[1], &[2, 3]), []);
-        assert_eq!(beside(&[4], &[]), [NodeId(1), NodeId(2), NodeId(3)]);
+        let nodes = |ids: &[u64]| -> Vec<NodeId> { ids.iter().copied().map(NodeId).collect() };
+        assert_eq!(beside(&[4], &[2, 3]), (nodes(&[1]), nodes(&[])));
+        assert_eq!(beside(&[1], &[2, 3]), (nodes(&[]), nodes(&[4])));
+        assert_eq!(beside(&[4], &[]), (nodes(&[1, 2, 3]), nodes(&[])));
+        // One that was to vote soon can vote by now.
+        let mut view = view();
+        let next = view.nodes[&NodeId(4)].replica;
+        Arc::make_mut(&mut view).cluster.change = Some(VoterChange {
+            requested: Slot(90),
+            voters: vec![next],
+            effective: None,
+            cancelled: false,
+        });
+        let source = Source { view, ..source };
+        let plan = Plan {
+            generation: GenerationId([9; 16]),
+            voters: nodes(&[1]),
+            destroyed: [NodeId(2), NodeId(3)].into(),
+        };
+        assert_eq!(source.beside(&plan), (nodes(&[4]), nodes(&[])));
     }
 
     #[test]

@@ -118,6 +118,10 @@ struct PrepareArgs {
     /// kept out from now on.
     #[arg(long, value_name = "NODE_ID", value_delimiter = ',')]
     confirm_destroyed_voters: Vec<u64>,
+    /// Go on although the registry in DIR cannot be read to its end, or a new
+    /// generation was made there before. Two of them are two clusters.
+    #[arg(long)]
+    force: bool,
 }
 
 #[derive(Args, Debug)]
@@ -128,6 +132,10 @@ struct InstallArgs {
     /// The file that `prepare` made.
     #[arg(long, value_name = "BUNDLE")]
     bundle: PathBuf,
+    /// Go on although the registry of the node cannot be read to its end, or
+    /// another new generation was made there.
+    #[arg(long)]
+    force: bool,
 }
 
 /// Runs one of the commands.
@@ -238,6 +246,7 @@ fn run_prepare(global: &GlobalOpts, args: PrepareArgs) -> u8 {
             .into_iter()
             .map(NodeId)
             .collect(),
+        force: args.force,
     });
     let prepared = match prepared {
         Ok(prepared) => prepared,
@@ -267,6 +276,7 @@ fn run_prepare(global: &GlobalOpts, args: PrepareArgs) -> u8 {
                 "slot": prepared.through.0,
                 "whole": prepared.is_whole,
                 "old_voters": prepared.old_voters.iter().map(|node| node.0).collect::<Vec<_>>(),
+                "others": prepared.others.iter().map(|node| node.0).collect::<Vec<_>>(),
                 "blocked": blocked.iter().map(|node| node.0).collect::<Vec<_>>(),
                 "admin_keys": admins,
             })
@@ -306,11 +316,17 @@ fn run_prepare(global: &GlobalOpts, args: PrepareArgs) -> u8 {
              before it has this installed"
         );
     }
+    for node in &prepared.others {
+        eprintln!(
+            "autobus: node {node} is neither destroyed nor to vote: it goes on once it has this \
+             installed, and nobody may prepare another new generation from it"
+        );
+    }
     EXIT_OK
 }
 
 fn run_install(global: &GlobalOpts, args: InstallArgs) -> u8 {
-    let installed = match local::install(&args.data, &args.bundle) {
+    let installed = match local::install(&args.data, &args.bundle, args.force) {
         Ok(installed) => installed,
         Err(error) => {
             eprintln!("autobus: local recover-cluster install: {error}");
