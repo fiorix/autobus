@@ -20,6 +20,12 @@ pub(crate) struct Numbers {
     pub snapshot_bytes: u64,
     pub counted: Counted,
     pub repeated: Repeated,
+    /// Entries that this voter proposed itself, because the leader had not got
+    /// them decided in time.
+    pub leader_slow: u64,
+    /// Times that it sent entries to the leader again, because that had not
+    /// said that it got them.
+    pub leader_silent: u64,
     pub voters: u64,
     /// The voters that this node heard within `node_timeout`, and itself.
     pub heard: u64,
@@ -38,6 +44,8 @@ pub(crate) struct Counted {
     pub refused: u64,
     /// How long it took to write a record to the log and sync it.
     pub syncs: Histogram,
+    /// How long it took to put a snapshot in the place of the log.
+    pub replaces: Histogram,
     /// Digests of other nodes that differ from the one here.
     pub digests_differ: u64,
 }
@@ -51,23 +59,39 @@ impl Counted {
     }
 }
 
-/// How often proposals of this node were handed on once more, by what came
-/// of the time before.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct Repeated {
+/// Why a proposal has to be handed to a voter once more.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Trouble {
     /// No voter had a link.
-    pub no_link: u64,
+    NoLink,
     /// The voter said nothing in time.
-    pub no_answer: u64,
+    NoAnswer,
     /// The voter had no room.
-    pub busy: u64,
+    Busy,
     /// The voter did not take it for another reason, or cannot tell what
     /// became of it.
+    Refused,
+}
+
+/// How often this node tried once more to hand a proposal to a voter, by what
+/// was wrong the time before.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Repeated {
+    pub no_link: u64,
+    pub no_answer: u64,
+    pub busy: u64,
     pub refused: u64,
-    /// The leader had it and did not get it decided in time.
-    pub leader_slow: u64,
-    /// The leader did not say that it got it.
-    pub leader_silent: u64,
+}
+
+impl Repeated {
+    pub fn count(&mut self, trouble: Trouble) {
+        *match trouble {
+            Trouble::NoLink => &mut self.no_link,
+            Trouble::NoAnswer => &mut self.no_answer,
+            Trouble::Busy => &mut self.busy,
+            Trouble::Refused => &mut self.refused,
+        } += 1;
+    }
 }
 
 /// What became of the requests of one kind.
@@ -121,7 +145,9 @@ pub(crate) fn write_requests(
     );
     page.counters(
         "autobus_registry_proposals_failed_total",
-        "Proposals of this node that were not taken, or whose fate is unknown.",
+        "Proposals of this node that were not taken, or whose fate is unknown. \
+         With the reason running, another process of this node still runs, and this one has \
+         to end.",
         "reason",
         [
             ("unknown", proposals.unknown),
@@ -169,7 +195,8 @@ impl Numbers {
         );
         page.counters(
             "autobus_registry_commands_total",
-            "Commands in the slots that this process was told of, by outcome.",
+            "Commands of all nodes that took effect or were refused since this process started. \
+             What it learned from its disk or from a snapshot does not count.",
             "outcome",
             [
                 ("applied", self.counted.applied),
@@ -191,6 +218,12 @@ impl Numbers {
             "Time to write a record to the log and sync it.",
             &self.counted.syncs,
         );
+        page.histogram(
+            "autobus_registry_log_replace_seconds",
+            "Time to write a snapshot and begin a new log after it. This node decides nothing \
+             meanwhile.",
+            &self.counted.replaces,
+        );
         page.counter(
             "autobus_registry_digests_differ_total",
             "Digests of other nodes that differ from the one of this node.",
@@ -202,16 +235,23 @@ impl Numbers {
         let repeated = &self.repeated;
         page.counters(
             "autobus_registry_proposals_repeated_total",
-            "Times that proposals of this node were handed on again, by what was wrong before.",
+            "Times that this node tried again to hand a proposal of its own to a voter, by what \
+             was wrong the time before.",
             "reason",
             [
                 ("no_link", repeated.no_link),
                 ("no_answer", repeated.no_answer),
                 ("busy", repeated.busy),
                 ("refused", repeated.refused),
-                ("leader_slow", repeated.leader_slow),
-                ("leader_silent", repeated.leader_silent),
             ],
+        );
+        page.counters(
+            "autobus_registry_leader_timeouts_total",
+            "Times that this voter waited in vain for the leader: until a proposal was decided \
+             (slow), or until the leader said that it got one (silent). Proposals that it \
+             carries for other nodes count as well.",
+            "reason",
+            [("slow", self.leader_slow), ("silent", self.leader_silent)],
         );
         page.gauge(
             "autobus_registry_voters",

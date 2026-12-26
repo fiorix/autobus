@@ -824,18 +824,20 @@ pub struct ReadRequestPayload {
 
 impl ReadRequestPayload {
     /// Parses a raw request body (empty body means all defaults) and converts
-    /// it into a validated [`ReadRequest`], applying edge caps.
+    /// it into a validated [`ReadRequest`], applying edge caps derived from
+    /// `limits` and the server's active `max_payload`.
     pub fn parse_and_validate(
         raw: &[u8],
         queue: QueueName,
         limits: &EdgeLimits,
+        max_payload: u32,
     ) -> Result<ReadRequest, ReadError> {
         let payload: Self = if raw.is_empty() {
             Self::default()
         } else {
             serde_json::from_slice(raw).map_err(|_| ReadError::InvalidRequest)?
         };
-        payload.into_read_request(queue, limits)
+        payload.into_read_request(queue, limits, max_payload)
     }
 
     /// Validates selectors and limits and constructs a [`ReadRequest`].
@@ -843,6 +845,7 @@ impl ReadRequestPayload {
         self,
         queue: QueueName,
         limits: &EdgeLimits,
+        max_payload: u32,
     ) -> Result<ReadRequest, ReadError> {
         let tail_selected = self.tail == Some(true);
         let selectors = usize::from(self.after.is_some())
@@ -869,10 +872,11 @@ impl ReadRequestPayload {
             Some(n) => n.min(limits.max_read_batch),
             None => limits.default_read_batch,
         };
+        let effective_max_bytes = limits.effective_max_read_bytes(max_payload);
         let max_bytes = match self.max_bytes {
             Some(0) => return Err(ReadError::InvalidRequest),
-            Some(n) => n.min(limits.max_read_bytes),
-            None => limits.default_read_bytes,
+            Some(n) => n.min(effective_max_bytes),
+            None => limits.effective_default_read_bytes(max_payload),
         };
         let wait_ms = self.wait_ms.unwrap_or(0).min(limits.max_read_wait_ms);
 
@@ -956,27 +960,59 @@ mod tests {
     fn read_request_payload_rejects_conflicting_selectors_and_zero_limits() {
         let queue = QueueName::new("orders").expect("valid");
         let limits = EdgeLimits::default();
+        let max_payload = 1024 * 1024;
 
-        let empty = ReadRequestPayload::parse_and_validate(b"", queue.clone(), &limits)
-            .expect("empty defaults");
+        let empty =
+            ReadRequestPayload::parse_and_validate(b"", queue.clone(), &limits, max_payload)
+                .expect("empty defaults");
         assert_eq!(empty.start, ReadStart::Oldest);
         assert_eq!(empty.max_items, limits.default_read_batch);
+        assert_eq!(
+            empty.max_bytes,
+            limits.effective_default_read_bytes(max_payload)
+        );
+        assert!(empty.max_bytes > u64::from(max_payload) + limits.max_header_bytes as u64);
+
+        // Explicit caller limit stays verbatim (within the server cap).
+        let explicit = ReadRequestPayload::parse_and_validate(
+            br#"{"max_bytes":1048576}"#,
+            queue.clone(),
+            &limits,
+            max_payload,
+        )
+        .expect("explicit limit");
+        assert_eq!(explicit.max_bytes, 1_048_576);
+
+        // Server default and cap grow automatically with active max_payload and max_header_bytes.
+        let big_limits = EdgeLimits {
+            max_header_bytes: 64 * 1024,
+            ..EdgeLimits::default()
+        };
+        let big_payload = 8 * 1024 * 1024;
+        let scaled =
+            ReadRequestPayload::parse_and_validate(b"{}", queue.clone(), &big_limits, big_payload)
+                .expect("scaled defaults");
+        assert_eq!(
+            scaled.max_bytes,
+            big_limits.effective_default_read_bytes(big_payload)
+        );
+        assert!(scaled.max_bytes > u64::from(big_payload) + 64 * 1024);
 
         let both = br#"{"tail":true,"start_time":"2026-01-01T00:00:00Z"}"#;
         assert_eq!(
-            ReadRequestPayload::parse_and_validate(both, queue.clone(), &limits),
+            ReadRequestPayload::parse_and_validate(both, queue.clone(), &limits, max_payload),
             Err(ReadError::InvalidRequest)
         );
 
         let zero_batch = br#"{"batch":0}"#;
         assert_eq!(
-            ReadRequestPayload::parse_and_validate(zero_batch, queue.clone(), &limits),
+            ReadRequestPayload::parse_and_validate(zero_batch, queue.clone(), &limits, max_payload),
             Err(ReadError::InvalidRequest)
         );
 
         let bad_cursor = br#"{"after":"not-a-cursor"}"#;
         assert_eq!(
-            ReadRequestPayload::parse_and_validate(bad_cursor, queue, &limits),
+            ReadRequestPayload::parse_and_validate(bad_cursor, queue, &limits, max_payload),
             Err(ReadError::InvalidCursor)
         );
     }

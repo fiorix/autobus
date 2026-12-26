@@ -29,7 +29,7 @@ use crate::events::join_applied;
 use crate::files::Files;
 use crate::log::{Contents, Log, MAX_RECORD, OpenError};
 use crate::machine::{Registry, SnapshotError, founding, read_proposal};
-use crate::metrics::{Counted, Numbers, Repeated};
+use crate::metrics::{Counted, Numbers};
 use crate::peer::Outbox;
 use crate::record::{Fate, Settled};
 use crate::relay::{Carried, Errands, Name};
@@ -699,11 +699,9 @@ impl<F: Files> Engine<F> {
             log_bytes,
             snapshot_bytes,
             counted: self.counted.clone(),
-            repeated: Repeated {
-                leader_slow: consensus.hedged,
-                leader_silent: consensus.forward_resends,
-                ..self.errands.repeated()
-            },
+            repeated: self.errands.repeated(),
+            leader_slow: consensus.hedged,
+            leader_silent: consensus.forward_resends,
             voters: view.map_or(0, |view| view.cluster.voters.len() as u64),
             heard: view.map_or(0, |view| self.voters_heard(view) as u64),
             votes: self.replica.is_member(),
@@ -1299,12 +1297,14 @@ impl<F: Files> Engine<F> {
     fn write(&mut self) -> io::Result<()> {
         let records = std::mem::take(&mut self.writes.records);
         if let Some(snapshot) = self.writes.replace.take() {
+            let began = Instant::now();
             let checkpoint = Checkpoint {
                 state: snapshot.state,
                 core: snapshot.core,
                 records,
             };
             self.log.replace(&checkpoint.to_bytes())?;
+            self.counted.replaces.observe(began.elapsed());
         } else {
             for batch in batches(&records) {
                 let began = Instant::now();
