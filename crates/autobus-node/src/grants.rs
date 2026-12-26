@@ -6,20 +6,23 @@
 //! removes the file once the registry has it on record: the key can be
 //! revoked later, and must not come back with a start after that.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
-use autobus_core::id::{ClientKey, ClusterId, NodeId};
+use autobus_core::id::{ClientKey, ClusterId, GenerationId, NodeId};
 use autobus_nats::nkey::{decode_user_public_key, encode_user_public_key};
 use autobus_nats::peer::{NodeSigner, verify_node_signature};
 use serde::{Deserialize, Serialize};
 
-use crate::daemon::{Error, failed, hex, random, sync_dir, write_private};
+use crate::daemon::{Error, failed, hex, random, replace, sync_dir};
 
 const GRANTS_DIR: &str = "grants";
 const SUFFIX: &str = "json";
+// Not a grant yet: nobody reads it.
+const STAGED: &str = "grant.tmp";
 const FORMAT: u32 = 1;
 const DOMAIN: &[u8] = b"autobus-grant-v1\0";
 
@@ -34,6 +37,7 @@ pub(crate) struct Grant {
 /// The node that vouches for a grant.
 pub(crate) struct Voucher<'a> {
     pub(crate) cluster: ClusterId,
+    pub(crate) generation: GenerationId,
     pub(crate) node: NodeId,
     pub(crate) signer: &'a NodeSigner,
 }
@@ -48,10 +52,12 @@ struct GrantFile {
 
 impl Voucher<'_> {
     // What the node signs. A file that is copied to another node, or kept
-    // from another cluster, does not fit there.
+    // from another cluster, does not fit there. Neither does one from before
+    // a recovery of the cluster, which may not know that it was used.
     fn message(&self, id: &[u8; 16], key: ClientKey) -> Vec<u8> {
         let node = self.node.0.to_be_bytes();
-        [DOMAIN, &self.cluster.0, &node, id, &key.0].concat()
+        let place = [DOMAIN, &self.cluster.0, &self.generation.0, &node].concat();
+        [&place, &id[..], &key.0].concat()
     }
 
     /// Puts `key` into the metadata directory `meta` for the next start. A
@@ -80,12 +86,12 @@ impl Voucher<'_> {
         let path = dir.join(&file.grant_id).with_extension(SUFFIX);
         let text = serde_json::to_vec_pretty(&file);
         let text = text.map_err(|error| failed("write", &path, error))?;
-        write_private(&path, &text)?;
+        replace(&dir.join(STAGED), &path, &text)?;
         Ok(Grant { id, key, path })
     }
 
     /// The keys that wait below `meta`, and what is wrong with files that
-    /// this node did not write, or not to their end. Those stay where they are.
+    /// this node did not write. Those stay where they are.
     pub(crate) fn read(&self, meta: &Path) -> Result<(Vec<Grant>, Vec<Error>), Error> {
         let dir = meta.join(GRANTS_DIR);
         let (mut grants, mut wrong) = (Vec::new(), Vec::new());
@@ -114,6 +120,10 @@ impl Voucher<'_> {
             return Err(format!("unsupported format {}", file.format));
         }
         let id = unhex(&file.grant_id).ok_or("its ID is not one")?;
+        // Who removes a grant that was used removes this file, and no copy.
+        if path.file_stem() != Some(OsStr::new(&hex(&id))) {
+            return Err("it does not have the name of its ID".to_owned());
+        }
         let key = decode_user_public_key(&file.pubkey).map_err(|error| error.to_string())?;
         let signature = unhex(&file.signature).ok_or("its signature is not one")?;
         verify_node_signature(self.signer.node_key(), &self.message(&id, key), &signature)
@@ -171,6 +181,7 @@ mod tests {
         let signer = NodeSigner::generate();
         let voucher = Voucher {
             cluster: ClusterId([7; 16]),
+            generation: GenerationId([1; 16]),
             node: NodeId(3),
             signer: &signer,
         };
@@ -196,12 +207,13 @@ mod tests {
     fn a_file_that_the_node_did_not_sign_for_itself_is_left_alone() {
         let meta = Scratch::new("strange");
         let (signer, other) = (NodeSigner::generate(), NodeSigner::generate());
-        let voucher = |cluster, node, signer| Voucher {
+        let voucher = |cluster, generation, node, signer| Voucher {
             cluster: ClusterId([cluster; 16]),
+            generation: GenerationId([generation; 16]),
             node: NodeId(node),
             signer,
         };
-        let grant = voucher(7, 3, &signer).write(&meta.0, some_key());
+        let grant = voucher(7, 1, 3, &signer).write(&meta.0, some_key());
         let grant = grant.expect("written");
         let whole = fs::read_to_string(&grant.path).expect("read");
         let refused = |voucher: Voucher<'_>, why: &str| {
@@ -213,18 +225,19 @@ mod tests {
             assert!(wrong.to_string().contains(why), "{why}: {wrong}");
         };
         for strange in [
-            voucher(8, 3, &signer),
-            voucher(7, 4, &signer),
-            voucher(7, 3, &other),
+            voucher(8, 1, 3, &signer),
+            voucher(7, 2, 3, &signer),
+            voucher(7, 1, 4, &signer),
+            voucher(7, 1, 3, &other),
         ] {
             refused(strange, "did not sign");
         }
-        // Another key or another ID under the same signature.
+        // Another key under the same signature, and other faults.
         let key = encode_user_public_key(grant.key);
         let id = hex(&grant.id);
         for (from, to, why) in [
             (&*key, &*encode_user_public_key(some_key()), "did not sign"),
-            (&id, &hex(&[9; 16]), "did not sign"),
+            (&id, &hex(&[9; 16]), "the name of its ID"),
             (&id, "9", "its ID"),
             ("\"format\": 1", "\"format\": 2", "unsupported format 2"),
             (&whole[40..], "", "EOF"),
@@ -232,10 +245,27 @@ mod tests {
             let changed = whole.replacen(from, to, 1);
             assert_ne!(changed, whole);
             fs::write(&grant.path, changed).expect("written");
-            refused(voucher(7, 3, &signer), why);
+            refused(voucher(7, 1, 3, &signer), why);
         }
-        fs::write(&grant.path, whole).expect("written");
-        let (waiting, wrong) = voucher(7, 3, &signer).read(&meta.0).expect("read");
-        assert_eq!((waiting, wrong.len()), (vec![grant], 0));
+        // Another ID under the same signature, with the name that fits.
+        let renamed = grant
+            .path
+            .with_file_name(hex(&[9; 16]))
+            .with_extension(SUFFIX);
+        let changed = whole.replacen(&id, &hex(&[9; 16]), 1);
+        fs::remove_file(&grant.path).expect("removed");
+        fs::write(&renamed, changed).expect("written");
+        refused(voucher(7, 1, 3, &signer), "did not sign");
+        fs::remove_file(&renamed).expect("removed");
+
+        // A copy beside it is no second grant, and neither is what a run
+        // left that was cut off.
+        fs::write(&grant.path, &whole).expect("written");
+        fs::write(grant.path.with_file_name("copy.json"), &whole).expect("written");
+        fs::write(grant.path.with_file_name(STAGED), &whole[..40]).expect("written");
+        let (waiting, wrong) = voucher(7, 1, 3, &signer).read(&meta.0).expect("read");
+        assert_eq!((waiting, wrong.len()), (vec![grant], 1));
+        let next = voucher(7, 1, 3, &signer).write(&meta.0, some_key());
+        next.expect("written");
     }
 }

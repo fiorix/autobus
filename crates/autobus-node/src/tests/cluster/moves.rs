@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use autobus_core::id::{ClientKey, NodeKey, ShardId};
 use autobus_core::ingress::AdminError;
-use autobus_core::registry::{Concern, NodeChange, NodeState, Rejected, SettingsChange};
+use autobus_core::registry::{Concern, NodeChange, Rejected, SettingsChange};
 
 use super::*;
 use crate::host::{Dial, Reached, reach_all_but};
@@ -100,6 +100,28 @@ impl Cluster {
         }
     }
 
+    fn remove_of(&self, node: u64) -> Command {
+        Command::Remove {
+            by: ADMIN,
+            node: NodeId(node),
+            expect: self.view().nodes[&NodeId(node)].changed,
+            force: false,
+        }
+    }
+
+    // A node that may be removed: it votes no more or never did, takes no
+    // seats, and enough others are left.
+    fn removable(&self) -> Option<u64> {
+        let left = self.in_service();
+        let view = self.view();
+        let takes_none = |node: &u64| {
+            let state = view.nodes[&NodeId(*node)].state;
+            matches!(state, NodeState::Draining | NodeState::Blocked)
+        };
+        let mut others = left.iter().copied().filter(|node| *node > VOTERS as u64);
+        others.find(takes_none).filter(|_| left.len() > VOTERS + 1)
+    }
+
     fn rebalance(&self) -> Command {
         let last = self.view().cluster.rebalance;
         Command::Rebalance {
@@ -127,7 +149,7 @@ impl Cluster {
         let node = 1 + dice.roll(self.members.len() as u64);
         let view = self.view();
         let blocked = self.blocked();
-        let command = match dice.roll(21) {
+        let command = match dice.roll(24) {
             0..=3 => self.drain_of(node, dice.roll(4) == 0),
             4..=6 => self.undrain_of(node),
             12 | 13 => self.block_of(node),
@@ -146,7 +168,13 @@ impl Cluster {
                 }
                 self.update_of(node, change)
             }
-            19.. => self.rebalance(),
+            19 | 20 => self.rebalance(),
+            21.. if let Some(node) = self.removable() => {
+                let mut log = self.log.borrow_mut();
+                log.registry.set_voters_hold_all(NodeId(through), true);
+                drop(log);
+                self.remove_of(node)
+            }
             kind => {
                 let change = match kind {
                     7 => SettingsChange {
@@ -231,7 +259,7 @@ impl Cluster {
             self.members[node as usize - 1].disk.set_full(false);
         }
         self.pass(1_000);
-        for node in self.nodes() {
+        for node in self.in_service() {
             self.insist(|cluster| {
                 let change = NodeChange {
                     weight: Some(1),
@@ -241,7 +269,7 @@ impl Cluster {
                 cluster.update_of(node, change)
             });
         }
-        for node in self.nodes() {
+        for node in self.in_service() {
             if self.view().has_place() {
                 break;
             }
@@ -264,8 +292,11 @@ impl Cluster {
         for (id, node) in view.nodes.iter() {
             assert!(!node.full, "seed {seed}: node {id:?}");
             let left = self.seats(id.0);
-            let drains = node.state == NodeState::Draining;
-            assert!(!drains || left == 0, "seed {seed}: {left} on node {id:?}");
+            let takes_none = matches!(node.state, NodeState::Draining | NodeState::Removed);
+            assert!(
+                !takes_none || left == 0,
+                "seed {seed}: {left} on node {id:?}"
+            );
         }
     }
 }
@@ -516,6 +547,46 @@ fn a_scan_for_message_ids_waits_for_holders_that_come_back() {
 }
 
 #[test]
+fn a_scan_for_message_ids_goes_elsewhere_when_a_disk_is_slow() {
+    let mut cluster = Cluster::strict(4);
+    let first = cluster.publish(1, "orders", Some("a"));
+    assert_eq!(first, Ok((1, 1, false)));
+    for _ in 0..3 {
+        cluster.pass(1_000);
+    }
+    let view = cluster.view();
+    let epoch = view.shard(shard_of(&queue("orders"), SHARDS));
+    let members = &epoch
+        .and_then(|shard| shard.current())
+        .expect("one")
+        .replicas;
+    let others: Vec<u64> = members.iter().map(|member| member.node.0).collect();
+    let old = cluster.sequencer("orders").expect("an epoch");
+    // Whoever is next begins with what is on its own disk.
+    let next: Vec<u64> = others.into_iter().filter(|node| *node != old).collect();
+    cluster.core(next[0]).store_mut().hold_ids = true;
+    cluster.leave(old, &mut BTreeMap::new());
+    for _ in 0..100 {
+        if cluster.sequencer("orders") != Some(old) {
+            break;
+        }
+        cluster.pass(100);
+    }
+    assert_eq!(cluster.sequencer("orders"), Some(next[0]));
+    let again = |cluster: &mut Cluster| cluster.publish(next[0], "orders", Some("a"));
+    for _ in 0..19 {
+        cluster.pass(100);
+        assert_eq!(again(&mut cluster), Err(PublishError::IdNotReady));
+    }
+    cluster.pass(200);
+    assert_eq!(again(&mut cluster), Ok((1, 1, true)));
+    // What its own disk had to say comes now, and changes nothing.
+    cluster.core(next[0]).store_mut().hold_ids = false;
+    cluster.pass(100);
+    assert_eq!(again(&mut cluster), Ok((1, 1, true)));
+}
+
+#[test]
 fn a_blocked_node_takes_nobody_until_it_is_let_in_again() {
     let mut cluster = Cluster::strict(5);
     cluster.publish(1, "orders", Some("a")).expect("taken");
@@ -667,6 +738,51 @@ fn the_removal_of_a_voter_is_not_even_proposed() {
         assert_eq!(refused, Ok(Err(Rejected::StillVotes)));
         assert_eq!(cluster.view().applied, before);
     }
+    // Somebody who may not ask learns nothing of either.
+    let other = ClientKey([8; 32]);
+    let Command::Remove {
+        node,
+        expect,
+        force,
+        ..
+    } = remove
+    else {
+        unreachable!("it is one");
+    };
+    let theirs = Command::Remove {
+        by: other,
+        node,
+        expect,
+        force,
+    };
+    for hold_all in [false, true] {
+        all(hold_all);
+        cluster.settle();
+        cluster.core(2).admin(53, other, theirs.clone());
+        cluster.settle();
+        let answers = cluster.core(2).take_answers();
+        let [(53, Answer::Outcome(refused))] = &answers[..] else {
+            panic!("{answers:?}");
+        };
+        assert_eq!(*refused, Ok(Err(Rejected::NotPermitted)));
+    }
+}
+
+#[test]
+fn clients_are_sent_to_no_node_that_takes_none() {
+    let mut view = (*Cluster::of(4).view()).clone();
+    let states = [
+        NodeState::Active,
+        NodeState::Draining,
+        NodeState::Blocked,
+        NodeState::Removed,
+    ];
+    for (node, state) in Arc::make_mut(&mut view.nodes).values_mut().zip(states) {
+        node.url = node.url.replace("https", "wss");
+        node.state = state;
+    }
+    let urls = crate::daemon::connect_urls(&view);
+    assert_eq!(urls, ["node-1.test:443", "node-2.test:443"]);
 }
 
 #[test]

@@ -8,11 +8,18 @@
 //! after it is, however far later epochs have advanced. The current epoch
 //! is readable through the commit this node knows. What is trimmed is told
 //! of as one gap, whatever was in it.
+//!
+//! A cluster that lost most of its voters goes on in a new generation, and
+//! what the old one still did then, nobody knows. So every shard has a gap
+//! between the two, also one that seems to have lost nothing.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use autobus_core::id::{Epoch, EpochKey, GenerationId, Offset, Slot};
-use autobus_core::ingress::{Gap, GapKind, ReadBatch, ReadError, ReadItem, ReadRequest, ReadStart};
+use autobus_core::ingress::{
+    Gap, GapKind, GapReason, ReadBatch, ReadError, ReadItem, ReadRequest, ReadStart,
+};
 use autobus_core::position::Cursor;
 use autobus_core::range::LossRange;
 use autobus_core::registry::{EpochView, Phase, RegistryView, ShardView};
@@ -54,6 +61,8 @@ pub enum Step {
 #[derive(Debug)]
 pub struct Reader {
     request: ReadRequest,
+    // Those of the cluster, oldest first. None is added while a node runs.
+    generations: Vec<GenerationId>,
     // Where the scan stands. Everything through it is delivered, reported
     // as a gap or proven not to match.
     at: Cursor,
@@ -126,25 +135,21 @@ impl Reader {
         shard: &ShardView,
         open_committed: Offset,
     ) -> Result<Self, ReadError> {
-        let oldest = match (shard.trim, shard.epochs.first()) {
-            // Right after what is trimmed, which is no gap for a reader
-            // that asks for what there is.
-            (Some(trim), _) => trim,
-            (None, Some(first)) => start_of(first),
-            // Nothing was ever assigned: the entry of the active generation.
-            (None, None) => {
-                Cursor::GenerationStart(view.active_generation().ok_or(ReadError::Unavailable)?)
-            }
+        let generations = view.cluster.generations.clone();
+        let (Some(first), Some(active)) = (generations.first(), generations.last()) else {
+            return Err(ReadError::Unavailable);
         };
+        let entry = Cursor::GenerationStart(*first);
+        // Right after what is trimmed, which is no gap for a reader that
+        // asks for what there is.
+        let oldest = shard.trim.unwrap_or(entry);
+        let tip = release_tip(shard, *active, open_committed);
         let (at, since_ms) = match request.start {
             ReadStart::Oldest => (oldest, None),
             // In front of what is trimmed. The first step looks whether
             // anything the read asks for can have been there.
-            ReadStart::Time(ms) => {
-                let trimmed = shard.trim.map(|trim| trim.generation());
-                (trimmed.map_or(oldest, Cursor::GenerationStart), Some(ms))
-            }
-            ReadStart::Tail => (release_tip(shard, open_committed).unwrap_or(oldest), None),
+            ReadStart::Time(ms) => (entry, Some(ms)),
+            ReadStart::Tail => (tip, None),
             ReadStart::After(cursor) => {
                 check_cursor(view, shard, &cursor)?;
                 (cursor, None)
@@ -153,9 +158,9 @@ impl Reader {
         if request.max_items == 0 {
             return Err(ReadError::InvalidRequest);
         }
-        let seek_until = since_ms.and_then(|_| release_tip(shard, open_committed));
         Ok(Self {
             request,
+            generations,
             at,
             items: Vec::new(),
             bytes: 0,
@@ -165,7 +170,7 @@ impl Reader {
             local: BTreeMap::new(),
             start: at,
             start_since_ms: since_ms,
-            seek_until,
+            seek_until: since_ms.map(|_| tip),
             seen: BTreeMap::new(),
             restarts: 0,
             pages: 0,
@@ -209,26 +214,35 @@ impl Reader {
             if self.items.len() >= self.request.max_items as usize {
                 return Step::Done(Ok(self.batch()));
             }
-            // The floor can pass a read that is under way. What it has by
-            // then was released and stays in the batch.
+            // A read that still looks for its starting time has missed
+            // nothing of what is trimmed if all of that is older.
             if let Some(trim) = shard.trim
-                && is_before(shard, self.at, trim)
+                && self.since_ms.is_some_and(|ms| ms > shard.trim_ms)
+                && self.is_before(self.at, trim)
             {
                 self.at = trim;
                 self.stalled = false;
-                // A read that still looks for its starting time has missed
-                // only what is not older than that.
-                if self.since_ms.is_none_or(|ms| ms <= shard.trim_ms) {
-                    self.items.push(ReadItem::Gap(Gap {
-                        kind: GapKind::Trimmed,
-                        next_after: trim,
-                        reason: None,
-                    }));
-                }
+                continue;
+            }
+            // The floor can pass a read that is under way. What it has by
+            // then was released and stays in the batch.
+            if let Some(trim) = shard.trimmed_in(self.at.generation())
+                && self.at < trim
+            {
+                self.at = trim;
+                self.stalled = false;
+                self.items.push(ReadItem::Gap(Gap {
+                    kind: GapKind::Trimmed,
+                    next_after: trim,
+                    reason: None,
+                }));
                 continue;
             }
             // Bring the cursor into the form "after an offset of an epoch".
             let Some((index, offset, cursor)) = locate(shard, self.at) else {
+                if self.enter_next_generation(shard) {
+                    continue;
+                }
                 return Step::Idle;
             };
             // Release follows log order: nothing after the first epoch
@@ -267,8 +281,9 @@ impl Reader {
                         }));
                         continue;
                     }
-                    match shard.epochs.get(index + 1) {
+                    match next_in_generation(shard, index) {
                         Some(next) => self.at = start_of(next),
+                        None if self.enter_next_generation(shard) => {}
                         None => return Step::Idle,
                     }
                 }
@@ -286,7 +301,7 @@ impl Reader {
                     if self.stalled {
                         return Step::Idle;
                     }
-                    if self.pages >= MAX_PAGES && !self.seeking(shard) {
+                    if self.pages >= MAX_PAGES && !self.seeking() {
                         return Step::Done(Ok(self.batch()));
                     }
                     return Step::Read(ReadOp {
@@ -313,14 +328,46 @@ impl Reader {
 
     // Whether the read is still searching for its starting time within
     // what was released when it began.
-    fn seeking(&self, shard: &ShardView) -> bool {
+    fn seeking(&self) -> bool {
         let (Some(_), Some(tip)) = (self.since_ms, self.seek_until) else {
             return false;
         };
-        match (place(shard, self.at), place(shard, tip)) {
-            (Some(at), Some(tip)) => at < tip,
-            _ => false,
+        self.is_before(self.at, tip)
+    }
+
+    // Whether `a` stands before `b` in the history of the cluster.
+    fn is_before(&self, a: Cursor, b: Cursor) -> bool {
+        let place = |cursor: Cursor| {
+            let generation = cursor.generation();
+            self.generations.iter().position(|g| *g == generation)
+        };
+        a.partial_cmp(&b)
+            .map_or_else(|| place(a) < place(b), Ordering::is_lt)
+    }
+
+    // Reports the gap at the end of the generation that the read stands in.
+    // Returns whether there was one to report: not in the active generation,
+    // and not before all that came earlier is recovered.
+    fn enter_next_generation(&mut self, shard: &ShardView) -> bool {
+        let generation = self.at.generation();
+        let mut later = self.generations.iter().skip_while(|g| **g != generation);
+        let Some(next) = later.nth(1) else {
+            return false;
+        };
+        let next_after = Cursor::GenerationStart(*next);
+        if first_unrecovered(shard)
+            .is_some_and(|barrier| self.is_before(start_of(&shard.epochs[barrier]), next_after))
+        {
+            return false;
         }
+        self.at = next_after;
+        self.stalled = false;
+        self.items.push(ReadItem::Gap(Gap {
+            kind: GapKind::Loss,
+            next_after,
+            reason: Some(GapReason::ClusterRecovery),
+        }));
+        true
     }
 
     // Whether everything the batch covered still agrees with `shard`.
@@ -346,9 +393,14 @@ impl Reader {
         }
         // An epoch that is trimmed by now contradicts nothing. Any other
         // that is no longer held does.
-        let floor = shard.floor();
+        let first = shard.epochs.first().map(|epoch| start_of(epoch));
         let gone = |key: &EpochKey| {
-            floor.is_some_and(|floor| floor.generation == key.generation && key.epoch < floor.epoch)
+            let start = Cursor::At {
+                generation: key.generation,
+                epoch: key.epoch,
+                offset: Offset::ZERO,
+            };
+            first.is_some_and(|first| self.is_before(start, first))
         };
         found + self.seen.keys().filter(|key| gone(key)).count() == self.seen.len()
     }
@@ -536,79 +588,42 @@ fn decision_of(epoch: &EpochView) -> Option<(Slot, u32)> {
         .map(|decision| (decision.decided_at, decision.version))
 }
 
-// Where a cursor stands in the history of `shard`, for comparing two of
-// them: the index of its epoch and its offset, the end of an epoch last.
-fn place(shard: &ShardView, cursor: Cursor) -> Option<(usize, u64)> {
-    match cursor {
-        Cursor::At {
-            generation,
-            epoch,
-            offset,
-        } => Some((position(shard, generation, epoch)?, offset.get())),
-        Cursor::GenerationStart(generation) => {
-            let first = shard
-                .epochs
-                .iter()
-                .position(|e| e.key.generation == generation)?;
-            Some((first, 0))
-        }
-        Cursor::EpochEnd { generation, epoch } => {
-            Some((position(shard, generation, epoch)?, u64::MAX))
-        }
-    }
-}
-
-// Whether a reader at `cursor` has yet to hear of what is trimmed, which
-// ends at `trim`. Everything after that is retained, so a generation of
-// which nothing is lies before it.
-fn is_before(shard: &ShardView, cursor: Cursor, trim: Cursor) -> bool {
-    match cursor.partial_cmp(&trim) {
-        Some(order) => order.is_lt(),
-        None => {
-            let generation = cursor.generation();
-            !shard.epochs.iter().any(|e| e.key.generation == generation)
-        }
-    }
-}
-
 // The epoch a cursor stands in, the offset it stands after, and the same
 // place as a cursor of that epoch. `None` when the cursor points past
-// everything the shard holds.
+// everything the shard holds of its generation.
 //
 // The cursor of a trimmed epoch stands in front of the oldest that is
 // left: had it missed anything it would have been told so.
 fn locate(shard: &ShardView, cursor: Cursor) -> Option<(usize, Offset, Cursor)> {
-    let floor = shard.floor()?;
-    let entry = Cursor::At {
-        generation: floor.generation,
-        epoch: floor.epoch,
-        offset: floor.offset,
-    };
+    let generation = cursor.generation();
+    let first = shard
+        .epochs
+        .iter()
+        .position(|epoch| epoch.key.generation == generation)?;
+    let oldest = &shard.epochs[first];
+    let entry = at(oldest, oldest.floor);
     if cursor < entry {
-        return Some((0, floor.offset, entry));
+        return Some((first, oldest.floor, entry));
     }
     match cursor {
-        Cursor::At {
-            generation,
-            epoch,
-            offset,
-        } => {
-            let index = position(shard, generation, epoch)?;
-            Some((index, offset, cursor))
+        // In front of every epoch, which is dealt with above.
+        Cursor::GenerationStart(_) => None,
+        Cursor::At { epoch, offset, .. } => {
+            Some((position(shard, generation, epoch)?, offset, cursor))
         }
-        Cursor::GenerationStart(generation) => {
-            let index = shard
-                .epochs
-                .iter()
-                .position(|e| e.key.generation == generation)?;
-            Some((index, Offset::ZERO, start_of(&shard.epochs[index])))
-        }
-        Cursor::EpochEnd { generation, epoch } => {
+        Cursor::EpochEnd { epoch, .. } => {
             let index = position(shard, generation, epoch)?;
-            let next = shard.epochs.get(index + 1)?;
+            let next = next_in_generation(shard, index)?;
             Some((index + 1, Offset::ZERO, start_of(next)))
         }
     }
+}
+
+// The epoch after the one at `index`, unless a new generation begins there.
+fn next_in_generation(shard: &ShardView, index: usize) -> Option<&EpochView> {
+    let generation = shard.epochs[index].key.generation;
+    let next = shard.epochs.get(index + 1)?;
+    (next.key.generation == generation).then_some(next)
 }
 
 fn position(shard: &ShardView, generation: GenerationId, epoch: Epoch) -> Option<usize> {
@@ -642,7 +657,7 @@ fn first_unrecovered(shard: &ShardView) -> Option<usize> {
 // its proven commit, capped at the end once that is fixed, and never into
 // a declared loss. The gap for a loss is reported only after recovery, so
 // a reader waits in front of it rather than being served stale bytes.
-fn unrecovered_limit(epoch: &EpochView) -> Offset {
+pub(crate) fn unrecovered_limit(epoch: &EpochView) -> Offset {
     let Some(decision) = &epoch.decision else {
         return epoch.committed_prefix;
     };
@@ -660,28 +675,30 @@ fn unrecovered_limit(epoch: &EpochView) -> Offset {
 }
 
 // The cursor after everything released: where a read of the tail starts.
-fn release_tip(shard: &ShardView, open_committed: Offset) -> Option<Cursor> {
-    let mut tip = None;
+fn release_tip(shard: &ShardView, active: GenerationId, open_committed: Offset) -> Cursor {
+    // Nothing of the active generation is there, so what is released ends
+    // with the gap in front of it.
+    let mut tip = Cursor::GenerationStart(active);
     for epoch in &shard.epochs {
-        match epoch.phase {
-            Phase::Recovered => {
-                let decision = epoch.decision.as_ref()?;
+        match (epoch.phase, &epoch.decision) {
+            (Phase::Recovered, _) if epoch.key.generation != active => {}
+            (Phase::Recovered, Some(decision)) => {
                 let tail_lost = decision.losses.iter().any(|loss| loss.last().is_none());
-                tip = Some(if tail_lost {
+                tip = if tail_lost {
                     Cursor::EpochEnd {
                         generation: epoch.key.generation,
                         epoch: epoch.key.epoch,
                     }
                 } else {
                     at(epoch, decision.end)
-                });
+                };
             }
-            Phase::Open if shard.current == Some(epoch.key) => {
+            (Phase::Open, _) if shard.current == Some(epoch.key) => {
                 // This node can know of the floor and not yet of the commit
                 // above it.
-                return Some(at(epoch, open_committed.max(epoch.floor)));
+                return at(epoch, open_committed.max(epoch.floor));
             }
-            _ => return Some(at(epoch, unrecovered_limit(epoch))),
+            _ => return at(epoch, unrecovered_limit(epoch)),
         }
     }
     tip
@@ -709,7 +726,8 @@ fn check_cursor(view: &RegistryView, shard: &ShardView, cursor: &Cursor) -> Resu
     }
     let Some(index) = position(shard, generation, epoch) else {
         // Below what is retained: the read begins with a gap, if it missed
-        // anything at all.
+        // anything at all. In an earlier generation it can also be above
+        // all that is known of that. The gap after it is then what it missed.
         return Ok(());
     };
     let found = &shard.epochs[index];
@@ -719,6 +737,9 @@ fn check_cursor(view: &RegistryView, shard: &ShardView, cursor: &Cursor) -> Resu
         .filter(|_| found.phase == Phase::Recovered);
     let tail_lost = decision.is_some_and(|d| d.losses.iter().any(|loss| loss.last().is_none()));
     match (offset, decision) {
+        // The decision that this one goes back to can be among what the
+        // cluster has forgotten. The next one tells.
+        (None, None) if !active => Ok(()),
         // The cursor after an unknown tail exists only once the epoch is
         // recovered with one.
         (None, _) if !tail_lost => Err(ReadError::InvalidCursor),
@@ -734,7 +755,7 @@ fn check_cursor(view: &RegistryView, shard: &ShardView, cursor: &Cursor) -> Resu
 mod tests {
     use std::sync::Arc;
 
-    use autobus_core::id::Slot;
+    use autobus_core::id::{Member, Slot};
     use autobus_core::range::OffsetRange;
     use autobus_core::registry::Decision;
     use autobus_core::store::{Append, LocalStore, Started, StoreOp, StoreReply};
@@ -1977,5 +1998,346 @@ mod tests {
             reader.step(shard, offset(committed), MonoTime::ZERO),
             Step::Read(_)
         ));
+    }
+
+    // The generation that took over from `generation()`.
+    fn next_generation() -> GenerationId {
+        GenerationId([0x05; 16])
+    }
+
+    // The same place in the next generation.
+    fn later(key: EpochKey) -> EpochKey {
+        EpochKey {
+            generation: next_generation(),
+            ..key
+        }
+    }
+
+    fn later_cursor(text: &str) -> Cursor {
+        let cursor = format!("{}:{text}", next_generation());
+        cursor.parse().expect("cursor")
+    }
+
+    // A store with six records in epoch 1 of the first generation and four
+    // in epoch 1 of the next one.
+    fn filled_across() -> ModelStore {
+        let mut store = booted();
+        fill(&mut store, 1, 6);
+        let of_next = Member {
+            key: later(key(0, 1)),
+            ..member(1)
+        };
+        let records = (1..=4)
+            .map(|at| {
+                let name = if at % 2 == 1 { "orders" } else { "other" };
+                record(of_next.key, at, name, None)
+            })
+            .collect();
+        let append = StoreOp::Append(Append {
+            member: of_next,
+            required_slot: Slot(8),
+            records,
+            committed: Offset::ZERO,
+        });
+        store
+            .submit(append, MonoTime::ZERO)
+            .expect("append accepted");
+        store.settle();
+        while store.poll().is_some() {}
+        store
+    }
+
+    // What the cluster knows once a generation has taken over: `old` is what
+    // is left of the first one, and the next one has an open epoch if asked.
+    fn taken_over(old: Vec<EpochView>, is_open: bool) -> RegistryView {
+        let mut epochs = old;
+        if is_open {
+            let seq = incarnation(1, 5);
+            let mut open = epoch_view(1, seq, &[seq], 9, Phase::Open);
+            open.key = later(open.key);
+            epochs.push(open);
+        }
+        let mut view = (*view(13, epochs)).clone();
+        let mut cluster = (*view.cluster).clone();
+        cluster.generations = vec![generation(), next_generation()];
+        view.cluster = Arc::new(cluster);
+        view
+    }
+
+    // Epoch 1 of the first generation in `phase`, with six records.
+    fn old_epoch(phase: Phase, losses: Vec<LossRange>) -> EpochView {
+        let seq = incarnation(1, 5);
+        let mut old = epoch_view(1, seq, &[seq], 8, phase);
+        old.committed_prefix = offset(3);
+        old.decision = (phase == Phase::Recovered).then(|| Decision {
+            decided_at: Slot(12),
+            version: 0,
+            end: offset(6),
+            losses,
+            sources: Vec::new(),
+            retained_bytes: Some(0),
+        });
+        old
+    }
+
+    // Trims `view` through `trim`, whose newest record is from `trim_ms`.
+    fn trimmed_through(
+        mut view: RegistryView,
+        trim: Cursor,
+        trim_ms: u64,
+        floor: u64,
+    ) -> RegistryView {
+        let mut shard = (*view.shards[0]).clone();
+        shard.trim = Some(trim);
+        shard.trim_ms = trim_ms;
+        Arc::make_mut(&mut shard.epochs[0]).floor = offset(floor);
+        let mut shards = view.shards.to_vec();
+        shards[0] = Arc::new(shard);
+        view.shards = shards;
+        view
+    }
+
+    // What a read from `start` to the end gives. One item at a time gives
+    // the same, except from a time on: only the first of those reads knows
+    // of the time. Positions of the next generation carry a prime.
+    fn walk(view: &RegistryView, start: ReadStart) -> (Vec<String>, String) {
+        let name = |cursor: Cursor| {
+            let mark = if cursor.generation() == generation() {
+                ""
+            } else {
+                "'"
+            };
+            let text = cursor.to_string();
+            format!("{}{mark}", &text[GenerationId::TEXT_LEN + 1..])
+        };
+        let names = |batch: &ReadBatch| -> Vec<String> {
+            let items = batch.items.iter();
+            items
+                .map(|item| match item {
+                    ReadItem::Record(record) => name(record.position().cursor()),
+                    ReadItem::Gap(gap) => {
+                        let reason = gap.reason.map_or("", |_| " recovery");
+                        format!("{:?}{reason}>{}", gap.kind, name(gap.next_after))
+                    }
+                })
+                .collect()
+        };
+        let mut store = filled_across();
+        let whole = run(&mut store, view, 4, request(start, 100)).expect("batch");
+        if matches!(start, ReadStart::Time(_)) {
+            return (names(&whole), name(whole.next_after));
+        }
+        let (mut found, mut from) = (Vec::new(), start);
+        let end = loop {
+            let batch = run(&mut store, view, 4, request(from, 1)).expect("batch");
+            if batch.items.is_empty() {
+                break batch.next_after;
+            }
+            found.extend(names(&batch));
+            from = ReadStart::After(batch.next_after);
+        };
+        assert_eq!(names(&whole), found, "in one read and in many");
+        assert_eq!(whole.next_after, end);
+        (found, name(end))
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(ToString::to_string).collect()
+    }
+
+    const BOUNDARY: &str = "Loss recovery>0:0'";
+
+    #[test]
+    fn a_gap_lies_between_two_generations_whether_or_not_anything_is_lost() {
+        let view = taken_over(vec![old_epoch(Phase::Recovered, Vec::new())], true);
+        let rest = [BOUNDARY, "1:1'", "1:3'"];
+        let all = [&["1:1", "1:3", "1:5"][..], &rest].concat();
+        for (start, items) in [
+            (ReadStart::Oldest, &all[..]),
+            (ReadStart::Time(0), &all[..]),
+            (
+                ReadStart::After(Cursor::GenerationStart(generation())),
+                &all[..],
+            ),
+            (ReadStart::After(cursor("1:5")), &rest[..]),
+            (ReadStart::After(cursor("1:6")), &rest[..]),
+            // Of an epoch that the cluster has forgotten.
+            (ReadStart::After(cursor("267:5")), &rest[..]),
+            (ReadStart::After(cursor("267:end")), &rest[..]),
+            (ReadStart::After(later_cursor("0:0")), &rest[1..]),
+            (ReadStart::After(later_cursor("1:2")), &rest[2..]),
+            (ReadStart::Tail, &[]),
+        ] {
+            let expected = (strings(items), "1:4'".to_owned());
+            assert_eq!(walk(&view, start), expected, "{start:?}");
+        }
+        // In the active generation nothing is forgotten.
+        let shard = view.shard(autobus_core::id::ShardId(0)).expect("shard");
+        for ahead in ["2:5", "2:end", "1:end"] {
+            let start = ReadStart::After(later_cursor(ahead));
+            assert_eq!(
+                Reader::new(request(start, 1), &view, shard, offset(4)).err(),
+                Some(ReadError::InvalidCursor),
+                "{ahead}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shard_without_a_new_epoch_ends_with_the_gap() {
+        // One that never had an epoch may have had one that is forgotten.
+        let unused = taken_over(Vec::new(), false);
+        let unused_so_far = taken_over(Vec::new(), true);
+        let used = taken_over(vec![old_epoch(Phase::Recovered, Vec::new())], false);
+        for (view, items, end) in [
+            (&unused, &[BOUNDARY][..], "0:0'"),
+            (&unused_so_far, &[BOUNDARY, "1:1'", "1:3'"], "1:4'"),
+            (&used, &["1:1", "1:3", "1:5", BOUNDARY], "0:0'"),
+        ] {
+            assert_eq!(
+                walk(view, ReadStart::Oldest),
+                (strings(items), end.to_owned())
+            );
+            assert_eq!(
+                walk(view, ReadStart::Tail),
+                (Vec::new(), end.to_owned()),
+                "the tail is behind the gap"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_of_a_generation_is_released_before_the_one_before_it_is_recovered() {
+        for phase in [Phase::Closing, Phase::Fenced] {
+            let view = taken_over(vec![old_epoch(phase, Vec::new())], true);
+            for (start, items, end) in [
+                (ReadStart::Oldest, &["1:1", "1:3"][..], "1:3"),
+                (ReadStart::Tail, &[], "1:3"),
+                (ReadStart::After(cursor("1:5")), &[], "1:5"),
+                // Both can be of a time that the cluster has forgotten.
+                (ReadStart::After(cursor("1:end")), &[], "1:end"),
+                (ReadStart::After(cursor("267:5")), &[], "267:5"),
+                (ReadStart::After(later_cursor("0:0")), &[], "0:0'"),
+                (ReadStart::After(later_cursor("1:2")), &[], "1:2'"),
+            ] {
+                let expected = (strings(items), end.to_owned());
+                assert_eq!(walk(&view, start), expected, "{phase:?} {start:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_lost_end_of_the_last_old_epoch_is_a_gap_of_its_own() {
+        let lost = vec![LossRange::unknown_tail(offset(7)).expect("range")];
+        let view = taken_over(vec![old_epoch(Phase::Recovered, lost)], true);
+        let rest = strings(&["Loss>1:end", BOUNDARY, "1:1'", "1:3'"]);
+        let end = "1:4'".to_owned();
+        for (start, skipped) in [("1:5", 0), ("1:9", 0), ("1:end", 1)] {
+            let found = walk(&view, ReadStart::After(cursor(start)));
+            assert_eq!(found, (rest[skipped..].to_vec(), end.clone()), "{start}");
+        }
+    }
+
+    #[test]
+    fn what_is_trimmed_and_the_gap_between_generations_are_told_apart() {
+        const LATE: u64 = 1_800_000_000_000;
+        // All of the first generation is trimmed, and nothing of the next.
+        let view = trimmed_through(taken_over(Vec::new(), true), cursor("1:6"), LATE + 6, 0);
+        let rest = [BOUNDARY, "1:1'", "1:3'"];
+        let all = [&["Trimmed>1:6"][..], &rest].concat();
+        for (start, items) in [
+            (ReadStart::Oldest, &rest[..]),
+            (ReadStart::After(cursor("1:2")), &all[..]),
+            (ReadStart::After(cursor("1:6")), &rest[..]),
+            // The records of the next generation are stamped like those of
+            // the first, so none is new enough.
+            (ReadStart::Time(LATE + 6), &all[..2]),
+            (ReadStart::Time(LATE + 7), &[BOUNDARY]),
+        ] {
+            let expected = (strings(items), "1:4'".to_owned());
+            assert_eq!(walk(&view, start), expected, "{start:?}");
+        }
+
+        // Part of the next generation is trimmed as well.
+        let view = trimmed_through(
+            taken_over(Vec::new(), true),
+            later_cursor("1:2"),
+            LATE + 2,
+            2,
+        );
+        let all = [BOUNDARY, "Trimmed>1:2'", "1:3'"];
+        for (start, items) in [
+            (ReadStart::Oldest, &all[2..]),
+            (ReadStart::After(cursor("1:2")), &all[..]),
+            (ReadStart::After(later_cursor("0:0")), &all[1..]),
+            (ReadStart::Time(LATE + 2), &all[..]),
+            (ReadStart::Time(LATE + 3), &all[2..]),
+        ] {
+            let expected = (strings(items), "1:4'".to_owned());
+            assert_eq!(walk(&view, start), expected, "{start:?}");
+        }
+    }
+
+    #[test]
+    fn every_generation_in_between_has_its_gap() {
+        let mut view = taken_over(vec![old_epoch(Phase::Recovered, Vec::new())], true);
+        let mut cluster = (*view.cluster).clone();
+        cluster.generations.insert(1, GenerationId([0x77; 16]));
+        view.cluster = Arc::new(cluster);
+        let shard = view.shard(autobus_core::id::ShardId(0)).expect("shard");
+        let start = ReadStart::After(cursor("1:6"));
+        let mut reader = Reader::new(request(start, 2), &view, shard, offset(4)).expect("read");
+        let Step::Done(Ok(batch)) = reader.step(shard, offset(4), MonoTime::ZERO) else {
+            panic!("two gaps fill the batch");
+        };
+        let entries: Vec<_> = batch
+            .items
+            .iter()
+            .map(|item| match item {
+                ReadItem::Gap(gap) => gap.next_after,
+                ReadItem::Record(record) => panic!("{record:?}"),
+            })
+            .collect();
+        assert_eq!(
+            entries,
+            [GenerationId([0x77; 16]), next_generation()].map(Cursor::GenerationStart)
+        );
+    }
+
+    #[test]
+    fn a_read_goes_on_when_the_generation_that_it_came_through_is_trimmed() {
+        let before = taken_over(vec![old_epoch(Phase::Recovered, Vec::new())], true);
+        let after = trimmed_through(
+            taken_over(Vec::new(), true),
+            later_cursor("1:2"),
+            1_800_000_000_002,
+            2,
+        );
+        let id = autobus_core::id::ShardId(0);
+        let (before_shard, after_shard) = (
+            before.shard(id).expect("shard"),
+            after.shard(id).expect("shard"),
+        );
+        let mut store = filled_across();
+        let start = request(ReadStart::Oldest, 100);
+        let mut reader = Reader::new(start, &before, before_shard, offset(4)).expect("read");
+        let Step::Read(op) = reader.step(before_shard, offset(4), MonoTime::ZERO) else {
+            panic!("reads the old epoch");
+        };
+        let Ok(Started::Ready(StoreReply::Page(page))) =
+            store.submit(StoreOp::Read(op.clone()), MonoTime::ZERO)
+        else {
+            panic!("the model answers at once");
+        };
+        reader.on_page(before_shard, offset(4), &op, page);
+        let Step::Read(op) = reader.step(after_shard, offset(4), MonoTime::ZERO) else {
+            panic!("goes on in the next generation");
+        };
+        assert_eq!((op.key, op.after), (later(key(0, 1)), offset(2)));
+        let batch = reader.finish().expect("batch");
+        // The three records, the gap between the generations and what of the
+        // next one is trimmed.
+        assert_eq!(batch.items.len(), 5);
+        assert_eq!(batch.next_after, later_cursor("1:2"));
     }
 }

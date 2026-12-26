@@ -88,6 +88,7 @@ impl Dice {
 
 // A store beside a plain list of what can still be read of it.
 struct Rig {
+    cfg: Config,
     d: Memory,
     s: Store,
     dice: Dice,
@@ -128,12 +129,26 @@ impl Rig {
     fn new(seed: u64) -> Self {
         let mut dice = Dice(seed);
         let d = Memory::default();
-        let s = running(&d);
+        // A block for each segment of the index, and two for each file, or
+        // many.
+        let cfg = match seed / 2 % 2 {
+            0 => config(),
+            _ => Config {
+                segment_bytes: 1 << 14,
+                partition_bytes: 1 << 15,
+                index_bytes: 1 << 16,
+                buffer_bytes: 1 << 14,
+                ..config()
+            },
+        };
+        let mut s = d.open(cfg.clone()).unwrap();
+        call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
         let end = 4 + dice.roll(20);
         let queues = (1..=end)
             .map(|n| (n, ["a", "b", "c"][dice.roll(3) as usize]))
             .collect();
         let mut rig = Self {
+            cfg,
             d,
             s,
             dice,
@@ -184,7 +199,7 @@ impl Rig {
     fn restart(mut self) -> Self {
         let dice = &mut self.dice;
         self.d.settle_removals(|_| dice.roll(2) == 0);
-        self.s = reopen(self.s, &self.d);
+        self.s = reopen_with(self.s, &self.d, &self.cfg);
         // Sometimes the cluster was recovered since, or that even twice.
         let changes = self.dice.roll(8).saturating_sub(5);
         for change in 1..=changes.max(1) {
@@ -196,7 +211,7 @@ impl Rig {
             self.boot.boot_slot = Slot(self.slot);
             call(&mut self.s, StoreOp::BeginBoot(self.boot)).unwrap();
             if change < changes {
-                self.s = reopen(self.s, &self.d);
+                self.s = reopen_with(self.s, &self.d, &self.cfg);
             }
         }
         for path in &self.removed {
@@ -615,6 +630,45 @@ impl Rig {
         }
     }
 
+    fn count(&mut self, first: u64, last: u64) {
+        let of = match self.dice.roll(2) {
+            0 => CountOf::Queue(QueueName::new("b").unwrap()),
+            _ => counts::all(),
+        };
+        let mut op = CountOp {
+            key: member().key,
+            after: off(first - 1),
+            through: off(last),
+            of,
+            deadline: read(1).deadline,
+        };
+        while op.after < op.through {
+            let Ok(StoreReply::Counted(page)) = call(&mut self.s, StoreOp::Count(op.clone()))
+            else {
+                panic!("{op:?}");
+            };
+            let queue_of = |n| QueueName::new(self.queues[&n]).unwrap();
+            counts::verify(&op, &page, self.floor, queue_of);
+            let missing = |n: &u64| page.missing.iter().any(|hole| hole.contains(off(*n)));
+            let above = op.after.get().max(self.floor) + 1..=page.scanned_through.get();
+            for n in above {
+                // The index still has the number of what went bad since.
+                let counted = self.is_good(n) || self.live.contains(&n);
+                assert!(counted || missing(&n), "{n} by {op:?}");
+                assert!(!self.is_good(n) || !missing(&n), "{n} by {op:?}");
+            }
+            let told = self.live.iter().filter(|n| missing(n));
+            let told = told.filter(|n| self.owner[n] < self.originals);
+            let told: Vec<u64> = told.filter(|n| !self.holes.contains(n)).copied().collect();
+            self.told.extend(told);
+            self.note(match page.missing.is_empty() {
+                true => "counted",
+                false => "counted, but not all",
+            });
+            op.after = page.scanned_through;
+        }
+    }
+
     // What is gone of the block that has `n`.
     fn beside(&self, n: u64) -> Vec<u64> {
         let gone = self.gone.iter().copied();
@@ -770,10 +824,10 @@ fn schedule(seed: u64) -> BTreeMap<&'static str, u32> {
         let last = first + rig.dice.roll(rig.end);
         let end = rig.end;
         let held = [first.min(end), last.min(end)];
-        match rig.dice.roll(if rig.trims { 28 } else { 24 }) {
-            24 => rig.trim(),
-            26..=27 => rig.remove(),
-            25 => {
+        match rig.dice.roll(if rig.trims { 31 } else { 27 }) {
+            27 => rig.trim(),
+            29..=30 => rig.remove(),
+            28 => {
                 rig.trim();
                 rig.seal();
             }
@@ -789,6 +843,7 @@ fn schedule(seed: u64) -> BTreeMap<&'static str, u32> {
             6..=8 => rig.hiccup(held[0], held[1]),
             9..=12 => rig.check(first, last),
             13..=16 => rig.page(first, last),
+            24..=26 => rig.count(first, last),
             _ => {
                 let from = 1 + rig.dice.roll(end);
                 let to = from + rig.dice.roll(6);
@@ -813,7 +868,7 @@ fn every_answer_names_all_that_is_missing_and_serves_what_is_in_front_of_it() {
         }
     });
     println!("{seen:?}");
-    assert_eq!(seen.len(), 17, "{seen:?}");
+    assert_eq!(seen.len(), 19, "{seen:?}");
     assert!(seen.values().all(|times| *times > 10), "{seen:?}");
 }
 

@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use autobus_core::id::{Epoch, EpochKey, Offset, ShardId};
+use autobus_core::id::{Epoch, EpochKey, GenerationId, Offset, ShardId};
 use autobus_core::position::LogPoint;
 use autobus_core::registry::{Command, RegistryView, Release, ShardView, Trimmed, window_over_ms};
 use autobus_core::store::Floor;
@@ -100,35 +100,54 @@ fn marked(
     (is_due && is_news).then_some(Release { commit, newest_ms })
 }
 
-/// What the store was last told of each shard.
+/// What the store was last told of each shard, by generation.
 #[derive(Debug, Default)]
-pub(crate) struct Floors(BTreeMap<ShardId, Floor>);
+pub(crate) struct Floors(BTreeMap<(GenerationId, ShardId), Floor>);
 
 impl Floors {
     /// The floors in `view` that the store has not been told.
     pub fn news(&self, view: &RegistryView) -> Vec<Floor> {
-        let floors = view.shards.iter().filter_map(|shard| floor_of(shard));
-        floors
-            .filter(|floor| self.0.get(&floor.key.shard) != Some(floor))
+        let shards = view.shards.iter();
+        shards
+            .flat_map(|shard| floors_of(&view.cluster.generations, shard))
+            .filter(|floor| self.0.get(&place(floor)) != Some(floor))
             .collect()
     }
 
     /// The store has taken `floors`.
     pub fn told(&mut self, floors: Vec<Floor>) {
         let floors = floors.into_iter();
-        self.0.extend(floors.map(|floor| (floor.key.shard, floor)));
+        self.0.extend(floors.map(|floor| (place(&floor), floor)));
     }
 }
 
-// How far `shard` is trimmed, or `None` while nothing is.
-fn floor_of(shard: &ShardView) -> Option<Floor> {
-    let first = shard.epochs.first()?;
-    let trimmed = first.trimmed();
-    let whole = first.key.epoch == Epoch::FIRST && trimmed == Trimmed::Nothing;
-    (!whole).then_some(Floor {
-        key: first.key,
-        trimmed,
-    })
+fn place(floor: &Floor) -> (GenerationId, ShardId) {
+    (floor.key.generation, floor.key.shard)
+}
+
+// How far `shard` is trimmed. A floor speaks of its own generation only, so
+// there is one more for each of `generations` that nothing is left of.
+fn floors_of(generations: &[GenerationId], shard: &ShardView) -> impl Iterator<Item = Floor> {
+    let first = shard.epochs.first();
+    let trimmed = first.map(|first| (first.key, first.trimmed()));
+    let own = trimmed
+        .filter(|(key, trimmed)| key.epoch != Epoch::FIRST || *trimmed != Trimmed::Nothing)
+        .map(|(key, trimmed)| Floor { key, trimmed });
+    let gone = first
+        .and_then(|first| {
+            let generation = first.key.generation;
+            generations.iter().position(|g| *g == generation)
+        })
+        .unwrap_or(0);
+    let gone = generations[..gone].iter().map(|generation| Floor {
+        key: EpochKey {
+            generation: *generation,
+            shard: shard.shard,
+            epoch: Epoch::MAX,
+        },
+        trimmed: Trimmed::Whole,
+    });
+    gone.chain(own)
 }
 
 /// From where on the epoch `key` can still have message IDs inside their
@@ -160,7 +179,7 @@ pub(crate) fn ids_after(
 mod tests {
     use std::sync::Arc;
 
-    use autobus_core::id::{ClusterId, GenerationId, Incarnation, NodeId, ReplicaId, Slot};
+    use autobus_core::id::{ClusterId, Incarnation, NodeId, ReplicaId, Slot};
     use autobus_core::registry::{
         ClusterView, CommitReport, Decision, EpochView, Mark, Phase, Settings,
     };
@@ -416,6 +435,48 @@ mod tests {
         assert_eq!(floors.news(&gone), [floor(2, Trimmed::Nothing)]);
         let all = of(vec![epoch(1, Phase::Recovered, 10)]);
         assert_eq!(floors.news(&all), [floor(1, Trimmed::Whole)]);
+    }
+
+    #[test]
+    fn a_store_is_told_when_nothing_is_left_of_a_generation() {
+        let next = GenerationId([0x03; 16]);
+        let later = |number, floor| {
+            let mut later = epoch(number, Phase::Open, floor);
+            later.key.generation = next;
+            later
+        };
+        let of = |epochs| {
+            let mut view = view(0, epochs, vec![]);
+            Arc::make_mut(&mut view.cluster).generations = vec![GENERATION, next];
+            view
+        };
+        let mut floors = Floors::default();
+        // Something of the first generation is left, or nothing was there.
+        let both = of(vec![epoch(4, Phase::Recovered, 3), later(1, 0)]);
+        let part = Floor {
+            key: key(4),
+            trimmed: Trimmed::Through(offset(3)),
+        };
+        assert_eq!(floors.news(&both), [part]);
+        assert_eq!(floors.news(&of(vec![])), []);
+        floors.told(vec![part]);
+
+        let whole = Floor {
+            key: key(Epoch::MAX.get()),
+            trimmed: Trimmed::Whole,
+        };
+        assert_eq!(floors.news(&of(vec![later(1, 0)])), [whole]);
+        floors.told(vec![whole]);
+        assert_eq!(floors.news(&of(vec![later(1, 0)])), []);
+        // The epochs of the next one count from the start again, and do not
+        // take back what was said of the first.
+        let own = Floor {
+            key: later(2, 0).key,
+            trimmed: Trimmed::Nothing,
+        };
+        assert_eq!(floors.news(&of(vec![later(2, 0)])), [own]);
+        floors.told(vec![own]);
+        assert_eq!(floors.news(&of(vec![later(2, 0)])), []);
     }
 
     #[test]

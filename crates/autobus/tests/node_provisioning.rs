@@ -583,6 +583,25 @@ fn an_admin_key_waits_beside_a_voter_that_does_not_run() {
     assert_eq!(again.stdout, added.stdout);
     fs::remove_dir_all(meta.join("grants")).expect("removed");
     assert_eq!([listing(&data), listing(&meta)], before);
+
+    // Two at once write one, or the second one has to wait its turn.
+    for _ in 0..6 {
+        let both: Vec<_> = (0..2)
+            .map(|_| {
+                let (data, key) = (data.clone(), key.clone());
+                std::thread::spawn(move || add_admin_key(&data, &key, &[]))
+            })
+            .collect();
+        let both = both.into_iter().map(|run| run.join().expect("it ran"));
+        let (done, refused): (Vec<_>, Vec<_>) = both.partition(|run| run.status.success());
+        assert!(!done.is_empty(), "{refused:?}");
+        for run in refused {
+            assert!(stderr(&run).contains("somebody else changes it"), "{run:?}");
+        }
+        let written = fs::read_dir(meta.join("grants")).expect("there").count();
+        assert_eq!(written, 1);
+        fs::remove_dir_all(meta.join("grants")).expect("removed");
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 

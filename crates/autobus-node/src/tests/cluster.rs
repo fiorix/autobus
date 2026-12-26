@@ -27,8 +27,8 @@ use autobus_core::queue::QueueName;
 use autobus_core::range::OffsetRange;
 use autobus_core::record::Record;
 use autobus_core::registry::{
-    Applied, Bootstrap, Command, CommitReport, ExpectedState, HaltReason, Outcome, Phase,
-    ProposalId, RegistryClient, RegistryEvent, RegistryView, RequestId, Settings, Trimmed,
+    Applied, Bootstrap, Command, CommitReport, ExpectedState, HaltReason, NodeState, Outcome,
+    Phase, ProposalId, RegistryClient, RegistryEvent, RegistryView, RequestId, Settings, Trimmed,
 };
 use autobus_core::store::{LocalStore as _, ReadItems, ReadPage, StoreEvent};
 use autobus_core::time::MonoTime;
@@ -437,6 +437,16 @@ impl Cluster {
 
     fn nodes(&self) -> std::ops::RangeInclusive<u64> {
         1..=self.members.len() as u64
+    }
+
+    // The nodes that nobody has removed.
+    fn in_service(&self) -> Vec<u64> {
+        let view = self.view();
+        let is_removed = |node: &u64| {
+            let known = view.nodes.get(&NodeId(*node));
+            known.is_some_and(|known| known.state == NodeState::Removed)
+        };
+        self.nodes().filter(|node| !is_removed(node)).collect()
     }
 
     fn start(&mut self, node: u64) {
@@ -2506,8 +2516,9 @@ struct Covered {
     trims_told: u64,
     by_time: [u64; 2],
     behind: u64,
-    // What an operator changed.
+    // What an operator changed, and the nodes that one removed.
     orders: u64,
+    removed: u64,
     // Files that were deleted since all in them was trimmed.
     files_gone: u64,
 }
@@ -2749,6 +2760,7 @@ fn check_disks(seed: u64, cluster: &Cluster, history: &History) {
     let History {
         view, seen, batch, ..
     } = history;
+    let in_service = cluster.in_service();
     let place = |position: Position| (position.epoch(), position.offset());
     let served: BTreeSet<_> = batch
         .items
@@ -2769,7 +2781,7 @@ fn check_disks(seed: u64, cluster: &Cluster, history: &History) {
         let key = ack.position.epoch_key(ack.shard);
         let log = cluster.log.borrow();
         let record = log.oracle.record(key, ack.position.offset());
-        let disks = cluster.on_disks(record.expect("it was acknowledged"));
+        let mut disks = cluster.on_disks(record.expect("it was acknowledged"));
         if !served.contains(&place(ack.position)) {
             // An acknowledged record may be given up only when no disk
             // has it.
@@ -2781,7 +2793,8 @@ fn check_disks(seed: u64, cluster: &Cluster, history: &History) {
             continue;
         }
         // An epoch is recovered when as many nodes as it had members hold
-        // what is left of it.
+        // what is left of it. One that is removed counts no more.
+        disks.retain(|node| in_service.contains(node));
         let epoch = view.epoch(key).expect("a retained epoch");
         assert!(
             epoch.phase != Phase::Recovered || disks.len() >= epoch.replicas.len(),
@@ -2796,7 +2809,7 @@ fn check_disks(seed: u64, cluster: &Cluster, history: &History) {
 // without a record that is needed.
 fn check_files(seed: u64, cluster: &Cluster, last: u64) {
     let needed = format!("payload-{last}");
-    for node in cluster.nodes() {
+    for node in cluster.in_service() {
         let files = cluster.files_of(node);
         // None escaped the look that is taken each time that time passes.
         let seen = cluster.files[node as usize - 1].keys().copied();
@@ -2890,6 +2903,10 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
         .find(|name| shard_of(name, SHARDS) == shard_of(&queue("orders"), SHARDS))
         .expect("a queue in every shard");
     for step in 0..40 {
+        // One that is removed goes on until it hears of it. Nobody starts it
+        // again.
+        let in_service = cluster.in_service();
+        let whole = in_service.iter().all(|node| cluster.running(*node));
         let running = cluster.running_nodes();
         // Somebody reads all the while, from each node in turn. Every
         // other read waits for something to deliver. The dice have no
@@ -2966,9 +2983,9 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
                 let ms = [1, 25, 600, 3_100, 5_100][dice.roll(5) as usize];
                 cluster.pass(ms);
             }
-            70..=77 if running.len() == count => {
-                let node = running[dice.roll(nodes) as usize];
-                let others = running.iter().filter(|other| power && **other != node);
+            70..=77 if whole => {
+                let node = in_service[dice.roll(in_service.len() as u64) as usize];
+                let others = in_service.iter().filter(|other| power && **other != node);
                 for other in others.clone() {
                     cluster.drop_node(*other, true, &mut seen);
                 }
@@ -2981,14 +2998,14 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
                     covered.damaged += 1;
                 }
             }
-            78..=85 if running.len() == count => {
-                let node = running[dice.roll(nodes) as usize];
+            78..=85 if whole => {
+                let node = in_service[dice.roll(in_service.len() as u64) as usize];
                 cluster.leave(node, &mut seen);
                 covered.leaves += 1;
             }
             86..=93 => {
-                if let Some(node) = (1..=nodes).find(|node| !cluster.running(*node)) {
-                    cluster.start(node);
+                if let Some(node) = in_service.iter().find(|node| !cluster.running(**node)) {
+                    cluster.start(*node);
                 }
             }
             94..=97 => {
@@ -3023,7 +3040,7 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     for (a, b) in &pairs {
         cluster.heal(*a, *b);
     }
-    for node in 1..=nodes {
+    for node in cluster.in_service() {
         if !cluster.running(node) {
             cluster.start(node);
         }
@@ -3092,8 +3109,34 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     }
     // At rest every node runs, and the shard takes a publish and serves
     // it: whatever recovery was owed is done.
-    for node in 1..=nodes {
-        assert_eq!(cluster.core(node).status(), Status::Running, "seed {seed}");
+    let in_service = cluster.in_service();
+    for node in &in_service {
+        assert_eq!(cluster.core(*node).status(), Status::Running, "seed {seed}");
+    }
+    for node in cluster.running_nodes() {
+        let core = cluster.core(node);
+        assert!(
+            in_service.contains(&node) || !core.is_ready(),
+            "seed {seed}: node {node} is removed and takes clients"
+        );
+    }
+    covered.removed = nodes - in_service.len() as u64;
+    // Only the registry can have begun to move the shard at this very moment.
+    // That is over in less than a second.
+    let id = shard_of(&queue("orders"), SHARDS);
+    for _ in 0..10 {
+        let view = cluster.view();
+        if view
+            .shard(id)
+            .expect("the shard")
+            .unresolved()
+            .next()
+            .is_none()
+        {
+            break;
+        }
+        cluster.pass(100);
+        cluster.collect(&mut seen);
     }
     let last = cluster.submit(1, "orders", None);
     let at = cluster.clock.0.0.get();
@@ -3110,8 +3153,9 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     );
     // Every node serves the same queue: every record with all it
     // carries, every gap, and the same cursor to go on from.
-    let mut batches: Vec<ReadBatch> = (1..=nodes)
-        .map(|node| cluster.read_whole(node, "orders"))
+    let mut batches: Vec<ReadBatch> = in_service
+        .iter()
+        .map(|node| cluster.read_whole(*node, "orders"))
         .collect();
     for other in &batches[1..] {
         assert_eq!(batches[0], *other, "seed {seed}");
@@ -3141,7 +3185,7 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     let History { seen, batch, .. } = &history;
     // Nothing is due in the past once the cluster is at rest.
     let now = MonoTime::from_millis(cluster.clock.0.0.get());
-    for node in 1..=nodes {
+    for node in in_service {
         let due = cluster.core(node).next_deadline();
         assert!(
             due.is_none_or(|due| due > now),
@@ -4152,6 +4196,94 @@ fn a_node_that_reaches_no_majority_serves_nobody_until_it_does() {
     assert!(back.len() >= 2, "{back:?}");
 }
 
+// Three records that every member has on disk and no longer in memory.
+fn with_records_on_disk() -> (Cluster, Vec<u64>, u64) {
+    let (mut cluster, members, outsider) = with_an_outsider();
+    for _ in 0..3 {
+        cluster
+            .publish(members[0], "orders", None)
+            .expect("acknowledged");
+    }
+    for _ in 0..3 {
+        cluster.pass(1_000);
+    }
+    (cluster, members, outsider)
+}
+
+// Reads the queue at `node` and returns how many ms that takes.
+fn time_to_read(cluster: &mut Cluster, node: u64) -> u64 {
+    let request = orders_from(ReadStart::Oldest, 0);
+    cluster.core(node).read(8, request);
+    cluster.settle();
+    for waited in 0..100 {
+        let ended = cluster.core(node).take_reads().pop();
+        if let Some((_, result)) = ended {
+            let batch = result.expect("somebody has it");
+            assert_eq!(delivered(&batch), ["1:1", "1:2", "1:3"]);
+            return 100 * waited;
+        }
+        cluster.pass(100);
+    }
+    panic!("the read at node {node} does not end");
+}
+
+#[test]
+fn a_slow_disk_costs_one_read_its_time_and_not_every_one() {
+    // At a node without a copy the sequencer is asked first, and at a member
+    // its own store.
+    for own in [false, true] {
+        let (mut cluster, members, outsider) = with_records_on_disk();
+        let (slow, reader) = match own {
+            true => (members[1], members[1]),
+            false => (members[0], outsider),
+        };
+        cluster.core(slow).store_mut().hold = true;
+        assert_eq!(time_to_read(&mut cluster, reader), 2_000, "own: {own}");
+        // From now on others are asked first.
+        for _ in 0..5 {
+            assert_eq!(time_to_read(&mut cluster, reader), 0, "own: {own}");
+        }
+        // After a while one read looks whether that has changed.
+        for _ in 0..30 {
+            cluster.pass(1_000);
+        }
+        assert_eq!(time_to_read(&mut cluster, reader), 2_000, "own: {own}");
+        // What it was asked for comes now, and nobody waits for it.
+        cluster.core(slow).store_mut().hold = false;
+        for _ in 0..30 {
+            cluster.pass(1_000);
+        }
+        assert_eq!(time_to_read(&mut cluster, reader), 0, "own: {own}");
+        // It was asked first again, or this would go elsewhere at once.
+        cluster.core(slow).store_mut().hold = true;
+        assert_eq!(time_to_read(&mut cluster, reader), 2_000, "own: {own}");
+    }
+}
+
+#[test]
+fn the_last_copy_has_more_time_if_it_is_known_to_be_slow() {
+    let (mut cluster, members, outsider) = with_records_on_disk();
+    for other in &members[1..] {
+        cluster.cut(outsider, *other);
+    }
+    let request = || orders_from(ReadStart::Oldest, 0);
+    // The disk takes three seconds for a page.
+    for is_served in [false, true] {
+        cluster.core(members[0]).store_mut().hold = true;
+        cluster.core(outsider).read(8, request());
+        cluster.settle();
+        for _ in 0..3 {
+            cluster.pass(1_000);
+        }
+        cluster.core(members[0]).store_mut().hold = false;
+        cluster.pass(100);
+        let ended = cluster.core(outsider).take_reads().pop();
+        let (_, result) = ended.expect("the read ends");
+        let served = result.map(|batch| delivered(&batch));
+        assert_eq!(served.is_ok_and(|items| items.len() == 3), is_served);
+    }
+}
+
 #[test]
 fn a_node_without_a_copy_serves_what_was_acknowledged_a_moment_ago() {
     let (mut cluster, members, outsider) = with_an_outsider();
@@ -4772,6 +4904,7 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
         total.trims_told += covered.trims_told;
         total.behind += covered.behind;
         total.orders += covered.orders;
+        total.removed += covered.removed;
         total.files_gone += covered.files_gone;
         for (total, covered) in total.by_time.iter_mut().zip(covered.by_time) {
             *total += covered;
@@ -4804,6 +4937,9 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
     let by_time = total.by_time.iter().all(|reads| *reads >= runs);
     assert!(!setting.trims || by_time, "{total:?}");
     assert!(!setting.moves || total.orders >= 3 * runs, "{total:?}");
+    // While everything is retained, few have no copy that is still needed.
+    let removes = setting.moves && setting.trims;
+    assert!(!removes || total.removed >= runs / 20, "{total:?}");
     assert!(!setting.apart || total.apart >= runs / 4, "{total:?}");
 }
 
@@ -4824,7 +4960,7 @@ impl Drop for Named {
 // link, into the other loop and its core, and back.
 mod hosts {
     use std::collections::BTreeMap;
-    use std::pin::pin;
+    use std::pin::{Pin, pin};
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll, Waker};
     use std::time::Duration;
@@ -4834,7 +4970,7 @@ mod hosts {
         AdminError, Backend, Publish, ReadItem, ReadRequest, ReadStart, ServerInfo,
     };
     use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
-    use autobus_core::registry::{NodeChange, RegistryView, Rejected};
+    use autobus_core::registry::{MAX_TOKEN_LIFE_MS, NodeChange, RegistryView, Rejected};
     use autobus_core::wire::{JoinRequest, RegistryMessage};
     use bytes::Bytes;
     use tokio::sync::mpsc;
@@ -5115,7 +5251,7 @@ mod hosts {
             by,
             token: autobus_core::id::TokenId([7; 16]),
             secret_sha256: [3; 32],
-            expires_ms: u64::MAX,
+            expires_ms: MAX_TOKEN_LIFE_MS,
             uses: 1,
             roles: Roles::STORAGE,
         }
@@ -5188,7 +5324,7 @@ mod hosts {
             };
             assert!(matches!(
                 handle
-                    .admit(NodeKey([2; 32]), asks, [3; 32], u64::MAX, 1)
+                    .admit(NodeKey([2; 32]), asks, [3; 32], MAX_TOKEN_LIFE_MS, 1)
                     .await,
                 Ok(Ok(Applied::Admit { .. }))
             ));
@@ -5202,10 +5338,14 @@ mod hosts {
             .expect("the loop answers");
     }
 
+    type Asked = Pin<Box<dyn Future<Output = Result<Outcome, AdminError>> + Send>>;
+
     // An edge that notes what it is told, and what a client is told who asks
-    // for its permissions at that very moment.
+    // for its permissions at that very moment. Whoever waits for the command
+    // behind it has no answer yet.
     struct Told {
         handle: Handle,
+        asked: Arc<Mutex<Option<Asked>>>,
         keys: Arc<Mutex<Vec<(ClientKey, Permissions)>>>,
         urls: Arc<Mutex<Vec<String>>>,
     }
@@ -5217,6 +5357,10 @@ mod hosts {
             let Poll::Ready(Ok(may)) = answer else {
                 panic!("the view is out before the edge is told");
             };
+            if let Some(asked) = &mut *self.asked.lock().expect("no panic") {
+                let answer = asked.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+                assert!(answer.is_pending(), "{answer:?}");
+            }
             self.keys.lock().expect("no panic").push((key, may));
         }
 
@@ -5262,9 +5406,11 @@ mod hosts {
             };
             let (host, handle) = solo(advertise);
             let (keys, urls) = <(Arc<Mutex<Vec<_>>>, Arc<Mutex<_>>)>::default();
+            let asked = Arc::<Mutex<Option<Asked>>>::default();
             handle.set_dial(Box::new(Caller::default()));
             let host = host.with_edge(Box::new(Told {
                 handle: handle.clone(),
+                asked: Arc::clone(&asked),
                 keys: Arc::clone(&keys),
                 urls: Arc::clone(&urls),
             }));
@@ -5282,9 +5428,18 @@ mod hosts {
                     permissions,
                     name: Some(name.to_owned()),
                 };
-                let done = handle.admin(ADMIN, command).await;
-                assert!(matches!(done, Ok(Ok(Applied::SetKey { .. }))), "{done:?}");
+                let mut asks: Asked = Box::pin({
+                    let handle = handle.clone();
+                    async move { handle.admin(ADMIN, command).await }
+                });
+                // It is on its way, and the edge holds it while that is done.
+                let sent = asks.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+                assert!(sent.is_pending(), "{sent:?}");
+                *asked.lock().expect("no panic") = Some(asks);
                 handle.registry().await.expect("a view");
+                let asks = asked.lock().expect("no panic").take().expect("it waits");
+                let done = asks.await;
+                assert!(matches!(done, Ok(Ok(Applied::SetKey { .. }))), "{done:?}");
                 std::mem::take(&mut *keys.lock().expect("no panic"))
             };
             // Nobody is connected under a key that was not known.
@@ -5363,9 +5518,12 @@ mod hosts {
             let done = handle.rehearse(ADMIN, good.clone()).await;
             assert!(matches!(done, Ok(Ok(_))), "{done:?}");
             assert_eq!(asked().len(), 1);
-            let done = handle.admin(ADMIN, good).await;
+            let done = handle.admin(ADMIN, good.clone()).await;
             assert!(matches!(done, Ok(Ok(_))), "{done:?}");
             assert_eq!(asked().len(), 1);
+            // Once more is no change, and holds although the node is down.
+            assert_eq!(handle.admin(ADMIN, good).await, done);
+            assert_eq!(asked(), []);
             let view = handle.registry().await.expect("a view");
             assert_eq!(view.nodes[&node].url, "wss://node-1.new");
         });

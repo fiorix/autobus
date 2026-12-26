@@ -49,6 +49,7 @@
 
 mod block;
 mod blocks;
+mod count;
 mod engine;
 mod index;
 pub mod inspect;

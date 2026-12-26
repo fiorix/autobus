@@ -311,6 +311,24 @@ pub(crate) fn write_private(path: &Path, contents: &[u8]) -> Result<(), Error> {
     }
 }
 
+// Has `path` hold `contents`, whole or not at all. A run that was cut off can
+// have left `staged` behind, and nothing went by that.
+pub(crate) fn replace(staged: &Path, path: &Path, contents: &[u8]) -> Result<(), Error> {
+    remove_staged(staged)?;
+    write_private(staged, contents)?;
+    fs::rename(staged, path).map_err(|error| failed("publish", path, error))?;
+    path.parent().map_or(Ok(()), sync_dir)
+}
+
+fn remove_staged(staged: &Path) -> Result<(), Error> {
+    match fs::remove_file(staged) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(failed("remove", staged, error))
+        }
+        _ => Ok(()),
+    }
+}
+
 // The certificates to trust for outgoing `wss://` connections, if a
 // file of them was named. The transport parses them when it first
 // dials. A file that cannot hold one is found here, before anything is
@@ -434,11 +452,7 @@ fn publish_key(meta: &Path, purpose: Purpose) -> Result<String, Error> {
     let staged = meta.join(NODE_KEY_TMP);
     // A staged key is the rest of a write that was cut short. Nothing
     // was ever done under it.
-    match fs::remove_file(&staged) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(failed("remove", &staged, error)),
-    }
+    remove_staged(&staged)?;
     write_private(&staged, format!("{}\n{seed}\n", purpose.line()).as_bytes())?;
     let key_path = meta.join(NODE_KEY_FILE);
     // A link fails where a rename would replace.
@@ -997,9 +1011,11 @@ fn client_address(url: &str) -> Option<String> {
     Some(format!("{host}:{port}"))
 }
 
-fn connect_urls(view: &RegistryView) -> Vec<String> {
-    view.nodes
-        .values()
+// Where clients can go. A node that is blocked or removed takes none.
+pub(crate) fn connect_urls(view: &RegistryView) -> Vec<String> {
+    let nodes = view.nodes.values();
+    nodes
+        .filter(|node| node.state.is_member())
         .filter_map(|node| client_address(&node.url))
         .collect()
 }
