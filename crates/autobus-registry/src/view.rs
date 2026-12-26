@@ -101,6 +101,8 @@ fn cluster_view(state: &State) -> ClusterView {
         cluster_version: cluster.version,
         generations: cluster.generations.iter().map(|g| g.id).collect(),
         begins: cluster.generations.iter().map(|g| g.begins).collect(),
+        destroyed: cluster.destroyed(),
+        admins_only: cluster.admins_only,
         shard_count: cluster.shard_count,
         max_payload: cluster.max_payload,
         max_dedup_window_ms: cluster.max_dedup_window_ms,

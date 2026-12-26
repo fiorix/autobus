@@ -13,7 +13,8 @@ use autobus_core::id::{EpochKey, Incarnation, Paths, Slot};
 use autobus_core::position::LogPoint;
 use autobus_core::range::{LossRange, retained};
 use autobus_core::registry::{
-    Command, Concern, ExpectedState, Phase, Rejected, StopEvidence, TailReport, Trimmed,
+    Command, Concern, ExpectedState, MemberEvidence, Phase, Rejected, StopEvidence, TailReport,
+    Trimmed,
 };
 
 use super::canonical::Random;
@@ -98,6 +99,8 @@ struct Truth {
     history: [u64; MOST],
     learned: [u64; MOST],
     fenced: [bool; MOST],
+    /// The slot that the registry of each member was at then.
+    fenced_at: [Slot; MOST],
     clean: [bool; MOST],
     /// Every answer to a seal that a member ever gave.
     answers: Vec<SealAnswer>,
@@ -107,6 +110,10 @@ struct Truth {
     heard: [Option<(Slot, TailReport)>; MOST],
     committed: u64,
     stopped: bool,
+    /// Whether it was open in the state that the next generation began with.
+    was_open: bool,
+    /// What readers were told of it in slots that are lost.
+    told_before: Vec<Told>,
     end: Option<u64>,
     losses: Vec<LossRange>,
     released: bool,
@@ -118,6 +125,19 @@ struct Truth {
     whole: Option<u64>,
     /// The timestamp of each record, by the clock of the sequencer.
     stamps: [u64; MAX_OFFSET as usize + 1],
+}
+
+/// What readers of an epoch had learned when a disaster cut the history off.
+#[derive(Clone)]
+struct Told {
+    /// What they can have read.
+    read: u64,
+    /// Whether they were told of its end.
+    is_ended: bool,
+    /// What they went on behind, because it was lost or came after the end.
+    passed: u64,
+    /// Whether an operator had given something up, whom nobody remembers.
+    is_forced: bool,
 }
 
 impl Truth {
@@ -364,8 +384,11 @@ impl World {
 
     /// What there is to report at member `n` now.
     fn look(&mut self, e: usize, n: usize) -> TailReport {
+        let applied = self.rig.applied();
         let epoch = &mut self.epochs[e];
-        epoch.fenced[n] = true;
+        if !epoch.fenced[n] {
+            (epoch.fenced[n], epoch.fenced_at[n]) = (true, applied);
+        }
         if epoch.clean[n] {
             epoch.sync(n);
         }
@@ -1026,7 +1049,13 @@ impl World {
                     };
                     // Nobody answers for members whose disks are all gone,
                     // so the epoch is given up once its sequencer is over.
-                    if answers.is_empty() && phase == Phase::Fenced {
+                    if answers.is_empty() && !self.waits_for_somebody(e) {
+                        assert!(
+                            self.submit("ended without a word", command),
+                            "{}",
+                            self.last
+                        );
+                    } else if answers.is_empty() && phase == Phase::Fenced {
                         self.force(e, phase);
                     } else if answers.is_empty() {
                         let sequencer = self.epochs[e].sequencer;
@@ -1037,6 +1066,7 @@ impl World {
                         }
                         self.abandon(e);
                     } else if !self.submit("decided", command) {
+                        assert!(self.waits_for_somebody(e), "{}", self.last);
                         self.submit("fenced", Command::Fenced { key, answers });
                         self.force(e, Phase::Fenced);
                     }
@@ -1414,8 +1444,13 @@ impl World {
     /// blocked, and of the same once it is let in again.
     fn tell_while_blocked(&self, from: Incarnation, receipts: &[RepairReceipt], command: &Command) {
         let mut nodes = receipts.iter().map(|receipt| receipt.holder.node.0);
-        // One that is blocked already is not let in for this.
-        let is_in = |node: &u64| *node != from.node.0 && !self.out[*node as usize - 1];
+        // One that is blocked already is not let in for this, and one that
+        // was destroyed never is.
+        let destroyed = &self.rig.view().cluster.destroyed;
+        let is_in = |node: &u64| {
+            let is_out = self.out[*node as usize - 1] || destroyed.contains(&NodeId(*node));
+            *node != from.node.0 && !is_out
+        };
         let Some(node) = nodes.find(is_in) else {
             return;
         };
@@ -1572,6 +1607,15 @@ impl World {
         self.rig.view().active_generation() != Some(self.epochs[e].key.generation)
     }
 
+    /// Whether epoch `e` needs the word of a node that does not run, or of
+    /// an operator in its place.
+    fn waits_for_somebody(&self, e: usize) -> bool {
+        let destroyed = &self.rig.view().cluster.destroyed;
+        let mut members = (0..self.nodes).filter(|n| self.epochs[e].members[*n].is_some());
+        let is_over = |n: usize| destroyed.contains(&NodeId(n as u64 + 1));
+        !self.is_cut_off(e) || members.any(|n| !self.alive[n] && !is_over(n))
+    }
+
     /// What the sequencer says to have committed, unless nobody may pass it
     /// on any more.
     fn commits(&self, e: usize) -> Vec<CommitReport> {
@@ -1617,12 +1661,15 @@ impl World {
                 history: [0; MOST],
                 learned: [0; MOST],
                 fenced: [false; MOST],
+                fenced_at: [Slot(0); MOST],
                 clean: [true; MOST],
                 answers: Vec::new(),
                 said: [const { None }; MOST],
                 heard: [const { None }; MOST],
                 committed: 0,
                 stopped: false,
+                was_open: false,
+                told_before: Vec::new(),
                 end: None,
                 losses: Vec::new(),
                 released: false,
@@ -1663,10 +1710,33 @@ impl World {
             let unasked = epoch.evidence.forced.is_empty() && epoch.evidence.abandoned.is_none();
             let decided_in = view.cluster.generation_at(decision.decided_at);
             let is_cut_off = decided_in != Some(epoch.key.generation);
-            if is_cut_off {
-                // The rest can have been denied before, and consumers can
-                // have gone on behind it.
-                assert!(end <= truth.committed, "nobody proved {end}");
+            if is_cut_off && truth.end.is_none() {
+                let forced = epoch.evidence.forced.iter();
+                let named = forced.flat_map(|forced| forced.gone.iter().map(|boot| boot.node));
+                let mut gone: BTreeSet<NodeId> = named.collect();
+                gone.extend(&view.cluster.destroyed);
+                let clean = |(member, known): (&Incarnation, &MemberEvidence)| {
+                    let tail = known.tail.as_ref().filter(|tail| tail.clean);
+                    tail.filter(|_| !gone.contains(&member.node))
+                        .map(|tail| tail.tail)
+                };
+                let members = epoch.replicas.iter().zip(&epoch.evidence.members);
+                let clean: Option<Vec<Offset>> = members.map(clean).collect();
+                if let Some(lowest) = clean.and_then(|tails| tails.into_iter().min()) {
+                    // They have all there ever was. But if somebody can have
+                    // ended it, that can have been further on.
+                    assert_eq!(end, lowest.get().max(floor));
+                    assert_eq!(decision.losses.is_empty(), truth.was_open);
+                    let name = match truth.was_open {
+                        true => "all of it is kept",
+                        false => "all of it is there",
+                    };
+                    *self.applied.entry(name).or_default() += 1;
+                } else {
+                    // The rest can have been denied before, and consumers can
+                    // have gone on behind it.
+                    assert!(end <= truth.committed, "nobody proved {end}");
+                }
             }
             if truth.end.is_none() && unasked && !decision.losses.is_empty() {
                 // Nobody gave anything up, so a record is lost only if it
@@ -1717,6 +1787,27 @@ impl World {
                 );
             }
             if releasing {
+                for told in &truth.told_before {
+                    for at in (1..=MAX_OFFSET).filter(|at| holds(told.read, *at)) {
+                        assert!(at <= end || lost(at), "{at} was read and is gone");
+                    }
+                    let is_back = |at: &u64| {
+                        let is_kept = (floor + 1..=end).contains(at) && !lost(*at);
+                        is_kept && holds(told.passed, *at)
+                    };
+                    let mut back = (1..=MAX_OFFSET).filter(is_back);
+                    // What is known as committed stays, whatever became of it.
+                    let back = back.find(|at| *at > truth.committed);
+                    assert!(
+                        told.is_forced || back.is_none(),
+                        "{back:?} was not there before"
+                    );
+                    let name = match told.is_ended {
+                        true => "ended before a disaster",
+                        false => "read before a disaster",
+                    };
+                    *self.applied.entry(name).or_default() += 1;
+                }
                 for at in (floor + 1..=end).filter(|at| !lost(*at)) {
                     let proven = at <= truth.committed
                         && (0..self.nodes)
@@ -1854,7 +1945,7 @@ impl World {
             let members = epoch.replicas.iter().enumerate();
             let gone = members.filter(|(at, _)| given_up >> at & 1 == 1);
             let gone: BTreeSet<NodeId> = gone.map(|(_, member)| member.node).collect();
-            let found = epoch.review(&gone, self.rig.view().active_generation());
+            let found = self.rig.view().review(epoch, &gone);
             let mut command = self.force_of(epoch, &gone);
             if let Command::ForceEnd { reviewed, .. } = &mut command {
                 *reviewed = Some(found.clone().unwrap_or(ReviewedEnd {
@@ -1925,7 +2016,8 @@ impl World {
             let Some((outcome, after)) = self.try_out(epoch.key, command) else {
                 return;
             };
-            let missing: Vec<NodeId> = holders.difference(&named).copied().collect();
+            let gone = &named | &self.rig.view().cluster.destroyed;
+            let missing: Vec<NodeId> = holders.difference(&gone).copied().collect();
             let (name, expected) = if epoch.phase == Phase::Recovered && !epoch.stopped {
                 ("early loss", Err(Rejected::StopRequired))
             } else if missing.is_empty() {

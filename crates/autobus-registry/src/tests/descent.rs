@@ -86,6 +86,27 @@ fn a_branch_on_which_nobody_has_started_is_not_always_told_apart() {
     assert!(told.is_none(), "{told:?}");
 }
 
+/// Only a recovery shuts the clients out, and only a command lets them in.
+#[test]
+fn clients_that_were_let_in_stay_so() {
+    let (mut fork, _) = recovered(&Rig::new(3, 1, 3), &plan(&[1, 2, 3], &[]));
+    fork.boot(1);
+    let (mut one, mut other) = (fork.clone(), fork);
+    let by = ADMIN;
+    let generation = one.view().active_generation().expect("bootstrapped");
+    one.run(Command::AdmitClients { by, generation })
+        .expect("let in");
+    idle(&mut other, 5);
+    let told = departure(&one, &other).map(|told| told.to_string());
+    let is_told = |told: &String| told.contains("whether clients are let in");
+    assert!(told.as_ref().is_some_and(is_told), "{told:?}");
+    let again = Plan {
+        generation: GenerationId([0x33; 16]),
+        ..plan(&[1, 2, 3], &[])
+    };
+    assert!(departure(&one, &recovered(&one, &again).0).is_none());
+}
+
 /// Both had seen the slot, so both have to know of the change.
 #[test]
 fn whatever_changed_last_in_a_slot_that_both_have_is_the_same() {

@@ -11,14 +11,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use autobus_core::codec::Encode;
-use autobus_core::evidence::{end_of, proved_end_of};
+use autobus_core::evidence::{CutOff, end_of};
 use autobus_core::id::{
     ClientKey, EpochKey, GenerationId, Incarnation, Member, NodeId, Offset, Slot,
 };
-use autobus_core::range::{LossRange, OffsetRange, intersect, retained, union};
+use autobus_core::range::{LossRange, OffsetRange, intersect, retained, union, without};
 use autobus_core::registry::{
-    Applied, Command, CommitReport, DurableReport, FenceReceipt, MemberEvidence, Outcome, Phase,
-    Rejected, RepairReceipt, ReviewedEnd, SealAnswer, StopEvidence,
+    Applied, Command, CommitReport, DurableReport, FenceReceipt, Location, MemberEvidence, Outcome,
+    Phase, Rejected, RepairReceipt, ReviewedEnd, SealAnswer, StopEvidence,
 };
 use sha2::{Digest, Sha256};
 
@@ -190,8 +190,8 @@ impl State {
         changes: &mut Changes,
     ) -> Outcome {
         let (at, mut epoch) = self.draft(key, &[Phase::Closing, Phase::Fenced])?;
-        // The voters that were lost can have ended it elsewhere. So it never
-        // ends without a loss, whatever its members say.
+        // The voters that were lost can have ended it elsewhere. So its end
+        // is not only a matter of what its members say.
         if key.generation != self.generation() {
             return Err(Rejected::Invalid);
         }
@@ -247,13 +247,14 @@ impl State {
         let (at, mut epoch) = self.draft(key, &[Phase::Closing, Phase::Fenced])?;
         self.merge_answers(&mut epoch, slot, answers)?;
         self.merge_progress(&mut epoch, commits, durable)?;
-        let found = epoch.end_without(&BTreeSet::new(), self.generation())?;
+        let destroyed = self.cluster.destroyed();
+        let found = epoch.end_without(&destroyed, self.generation())?;
         let applied = Applied::Decided {
             decided_at: slot,
             version: 0,
             end: found.end,
             losses: found.losses.clone(),
-            repair: epoch.decide(slot, found, &BTreeSet::new()),
+            repair: epoch.decide(slot, found, &destroyed),
         };
         self.transition(at, epoch, Phase::Decided, slot, changes);
         Ok(applied)
@@ -505,10 +506,11 @@ impl State {
         for holder in &holders {
             self.require_last_boot(*holder)?;
         }
-        let gone: BTreeSet<NodeId> = holders.iter().map(|h| h.node).collect();
+        let mut gone: BTreeSet<NodeId> = holders.iter().map(|h| h.node).collect();
         if answers.iter().any(|a| gone.contains(&a.fence.member.node)) {
             return Err(Rejected::Invalid);
         }
+        gone.extend(self.cluster.destroyed());
         epoch.forced.push(Forced {
             slot,
             by: *by,
@@ -869,7 +871,16 @@ impl EpochState {
             .filter(|m| !gone.contains(&m.replica.node));
         let tails: Vec<_> = counted.map(|m| (m.replica.node, m.tail.as_ref())).collect();
         let end = if self.decision.is_none() && self.key.generation != active {
-            proved_end_of(self.floor, self.committed, &tails)
+            let cut_off = CutOff {
+                floor: self.floor,
+                committed: self.committed,
+                was_open: matches!(
+                    self.stop,
+                    Some(StopEvidence::Recovery { was_open: true, .. })
+                ),
+                members: self.members.len(),
+            };
+            cut_off.end(&tails)
         } else {
             end_of(self.floor, &tails)
         };
@@ -1027,9 +1038,38 @@ impl EpochState {
         if !missing.is_empty() {
             return Err(Rejected::IncompleteEvidence { missing });
         }
+        self.lose(&[range])
+    }
+
+    /// Declares lost what only nodes in `destroyed` have on record. What
+    /// nobody has on record is left as it is, and an epoch without an end
+    /// gets its losses with that.
+    pub(crate) fn give_up(&mut self, destroyed: &BTreeSet<NodeId>) -> Result<(), Rejected> {
+        let copies = epoch_view(self).copies().into_iter();
+        let (theirs, others): (Vec<_>, Vec<_>) =
+            copies.partition(|copy| destroyed.contains(&copy.node));
+        let ranges = |copies: Vec<Location>| union(copies.iter().map(|copy| copy.range).collect());
+        let only_theirs = without(&ranges(theirs), &ranges(others));
+        let retained = self.retained();
+        let in_retained = |range: &OffsetRange| {
+            Vec::from_iter(retained.iter().filter_map(|kept| intersect(*kept, *range)))
+        };
+        let lost: Vec<OffsetRange> = only_theirs.iter().flat_map(in_retained).collect();
+        if self.decision.is_none() || lost.is_empty() {
+            return Ok(());
+        }
+        self.lose(&lost)
+    }
+
+    /// Adds `ranges`, all of them retained, to the losses. Together they make
+    /// one new version of the decision.
+    fn lose(&mut self, ranges: &[OffsetRange]) -> Result<(), Rejected> {
+        let wrong_state = self.wrong_state();
         let decision = self.decision.as_mut().ok_or(wrong_state)?;
         decision.version = decision.version.checked_add(1).ok_or(Rejected::Exhausted)?;
-        decision.losses.push(LossRange::bounded(range));
+        decision
+            .losses
+            .extend(ranges.iter().copied().map(LossRange::bounded));
         decision.losses.sort_unstable();
         self.withdraw();
         Ok(())

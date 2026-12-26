@@ -160,6 +160,10 @@ impl State {
         if later.iter().any(|next| next.begins <= applied) {
             return Err(Departure::Generation(older.generation()));
         }
+        // Nobody shuts the clients out but a recovery.
+        if later.is_empty() && is.admins_only && !was.admins_only {
+            return Err(Departure::Other("whether clients are let in"));
+        }
         let shared = Shared {
             through: applied,
             is_rewritten: later.iter().any(|next| next.begins.0 == applied.0 + 1),

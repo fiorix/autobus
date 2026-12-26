@@ -8,6 +8,7 @@ mod cluster;
 mod commands;
 mod crowd;
 mod descent;
+mod destroyed;
 mod dials;
 mod digests;
 mod durable;
@@ -526,8 +527,7 @@ impl Rig {
         }
         let view = registry.view().expect("bootstrapped");
         let gone = gone.iter().map(|boot| boot.node).collect();
-        let active = view.active_generation();
-        let review = |epoch: &EpochView| epoch.review(&gone, active).ok();
+        let review = |epoch: &EpochView| view.review(epoch, &gone).ok();
         let found = view.epoch(*key).and_then(review);
         *reviewed = Some(found.unwrap_or(ReviewedEnd {
             end: Offset::MAX,

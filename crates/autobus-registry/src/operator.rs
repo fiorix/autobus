@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 
-use autobus_core::id::{ClientKey, NodeId, ReplicaId, Roles, Slot};
+use autobus_core::id::{ClientKey, GenerationId, NodeId, ReplicaId, Roles, Slot};
 use autobus_core::registry::{
     Applied, Concern, NodeChange, NodeState, Outcome, Rejected, SettingsChange,
 };
@@ -178,6 +178,11 @@ impl State {
     ) -> Outcome {
         self.require_admin(order.by)?;
         let node = self.nodes.get(&id).ok_or(Rejected::UnknownNode)?;
+        // Every epoch has given up on it, so what it still holds is lost.
+        // The machine can come back as another node.
+        if self.cluster.destroyed().contains(&id) {
+            return Err(Rejected::NodeIs { state: node.state });
+        }
         if node.state != NodeState::Active {
             order.require_seen(node.changed, slot)?;
             node.require_state(&[NodeState::Blocked])?;
@@ -330,6 +335,23 @@ impl State {
         });
         changes.cluster = true;
         Ok(Applied::Rebalance { started: slot })
+    }
+
+    /// Lets the clients in after a recovery. `generation` is the one whose
+    /// keys and nodes the admin has looked at. If it is over, the next one
+    /// can have brought back others.
+    pub(crate) fn admit_clients(
+        &mut self,
+        by: &ClientKey,
+        generation: GenerationId,
+        changes: &mut Changes,
+    ) -> Outcome {
+        self.require_admin(by)?;
+        if generation != self.generation() {
+            return Err(Rejected::Invalid);
+        }
+        changes.cluster |= mem::take(&mut self.cluster.admins_only);
+        Ok(Applied::AdmitClients)
     }
 
     /// Gives a node another administrative state, unless it has that one.

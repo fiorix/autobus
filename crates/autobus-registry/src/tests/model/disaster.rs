@@ -27,6 +27,7 @@ impl Truth {
         self.history = now.history;
         self.learned = now.learned;
         self.fenced = now.fenced;
+        self.fenced_at = now.fenced_at;
         self.clean = now.clean;
         self.said = now.said;
         self.committed = now.committed;
@@ -36,6 +37,26 @@ impl Truth {
 }
 
 impl World {
+    /// What readers know by now of epoch `e`.
+    fn told(&self, e: usize) -> Told {
+        let truth = &self.epochs[e];
+        let is_lost = |at: &u64| truth.losses.iter().any(|loss| loss.contains(offset(*at)));
+        let lost = (1..=MAX_OFFSET).filter(is_lost);
+        let lost = lost.fold(0, |mask, at| mask | 1 << (at - 1));
+        let end = truth.end.filter(|_| truth.released);
+        let kept = end.map_or(0, |end| through(end) & !lost);
+        let shard = self.rig.shard();
+        let known = shard.epochs.iter().find(|epoch| epoch.key == truth.key);
+        Told {
+            read: through(truth.committed) | kept,
+            is_ended: end.is_some(),
+            passed: end.map_or(0, |_| !kept),
+            is_forced: known.is_none_or(|epoch| {
+                !epoch.evidence.forced.is_empty() || epoch.evidence.abandoned.is_some()
+            }),
+        }
+    }
+
     fn count(&mut self, name: &'static str) {
         *self.applied.entry(name).or_default() += 1;
     }
@@ -43,13 +64,17 @@ impl World {
     /// Whether node `n` did anything since `seen` that takes a later slot.
     fn knows_more(&self, n: usize, seen: &Self) -> bool {
         let node = NodeId(n as u64 + 1);
+        let applied = seen.rig.applied();
+        let fence = |epoch: &Truth| epoch.fenced[n].then_some(epoch.fenced_at[n]);
         let acts = |(e, now): (usize, &Truth)| {
             let is_sequencer = now.sequencer.node == node;
             let Some(was) = seen.epochs.get(e) else {
                 return is_sequencer || now.members[n].is_some();
             };
-            let store = |epoch: &Truth| (epoch.fenced[n], epoch.floors[n], epoch.copied[n]);
-            store(was) != store(now) || is_sequencer && was.stopped != now.stopped
+            // It can have been sealed in the very slot that all of them know.
+            let is_sealed = fence(now).is_some_and(|at| at > applied);
+            let store = |epoch: &Truth| (epoch.floors[n], epoch.copied[n]);
+            is_sealed || store(was) != store(now) || is_sequencer && was.stopped != now.stopped
         };
         let was_let_in = seen.out[n] && !self.out[n];
         was_let_in
@@ -57,10 +82,35 @@ impl World {
             || self.epochs.iter().enumerate().any(acts)
     }
 
+    /// Ends what can be ended by the word of some, who give it in the slot
+    /// that everybody knows.
+    fn end_some(&mut self) {
+        let open = |world: &Self, e: usize| world.rig.epoch(world.epochs[e].key).phase;
+        let waits = |phase| matches!(phase, Phase::Closing | Phase::Fenced);
+        let all = self.gone..self.epochs.len();
+        let all: Vec<usize> = all.filter(|e| waits(open(self, *e))).collect();
+        let answers: Vec<_> = all.iter().map(|e| self.collect(*e, 60)).collect();
+        for (e, answers) in all.into_iter().zip(answers) {
+            let command = Command::Decided {
+                key: self.epochs[e].key,
+                answers,
+                commits: Vec::new(),
+                durable: Vec::new(),
+            };
+            if self.submit("decided", command) {
+                self.stop(e);
+                self.recover_from(e, 100);
+            }
+        }
+    }
+
     /// Loses some nodes and what was decided last, and goes on in
     /// `generation` with the rest, of which nobody has booted yet.
     fn lose_nodes(&mut self, generation: GenerationId) {
         let mut back = self.clone();
+        if self.aside.below(2) == 0 {
+            self.end_some();
+        }
         let later = self.aside.below(2) * self.aside.below(20);
         (0..later).for_each(|_| self.step());
         let mut lost =
@@ -91,13 +141,18 @@ impl World {
         if self.epochs.len() > back.epochs.len() {
             self.count("an epoch that is lost");
         }
-        for (was, now) in back.epochs.iter_mut().zip(&self.epochs) {
+        for (e, (was, now)) in back.epochs.iter_mut().zip(&self.epochs).enumerate() {
+            was.told_before.push(self.told(e));
             if was.end.is_none() && now.end.is_some() {
                 *self.applied.entry("an end that is lost").or_default() += 1;
             }
             was.take_stores(now);
         }
         let shard = back.rig.shard();
+        let open = shard.current().map(|epoch| epoch.key);
+        for truth in &mut back.epochs {
+            truth.was_open |= Some(truth.key) == open;
+        }
         for epoch in &shard.epochs {
             let name = match (epoch.phase, &epoch.evidence.abandoned) {
                 (_, Some(_)) => "after an epoch that was given up",
@@ -222,10 +277,15 @@ fn what_was_committed_outlives_the_cluster() {
         "after an epoch that is not recovered",
         "after an epoch that was given up",
         "after an epoch without an end",
+        "all of it is kept",
+        "all of it is there",
         "an end that is lost",
         "an epoch that is lost",
+        "ended before a disaster",
+        "ended without a word",
         "forced",
         "let in",
+        "read before a disaster",
         "seal clean",
         "the last copy",
     ] {

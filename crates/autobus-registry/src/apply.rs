@@ -303,6 +303,7 @@ pub(crate) fn apply(
         }
         Command::Demote { by, expect, node } => state.demote(slot, by, *expect, *node, changes),
         Command::CancelVoters { by, requested } => state.cancel_voters(by, *requested, changes),
+        Command::AdmitClients { by, generation } => state.admit_clients(by, *generation, changes),
         Command::UpdateNode {
             by,
             node,
@@ -430,6 +431,7 @@ fn bootstrap(slot: Slot, version: u32, request: &Bootstrap) -> Result<State, Rej
             elected: slot,
             change: None,
             rebalance: None,
+            admins_only: false,
         },
         clock: Clock::default(),
         nodes: BTreeMap::from([(FIRST_NODE, node)]),
