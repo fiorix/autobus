@@ -5,7 +5,8 @@ use autobus_core::id::Epoch;
 use autobus_core::range::LossRange;
 use autobus_core::record::RecordFields;
 use autobus_core::registry::{
-    CommitReport, DurableReport, EpochView, ExpectedState, Rejected, ReviewedEnd, StopEvidence,
+    CommitReport, DurableReport, EpochView, ExpectedState, NodeChange, Rejected, ReviewedEnd,
+    StopEvidence,
 };
 
 use crate::Answer;
@@ -2199,22 +2200,21 @@ fn a_sequencer_knows_ids_it_never_reported_as_long_as_its_disk_has_them() {
                 cluster.start(other);
             }
         }
-        // Sequencers come and go until it is the turn of one that never
-        // answered the seal.
+        // Nobody else can sequence any more, so it is the turn of one that
+        // never answered the seal.
+        for node in cluster.nodes() {
+            if node != old && !others.contains(&node) {
+                let change = NodeChange {
+                    roles: Some(Roles::STORAGE),
+                    ..NodeChange::default()
+                };
+                cluster.insist(|cluster| cluster.update_of(node, change.clone()));
+            }
+        }
         cluster.crash(old);
         cluster.seconds(8);
-        let mut next = cluster.sequencer("orders").expect("an epoch");
-        for _ in 0..8 {
-            if others.contains(&next) {
-                break;
-            }
-            cluster.crash(next);
-            cluster.seconds(8);
-            cluster.start(next);
-            cluster.seconds(3);
-            next = cluster.sequencer("orders").expect("an epoch");
-        }
-        assert!(others.contains(&next), "it is always another one: {next}");
+        let next = cluster.sequencer("orders").expect("an epoch");
+        assert!(others.contains(&next), "it is another one: {next}");
         let known = match damaged {
             false => Ok((1, 1, true)),
             // It cannot tell, and does not take the retry for a new one.

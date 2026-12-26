@@ -96,7 +96,7 @@ impl Cluster {
         }
     }
 
-    fn update_of(&self, node: u64, change: NodeChange) -> Command {
+    pub(super) fn update_of(&self, node: u64, change: NodeChange) -> Command {
         Command::UpdateNode {
             by: ADMIN,
             node: NodeId(node),
