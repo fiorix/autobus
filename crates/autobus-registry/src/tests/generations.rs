@@ -407,7 +407,7 @@ fn an_impossible_history_is_not_restored() {
     let id = rig.view().active_generation().expect("bootstrapped");
     assert_eq!(restore_with(&rig, |_| {}), Ok(()));
     type Edit = fn(&mut State);
-    let edits: [(Edit, &str); 12] = [
+    let edits: [(Edit, &str); 16] = [
         (
             |s| s.cluster.generations.reverse(),
             "generations that do not follow each other",
@@ -465,6 +465,43 @@ fn an_impossible_history_is_not_restored() {
                 epoch.members[0].replica.generation = GenerationId([0x22; 16]);
             },
             "epoch of another generation",
+        ),
+        // The slot has to be one of its generation as well.
+        (
+            |s| {
+                let begins = s.cluster.active().begins;
+                Arc::make_mut(&mut s.shards[0].epochs[0]).created = begins;
+            },
+            "epoch of another generation",
+        ),
+        (
+            |s| {
+                let begins = s.cluster.active().begins;
+                let epoch = Arc::make_mut(&mut s.shards[0].epochs[0]);
+                epoch.members[0].replica.boot_slot = begins;
+            },
+            "epoch of another generation",
+        ),
+        // And its members of the same one, if they were boots of any.
+        (
+            |s| {
+                let begins = s.cluster.active().begins;
+                let epoch = Arc::make_mut(&mut s.shards[0].epochs[0]);
+                epoch.members[0].replica.generation = GenerationId([0x22; 16]);
+                epoch.members[0].replica.boot_slot = begins;
+            },
+            "epoch of another generation",
+        ),
+        // Nothing is written any more in the generation before, also while the
+        // next one has no epoch.
+        (
+            |s| {
+                s.shards[0].epochs.truncate(1);
+                let epoch = Arc::make_mut(&mut s.shards[0].epochs[0]);
+                epoch.phase = Phase::Open;
+                epoch.superseded = None;
+            },
+            "open epoch in history",
         ),
         // In one generation, and across both.
         (|s| s.shards[0].epochs.swap(0, 1), "epochs out of order"),
