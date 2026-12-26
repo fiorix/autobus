@@ -151,6 +151,7 @@ impl Trail {
 
     pub fn applied(&self, registry: &Registry) {
         if let (Some(mut steps), Some(slot)) = (self.steps(), registry.applied()) {
+            crate::tests::metrics::compare_counts(registry);
             let digest = registry.digest();
             let first = *steps.digests.entry(slot).or_insert(digest);
             assert_eq!(first, digest, "slot {slot} led to two states");

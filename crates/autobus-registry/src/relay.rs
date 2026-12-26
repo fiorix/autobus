@@ -19,6 +19,8 @@ use autobus_core::wire::RelayRefusal;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
+use crate::metrics::Repeated;
+
 /// How long a voter may take to answer before the next one is asked.
 const RETRY: Duration = Duration::from_secs(1);
 /// Proposals of other nodes that may wait here at once.
@@ -28,7 +30,11 @@ const MAX_REFUSED: usize = 256;
 
 /// The proposals of this node that other voters put to consensus for it.
 #[derive(Debug, Default)]
-pub(crate) struct Errands(BTreeMap<ProposalId, Errand>);
+pub(crate) struct Errands {
+    open: BTreeMap<ProposalId, Errand>,
+    /// How often one went to the next voter, and why.
+    repeated: Repeated,
+}
 
 #[derive(Debug)]
 struct Errand {
@@ -37,6 +43,8 @@ struct Errand {
     round: VecDeque<NodeId>,
     /// Everyone who was asked and may have proposed it.
     asked: Vec<NodeId>,
+    /// Who was asked last, until it answers.
+    waits_for: Option<NodeId>,
     /// When the next voter is asked, or `None` once one has decided it.
     next: Option<MonoTime>,
 }
@@ -58,36 +66,41 @@ impl Errands {
             payload,
             round: VecDeque::new(),
             asked: Vec::new(),
+            waits_for: None,
             next: Some(now),
         };
-        self.0.insert(id, errand);
+        self.open.insert(id, errand);
     }
 
     /// Notes that `payload` was decided under the name `id`. Returns whether
     /// that is what this node asked for. Anybody can use a name, so the
     /// content has to be the same.
     pub fn complete(&mut self, id: &ProposalId, payload: &Bytes) -> bool {
-        let is_it = self.0.get(id).is_some_and(|e| e.payload == payload);
+        let is_it = self.open.get(id).is_some_and(|e| e.payload == payload);
         if is_it {
-            self.0.remove(id);
+            self.open.remove(id);
         }
         is_it
     }
 
     /// Forgets a proposal that is given up on.
     pub fn remove(&mut self, id: &ProposalId) {
-        self.0.remove(id);
+        self.open.remove(id);
     }
 
     /// All of them, with what they say.
     pub fn all(&self) -> Vec<(ProposalId, Bytes)> {
-        let all = self.0.iter();
+        let all = self.open.iter();
         all.map(|(id, errand)| (*id, errand.payload.clone()))
             .collect()
     }
 
+    pub fn repeated(&self) -> Repeated {
+        self.repeated
+    }
+
     pub fn deadline(&self) -> Option<MonoTime> {
-        self.0.values().filter_map(|errand| errand.next).min()
+        self.open.values().filter_map(|errand| errand.next).min()
     }
 
     /// Asks the next voter wherever that is due. `voters` holds the other
@@ -99,7 +112,10 @@ impl Errands {
         mut send: impl FnMut(NodeId, ProposalId, Bytes) -> bool,
     ) {
         let due = |errand: &Errand| errand.next.is_some_and(|at| at <= now);
-        for (id, errand) in self.0.iter_mut().filter(|(_, errand)| due(errand)) {
+        for (id, errand) in self.open.iter_mut().filter(|(_, errand)| due(errand)) {
+            if errand.waits_for.take().is_some() {
+                self.repeated.no_answer += 1;
+            }
             errand.next = Some(now + RETRY);
             if errand.round.is_empty() {
                 errand.round.extend(voters);
@@ -109,8 +125,12 @@ impl Errands {
                     if !errand.asked.contains(&voter) {
                         errand.asked.push(voter);
                     }
+                    errand.waits_for = Some(voter);
                     break;
                 }
+            }
+            if errand.waits_for.is_none() {
+                self.repeated.no_link += 1;
             }
         }
     }
@@ -123,10 +143,18 @@ impl Errands {
         id: &ProposalId,
         result: Result<Slot, RelayRefusal>,
     ) -> Option<Verdict> {
-        let errand = self.0.get_mut(id)?;
+        let errand = self.open.get_mut(id)?;
         // Once it is decided nothing else that is said can be true.
         if !errand.asked.contains(&voter) || errand.next.is_none() {
             return None;
+        }
+        errand.waits_for.take_if(|asked| *asked == voter);
+        match result {
+            Err(RelayRefusal::Busy) => self.repeated.busy += 1,
+            Err(RelayRefusal::NotVoter | RelayRefusal::WrongSender | RelayRefusal::Unknown) => {
+                self.repeated.refused += 1;
+            }
+            Ok(_) | Err(RelayRefusal::Running { .. } | RelayRefusal::VersionTooOld { .. }) => {}
         }
         match result {
             Ok(_) => {

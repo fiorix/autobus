@@ -12,6 +12,7 @@ use autobus_core::time::MonoTime;
 
 use crate::block::{self, Keyed};
 use crate::io::{Device, Reads, step};
+use crate::numbers::Space;
 use crate::trim::Floors;
 use crate::{Config, index, partition};
 
@@ -73,6 +74,12 @@ impl File {
     pub fn allocated(&self) -> Option<u64> {
         let known = self.data != u64::MAX && self.index != u64::MAX;
         known.then(|| self.data.saturating_add(self.index))
+    }
+
+    // How much more it can take before the next one is begun.
+    fn growth(&self, cfg: &Config) -> u64 {
+        let data = cfg.partition_bytes.saturating_sub(self.data);
+        data.saturating_add(cfg.index_bytes.saturating_sub(self.index))
     }
 
     // Whether all of it is trimmed, as far as one can tell what it holds.
@@ -193,17 +200,51 @@ pub(crate) struct Pins {
     // cost constant time to add.
     disk_charge: Option<(u64, u64)>,
     headroom: u64,
+    // For whoever watches the store.
+    space: Space,
 }
 
 impl Pins {
     pub fn new(files: Files, headroom: u64, floors: Floors) -> Self {
-        Self {
+        let mut pins = Self {
             files,
             floors,
             due: true,
             headroom,
             ..Self::default()
+        };
+        pins.add_up();
+        pins
+    }
+
+    /// What the files take of the disk. What is pinned of it goes back to the
+    /// last [`Self::look`].
+    pub fn space(&self) -> Space {
+        Space {
+            free: self.headroom,
+            ..self.space
         }
+    }
+
+    /// Takes stock of what is pinned. That can take a look at every file, so
+    /// it is not for whoever only wants to see the number.
+    pub fn look(&mut self, cfg: &Config) {
+        let (pinned, growth) = self.charge(cfg);
+        let reserved = u128::from(growth) + self.pending(cfg, self.buffer);
+        let limit = self.limit(cfg, pinned);
+        let most = |bytes: u128| bytes.try_into().unwrap_or(u64::MAX);
+        self.space.pinned = pinned;
+        self.space.reserved = most(reserved);
+        self.space.limit = most(limit);
+    }
+
+    fn add_up(&mut self) {
+        let sum = |files: &mut dyn Iterator<Item = &File>| {
+            let bytes = files.filter_map(File::allocated);
+            bytes.fold(0, u64::saturating_add)
+        };
+        self.space.held = sum(&mut self.files.values());
+        self.space.unreadable = sum(&mut self.files.values().filter(|file| file.unknown));
     }
 
     pub fn replace(
@@ -246,6 +287,7 @@ impl Pins {
                 self.files.insert(part, file);
             }
         }
+        self.add_up();
     }
 
     pub fn hold(&mut self, ticket: Ticket, key: EpochKey, parts: impl Iterator<Item = u64>) {
@@ -326,11 +368,13 @@ impl Pins {
             file.unknown = false;
             file.keys.clear();
         }
+        self.add_up();
         self.disk_charge = None;
     }
 
     pub fn removed(&mut self, part: u64) {
         self.files.remove(&part);
+        self.add_up();
     }
 
     // Whether recovery needs what `file` has of `key`.
@@ -340,9 +384,12 @@ impl Pins {
 
     fn held(&self, file: &File) -> bool {
         self.view.as_ref().is_some_and(|v| {
-            let mut keys = file.keys.iter();
-            keys.any(|(key, last)| self.pinned(v, key, last))
-                || (file.unknown && (!v.unresolved.is_empty() || !v.capped.is_empty()))
+            // Mostly there is nothing to recover, and a file has much more.
+            let mut keys = v.unresolved.iter().chain(&v.capped);
+            keys.any(|key| {
+                let last = file.keys.get(key);
+                file.unknown || last.is_some_and(|last| self.floors.of(*key) < *last)
+            })
         })
     }
 
@@ -350,6 +397,27 @@ impl Pins {
         self.open
             .as_ref()
             .is_some_and(|w| self.held(&self.files[&w.part]))
+    }
+
+    // What is held on the disk, and how far it can grow there.
+    fn charge(&mut self, cfg: &Config) -> (u64, u64) {
+        if let Some(charge) = self.disk_charge {
+            return charge;
+        }
+        let read = self.readers.values().flat_map(|(_, parts)| parts);
+        let read: BTreeSet<_> = read.collect();
+        let open = self.open.as_ref().map(|window| window.part);
+        let (mut held, mut growth) = (0, 0);
+        for (part, file) in &self.files {
+            let is_needed = self.held(file);
+            if is_needed || read.contains(part) {
+                held = file.data.saturating_add(file.index).saturating_add(held);
+            }
+            if is_needed && open == Some(*part) {
+                growth = file.growth(cfg);
+            }
+        }
+        *self.disk_charge.insert((held, growth))
     }
 
     fn disk_usage(&self, cfg: &Config) -> PinUsage {
@@ -384,10 +452,7 @@ impl Pins {
             }
             usage.pinned_partition_bytes = usage.pinned_partition_bytes.saturating_add(bytes);
             if self.open.as_ref().is_some_and(|w| w.part == part) && self.held(file) {
-                usage.reserved_bytes = cfg
-                    .partition_bytes
-                    .saturating_sub(file.data)
-                    .saturating_add(cfg.index_bytes.saturating_sub(file.index));
+                usage.reserved_bytes = file.growth(cfg);
             }
         }
         usage
@@ -475,15 +540,7 @@ impl Pins {
             if cfg.max_pinned_partition_bytes == Some(0) {
                 return Err(StoreError::RecoveryStalled);
             }
-            let (held, growth) = match self.disk_charge {
-                Some(charge) => charge,
-                None => {
-                    let usage = self.disk_usage(cfg);
-                    let charge = (usage.pinned_partition_bytes, usage.reserved_bytes);
-                    self.disk_charge = Some(charge);
-                    charge
-                }
-            };
+            let (held, growth) = self.charge(cfg);
             let limit = self.limit(cfg, held);
             let disk = u128::from(held) + u128::from(growth);
             if disk + self.pending(cfg, plan) > limit {

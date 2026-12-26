@@ -54,6 +54,11 @@ impl Recent {
         }
     }
 
+    /// The memory that the records are charged for.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// The number of epochs and of blocks that are known.
     #[cfg(test)]
     pub fn size(&self) -> usize {

@@ -7,6 +7,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::task::Waker;
 
 use autobus_core::id::{Incarnation, NodeId, Paths, ReplicaId, Slot};
+use autobus_core::metrics::Page;
 use autobus_core::peer::PeerId;
 use autobus_core::registry::{
     Bootstrap, Changed, Command, Genesis, HaltReason, Proposal, ProposalId, RegistryClient,
@@ -1101,5 +1102,11 @@ impl RegistryClient for ScriptedClient {
 
     fn close(&mut self) {
         self.handle.stop();
+    }
+
+    /// What is known of its requests. The rest stays at 0, as no thread keeps
+    /// a registry here.
+    fn metrics(&self, page: &mut Page) {
+        self.handle.metrics(page);
     }
 }

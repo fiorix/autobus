@@ -9,6 +9,8 @@ use std::task::{Context, Poll, Waker};
 
 use autobus_core::disk::StoreWork;
 
+use crate::numbers::Syncs;
+
 pub(crate) const PAGE: usize = 4096;
 
 pub(crate) fn invalid(reason: impl Into<String>) -> Error {
@@ -94,6 +96,10 @@ pub(crate) trait Backend: Reads {
     fn disks(&self) -> StoreWork {
         StoreWork::default()
     }
+    /// How long its syncs took. A device that has no clock counts none.
+    fn syncs(&self) -> Syncs {
+        Syncs::default()
+    }
     /// The same files for threads that do only this, if their calls are
     /// counted apart from those of the thread that writes.
     fn only(&self, _role: Role) -> Option<Device> {
@@ -139,6 +145,11 @@ impl ReadSlot {
         let buf = self.room(d, len)?;
         let bytes = d.reads().probe_into(path, offset, buf)?;
         Ok(bytes.map(|buf| &**self.0.insert(buf)))
+    }
+
+    /// The memory that it keeps for the next read.
+    pub fn bytes(&self) -> usize {
+        self.0.as_ref().map_or(0, |buf| buf.bytes.len())
     }
 
     /// What was read last.
