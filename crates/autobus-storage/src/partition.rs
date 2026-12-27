@@ -1,12 +1,12 @@
 //! Payload allocation, sequential writes and restart verification.
 
 use crate::index::{self, Index, Pointer, extend};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, OnceLock};
 
 use crate::Config;
-use crate::block::{self, Address, Decoded, Header, Keyed, Listed};
+use crate::block::{self, Address, Bad, Decoded, Header, Keyed, Listed};
 use crate::blocks::{Blocks, Placed};
 use crate::inspect::Trouble;
 use crate::io::{Device, Reads, finish, invalid, step};
@@ -1001,7 +1001,7 @@ pub(crate) fn scan(
                 if !decoded.bad.is_empty() {
                     let parts = held.into_iter().flat_map(|(key, range)| {
                         let earlier = coverage.get(&key).map_or(&[][..], |own| &own.spans);
-                        let bad = shared(&damage(&decoded.bad, key), earlier);
+                        let bad = shared(damage(&decoded.bad, key), earlier);
                         let parts = without(&[range], &bad).into_iter();
                         parts.map(move |part| (key, part))
                     });
@@ -1089,12 +1089,8 @@ pub(crate) fn scan(
             kept.add(key, range);
         }
     }
-    let is_missed = |bad: &Option<Vec<(EpochKey, Offset)>>| match bad {
-        Some(bad) => {
-            let keys: BTreeSet<_> = bad.iter().map(|(key, _)| *key).collect();
-            let mut keys = keys.into_iter();
-            keys.any(|key| kept.is_gone(key, &damage(bad, key)))
-        }
+    let is_missed = |bad: &Option<Bad>| match bad {
+        Some(bad) => bad.iter().any(|(key, bad)| kept.is_gone(*key, bad)),
         // Nobody can tell what it had.
         None => kept.is_any_gone(),
     };

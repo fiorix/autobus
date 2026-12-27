@@ -46,6 +46,18 @@ pub(crate) const FRAME: usize = 8;
 pub(crate) type Keyed = (EpochKey, Record);
 type Ids = Vec<(u32, Offset, Bytes)>;
 
+/// What is damaged of a block, by epoch and in order. A list that is damaged
+/// costs all that the block has of the epoch, and that can be millions.
+pub(crate) type Bad = BTreeMap<EpochKey, Vec<OffsetRange>>;
+
+/// The chunks of an epoch are damaged in any order.
+pub(crate) fn in_order(mut bad: Bad) -> Bad {
+    for ranges in bad.values_mut() {
+        *ranges = union(std::mem::take(ranges));
+    }
+    bad
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Address {
     pub part: u64,
@@ -628,7 +640,7 @@ pub(crate) struct Decoded {
     pub stamp: Option<Stamp>,
     pub header: Header,
     pub records: Vec<Keyed>,
-    pub bad: Vec<(EpochKey, Offset)>,
+    pub bad: Bad,
     pub listed: Listed,
     pub rebuilt: bool,
 }
@@ -646,7 +658,7 @@ pub(crate) fn decode(data: &[u8], expected: Address) -> io::Result<Decoded> {
         bytes.ok_or_else(|| invalid("bad block length"))
     };
     let mut records = Vec::new();
-    let mut bad = Vec::new();
+    let mut bad = Bad::new();
     let mut listed = Listed::new();
     let mut ids = Ids::new();
     let mut count = 0;
@@ -655,7 +667,7 @@ pub(crate) fn decode(data: &[u8], expected: Address) -> io::Result<Decoded> {
         let bytes = part(at, own.len)?;
         end = at + bytes.len();
         let Some(runs) = own.runs(bytes) else {
-            bad.extend(each(std::slice::from_ref(&own.span)).map(|offset| (key, offset)));
+            bad.insert(key, vec![own.span]);
             continue;
         };
         let seed = seed(expected, stamp, key);
@@ -689,7 +701,7 @@ pub(crate) fn decode(data: &[u8], expected: Address) -> io::Result<Decoded> {
                         records.push((key, record));
                     }
                 } else {
-                    bad.extend(each(&chunk.offsets).map(|offset| (key, offset)));
+                    bad.entry(key).or_default().extend(chunk.offsets);
                 }
                 count += 1;
             }
@@ -705,7 +717,7 @@ pub(crate) fn decode(data: &[u8], expected: Address) -> io::Result<Decoded> {
         stamp,
         header,
         records,
-        bad,
+        bad: in_order(bad),
         listed,
         rebuilt,
     })

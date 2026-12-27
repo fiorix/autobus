@@ -4,20 +4,21 @@
 //! One piece is read at a time, and before each one the store looks again
 //! whether it is still wanted. So nothing has to wait for more than that.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use autobus_core::id::{EpochKey, Offset};
+use autobus_core::id::EpochKey;
 use autobus_core::time::MonoTime;
 use crc32c::crc32c_append;
 
-use crate::block::{self, Chunk, Own};
+use crate::block::{self, Bad, Chunk, Own, in_order};
 use crate::io::{Device, ReadSlot, step};
 use crate::partition::{Block, data_path};
-use crate::read::Broken;
+use crate::read::{Broken, damage};
+use crate::trim::shared;
 
 /// The most that is read at once.
 pub(crate) const PIECE: usize = if cfg!(test) { 4096 } else { 1 << 20 };
@@ -229,24 +230,25 @@ pub(crate) struct Check {
     len: usize,
     held: Vec<u8>,
     crc: u32,
-    bad: Vec<(EpochKey, Offset)>,
+    bad: Bad,
     // What was wrong the first time. Only what is so twice counts.
-    first: Option<Bad>,
+    first: Option<Option<Bad>>,
     // Whether the file is given up, so that it can be removed at any time.
     is_gone: Arc<AtomicBool>,
 }
 
-// What is damaged of a block, if that is not all of it.
-type Bad = Option<Vec<(EpochKey, Offset)>>;
-
-// What is damaged by both accounts. They are some time apart, and one read
-// that fails must not cost what the other one has seen.
-fn both(one: Bad, other: Bad) -> Bad {
-    let (Some(one), Some(mut other)) = (&one, other.clone()) else {
-        return one.or(other);
+// What is damaged by both accounts, of which `None` is all of the block. They
+// are some time apart, and one read that fails must not cost what the other
+// one has seen.
+fn both(one: Option<Bad>, other: Option<Bad>) -> Option<Bad> {
+    let (one, mut other) = match (one, other) {
+        (Some(one), Some(other)) => (one, other),
+        (one, other) => return one.or(other),
     };
-    let one: BTreeSet<_> = one.iter().collect();
-    other.retain(|at| one.contains(at));
+    other.retain(|key, bad| {
+        *bad = shared(bad, damage(&one, *key));
+        !bad.is_empty()
+    });
     Some(other)
 }
 
@@ -271,7 +273,7 @@ impl Check {
             len: 0,
             held: Vec::new(),
             crc: 0,
-            bad: Vec::new(),
+            bad: Bad::new(),
             first: None,
             is_gone,
         }
@@ -294,13 +296,13 @@ impl Check {
         if is_known && self.read < addr.len as usize {
             return (Checked::More(self), len as u64);
         }
-        let bad = is_known.then_some(self.bad);
+        let bad = is_known.then_some(in_order(self.bad));
         let is_first = self.first.is_none();
         let bad = match self.first {
             Some(first) => both(first, bad),
             None => bad,
         };
-        let result = if bad.as_ref().is_some_and(Vec::is_empty) {
+        let result = if bad.as_ref().is_some_and(Bad::is_empty) {
             Checked::Over(None)
         } else if is_first {
             let mut again = Self::new(self.block, self.piece, self.is_gone);
@@ -368,16 +370,13 @@ impl Check {
                         chunks.for_each(|chunk| parts.push_front(Next::Chunk(key, chunk)));
                     }
                     None => {
-                        let lost = block::each(std::slice::from_ref(&own.span))
-                            .map(|offset| (key, offset));
-                        self.bad.extend(lost);
+                        self.bad.insert(key, vec![own.span]);
                         parts.push_front(Next::Lost((own.len - own.list) as usize));
                     }
                 },
                 Next::Chunk(key, chunk) => {
                     if block::frame(&held) != Some((len, crc)) {
-                        let lost = block::each(&chunk.offsets).map(|offset| (key, offset));
-                        self.bad.extend(lost);
+                        self.bad.entry(key).or_default().extend(chunk.offsets);
                     }
                 }
                 Next::Lost(_) => {}

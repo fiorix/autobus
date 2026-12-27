@@ -762,16 +762,20 @@ fn a_list_that_says_anything_loses_nothing_without_a_word() {
         let here = found.records.iter();
         let here = here.map(|(key, record)| (*key, record.position().offset().get()));
         let here: Vec<_> = here.collect();
-        let bad = found.bad.iter().map(|(key, at)| (*key, at.get()));
+        let bad = found.bad.iter().flat_map(|(key, bad)| {
+            let each = block::each(bad).map(|at| (*key, at.get()));
+            each.collect::<Vec<_>>()
+        });
         let mut all: Vec<_> = here.iter().copied().chain(bad).collect();
         all.sort_unstable();
         let keys = whole.header.epochs.keys();
         let expected = keys.flat_map(|key| (1..=END).map(move |n| (*key, n)));
         let expected: Vec<_> = expected.collect();
         assert_eq!(all, expected, "{turn} {is_turned}");
-        assert!(found.bad.iter().all(|(of, _)| *of == key), "{turn}");
+        assert!(found.bad.keys().all(|of| *of == key), "{turn}");
         let count = here.iter().filter(|(of, _)| *of == key).count();
         assert!(is_same || is_sealed || count == 0, "{turn}");
+        assert!(count > 0 || found.bad[&key] == [own.span], "{turn}");
         some += u32::from(count > 0);
         none += u32::from(count == 0);
     }
@@ -815,8 +819,9 @@ fn a_head_that_says_anything_is_read_or_refused() {
                 if let Ok(found) = decode(&bytes, expected) {
                     for (key, own) in &found.header.epochs {
                         let here = found.records.iter().filter(|(of, _)| of == key).count();
-                        let bad = found.bad.iter().filter(|(of, _)| of == key).count();
-                        assert_eq!((here + bad) as u64, own.span.len());
+                        let bad = found.bad.get(key).into_iter().flatten();
+                        let bad: u64 = bad.map(OffsetRange::len).sum();
+                        assert_eq!(here as u64 + bad, own.span.len());
                     }
                 }
             }

@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use autobus_core::id::{EpochKey, Offset};
 use autobus_core::queue::QueueName;
-use autobus_core::range::{OffsetRange, intersect, union};
+use autobus_core::range::{OffsetRange, intersect};
 use autobus_core::record::Record;
 use autobus_core::store::{IdHit, ReadItems, ReadOp, ReadPage, Select, StoreError};
 
-use crate::block::{self, Address, Decoded, Place};
+use crate::block::{self, Address, Bad, Decoded, Place};
 use crate::blocks::Part;
 use crate::index::{Lookup, Told};
 use crate::io::{Device, ReadSlot, step};
@@ -52,7 +52,7 @@ pub(crate) struct Outcome {
 pub(crate) struct Broken {
     pub block: Arc<Block>,
     /// What is gone, if that is not all of it.
-    pub bad: Option<Vec<(EpochKey, Offset)>>,
+    pub bad: Option<Bad>,
 }
 
 impl Broken {
@@ -62,15 +62,13 @@ impl Broken {
         let Some(bad) = &self.bad else {
             return held.to_vec();
         };
-        shared(held, &damage(bad, key))
+        shared(held, damage(bad, key))
     }
 }
 
 /// What of `bad` is of the epoch `key`.
-pub(crate) fn damage(bad: &[(EpochKey, Offset)], key: EpochKey) -> Vec<OffsetRange> {
-    let bad = bad.iter().filter(|(of, _)| *of == key);
-    let bad = bad.map(|(_, at)| OffsetRange::new(*at, *at).expect("record offset"));
-    union(bad.collect())
+pub(crate) fn damage(bad: &Bad, key: EpochKey) -> &[OffsetRange] {
+    bad.get(&key).map_or(&[], Vec::as_slice)
 }
 
 impl From<StoreError> for Outcome {
