@@ -359,17 +359,23 @@ pub(crate) fn appended(mut bytes: &[u8]) -> Vec<Entry> {
 
 /// Refuses what a build with another format wrote.
 pub(crate) fn check_format(bytes: &[u8]) -> io::Result<()> {
-    let (name, number) = MAGIC.split_at(6);
+    check_number(bytes, &MAGIC, 2)
+}
+
+/// Refuses what begins like `magic`, but has another number in its last
+/// `digits`.
+pub(crate) fn check_number(bytes: &[u8], magic: &[u8; 8], digits: usize) -> io::Result<()> {
+    let (name, number) = magic.split_at(magic.len() - digits);
     match bytes.first_chunk::<8>() {
         Some(other)
             if other.starts_with(name)
-                && other[6..].iter().all(u8::is_ascii_digit)
-                && other[6..] != *number =>
+                && other[name.len()..].iter().all(u8::is_ascii_digit)
+                && other[name.len()..] != *number =>
         {
             Err(invalid(format!(
                 "another build wrote this in format {}, and this one only reads {}",
                 String::from_utf8_lossy(other),
-                String::from_utf8_lossy(&MAGIC)
+                String::from_utf8_lossy(magic)
             )))
         }
         _ => Ok(()),

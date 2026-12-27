@@ -25,7 +25,7 @@ use crate::inspect::{Look, Report, inspect};
 use crate::io::{
     AlignedBuf, Backend, Device, Directories, PAGE, Reads, Role, Transfer, context, invalid,
 };
-use crate::journal::Journal;
+use crate::journal::{Journal, check_number};
 use crate::numbers::Syncs;
 use crate::threaded::Threaded;
 use crate::{Config, Store};
@@ -74,6 +74,20 @@ pub struct ReadLock {
 type Inode = (u64, u64);
 
 const STORE_MAGIC: &[u8; 8] = b"ABSTORE1";
+
+// The number of the format is the last digit. Who is of another one says so,
+// however long that is.
+fn check_store_id(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    check_number(bytes, STORE_MAGIC, 1).at("read", path)
+}
+
+fn store_id_bytes(node: NodeId, id: [u8; 16]) -> Vec<u8> {
+    let mut bytes = STORE_MAGIC.to_vec();
+    bytes.extend_from_slice(&node.0.to_le_bytes());
+    bytes.extend_from_slice(&id);
+    bytes.extend_from_slice(&crc32c(&bytes).to_le_bytes());
+    bytes
+}
 
 // Even a short first write must match the known parts of the format,
 // including any checksum bytes that reached disk.
@@ -173,6 +187,7 @@ fn paired(data: &Path, meta: Option<&Path>) -> io::Result<PathBuf> {
 fn identity(data: &Path) -> io::Result<(NodeId, [u8; 16])> {
     let path = data.join("store.id");
     let bytes = fs::read(&path).at("read", &path)?;
+    check_store_id(&path, &bytes)?;
     if bytes.len() != 36 || !store_id_prefix(&bytes) {
         return Err(invalid(format!("invalid {}", path.display())));
     }
@@ -343,11 +358,7 @@ impl StoreLock {
             .at("open", Path::new("/dev/urandom"))?
             .read_exact(&mut id)
             .at("read store id from", Path::new("/dev/urandom"))?;
-        let mut bytes = STORE_MAGIC.to_vec();
-        bytes.extend_from_slice(&node.0.to_le_bytes());
-        bytes.extend_from_slice(&id);
-        bytes.extend_from_slice(&crc32c(&bytes).to_le_bytes());
-        create_file(&pair.data.join("store.id"), &bytes)?;
+        create_file(&pair.data.join("store.id"), &store_id_bytes(node, id))?;
         let log = pair.data.join("log");
         fs::create_dir_all(&log).at("create", &log)?;
         sync_dir(&pair.data)?;

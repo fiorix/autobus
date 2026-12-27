@@ -1377,6 +1377,42 @@ mod ext4 {
     }
 
     #[test]
+    fn the_identity_of_a_store_has_its_format() {
+        let dir = Scratch::new();
+        let data = &dir.0;
+        let path = data.join("store.id");
+        drop(StoreLock::create(data, None, NodeId(1), false).unwrap());
+        let mut bytes = b"ABSTORE1".to_vec();
+        bytes.extend([2, 1, 0, 0, 0, 0, 0, 0]);
+        bytes.extend([7; 16]);
+        bytes.extend(0xd30c_681f_u32.to_le_bytes());
+        fs::write(&path, &bytes).unwrap();
+        let lock = StoreLock::open(data, None, false).unwrap();
+        assert_eq!((lock.node_id(), lock.store_id()), (NodeId(258), [7; 16]));
+        drop(lock);
+        // One that is of another version can have any length.
+        for len in [8, 36, 60] {
+            let mut other = bytes.clone();
+            other[7] = b'2';
+            other.resize(len, 9);
+            fs::write(&path, &other).unwrap();
+            for error in [
+                StoreLock::open(data, None, false).map(drop).unwrap_err(),
+                ReadLock::open(data, None).map(drop).unwrap_err(),
+                ProvisionLock::acquire(data, None, false)
+                    .map(drop)
+                    .unwrap_err(),
+            ] {
+                let said = error.to_string();
+                for part in ["store.id", "ABSTORE2", "ABSTORE1"] {
+                    assert!(said.contains(part), "{said}");
+                }
+            }
+            assert_eq!(fs::read(&path).unwrap(), other);
+        }
+    }
+
+    #[test]
     fn a_conflicting_identity_or_aliased_file_stops_recreation_before_any_unlink() {
         let dir = Scratch::new();
         let data = &dir.0;
