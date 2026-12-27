@@ -5,7 +5,7 @@ use super::numbers::shown;
 use super::pages::queue_of;
 use super::*;
 use crate::block::{Address, Listed, Stamp, decode, encode};
-use crate::index::Index;
+use crate::index::{Index, Lookup, Told};
 use crate::io::{AlignedBuf, Backend, Device, ReadSlot, finish};
 use crate::memory::trace::{Operation, Trace};
 use crate::partition::Block;
@@ -853,6 +853,60 @@ fn a_head_claims_no_more_records_than_there_is_room_for() {
     assert!(head(|most| most).is_ok());
     assert!(head(|most| most + 1).is_err());
     assert!(head(|_| 1 << 39).is_err());
+}
+
+// Some blocks of a file can be missing in the index. The others are found, and
+// it takes no other segment for that unless they are very far apart.
+#[test]
+fn blocks_are_found_where_others_are_missing_between_them() {
+    const FAR: u64 = 1 << 16;
+    for (seqs, segments) in [
+        ([5, 6, 7], 1),
+        ([5, 9, 60], 1),
+        ([5, 7, 5 + FAR - 1], 1),
+        ([5, 7, 5 + FAR], 2),
+        ([5, 6, 6 + (1 << 32)], 2),
+        ([5, 5 + (1 << 40), u64::MAX - 1], 3),
+    ] {
+        let device = Device(Arc::new(Memory::default()));
+        let mut index = Index::default();
+        let mut blocks = Vec::new();
+        let cfg = Config {
+            segment_bytes: 1 << 20,
+            ..config()
+        };
+        for (n, seq) in (0..).zip(seqs) {
+            let address = Address {
+                seq,
+                offset: n << 16,
+                ..address()
+            };
+            let new = encoded(address, None);
+            let block = Arc::new(Block::new(&new.header, None));
+            finish(index.add(&device, &cfg, NOW, block.clone(), new.listed.clone())).unwrap();
+            blocks.push((block, new.listed));
+        }
+        finish(index.tick(&device, MonoTime::from_millis(60_000))).unwrap();
+        let found = blocks.chunk_by(|(one, _), (next, _)| one.index.get() == next.index.get());
+        assert_eq!(found.count(), segments, "{seqs:?}");
+        for (block, listed) in &blocks {
+            let key = member_of(1).key;
+            let queue = queue_of(1, false);
+            let mut places = Vec::new();
+            for (of, name, place) in listed {
+                if *of == key && name.as_ref() == Some(&queue) {
+                    places.push(*place);
+                }
+            }
+            assert!(!places.is_empty());
+            let (mut slot, mut lookup) = (ReadSlot::default(), Lookup::default());
+            let told = finish(lookup.find(&device, &mut slot, key, Some(&queue), block));
+            let Told::Has(found) = told else {
+                panic!("{seqs:?}")
+            };
+            assert_eq!(found, places);
+        }
+    }
 }
 
 // Behind a place that nobody can make out the next block can have a higher
