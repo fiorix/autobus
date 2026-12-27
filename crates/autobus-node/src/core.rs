@@ -828,7 +828,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     pub(crate) fn asked_commit(&self) -> Option<u64> {
         let reads = self.asking.values().map(|asking| asking.id);
         let counts = self.counts.values().flat_map(Counting::asked);
-        reads.chain(counts).next()
+        let parked = self.reads.values().filter_map(|read| read.ask);
+        let parked = parked.map(|(id, _)| id);
+        reads.chain(counts).chain(parked).next()
     }
 
     // How many of those a count waits on.
@@ -4336,6 +4338,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     // The sequencer of an epoch answered question `asked`.
     fn on_commits(&mut self, asked: u64, report: CommitReport) {
         let reported = Some((report.key, report.committed));
+        let current = self.view.shard(report.key.shard).and_then(|s| s.current);
         let starts = self
             .asking
             .iter()
@@ -4344,7 +4347,6 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         if let Some(id) = starts {
             // An answer about an epoch that is over does not say where the
             // queue ends today. The read asks again.
-            let current = self.view.shard(report.key.shard).and_then(|s| s.current);
             if current == Some(report.key)
                 && let Some(asking) = self.asking.remove(&id)
             {
@@ -4357,8 +4359,16 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             .iter_mut()
             .find(|(_, read)| read.ask.is_some_and(|(id, _)| id == asked));
         if let Some((&id, read)) = waits {
-            read.reported = reported;
-            self.step_read(id);
+            // It can have been on its way for so long that the epoch is over,
+            // or that a later answer came before it.
+            let known = read.reported.filter(|(key, _)| *key == report.key);
+            let is_news = known.is_none_or(|(_, committed)| committed < report.committed);
+            if current == Some(report.key) && is_news {
+                read.reported = reported;
+                if read.waiting.is_none() {
+                    self.step_read(id);
+                }
+            }
             return;
         }
         self.count_from(asked, &report);

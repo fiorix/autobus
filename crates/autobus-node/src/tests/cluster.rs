@@ -5166,6 +5166,54 @@ fn only_the_sequencer_says_what_it_has_committed() {
 }
 
 #[test]
+fn a_parked_read_asks_for_a_stretch_once_whatever_is_said_meanwhile() {
+    let (mut cluster, members, outsider) = with_an_outsider();
+    cluster
+        .core(outsider)
+        .read(8, orders_from(ReadStart::Tail, 10_000));
+    cluster.settle();
+    cluster.lost.insert("Fetch");
+    let fetches = |cluster: &Cluster| {
+        let fetches = cluster.carried.iter().filter(|kind| **kind == "Fetch");
+        fetches.count()
+    };
+    let before = fetches(&cluster);
+    cluster
+        .publish(members[0], "orders", None)
+        .expect("acknowledged");
+    cluster.pass_until(100, 1_000, "a fetch", |cluster| fetches(cluster) > before);
+    let asked = cluster.core(outsider).asked_commit().expect("a question");
+    let view = cluster.view();
+    let epoch = view
+        .shard(shard_of(&queue("orders"), SHARDS))
+        .and_then(|shard| shard.current())
+        .expect("an epoch");
+    let origin = Origin {
+        peer: cluster.peer_id(members[0]),
+        class: LinkClass::Data,
+        dialed: true,
+        link: 9_000,
+    };
+    let offset = |n| Offset::new(n).expect("an offset");
+    for committed in [offset(1), offset(2), Offset::ZERO] {
+        let report = CommitReport {
+            key: epoch.key,
+            sequencer: epoch.sequencer,
+            committed,
+        };
+        let said = Commits {
+            id: asked,
+            report: Some(report),
+        };
+        cluster
+            .core(outsider)
+            .peer(origin, PeerMessage::Commits(said));
+        cluster.settle();
+        assert_eq!(fetches(&cluster), before + 1, "told of {committed:?}");
+    }
+}
+
+#[test]
 fn a_read_is_judged_by_what_its_node_knew_when_it_ended() {
     let mut cluster = Cluster::new();
     let (sequencer, _, _) = others(&cluster, "orders");
