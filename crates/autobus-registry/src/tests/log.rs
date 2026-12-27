@@ -11,6 +11,40 @@ use crate::OpenError;
 use crate::log::{FORMAT, Log, MAX_RECORD};
 use crate::testing::disk::{Disk, Inode, Memory, Unsynced, aftermaths};
 
+/// How long the part is that every file begins with.
+pub(super) const PREAMBLE: usize = 16;
+/// The boundary has that in its first page, and a mark in each of the others.
+pub(super) const PAGE: usize = 65_536;
+/// How long a mark is.
+pub(super) const MARK: usize = 44;
+
+/// The bytes in the boundary that mean something.
+pub(super) fn places_in_boundary() -> impl Iterator<Item = usize> {
+    let marks = [PAGE, 2 * PAGE].into_iter().flat_map(|at| at..at + MARK);
+    (0..PREAMBLE).chain(marks)
+}
+
+/// A boundary of this format with these marks.
+fn boundary_with(marks: [&[u8]; 2]) -> Vec<u8> {
+    let mut boundary = preamble(b"ABREGBND", FORMAT);
+    for (page, mark) in (1..).zip(marks) {
+        boundary.resize(page * PAGE, 0);
+        boundary.extend_from_slice(mark);
+    }
+    boundary
+}
+
+/// What a file begins with, in any format from the first that has it.
+fn preamble(magic: &[u8; 8], format: u32) -> Vec<u8> {
+    [&magic[..], &format.to_bytes(), &(!format).to_bytes()].concat()
+}
+
+/// Both marks in the boundary of `disk`.
+fn marks(disk: &Disk) -> [Vec<u8>; 2] {
+    let boundary = disk.file("boundary");
+    [1, 2].map(|page| boundary[page * PAGE..][..MARK].to_vec())
+}
+
 /// A log whose snapshot lists every record before it. So whatever a
 /// directory holds can be compared with what was appended.
 struct Journal {
@@ -220,11 +254,11 @@ fn stopped_in_the_last_append(records: &[Vec<u8>], operation: usize) -> Disk {
 }
 
 /// The parts that a registry directory is made of. Each is a file, or one
-/// of the two blocks of the boundary.
+/// of the two marks in the boundary.
 #[derive(Default)]
 struct Parts(Vec<Vec<u8>>);
 
-/// The log, the snapshot and both blocks, as indexes into the parts.
+/// The log, the snapshot and both marks, as indexes into the parts.
 type Image = [usize; 4];
 
 impl Parts {
@@ -236,23 +270,25 @@ impl Parts {
         })
     }
 
-    /// Whatever an interrupted write left counts as the same: a block that
+    /// Whatever an interrupted write left counts as the same: a mark that
     /// does not verify, or bytes after the last whole record.
     fn image(&mut self, disk: &Disk) -> Image {
-        let torn = [0; 4_096];
-        let (first, second) = disk.file("boundary").split_at(4_096);
-        let [first, second] = [first, second].map(|block| match checksum(block, 0) {
-            Some(_) => block,
-            None => &torn,
+        let [first, second] = marks(disk).map(|mark| match checksum(&mark, 0) {
+            Some(_) => mark,
+            None => vec![0; MARK],
         });
         let log = disk.file("log");
-        let log = &log[..whole_frames(log)];
-        [log, disk.file("snapshot"), first, second].map(|part| self.index(part))
+        let log = log[..whole_frames(&log)].to_vec();
+        [log, disk.file("snapshot"), first, second].map(|part| self.index(&part))
     }
 
     fn disk(&self, image: Image) -> Disk {
         let [log, snapshot, first, second] = image.map(|index| self.0[index].as_slice());
-        let contents = [log.to_vec(), snapshot.to_vec(), [first, second].concat()];
+        let contents = [
+            log.to_vec(),
+            snapshot.to_vec(),
+            boundary_with([first, second]),
+        ];
         let names = BTreeMap::from([("log", 0), ("snapshot", 1), ("boundary", 2)]);
         Disk {
             inodes: contents.map(Inode::synced).to_vec(),
@@ -279,8 +315,7 @@ fn checksum(bytes: &[u8], seed: u64) -> Option<u64> {
 
 /// Where the last frame of `log` ends that verifies like all before it.
 fn whole_frames(log: &[u8]) -> usize {
-    let mut header = Reader::new(&log[12..]);
-    u32::decode(&mut header).expect("format");
+    let mut header = Reader::new(&log[PREAMBLE + 12..]);
     u64::decode(&mut header).expect("log");
     let mut seed = u64::decode(&mut header).expect("chain");
     let ends = frame_ends(log);
@@ -324,16 +359,16 @@ fn left_by_opening(disks: &BTreeSet<Disk>) -> BTreeSet<Disk> {
     })
 }
 
-/// Every way to take each file from one of two images, and each block of
-/// the boundary from either block of one.
+/// Every way to take each file from one of two images, and each mark in the
+/// boundary from either place in one.
 fn mixtures(a: Image, b: Image) -> impl Iterator<Item = Image> {
-    let blocks = [a[2], a[3], b[2], b[3]];
+    let marks = [a[2], a[3], b[2], b[3]];
     (0..64).map(move |choice| {
         [
             [a[0], b[0]][choice & 1],
             [a[1], b[1]][choice >> 1 & 1],
-            blocks[choice >> 2 & 3],
-            blocks[choice >> 4],
+            marks[choice >> 2 & 3],
+            marks[choice >> 4],
         ]
     })
 }
@@ -341,7 +376,7 @@ fn mixtures(a: Image, b: Image) -> impl Iterator<Item = Image> {
 /// Where each frame of `log` ends.
 fn frame_ends(log: &[u8]) -> Vec<usize> {
     let mut ends = Vec::new();
-    let mut at = 0;
+    let mut at = PREAMBLE;
     while at + 4 <= log.len() {
         let len = u32::from_le_bytes(log[at..at + 4].try_into().expect("four bytes"));
         at += 12 + len as usize;
@@ -426,11 +461,9 @@ fn damage_to_the_boundary_never_hides_a_lost_record() {
     let log = disk.file("log").to_vec();
     let last = frame_ends(&log)[2];
     let boundary = disk.file("boundary").to_vec();
-    assert_eq!(boundary.len(), 2 * 4_096);
-    // What follows a mark in its block means nothing.
-    let marks = (0..44).chain(4_096..4_140);
+    assert_eq!(boundary.len(), 2 * PAGE + MARK);
     let mut refusals = 0;
-    for index in marks {
+    for index in places_in_boundary() {
         let mut damaged = boundary.clone();
         damaged[index] ^= 0x04;
         for damaged in [&damaged, &boundary[..index]] {
@@ -452,20 +485,44 @@ fn damage_to_the_boundary_never_hides_a_lost_record() {
 }
 
 #[test]
-fn a_mark_counts_only_in_its_own_block() {
+fn a_mark_counts_only_in_its_own_page() {
     let disk = three_records();
     let log = disk.file("log").to_vec();
     let last = frame_ends(&log)[2];
     let mut damaged = log.clone();
     damaged[last + 20] ^= 1;
-    let (first, second) = disk.file("boundary").split_at(4_096);
-    for blocks in [[first, first], [second, second], [second, first]] {
-        let disk = disk.with_file("boundary", &blocks.concat());
+    let marks = marks(&disk);
+    let [first, second] = [&marks[0][..], &marks[1]];
+    for marks in [[first, first], [second, second], [second, first]] {
+        let disk = disk.with_file("boundary", &boundary_with(marks));
         refused(disk.with_file("log", &log[..last]), "a missing record");
         refused(disk.with_file("log", &log[..last + 5]), "a cut record");
         refused(disk.with_file("log", &damaged), "a damaged record");
         if let Ok(journal) = Journal::open(Memory::new(disk)) {
             assert_eq!(journal.held.len(), 11);
+        }
+    }
+}
+
+#[test]
+fn a_page_that_is_lost_takes_one_mark_and_nothing_else() {
+    let records = records();
+    // One mark goes into the second page and the next into the third.
+    for count in [10, 11] {
+        // The record is synced, and its mark was about to be.
+        let disk = stopped_in_the_last_append(&records[..count], 3);
+        let before = stopped_in_the_last_append(&records[..count], 2);
+        let written = marks(&disk)
+            .iter()
+            .zip(marks(&before))
+            .position(|(a, b)| *a != b);
+        let page = written.expect("another mark") + 1;
+        for left in [0x00, 0xff] {
+            let mut boundary = disk.file("boundary").to_vec();
+            let end = boundary.len().min((page + 1) * PAGE);
+            boundary[page * PAGE..end].fill(left);
+            let what = format!("page {page}, {left:#x}");
+            opens(disk.with_file("boundary", &boundary), count, &what);
         }
     }
 }
@@ -740,46 +797,53 @@ fn names_both(opened: Result<Journal, OpenError>, theirs: u32) -> bool {
 
 #[test]
 fn a_log_of_another_format_is_refused_as_such() {
-    // What came right behind the format has changed more than once.
     let frame = |content: &[u8]| {
         let mut frame = (content.len() as u32).to_bytes();
         xxh64(content, 0).encode(&mut frame);
         frame.extend_from_slice(content);
         frame
     };
-    let header = |format: u32, rest: usize| {
+    // Up to 37 the number came in the first frame. What was right behind it
+    // has changed more than once.
+    let earlier = [(1, 10), (2, 40), (3, 32), (37, 52)].map(|(format, rest): (u32, usize)| {
         let mut header = [format.to_bytes(), 1_u64.to_bytes()].concat();
         header.resize(header.len() + rest, 0);
-        header
-    };
-    let later = FORMAT + 1;
-    for (format, rest) in [(1, 10), (2, 40), (3, 32), (FORMAT - 1, 52), (later, 0)] {
-        let header = frame(&header(format, rest));
-        let whole = three_records().with_file("log", &header);
+        let header = frame(&header);
+        (format, [header.clone(), header, vec![0; 8_192]])
+    });
+    // A later one can have other frames, or none.
+    let later = [FORMAT + 1, FORMAT + 9].map(|format| {
+        let magics = [b"ABREGLOG", b"ABREGSNP", b"ABREGBND"];
+        let files = magics.map(|magic| [&preamble(magic, format)[..], b"whatever"].concat());
+        (format, files)
+    });
+    for (format, [log, snapshot, boundary]) in earlier.into_iter().chain(later) {
+        let whole = three_records().with_file("log", &log);
         let mut alone = whole.clone();
         alone.names.retain(|name, _| *name == "log");
-        for disk in [whole, alone] {
-            let opened = Journal::open(Memory::new(disk.clone()));
-            assert!(names_both(opened, format), "{format}");
-            let created = Journal::create(Memory::new(disk));
-            assert!(matches!(created, Err(OpenError::Exists)));
-        }
-
         // A binary with that format stopped once its snapshot was in place,
         // and the log was still the one from before, or there was none yet.
-        let started = three_records().with_file("snapshot", &header);
+        let started = three_records().with_file("snapshot", &snapshot);
         let mut created = started.clone();
         created.names.retain(|name, _| *name != "log");
-        for disk in [started, created] {
+        let mut disks = vec![whole, alone, started.clone(), created];
+        // It stopped once its boundary was there as well.
+        if format > FORMAT {
+            let marked = started.with_file("boundary", &boundary);
+            disks.push(marked.with_file("log", &log));
+            disks.push(marked);
+        }
+        for disk in disks {
             let opened = Journal::open(Memory::new(disk.clone()));
             assert!(names_both(opened, format), "{format}");
             let created = Journal::create(Memory::new(disk));
             assert!(matches!(created, Err(OpenError::Exists)));
         }
     }
-    // A header that verifies and holds nothing is damage of another kind.
-    refused(
-        three_records().with_file("log", &frame(&[7, 0])),
-        "no format",
-    );
+    // One file in the place of another is damage.
+    let disk = three_records();
+    let (log, snapshot) = (disk.file("log"), disk.file("snapshot"));
+    refused(disk.with_file("log", snapshot), "a snapshot as the log");
+    refused(disk.with_file("snapshot", log), "the log as a snapshot");
+    refused(disk.with_file("log", &frame(&[7, 0])), "no format");
 }
