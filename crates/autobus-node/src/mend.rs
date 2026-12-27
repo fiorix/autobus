@@ -288,12 +288,18 @@ pub(crate) fn epochs_lacking(view: &RegistryView, node: NodeId, store: StoreLack
 // What the store lacks of `epoch` that somebody may still ask for.
 fn lacking(epoch: &EpochView, node: NodeId, store: StoreLacks<'_>) -> Vec<OffsetRange> {
     let ranges = epoch.on_record(node);
-    let concerns = epoch.replica(node).is_some() || !ranges.is_empty();
-    if concerns {
-        epoch.kept(store(epoch.key, &ranges))
-    } else {
-        Vec::new()
+    let is_member = epoch.replica(node).is_some();
+    if !is_member && ranges.is_empty() {
+        return Vec::new();
     }
+    let lacks = epoch.kept(store(epoch.key, &ranges));
+    if is_member {
+        return lacks;
+    }
+    // Its store can have taken more, of a copy that was broken off. Nobody
+    // counts on that, and it may be given nothing new by now.
+    let within = |range| lacks.iter().filter_map(move |hole| intersect(*hole, range));
+    ranges.iter().flat_map(|range| within(*range)).collect()
 }
 
 // The best node that surely has the first record of `hole`, and how much of
@@ -340,7 +346,7 @@ mod tests {
 
     use autobus_core::id::NodeKey;
     use autobus_core::range::{LossRange, union};
-    use autobus_core::registry::{Lacking, NodeView, RepairReceipt};
+    use autobus_core::registry::{Lacking, Location, NodeView, RepairReceipt};
 
     use super::*;
     use crate::holdings::tests::{at, boot, key, me, offset, range, recovered, view};
@@ -608,6 +614,25 @@ mod tests {
         rig.answer(Err(RangeError::OutOfTime));
         rig.wait(5_000);
         assert_eq!(rig.copies(), Some((2, 1, range(1_025, 2_048))));
+    }
+
+    #[test]
+    fn a_copy_of_no_member_is_made_good_as_far_as_it_is_on_record() {
+        // It took more of the epoch than anybody was told of, and lost some
+        // on both sides of where the record ends.
+        let mut epoch = recovered(1);
+        epoch.replicas[2] = boot(5, 5);
+        epoch.locations.push(Location {
+            node: me().node,
+            range: range(1, 6),
+        });
+        let mut rig = Rig::new(vec![epoch], &[(1, range(5, 7)), (1, range(9, 9))]);
+        rig.node(3, |node| node.state = NodeState::Draining);
+        assert_eq!(rig.copies(), Some((1, 1, range(5, 6))));
+        rig.answer(Ok(()));
+        rig.wait(600_000);
+        assert_eq!((rig.copies(), rig.mend.next_deadline()), (None, None));
+        assert!(rig.mend.todo.is_empty());
     }
 
     #[test]
