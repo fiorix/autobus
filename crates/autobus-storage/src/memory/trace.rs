@@ -48,7 +48,7 @@ pub enum JournalKind {
 impl From<Entry> for JournalKind {
     fn from(entry: Entry) -> Self {
         match entry {
-            Entry::Boot(_) => Self::Boot,
+            Entry::Boot(..) => Self::Boot,
             Entry::Open(..) => Self::Open,
             Entry::Progress { .. } => Self::Progress,
             Entry::Quiesced(..) => Self::Quiesced,

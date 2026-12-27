@@ -733,23 +733,26 @@ impl OnTheWay for Repair<'_> {
 }
 
 // Whether a header is that of a block which can be at this place.
-fn placed(a: &Address, part: u64, offset: u64) -> bool {
-    a.part == part && a.offset == offset && a.len > 0 && a.len as usize <= crate::MAX_BLOCK
+fn placed(a: &Address, part: u64, offset: u64, alignment: usize) -> bool {
+    a.part == part
+        && a.offset == offset
+        && a.len > 0
+        && (a.len as usize).is_multiple_of(alignment)
+        && a.len as usize <= crate::MAX_BLOCK
 }
 
 // Refuses a store that this disk cannot read block by block. Nothing of it is
-// damaged, and it must not look as if. `end` is where a block of it ends.
-fn check_steps(d: &dyn Reads, part: u64, end: u64) -> io::Result<()> {
+// damaged, and it must not look as if. The blocks themselves would not always
+// tell: a search passes over what begins between two steps.
+fn check_steps(d: &dyn Reads, state: &State) -> io::Result<()> {
     let steps = d.alignment() as u64;
-    if end.is_multiple_of(steps) {
-        return Ok(());
+    match state.steps {
+        Some(written) if written < steps => Err(invalid(format!(
+            "this disk can only be read in steps of {steps} bytes, and the store was written in \
+             steps of {written}. It is not damaged, but it needs a disk that takes such steps"
+        ))),
+        _ => Ok(()),
     }
-    Err(invalid(format!(
-        "{}: this disk can only be read in steps of {steps} bytes, and the store was written in \
-         steps of {} or less. It is not damaged, but it needs a disk that takes such steps",
-        data_path(part),
-        1_u64 << end.trailing_zeros()
-    )))
 }
 
 /// Where the blocks of a file are, before anybody looks at their records.
@@ -809,10 +812,8 @@ fn head(
         };
     }
     block::check_format(d.home(), &page, part, offset)?;
-    let head = block::header(d.home(), &page).filter(|of| placed(&of.address, part, offset));
-    if let Some(head) = &head {
-        check_steps(d, part, head.address.len.into())?;
-    }
+    let head = block::header(d.home(), &page);
+    let head = head.filter(|of| placed(&of.address, part, offset, alignment));
     Ok(head.ok_or(Trouble::BrokenHeader))
 }
 
@@ -820,11 +821,11 @@ fn head(
 /// fails if another version wrote one of the blocks, or if the disk cannot read
 /// them one by one.
 pub(crate) fn heads(d: &dyn Reads, state: &State) -> io::Result<BTreeMap<u64, Heads>> {
+    check_steps(d, state)?;
     let parts = d.partitions()?.into_iter();
     let parts = parts.filter(|part| !state.dropped.contains(part));
     let of = |part| {
         let confirmed = state.confirmed.get(&part).copied().unwrap_or(0);
-        check_steps(d, part, confirmed)?;
         let torn = state.torn.get(&part).map_or(&[][..], Vec::as_slice);
         Ok((part, follow(d, part, confirmed, torn)?))
     };

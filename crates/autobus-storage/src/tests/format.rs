@@ -124,7 +124,7 @@ fn samples() -> (State, Vec<Entry>) {
     };
     let copies = || vec![(key(20), vec![range(1, 2)]), (key(21), vec![range(3, 4)])];
     let entries = vec![
-        Entry::Boot(boot(1)),
+        Entry::Boot(boot(1), 4_096),
         Entry::Open(member(1), Slot(5)),
         Entry::Progress {
             tails: vec![(member(1), off(2), off(1))],
@@ -190,6 +190,7 @@ fn samples() -> (State, Vec<Entry>) {
         floors,
         dropped: [55].into(),
         last: 56,
+        steps: Some(60),
     };
     (state, entries)
 }
@@ -202,7 +203,7 @@ fn samples() -> (State, Vec<Entry>) {
 fn a_change_of_the_format_has_a_new_number() {
     let (state, entries) = samples();
     let expected = [
-        0x0ed5_ab4b,
+        0x77d4_effb,
         0x6d13_7a2e,
         0x216a_5c88,
         0xf936_d857,
@@ -218,7 +219,7 @@ fn a_change_of_the_format_has_a_new_number() {
     ];
     let sums: Vec<_> = entries.iter().map(|e| crc32c(&e.to_bytes())).collect();
     assert_eq!(MAGIC, *b"ABMETA05");
-    assert_eq!(crc32c(&state.to_bytes()), 0xcfa8_c426);
+    assert_eq!(crc32c(&state.to_bytes()), 0x0185_cc33);
     assert_eq!(sums, expected);
     // One of each kind, in the order of their numbers.
     let numbers = entries.iter().map(|entry| entry.to_bytes()[0]);
@@ -261,8 +262,8 @@ fn a_disk_with_larger_steps_than_the_blocks_is_refused_and_not_called_damage() {
         d.set_steps(steps);
         let said = refused_with(d, large_steps());
         for part in [
-            "log/p-0000000",
             "not damaged",
+            "steps of 4096",
             &format!("steps of {steps} bytes"),
         ] {
             assert!(said.contains(part), "{said}");
@@ -272,6 +273,43 @@ fn a_disk_with_larger_steps_than_the_blocks_is_refused_and_not_called_damage() {
         let epoch = &s.startup().epochs[0];
         assert!(epoch.unavailable.is_empty() && epoch.durable > off(1));
         drop(s);
+    }
+}
+
+// Something is wrong with the store as well, so that a start does not come by
+// each of the blocks. What such a disk cannot read must not count as damaged
+// or as gone, whatever the start does come by.
+#[test]
+fn a_disk_with_larger_steps_is_refused_whatever_is_wrong_with_the_blocks() {
+    for (pages, confirmed, broken) in [
+        // Short ones that were never written to their end.
+        (&[2, 1, 1, 2][..], 1, &[1, 2][..]),
+        (&[2, 1, 1], 1, &[1]),
+        // A search passes over a whole one, by one step for two blocks, and by
+        // as many steps as there are blocks.
+        (&[2, 1, 1, 2], 4, &[1]),
+        (&[2, 3, 1, 2], 4, &[1]),
+        // The last one is shorter than a step.
+        (&[2, 1], 1, &[]),
+    ] {
+        let (d, blocks) = torn::blocks_of(pages, confirmed);
+        for n in broken {
+            d.corrupt(FILE, blocks[*n].at + 8, 0x80).unwrap();
+        }
+        let mut before = None;
+        for _ in 0..2 {
+            d.set_steps(8_192);
+            let said = refused_with(&d, large_steps());
+            assert!(said.contains("not damaged"), "{pages:?}: {said}");
+            d.set_steps(4_096);
+            let s = d.open(large_steps()).unwrap();
+            let epochs = s.startup().epochs.clone();
+            assert!(
+                before
+                    .replace(epochs.clone())
+                    .is_none_or(|old| old == epochs)
+            );
+        }
     }
 }
 
@@ -293,6 +331,10 @@ fn a_disk_with_smaller_steps_than_the_blocks_reads_all_of_them() {
     assert_eq!(s.startup().epochs[0].durable, off(3));
     call(&mut s, StoreOp::BeginBoot(boot(21))).unwrap();
     assert!(call(&mut s, StoreOp::Read(read(3))).is_ok());
+    // From now on it can have smaller ones, and there is no way back.
+    drop(s);
+    d.set_steps(16_384);
+    assert!(refused_with(&d, large_steps()).contains("steps of 4096"));
 }
 
 /// Changes a head, and makes it whole again. This knows only what the heads of

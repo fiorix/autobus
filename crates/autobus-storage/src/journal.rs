@@ -94,6 +94,10 @@ pub(crate) struct State {
     // The highest number of a file that is given up. None is used twice, or
     // a block of the one could be taken for one of the other.
     pub last: u64,
+    // The steps in which the disk of the last boot could be written. With
+    // larger ones there is no start, so all blocks begin and end at multiples
+    // of this.
+    pub steps: Option<u64>,
 }
 codec_struct!(State {
     boot,
@@ -107,12 +111,14 @@ codec_struct!(State {
     torn,
     floors,
     dropped,
-    last
+    last,
+    steps
 });
 
 #[derive(Clone, Debug)]
 pub(crate) enum Entry {
-    Boot(Incarnation),
+    // With the steps of the disk that is written on from here on.
+    Boot(Incarnation, u64),
     Open(Member, Slot),
     Progress {
         tails: Vec<(Member, Offset, Offset)>,
@@ -152,7 +158,7 @@ pub(crate) enum Entry {
     Removed(Vec<u64>),
 }
 codec_enum!(Entry {
-    0=>Boot(boot), 1=>Open(member,slot), 2=>Progress {tails,ends,estimate},
+    0=>Boot(boot,steps), 1=>Open(member,slot), 2=>Progress {tails,ends,estimate},
     3=>Quiesced(member,commit),4=>Fence(member,receipt),5=>Sealed(member,report),
     6=>Verified(receipt),7=>Clean(boot,commits),
     8=>Rescanned {tails,copies,ends,torn},
@@ -191,8 +197,9 @@ impl State {
 
     fn apply(&mut self, entry: Entry) -> io::Result<()> {
         match entry {
-            Entry::Boot(boot) => {
+            Entry::Boot(boot, steps) => {
                 self.mark_interrupted();
+                self.steps = Some(steps);
                 let before = self.boot.replace(boot).map(|boot| boot.generation);
                 self.left.extend(before.filter(|of| *of != boot.generation));
                 self.clean = false;
