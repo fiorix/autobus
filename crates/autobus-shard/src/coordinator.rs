@@ -476,13 +476,17 @@ impl Coordinator {
                 if let Some(recovery) = self.recoveries.get_mut(&answer.fence.key) {
                     // Answers can overtake each other. A later boot has seen
                     // the store since, and one that reported dirty never
-                    // becomes clean.
+                    // becomes clean, nor has more again.
                     let boot = answer.fence.answered_by.boot_slot;
-                    let clean = answer.tail.as_ref().is_some_and(|tail| tail.clean);
+                    let is_before = |known: &TailReport| {
+                        let said = answer.tail.as_ref();
+                        said.is_some_and(|said| {
+                            !known.clean && (said.clean || known.has_less(said))
+                        })
+                    };
                     let earlier = recovery.answers.get(&node).is_some_and(|known| {
-                        let dirty = known.tail.as_ref().is_some_and(|tail| !tail.clean);
                         let by = known.fence.answered_by.boot_slot;
-                        boot < by || (boot == by && dirty && clean)
+                        boot < by || (boot == by && known.tail.as_ref().is_some_and(is_before))
                     });
                     if !overruled && !earlier {
                         recovery.first_receipt_at.get_or_insert(now);
@@ -2609,15 +2613,16 @@ mod tests {
     }
 
     #[test]
-    fn a_late_clean_answer_does_not_replace_a_dirty_one() {
+    fn a_late_answer_does_not_replace_one_with_less() {
         let view = handoff(3, Phase::Closing, 22, |_| {});
         let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
         let mut out = Vec::new();
         coordinator.on_view(at(0), view, &mut out);
-        // Member 1 restarted, found damage and answered dirty. Its clean
-        // answer from before the restart arrives afterwards.
+        // Member 1 found damage twice and answered dirty. What it said before
+        // arrives afterwards.
         coordinator.on_reply(at(10), Reply::Sealed(answer(1, false, 40)), &mut out);
         coordinator.on_reply(at(11), Reply::Sealed(answer(1, true, 100)), &mut out);
+        coordinator.on_reply(at(11), Reply::Sealed(answer(1, false, 60)), &mut out);
         out.clear();
         coordinator.on_reply(at(12), Reply::Sealed(answer(2, true, 100)), &mut out);
         coordinator.on_reply(at(13), Reply::Sealed(answer(3, true, 100)), &mut out);
@@ -2626,7 +2631,7 @@ mod tests {
                 panic!("expected Decided, got {commands:?}");
             };
             let first = answers[0].tail.as_ref().expect("a tail");
-            assert!(!first.clean, "the dirty report of member 1 is kept");
+            assert_eq!((first.clean, first.tail), (false, offset(40)));
         }
         assert!(!proposals(&out).is_empty());
     }

@@ -189,6 +189,14 @@ impl TailReport {
         let all = prefix.into_iter().chain(self.beyond.iter().copied());
         union(all.collect())
     }
+
+    /// Whether all that is held by this report is held by `known` too, but not
+    /// the other way. Of two dirty reports of one boot it is the later one
+    /// then: what is damaged does not come back.
+    pub fn has_less(&self, known: &Self) -> bool {
+        let (less, more) = (self.held(), known.held());
+        less != more && without(&less, &more).is_empty()
+    }
 }
 
 impl RegistryView {
@@ -271,7 +279,7 @@ impl MemberEvidence {
             return Err(refused);
         }
         let is_later = |known: &TailReport| match order {
-            Ordering::Equal => !said.clean && (known.clean || has_less(&said, known)),
+            Ordering::Equal => !said.clean && (known.clean || said.has_less(known)),
             _ => order.is_gt(),
         };
         if self.tail.as_ref().is_none_or(is_later) {
@@ -566,12 +574,6 @@ fn can_be_of_one(one: &TailReport, other: &TailReport) -> bool {
         (false, true) => last_held(one) <= other.tail.max(one.floor),
         (false, false) => true,
     }
-}
-
-// Whether all that is in `said` is in `known` too, but not the other way.
-fn has_less(said: &TailReport, known: &TailReport) -> bool {
-    let (less, more) = (said.held(), known.held());
-    less != more && without(&less, &more).is_empty()
 }
 
 // A copy from before a trim has records that nobody else lists any more. So
