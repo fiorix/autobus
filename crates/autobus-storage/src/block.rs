@@ -21,8 +21,8 @@ use crate::partition::data_path;
 // Each ends in the number of its format. When one of them changes, the number
 // of the journal has to count up as well: that is where a version stops which
 // does not know the new one.
-pub(crate) const MAGIC: [u8; 8] = *b"ABDATA03";
-pub(crate) const COPY_MAGIC: [u8; 8] = *b"ABCOPY04";
+pub(crate) const MAGIC: [u8; 8] = *b"ABDATA04";
+pub(crate) const COPY_MAGIC: [u8; 8] = *b"ABCOPY05";
 
 // Every version begins a block with the same four things: its format, the
 // length of the head, a CRC of all of the head but itself, and the address.
@@ -77,7 +77,6 @@ const SMALLEST: u32 = 5 + 4;
 pub(crate) const FRAME: usize = 8;
 
 pub(crate) type Keyed = (EpochKey, Record);
-type Ids = Vec<(u32, Offset, Bytes)>;
 
 /// What is damaged of a block, by epoch and in order. A list that is damaged
 /// costs all that the block has of the epoch, and that can be millions.
@@ -267,15 +266,11 @@ pub(crate) struct Header {
     pub address: Address,
     pub estimate: u64,
     pub epochs: BTreeMap<EpochKey, Own>,
-    pub summary_len: u32,
-    pub summary_crc: u32,
 }
 codec_struct!(Header {
     address,
     estimate,
-    epochs,
-    summary_len,
-    summary_crc
+    epochs
 });
 
 impl Header {
@@ -343,12 +338,24 @@ pub(crate) struct Encoded {
     pub listed: Listed,
 }
 
-// Upper bound per record including a private epoch, run, chunk, offset,
-// summary entry and counts. A block always has room for its own envelope.
+/// The most that a block takes besides its records: what comes before the
+/// epochs in the head, and the stamp of a copy.
 pub(crate) const ENVELOPE: usize = 128;
+
+/// What a record counts for beyond its own encoding. In a block it takes less
+/// than half of this, also with an epoch, a run and a chunk to itself. In
+/// memory it takes about all of it, and small records are mostly this.
 pub(crate) const OVERHEAD: usize = 128;
+
+/// What a record counts for in a block and in memory.
 pub(crate) fn charge(record: &Record) -> usize {
-    record.encoded_len() + record.msg_id().map_or(0, Bytes::len) + OVERHEAD
+    record.encoded_len() + OVERHEAD
+}
+
+/// The most that a block with a single record takes, before it is filled up to
+/// the steps of the disk.
+pub(crate) const fn largest(max_payload: usize) -> usize {
+    ENVELOPE + Record::max_encoded_len(max_payload) + OVERHEAD
 }
 
 /// The CRC of a chunk goes on from this. So a chunk that is whole is of the
@@ -518,8 +525,6 @@ pub(crate) fn encode(
     }
     let mut epochs = BTreeMap::new();
     let mut listed = Listed::new();
-    let mut summary = Ids::new();
-    let mut count = 0;
     let mut payload = Vec::new();
     let mut chunks = Vec::new();
     for (key, records) in of_epoch {
@@ -544,12 +549,6 @@ pub(crate) fn encode(
                         len: len as u32,
                         offsets: ranges(records),
                     });
-                    let ids = records.iter().filter_map(|record| {
-                        let id = record.msg_id()?.clone();
-                        Some((count, record.position().offset(), id))
-                    });
-                    summary.extend(ids);
-                    count += 1;
                 }
             }
             let place = Place::of(start, chunks.len() - start, records);
@@ -575,13 +574,10 @@ pub(crate) fn encode(
         payload.append(&mut list);
         payload.append(&mut chunks);
     }
-    let summary = summary.to_bytes();
     let mut header = Header {
         address,
         estimate,
         epochs,
-        summary_len: summary.len() as u32,
-        summary_crc: crc32c(&summary),
     };
     let mut body = Vec::new();
     let stamp_into = |body: &mut Vec<u8>| {
@@ -592,7 +588,7 @@ pub(crate) fn encode(
     header.encode(&mut body);
     stamp_into(&mut body);
     let head = PREFIX + body.len();
-    let len = (head + payload.len() + summary.len()).next_multiple_of(alignment);
+    let len = (head + payload.len()).next_multiple_of(alignment);
     address.len = len as u32;
     header.address = address;
     body.clear();
@@ -604,7 +600,7 @@ pub(crate) fn encode(
     home.head(&bytes, &body).encode(&mut bytes);
     bytes.extend_from_slice(&body);
     bytes.extend_from_slice(&payload);
-    bytes.extend_from_slice(&summary);
+    // What fills the block up says nothing, so there is no CRC of it.
     bytes.resize(len, 0);
     for (_, _, place) in &mut listed {
         place.at += head as u32;
@@ -696,7 +692,7 @@ pub(crate) fn parse_header(home: Home, data: &[u8]) -> Option<(Header, Option<St
     }
     // Whoever has the head goes by its lengths, so the block has room for them.
     let parts = header.epochs.values().map(|own| u64::from(own.len));
-    let len = header_len(data)? as u64 + parts.sum::<u64>() + u64::from(header.summary_len);
+    let len = header_len(data)? as u64 + parts.sum::<u64>();
     let fits = len <= header.address.len.into() && !header.epochs.is_empty();
     fits.then_some((header, stamp))
 }
@@ -707,7 +703,6 @@ pub(crate) struct Decoded {
     pub records: Vec<Keyed>,
     pub bad: Bad,
     pub listed: Listed,
-    pub rebuilt: bool,
 }
 
 pub(crate) fn decode(home: Home, data: &[u8], expected: Address) -> io::Result<Decoded> {
@@ -721,13 +716,9 @@ pub(crate) fn decode(home: Home, data: &[u8], expected: Address) -> io::Result<D
     let mut records = Vec::new();
     let mut bad = Bad::new();
     let mut listed = Listed::new();
-    let mut ids = Ids::new();
-    let mut count = 0;
-    let mut end = header_len(data).expect("header length already checked");
-    for (key, at, own) in header.stretches(end) {
-        let bytes = part(at, own.len);
-        end = at + bytes.len();
-        let Some(runs) = own.runs(bytes) else {
+    let head = header_len(data).expect("header length already checked");
+    for (key, at, own) in header.stretches(head) {
+        let Some(runs) = own.runs(part(at, own.len)) else {
             bad.insert(key, vec![own.span]);
             continue;
         };
@@ -755,29 +746,19 @@ pub(crate) fn decode(home: Home, data: &[u8], expected: Address) -> io::Result<D
                         None => whole = Some(place),
                     }
                     listed.push((key, Some(queue), place));
-                    for record in found {
-                        if let Some(id) = record.msg_id() {
-                            ids.push((count, record.position().offset(), id.clone()));
-                        }
-                        records.push((key, record));
-                    }
+                    records.extend(found.into_iter().map(|record| (key, record)));
                 } else {
                     bad.entry(key).or_default().extend(chunk.offsets);
                 }
-                count += 1;
             }
             listed.extend(whole.map(|place| (key, None, place)));
         }
     }
-    let summary = part(end, header.summary_len);
     // Nobody reads a damaged block by the index, and what is left of a run is
     // not a place.
     if !bad.is_empty() {
         listed.clear();
     }
-    // Never source an ID from the summary alone. The verified records
-    // reconstruct the exact table, including its chunk references.
-    let rebuilt = crc32c(summary) != header.summary_crc || ids.to_bytes() != summary;
     records.sort_unstable_by_key(|(k, r)| (*k, r.position().offset()));
     Ok(Decoded {
         stamp,
@@ -785,6 +766,5 @@ pub(crate) fn decode(home: Home, data: &[u8], expected: Address) -> io::Result<D
         records,
         bad: in_order(bad),
         listed,
-        rebuilt,
     })
 }

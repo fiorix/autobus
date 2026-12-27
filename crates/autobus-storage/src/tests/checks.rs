@@ -337,17 +337,19 @@ fn one_read_that_fails_costs_nothing_that_was_seen_to_be_good() {
 #[test]
 fn a_file_can_go_while_it_is_read() {
     let small = Config {
-        partition_bytes: 1 << 15,
+        segment_bytes: 1 << 16,
+        partition_bytes: 1 << 16,
         ..wide()
     };
-    for pieces in 0..6 {
+    for pieces in 0..7 {
         let (d, mut now) = (Memory::default(), NOW);
         let mut s = open(&d, small.clone());
         for n in 0..4 {
-            write(104 * n + 1, 104 * n + 104, &mut s);
+            write(150 * n + 1, 150 * n + 150, &mut s);
         }
         let blocks = written(&d);
-        assert!(blocks[0].len > 4 * 4_096 && blocks[1].path != FILE);
+        assert_eq!(blocks[0].len, 6 * 4_096);
+        assert!(blocks[1].path != FILE);
         now = now + DAY;
         s.advance(now, 0);
         for _ in 0..pieces {
@@ -375,9 +377,13 @@ fn a_file_can_go_while_it_is_read() {
 fn a_block_can_be_trimmed_while_it_is_read() {
     for looks in [1, 2] {
         let (d, mut now) = (Memory::default(), NOW);
-        let mut s = open(&d, wide());
-        write(1, 104, &mut s);
-        write(105, 107, &mut s);
+        let cfg = Config {
+            segment_bytes: 1 << 16,
+            ..wide()
+        };
+        let mut s = open(&d, cfg);
+        write(1, 150, &mut s);
+        write(151, 153, &mut s);
         let blocks = written(&d);
         let pieces = blocks[0].len / 4_096;
         assert!(pieces > 4);
@@ -390,7 +396,7 @@ fn a_block_can_be_trimmed_while_it_is_read() {
             assert!(s.step(Worker::Checker) && s.step(Worker::Checker));
             assert_eq!(s.poll(), None);
         }
-        raise(&mut s, 104);
+        raise(&mut s, 150);
         pass(&mut s, &mut now, Duration::ZERO);
         let read = (looks * pieces * 4_096 + blocks[1].len) as f64;
         assert_eq!(shown(&s, "checked_bytes_total"), read);

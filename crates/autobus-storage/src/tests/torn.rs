@@ -57,17 +57,26 @@ fn write_rest(d: &Memory, image: &Memory) {
 // Blocks of so many pages with one record in each. The journal vouches for the
 // first ones.
 pub(super) fn blocks_of(pages: &[usize], confirmed: u64) -> (Memory, Vec<Written>) {
+    let payloads: Vec<_> = pages.iter().map(|n| n * 4096 - 3000).collect();
+    let (d, blocks) = blocks_with(&payloads, confirmed);
+    let lens = blocks.iter().map(|of| of.len);
+    assert!(lens.eq(pages.iter().map(|n| n * 4096)));
+    (d, blocks)
+}
+
+// The same by the length of the payload in each.
+fn blocks_with(payloads: &[usize], confirmed: u64) -> (Memory, Vec<Written>) {
     let image = Memory::default();
     let mut s = image.open(large_steps()).unwrap();
     call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
     let mut d = Memory::default();
-    for (n, pages) in (1..).zip(pages) {
+    for (n, payload) in (1..).zip(payloads) {
         let records = vec![Record::new(RecordFields {
             position: record(n).position(),
             queue: QueueName::new("a").unwrap(),
             timestamp_ms: n,
             headers: Bytes::new(),
-            payload: vec![n as u8; pages * 4096 - 3000].into(),
+            payload: vec![n as u8; *payload].into(),
             msg_id: Some(vec![n as u8].into()),
         })];
         let append = Append {
@@ -83,12 +92,7 @@ pub(super) fn blocks_of(pages: &[usize], confirmed: u64) -> (Memory, Vec<Written
     drop(s);
     write_rest(&d, &image);
     let blocks = damage::written(&d);
-    assert!(
-        blocks
-            .iter()
-            .map(|of| of.len)
-            .eq(pages.iter().map(|n| n * 4096))
-    );
+    assert_eq!(blocks.len(), payloads.len());
     (d, blocks)
 }
 
@@ -107,8 +111,7 @@ fn places(d: &Memory, block: &Written) -> [usize; 5] {
         head - 1,
         head,
         block.chunks[1].0 - block.at + 8,
-        // The summary of the IDs, which comes last.
-        damage::end(bytes) + 1,
+        damage::end(bytes) - 1,
     ]
 }
 
@@ -132,10 +135,10 @@ fn a_block_that_is_read_wrongly_once_is_not_left_out() {
             let (d, blocks) = blocks_of(&[1, 2, 2], 1);
             let bytes = d.bytes(FILE).unwrap();
             let at = blocks[1].at;
-            let summary = damage::end(&bytes[at..]) + 1;
-            assert!(summary > 4096);
+            let last = damage::end(&bytes[at..]) - 1;
+            assert!(last > 4096);
             // Three in the page that begins with the head, and two behind it.
-            let at = at + [8, 40, 4000, 5000, summary][part];
+            let at = at + [8, 40, 4000, 5000, last][part];
             d.inject(fault(at as u64));
             let s = d.open(large_steps()).unwrap();
             assert!(!d.is_armed());
@@ -198,6 +201,67 @@ fn a_torn_block_counts_for_nothing_at_any_start() {
             let is_missed = last as u64 <= through.get();
             assert_eq!(s.startup().epochs[0].unavailable.is_empty(), !is_missed);
             assert_eq!(shown(&s, "damaged_blocks_total") > 0.0, is_missed);
+        }
+    }
+}
+
+// A disk writes sectors, in any order. One that is missing has what was there
+// before: zeros, or something else.
+#[test]
+fn a_block_without_one_of_its_sectors_is_torn_if_anything_was_in_it() {
+    const SECTOR: usize = 512;
+    let short = {
+        let (d, blocks) = blocks_with(&[1_000, 5_000, 1_000], 1);
+        let second = &d.bytes(FILE).unwrap()[blocks[1].at..][..blocks[1].len];
+        2 * 4096 - damage::end(second)
+    };
+    // Up to the end of the block, only just into its last sector, and up to the
+    // one before that.
+    for left in [0, SECTOR - 1, SECTOR] {
+        let payload = 5_000 + short - left;
+        for (payloads, confirmed, hit) in [
+            // Confirmed in the middle, not confirmed there, and at the end.
+            ([1_000, payload, 1_000], 3, 1),
+            ([1_000, payload, 1_000], 1, 1),
+            ([1_000, 1_000, payload], 1, 2),
+        ] {
+            let (d, blocks) = blocks_with(&payloads, confirmed);
+            let block = &blocks[hit];
+            let bytes = d.bytes(FILE).unwrap()[block.at..][..block.len].to_vec();
+            assert_eq!((bytes.len(), damage::end(&bytes)), (8192, 8192 - left));
+            for from in (0..bytes.len()).step_by(SECTOR) {
+                for is_zero in [true, false] {
+                    let d = d.copy();
+                    for (at, byte) in bytes.iter().enumerate().skip(from).take(SECTOR) {
+                        let mask = if is_zero { *byte } else { 0xa5 };
+                        d.corrupt(FILE, block.at + at, mask).unwrap();
+                    }
+                    let s = d.open(large_steps()).unwrap();
+                    let of = &s.startup().epochs[0];
+                    let is_whole = from >= 8192 - left;
+                    let is_damaged = !is_whole && confirmed == 3;
+                    let (durable, beyond, end) = match (is_whole, confirmed, hit) {
+                        (true, ..) => (3, vec![], 3),
+                        (false, 3, _) => (1, vec![range(3, 3)], 3),
+                        (false, _, 1) => (1, vec![range(3, 3)], 3),
+                        (false, ..) => (2, vec![], 2),
+                    };
+                    let what = format!("{left} {confirmed} {hit} {from} {is_zero}");
+                    assert_eq!((of.durable, &of.beyond), (off(durable), &beyond), "{what}");
+                    let lost = if is_damaged {
+                        vec![range(2, 2)]
+                    } else {
+                        vec![]
+                    };
+                    assert_eq!(of.unavailable, lost, "{what}");
+                    let named = shown(&s, "damaged_blocks_total");
+                    assert_eq!(named, f64::from(u8::from(is_damaged)), "{what}");
+                    drop(s);
+                    let last = &blocks[end - 1];
+                    let len = d.bytes(FILE).unwrap().len();
+                    assert_eq!(len, last.at + last.len, "{what}");
+                }
+            }
         }
     }
 }

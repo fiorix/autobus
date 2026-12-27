@@ -314,7 +314,7 @@ fn whoever_reads_what_is_damaged_says_so_and_nobody_else() {
     let lists = header.stretches(block::header_len(&bytes).unwrap());
     let lists: Vec<_> = lists.map(|(_, at, _)| at + 1).collect();
     let (_, last, _) = chunks.last().unwrap();
-    assert!(header.summary_len > 9);
+    assert!(damage::end(&bytes) + 9 < bytes.len());
     let harms = [
         Harm {
             what: "the queue",
@@ -345,7 +345,7 @@ fn whoever_reads_what_is_damaged_says_so_and_nobody_else() {
             expected: [[Some(1); 4], [None, None, None, Some(1)]],
         },
         Harm {
-            what: "the summary",
+            what: "the filling",
             places: vec![damage::end(&bytes) + 9],
             expected: [[None; 4]; 2],
         },
@@ -667,7 +667,7 @@ fn a_block_is_cut_into_runs_and_chunks_of_a_limited_size() {
         let found = decode(home(), &new.bytes, new.header.address).unwrap();
         assert_eq!(found.records, records);
         assert_eq!(found.listed, new.listed);
-        assert!(found.bad.is_empty() && !found.rebuilt);
+        assert!(found.bad.is_empty());
         let head = block::header_len(&new.bytes).unwrap();
         for (key, own) in &found.header.epochs {
             let of = |is_run: bool| {
@@ -725,12 +725,12 @@ fn a_head_that_does_not_fit_its_block_is_none() {
     let left = |header: &block::Header| {
         let parts = header.epochs.values().map(|own| own.len).sum::<u32>();
         let head = block::header_len(&whole.bytes).unwrap() as u32;
-        header.address.len - head - parts - header.summary_len
+        header.address.len - head - parts
     };
     type Change<'a> = &'a dyn Fn(&mut block::Header);
     let last =
         |header: &mut block::Header, len| header.epochs.values_mut().last().unwrap().len += len;
-    let changes: [(&str, Change, bool); 8] = [
+    let changes: [(&str, Change, bool); 5] = [
         ("nothing", &|_| {}, true),
         ("an epoch to the end", &|head| last(head, left(head)), true),
         (
@@ -743,17 +743,6 @@ fn a_head_that_does_not_fit_its_block_is_none() {
             &|head| last(head, u32::MAX - 100_000),
             false,
         ),
-        (
-            "a summary to the end",
-            &|head| head.summary_len += left(head),
-            true,
-        ),
-        (
-            "a summary and a byte",
-            &|head| head.summary_len += left(head) + 1,
-            false,
-        ),
-        ("a huge summary", &|head| head.summary_len = u32::MAX, false),
         ("no epoch", &|head| head.epochs.clear(), false),
     ];
     for (what, change, fits) in changes {
@@ -784,6 +773,44 @@ fn a_head_that_does_not_fit_its_block_is_none() {
     ] {
         bytes[8..12].copy_from_slice(&len.to_le_bytes());
         assert_eq!(block::header_len(&bytes).is_some(), is_one);
+    }
+}
+
+// What fills a block up to the steps of the disk is the only part of it that no
+// CRC covers.
+#[test]
+fn a_changed_byte_is_found_wherever_a_block_says_something() {
+    let stamp = Stamp {
+        decided_at: Slot(20),
+        required_slot: Slot(40),
+    };
+    for stamp in [None, Some(stamp)] {
+        let whole = encoded(address(), stamp);
+        let address = whole.header.address;
+        let good = decode(home(), &whole.bytes, address).unwrap();
+        let end = damage::end(&whole.bytes);
+        assert!(whole.bytes.len() - end < 4_096);
+        assert!(whole.bytes[end..].iter().all(|byte| *byte == 0));
+        let mut bytes = whole.bytes.clone();
+        for at in 0..bytes.len() {
+            let mask = 1 << (at % 8);
+            bytes[at] ^= mask;
+            let found = decode(home(), &bytes, address);
+            bytes[at] ^= mask;
+            if at < end {
+                assert!(
+                    found.is_err() || found.is_ok_and(|of| !of.bad.is_empty()),
+                    "{at}"
+                );
+                continue;
+            }
+            let found = found.unwrap();
+            assert!(found.bad.is_empty());
+            assert_eq!(
+                (found.records, found.listed),
+                (good.records.clone(), good.listed.clone())
+            );
+        }
     }
 }
 

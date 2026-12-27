@@ -2,7 +2,9 @@
 
 use super::*;
 use crate::io::{Device, finish};
+use autobus_core::codec::Encode;
 use autobus_core::hash::shard_of;
+use autobus_core::ingress::MAX_MSG_ID_BYTES;
 use std::sync::Arc;
 
 const MIB: u64 = 1 << 20;
@@ -301,6 +303,124 @@ impl Indexed {
 }
 
 const NAMES: [usize; 3] = [5, 40, 255];
+
+// A block is made of records by what they are charged, so that has to be enough
+// for each of them.
+#[test]
+fn a_block_takes_no_more_than_its_records_are_charged() {
+    let legal = |headers: usize, payload: usize, id: usize, name: usize| {
+        let key = EpochKey {
+            epoch: Epoch::MAX,
+            ..blocks::key_of(u32::MAX, 1)
+        };
+        let record = Record::new(RecordFields {
+            position: Position::new(key.generation, key.epoch, Offset::MAX).unwrap(),
+            queue: QueueName::new(&"q".repeat(name)).unwrap(),
+            timestamp_ms: 1 << 63,
+            headers: vec![b'h'; headers].into(),
+            payload: vec![1; payload].into(),
+            msg_id: (id > 0).then(|| vec![b'i'; id].into()),
+        });
+        (key, record)
+    };
+    let address = block::Address {
+        part: u64::MAX,
+        seq: u64::MAX,
+        offset: u64::MAX,
+        len: 0,
+    };
+    let stamp = block::Stamp {
+        decided_at: Slot(u64::MAX),
+        required_slot: Slot(u64::MAX),
+    };
+    // What is in the head for the block itself has a limit of its own, so that
+    // neither of the two makes up for the other. Nothing fills these blocks up.
+    let fits = |records: &[block::Keyed], stamp| {
+        let commits = records.iter().map(|(key, _)| (*key, off(0))).collect();
+        let new = block::encode(home(), address, u64::MAX, records, &commits, stamp, 1);
+        let epochs = new.header.epochs.iter();
+        let epochs = epochs.map(|(key, own)| key.to_bytes().len() + own.to_bytes().len());
+        let head = block::header_len(&new.bytes).unwrap() - epochs.sum::<usize>();
+        let charges = records.iter().map(|(_, record)| block::charge(record));
+        head <= block::ENVELOPE && new.bytes.len() - head <= charges.sum()
+    };
+    let (id, name) = (MAX_MSG_ID_BYTES, QueueName::MAX_BYTES);
+    // The longer they are, the longer are the numbers that say so.
+    for max in [3_000, 4 << 20] {
+        for (headers, payload) in [(max, 0), (0, max), (max / 2, max / 2)] {
+            let largest = [legal(headers, payload, id, name)];
+            let charge = block::charge(&largest[0].1);
+            assert_eq!(block::ENVELOPE + charge, block::largest(max));
+            assert!(fits(&largest, None) && fits(&largest, Some(stamp)));
+        }
+    }
+    // With so little in them the rest counts most, and a hundred of them show
+    // what each one takes.
+    for name in NAMES {
+        for is_one in [false, true] {
+            let records = smallest(100, is_one, name, 1 << 39, 1 << 63);
+            assert!(fits(&records, None));
+        }
+    }
+    assert!(fits(&[legal(0, 0, 0, 1)], Some(stamp)));
+}
+
+// The least that a block may have room for is the largest record.
+#[test]
+fn a_store_whose_blocks_have_room_for_one_record_takes_the_largest() {
+    let most = 4_096 - block::largest(0);
+    let cfg = |max_payload| Config {
+        max_payload,
+        buffer_bytes: 4_096,
+        index_bytes: 1 << 14,
+        ..config()
+    };
+    let more = cfg(most as u32 + 1);
+    let large = Config {
+        segment_bytes: 8_192,
+        index_bytes: 1 << 15,
+        ..more.clone()
+    };
+    for (cfg, limit) in [(more, "segment_bytes"), (large, "buffer_bytes")] {
+        let said = Memory::default().open(cfg).err().unwrap().to_string();
+        assert!(said.contains(limit), "{said}");
+    }
+    let d = Memory::default();
+    let mut s = d.open(cfg(most as u32)).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+    let mut records = Vec::new();
+    for n in 1..=3 {
+        let record = Record::new(RecordFields {
+            position: Position::new(member().key.generation, Epoch::FIRST, off(n)).unwrap(),
+            queue: QueueName::new(&"q".repeat(QueueName::MAX_BYTES)).unwrap(),
+            timestamp_ms: n,
+            headers: vec![b'h'; most / 3].into(),
+            payload: vec![1; most - most / 3].into(),
+            msg_id: Some(vec![b'i'; MAX_MSG_ID_BYTES].into()),
+        });
+        records.push(record.clone());
+        let append = Append {
+            member: member(),
+            required_slot: Slot(12),
+            committed: off(n - 1),
+            records: vec![record],
+        };
+        call(&mut s, StoreOp::Append(append)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+    }
+    drop(s);
+    assert!(damage::written(&d).iter().map(|of| of.len).eq([4_096; 3]));
+    let mut s = d.open(cfg(most as u32)).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(20))).unwrap();
+    let page = ReadPage {
+        items: ReadItems::Records(records),
+        scanned_through: off(3),
+    };
+    assert_eq!(
+        call(&mut s, install::copy(1, 3)),
+        Ok(StoreReply::Page(page))
+    );
+}
 
 // What a file may still take is reckoned by this, so it has to be true of the
 // smallest records with the largest numbers as well.

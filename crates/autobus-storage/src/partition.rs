@@ -840,7 +840,7 @@ fn whole(d: &dyn Reads, addr: Address) -> io::Result<Option<io::Result<Decoded>>
         io::Result::Ok(data.map(|data| block::decode(d.home(), &data, addr)))
     };
     match look()? {
-        Some(Ok(decoded)) if decoded.bad.is_empty() && !decoded.rebuilt => Ok(Some(Ok(decoded))),
+        Some(Ok(decoded)) if decoded.bad.is_empty() => Ok(Some(Ok(decoded))),
         _ => look(),
     }
 }
@@ -1012,8 +1012,8 @@ pub(crate) fn scan(
                 let bad = decoded.as_ref().ok().map(|of| of.bad.clone());
                 damaged.push((part, addr.offset, bad));
             }
-            let is_whole = |of: &Decoded| of.bad.is_empty() && !of.rebuilt;
-            let Some(decoded) = decoded.ok().filter(|of| is_confirmed || is_whole(of)) else {
+            let decoded = decoded.ok();
+            let Some(decoded) = decoded.filter(|of| is_confirmed || of.bad.is_empty()) else {
                 continue;
             };
             if !is_confirmed {
@@ -1025,9 +1025,6 @@ pub(crate) fn scan(
                 file.holds(holds);
             }
             let head = &decoded.header;
-            if decoded.rebuilt {
-                eprintln!("reconstructed message IDs in {path} at {}", addr.offset);
-            }
             let mut entry = Block::new(&decoded.header, decoded.stamp);
             let ranges = head.epochs.iter();
             let mut held: Vec<_> = ranges.map(|(key, of)| (*key, of.span)).collect();

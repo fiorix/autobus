@@ -25,8 +25,6 @@ pub(super) fn block_at(n: u64) -> Arc<Block> {
         },
         estimate: 0,
         epochs: BTreeMap::new(),
-        summary_len: 0,
-        summary_crc: 0,
     };
     Arc::new(Block::new(&header, None))
 }
