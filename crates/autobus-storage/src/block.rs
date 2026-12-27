@@ -76,7 +76,7 @@ pub(crate) fn each(ranges: &[OffsetRange]) -> impl Iterator<Item = Offset> {
 /// and a run has a chunk or more for each queue.
 pub(crate) type Runs = Vec<Vec<Chunk>>;
 
-fn put_runs(runs: &Runs, first: Offset, out: &mut Vec<u8>) {
+pub(crate) fn put_runs(runs: &Runs, first: Offset, out: &mut Vec<u8>) {
     put(out, runs.len() as u64);
     for run in runs {
         put(out, run.len() as u64);

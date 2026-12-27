@@ -227,59 +227,133 @@ fn a_small_disk_takes_a_capped_write_with_less_free_space() {
 }
 
 // The first record of an epoch of its own, with nothing in it.
+// The smallest records there are, each with an epoch of its own or with a queue
+// of its own in one epoch, and with names of this length.
+fn smallest(count: u32, is_one: bool, name: usize, first: u64, ms: u64) -> Vec<block::Keyed> {
+    let record = |at: u32| {
+        let (shard, offset, queue) = match is_one {
+            false => (at, first, format!("{:0name$}", 7)),
+            true => (0, first + u64::from(at), format!("{at:0name$}")),
+        };
+        let key = blocks::key_of(shard, 1);
+        let record = Record::new(RecordFields {
+            position: Position::new(key.generation, key.epoch, off(offset)).unwrap(),
+            queue: QueueName::new(&queue).unwrap(),
+            timestamp_ms: ms,
+            headers: Bytes::new(),
+            payload: Bytes::new(),
+            msg_id: None,
+        });
+        (key, record)
+    };
+    (0..count).map(record).collect()
+}
+
+// Writes blocks and their index, but only the index goes to the disk.
+struct Indexed {
+    d: Memory,
+    device: Device,
+    index: index::Index,
+    seq: u64,
+    // What the blocks take.
+    len: usize,
+}
+
+impl Indexed {
+    fn new() -> Self {
+        let d = Memory::default();
+        Self {
+            device: Device(Arc::new(d.clone())),
+            d,
+            index: index::Index::default(),
+            seq: 0,
+            len: 0,
+        }
+    }
+
+    fn add(&mut self, records: &[block::Keyed]) {
+        self.seq += 1;
+        let address = block::Address {
+            part: 1,
+            seq: self.seq,
+            offset: self.len as u64,
+            len: 0,
+        };
+        let commits = records.iter().map(|(key, r)| (*key, r.position().offset()));
+        let new = block::encode(address, 0, records, &commits.collect(), None, 4_096);
+        self.len += new.bytes.len();
+        let cfg = Config {
+            segment_bytes: 1 << 20,
+            ..config()
+        };
+        let block = Arc::new(partition::Block::new(&new.header, None));
+        let work = self
+            .index
+            .add(&self.device, &cfg, MonoTime::ZERO, block, new.listed);
+        finish(work).unwrap();
+    }
+
+    // How long the index is in the end.
+    fn close(mut self) -> usize {
+        finish(self.index.close(&self.device, 1, u64::MAX)).unwrap();
+        self.d.bytes(&index::path(1)).unwrap().len()
+    }
+}
+
+const NAMES: [usize; 3] = [5, 40, 255];
+
 // What a file may still take is reckoned by this, so it has to be true of the
 // smallest records with the largest numbers as well.
 #[test]
 fn an_index_takes_less_than_three_times_its_blocks() {
-    const RECORDS: u32 = 2_000;
     let mut most: f64 = 0.0;
-    for (n, name) in [1, 5, 255].into_iter().flat_map(|len| [(0, len), (1, len)]) {
+    for (is_one, name) in NAMES
+        .into_iter()
+        .flat_map(|len| [(false, len), (true, len)])
+    {
         for (first, ms) in [(1, 0), (1, 1 << 63), (1 << 39, 0), (1 << 39, 1 << 63)] {
-            // An epoch for each record, or a queue for each in one epoch.
-            let of = |at: u32| match n {
-                0 => (at, first, format!("{:0name$}", 7)),
-                _ => (0, first + u64::from(at), format!("{at:0name$}")),
-            };
-            let records = (0..RECORDS).map(|at| {
-                let (shard, offset, queue) = of(at);
-                let key = blocks::key_of(shard, 1);
-                let record = Record::new(RecordFields {
-                    position: Position::new(key.generation, key.epoch, off(offset)).unwrap(),
-                    queue: QueueName::new(&queue).unwrap(),
-                    timestamp_ms: ms,
-                    headers: Bytes::new(),
-                    payload: Bytes::new(),
-                    msg_id: None,
-                });
-                (key, record)
-            });
-            let records: Vec<_> = records.collect();
-            let commits = records.iter().map(|(key, _)| (*key, off(first))).collect();
-            let address = block::Address {
-                part: 1,
-                seq: 1,
-                offset: 0,
-                len: 0,
-            };
-            let new = block::encode(address, 0, &records, &commits, None, 4_096);
-            let d = Memory::default();
-            let device = Device(Arc::new(d.clone()));
-            let cfg = Config {
-                segment_bytes: 1 << 20,
-                ..config()
-            };
-            let block = Arc::new(partition::Block::new(&new.header, None));
-            let mut index = index::Index::default();
-            finish(index.add(&device, &cfg, MonoTime::ZERO, block, new.listed)).unwrap();
-            finish(index.close(&device, 1, u64::MAX)).unwrap();
+            let mut file = Indexed::new();
+            file.add(&smallest(1_000, is_one, name, first, ms));
+            let blocks = file.len as f64;
             // Pages that are not full are reckoned on their own.
-            let len = d.bytes(&index::path(1)).unwrap().len() - 2 * 4_096;
-            let share = len as f64 / new.bytes.len() as f64;
-            assert!(share < 3.0, "{n} {name} {first} {ms}: {share}");
+            let share = (file.close() - 2 * 4_096) as f64 / blocks;
+            assert!(share < 3.0, "{is_one} {name} {first} {ms}: {share}");
             most = most.max(share);
         }
     }
     assert!(most > 1.5, "{most}");
+}
+
+// Each block takes as much of the room as it may, or a part of that.
+#[test]
+fn a_block_for_which_there_is_room_has_room_for_its_index() {
+    let mut fullest: f64 = 0.0;
+    for (is_one, name) in NAMES
+        .into_iter()
+        .flat_map(|len| [(false, len), (true, len)])
+    {
+        for (limit, part) in [(1 << 16, 1), (1 << 18, 1), (1 << 18, 2), (1 << 18, 5)] {
+            let mut file = Indexed::new();
+            for turn in 0..20 {
+                let room = file.index.room(limit, 4_096) / part;
+                let records = smallest(1_000, is_one, name, 1 + turn * 1_000, 1 << 63);
+                let mut size = block::ENVELOPE;
+                let fits = |(_, record): &&block::Keyed| {
+                    size += block::charge(record);
+                    size.next_multiple_of(4_096) as u64 <= room
+                };
+                let count = records.iter().take_while(fits).count();
+                if count == 0 {
+                    break;
+                }
+                file.add(&records[..count]);
+            }
+            let len = file.close() as u64;
+            assert!(len <= limit, "{is_one} {name} {part}: {len} of {limit}");
+            fullest = fullest.max(len as f64 / limit as f64);
+        }
+    }
+    assert!(fullest > 0.5, "{fullest}");
 }
 
 fn single(shard: u32, queue: QueueName) -> StoreOp {

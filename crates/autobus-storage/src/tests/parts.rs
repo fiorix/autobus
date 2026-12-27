@@ -166,6 +166,99 @@ fn a_read_takes_the_part_of_a_block_that_it_asks_for() {
     }
 }
 
+// A disk page has more than one request may take here, so what a request leaves
+// out does not show in what was read.
+#[test]
+fn what_is_read_at_once_has_a_limit() {
+    let place = |at, len| block::Place {
+        at,
+        len,
+        span: range(1, 2),
+        records: 2,
+        last_ms: 0,
+    };
+    let row = |gap: u32| [0, 1, 2, 3].map(|n| place(50 + n * (300 + gap), 300));
+    let all = u64::MAX;
+    assert_eq!(read::together(&row(0), all, all), 4);
+    // Up to a gap of 200 bytes, and up to 1,600 with what lies in between.
+    assert_eq!(read::together(&row(100), all, all), 4);
+    assert_eq!(read::together(&row(134), all, all), 3);
+    assert_eq!(read::together(&row(200), all, all), 3);
+    assert_eq!(read::together(&row(201), all, all), 1);
+    assert_eq!(
+        read::together(&[place(0, 5_000), place(5_000, 1)], all, all),
+        1
+    );
+    // No more than it takes for so many records or bytes.
+    for (records, count) in [(1, 1), (2, 1), (3, 2), (4, 2), (5, 3)] {
+        assert_eq!(read::together(&row(0), records, all), count);
+    }
+    for (bytes, count) in [(1, 1), (300, 1), (301, 2), (601, 3)] {
+        assert_eq!(read::together(&row(0), all, bytes), count);
+    }
+    // One in front of the other, or in it.
+    assert_eq!(
+        read::together(&[place(400, 300), place(0, 300)], all, all),
+        1
+    );
+    assert_eq!(
+        read::together(&[place(0, 300), place(100, 300)], all, all),
+        1
+    );
+}
+
+// Two of these would go into one request, and some of them end a disk page.
+#[test]
+fn a_page_that_has_room_for_one_record_reads_one() {
+    let (d, mut s, trace) = one_block(700, true);
+    let places = damage::chunks(&d.bytes(FILE).unwrap());
+    let mut wider = 0;
+    for (key, at, of) in places.iter().filter(|of| of.0 == member_of(1).key) {
+        assert_eq!(of.offsets.iter().map(OffsetRange::len).sum::<u64>(), 1);
+        let first = of.offsets[0].first().get();
+        let pages = |len: usize| *at as u64 / 4_096..((at + len) as u64).div_ceil(4_096);
+        let op = ReadOp {
+            key: *key,
+            after: off(first - 1),
+            select: Select::Copy,
+            max_items: 1,
+            ..read(END)
+        };
+        call(&mut s, StoreOp::Read(op)).unwrap();
+        let (read, _) = read_of(&trace, FILE);
+        assert!(read.into_iter().eq(pages(of.len as usize)), "{first}");
+        wider += u32::from(pages(2 * of.len as usize) != pages(of.len as usize));
+    }
+    assert!(wider > 2);
+}
+
+// The index tells which parts are too old, and they are not read.
+#[test]
+fn a_page_from_a_time_on_has_all_that_is_as_young() {
+    for is_indexed in [false, true] {
+        let (d, mut s, trace) = one_block(50, is_indexed);
+        let mut least = BTreeSet::new();
+        for ms in (0..=310).step_by(5) {
+            let StoreOp::Read(op) = page_of(Select::Queue(queue_of(1, true))) else {
+                unreachable!()
+            };
+            let start_ms = Some(ms);
+            let page = call(&mut s, StoreOp::Read(ReadOp { start_ms, ..op }));
+            let own = (1..=END).filter(|n| n.is_multiple_of(3));
+            let own = own.map(|n| record_of(1, n, 50));
+            let own = own.filter(|record| record.timestamp_ms() >= ms);
+            let StoreReply::Page(page) = page.unwrap() else {
+                unreachable!()
+            };
+            assert_eq!(page.items, ReadItems::Records(own.collect()), "{ms}");
+            assert_eq!(page.scanned_through, off(END));
+            least.insert(read_of(&trace, FILE).0.len());
+        }
+        assert_eq!(least.contains(&0), is_indexed, "{least:?}");
+        assert_eq!(written(&d).len(), 1);
+    }
+}
+
 // What each kind says after some harm: the first offset that it misses, if
 // there is one.
 fn misses(s: &mut Store) -> Vec<(&'static str, Option<u64>)> {
@@ -450,6 +543,9 @@ fn an_index_that_points_to_the_wrong_place_is_no_damage() {
         assert_eq!(turned(by, &own).answers(), good, "turned by {by}");
         assert_eq!(turned(by * 9, &|_| true).answers(), good, "by {by} times 9");
     }
+    let queue = queue_of(1, true);
+    let is_it = |of: &Entry| own(of) && of.1.as_ref() == Some(&queue);
+    assert_eq!(turned(1, &is_it).answers(), good);
     // Those of one queue as if they were of the other.
     let laid = Laid::new(None, |listed| {
         for (_, name, _) in listed.iter_mut().filter(|of| own(of)) {
@@ -459,12 +555,20 @@ fn an_index_that_points_to_the_wrong_place_is_no_damage() {
         }
     });
     assert_eq!(laid.answers(), good);
-    // Without one of the runs.
-    let laid = Laid::new(None, |listed| {
-        let at = listed.iter().rposition(|of| own(of) && of.1.is_none());
-        listed.remove(at.unwrap());
-    });
-    assert_eq!(laid.answers(), good);
+    // Without one of the runs, or all of them.
+    let runs = |of: &Entry| own(of) && of.1.is_none();
+    let count = encoded(address(), None).listed;
+    let count = count.iter().filter(|of| runs(of)).count();
+    assert!(count > 2);
+    for lost in (0..count).map(Some).chain([None]) {
+        let laid = Laid::new(None, |listed| {
+            let mut at = 0..;
+            listed.retain(|of| !runs(of) || lost.is_some_and(|lost| at.next() != Some(lost)));
+        });
+        // A queue is known by the epoch in front of it, so that has to be there.
+        let from = usize::from(lost.is_none());
+        assert_eq!(laid.answers()[from..], good[from..], "{lost:?}");
+    }
 }
 
 // Whoever goes by the index does not look at the head of a block.
@@ -500,6 +604,24 @@ fn another_block_in_the_place_of_the_one_that_was_meant_is_none() {
             for (result, broken) in laid.answers().into_iter().take(4) {
                 assert_eq!((result, broken), (lost.clone(), 1), "{address:?} {other:?}");
             }
+        }
+        // Only the head is another one, so whoever goes by the index gets what
+        // was meant. A start would not, and a check has to say so.
+        for (address, other) in [(later, own), (address(), stamp(21))] {
+            if other.is_some() != own.is_some() {
+                continue;
+            }
+            let mut mixed = encoded(self::address(), own).bytes;
+            let head = block::header_len(&mixed).unwrap();
+            mixed[..head].copy_from_slice(&encoded(address, other).bytes[..head]);
+            laid.write(&mixed);
+            let mut answers = laid.answers();
+            assert_eq!(
+                answers.remove(3),
+                (lost.clone(), 1),
+                "{address:?} {other:?}"
+            );
+            assert_eq!(answers, [&good[..3], &good[4..]].concat());
         }
         laid.write(&encoded(address(), own).bytes);
         assert_eq!(laid.answers(), good);
@@ -578,6 +700,82 @@ fn a_head_claims_no_more_records_than_there_is_room_for() {
     assert!(head(|most| most).is_ok());
     assert!(head(|most| most + 1).is_err());
     assert!(head(|_| 1 << 39).is_err());
+}
+
+// However wrong a list is, it costs only what the block has of that epoch, and
+// each record of that is either there or named as damaged.
+#[test]
+fn a_list_that_says_anything_loses_nothing_without_a_word() {
+    let whole = encoded(address(), None);
+    let expected = Address {
+        len: whole.bytes.len() as u32,
+        ..address()
+    };
+    let head = block::header_len(&whole.bytes).unwrap();
+    let mut stretches = whole.header.stretches(head);
+    let (key, start, own) = stretches.nth(1).unwrap();
+    let end = start + own.list as usize;
+    let runs = own.runs(&whole.bytes[start..]).unwrap();
+    let old = crc32c::crc32c(&whole.bytes[start..end]).to_le_bytes();
+    // The lists of the three epochs are the same, and so are their CRCs.
+    let crcs = whole.bytes[..head].windows(4).enumerate();
+    let crcs: Vec<_> = crcs.filter(|(_, of)| *of == old).collect();
+    assert_eq!(crcs.len(), 3);
+    let crc_at = crcs[1].0;
+    let mut dice = Dice(8);
+    let (mut some, mut none) = (0, 0);
+    for turn in 0..8_000 {
+        let mut bytes = whole.bytes.clone();
+        let is_turned = turn % 2 == 0;
+        if is_turned {
+            // Chunks that have the offsets of each other. All of it adds up.
+            let mut runs = runs.clone();
+            let run = dice.roll(runs.len() as u64) as usize;
+            let run = &mut runs[run];
+            if run.len() < 2 {
+                continue;
+            }
+            let (one, others) = run.split_first_mut().unwrap();
+            std::mem::swap(&mut one.offsets, &mut others[0].offsets);
+            let mut list = Vec::new();
+            block::put_runs(&runs, own.span.first(), &mut list);
+            bytes[start..end].copy_from_slice(&list);
+        } else {
+            for _ in 0..1 + dice.roll(3) {
+                let at = start + dice.roll((end - start) as u64) as usize;
+                bytes[at] = dice.roll(256) as u8;
+            }
+        }
+        let is_same = bytes == whole.bytes;
+        let is_sealed = turn % 8 < 6;
+        if is_sealed {
+            let crc = crc32c::crc32c(&bytes[start..end]).to_le_bytes();
+            format::reseal(&mut bytes, |head| {
+                head[crc_at..crc_at + 4].copy_from_slice(&crc);
+            });
+        }
+        if dice.roll(2) == 0 {
+            let at = end + dice.roll((own.len - own.list) as u64) as usize;
+            bytes[at] ^= 1 << dice.roll(8);
+        }
+        let found = decode(&bytes, expected).unwrap();
+        let here = found.records.iter();
+        let here = here.map(|(key, record)| (*key, record.position().offset().get()));
+        let here: Vec<_> = here.collect();
+        let bad = found.bad.iter().map(|(key, at)| (*key, at.get()));
+        let mut all: Vec<_> = here.iter().copied().chain(bad).collect();
+        all.sort_unstable();
+        let keys = whole.header.epochs.keys();
+        let expected = keys.flat_map(|key| (1..=END).map(move |n| (*key, n)));
+        let expected: Vec<_> = expected.collect();
+        assert_eq!(all, expected, "{turn} {is_turned}");
+        assert!(found.bad.iter().all(|(of, _)| *of == key), "{turn}");
+        let count = here.iter().filter(|(of, _)| *of == key).count();
+        assert!(is_same || is_sealed || count == 0, "{turn}");
+        some += u32::from(count > 0);
+        none += u32::from(count == 0);
+    }
+    assert!(some > 500 && none > 500, "{some} {none}");
 }
 
 // None of it may run past the end, or make room for what is not there.

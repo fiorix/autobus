@@ -510,7 +510,7 @@ fn offset_of(record: &Record) -> Offset {
 
 // How many of the places are read at once: those that lie close together, and
 // no more than it takes for so many records or bytes.
-fn together(places: &[Place], records: u64, bytes: u64) -> usize {
+pub(crate) fn together(places: &[Place], records: u64, bytes: u64) -> usize {
     let start = places[0].at as usize;
     let (mut found, mut size) = (0, 0);
     let mut fits = |pair: &[Place]| {
@@ -733,9 +733,9 @@ impl Scan {
         let mut parts = Parts { d, slot, cost: 0 };
         let mut places = match told {
             Told::Has(places) => places,
-            Told::Nothing if queue.is_some() => Vec::new(),
+            Told::Nothing => Vec::new(),
             // The head has no names, so this is all of the epoch.
-            _ => {
+            Told::Unknown => {
                 queue = None;
                 let runs = parts.runs(block, self.key).await;
                 match runs.map_err(|_| StoreError::Io)? {
