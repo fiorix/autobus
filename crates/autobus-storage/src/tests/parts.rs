@@ -847,6 +847,92 @@ fn a_head_claims_no_more_records_than_there_is_room_for() {
     assert!(head(|_| 1 << 39).is_err());
 }
 
+// Behind a place that nobody can make out the next block can have a higher
+// number, by as many as there was room for.
+#[test]
+fn a_block_that_is_too_far_ahead_is_none() {
+    let key = member().key;
+    let record = |n: u64, queue: &str| {
+        let fields = RecordFields {
+            position: Position::new(key.generation, key.epoch, off(n)).unwrap(),
+            queue: QueueName::new(queue).unwrap(),
+            timestamp_ms: n * 10,
+            headers: Bytes::new(),
+            payload: Bytes::from(vec![n as u8; 16]),
+            msg_id: None,
+        };
+        (key, Record::new(fields))
+    };
+    let far = [1 << 32, u64::from(u32::MAX), u64::MAX - 1, 5, 1, 0];
+    let ahead = [(2, true), (3, true), (4, true)];
+    for (seq, is_one) in ahead.into_iter().chain(far.map(|seq| (seq, false))) {
+        let d = Memory::default();
+        let mut s = running(&d);
+        call(&mut s, append(1, 1)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+        drop(s);
+        d.crash();
+        let write = |offset, seq, record| {
+            let address = Address {
+                part: 1,
+                seq,
+                offset,
+                len: 0,
+            };
+            let commits = BTreeMap::from([(key, off(0))]);
+            let new = encode(address, 0, &[record], &commits, None, 4_096);
+            let mut buf = AlignedBuf::new(new.bytes.len(), 4_096).unwrap();
+            buf.copy_from_slice(&new.bytes);
+            d.write_at(FILE, offset, buf).1.unwrap();
+        };
+        write(0, 0, record(1, "b"));
+        write(4_096, 1, record(2, "a"));
+        // Two pages that are nothing.
+        write(16_384, seq, record(3, "a"));
+        write(20_480, seq.wrapping_add(1), record(4, "b"));
+        d.sync_data(FILE).unwrap();
+
+        let mut s = d.open(config()).unwrap();
+        call(&mut s, StoreOp::BeginBoot(boot(21))).unwrap();
+        let durable = s.startup().epochs[0].durable;
+        assert_eq!(durable, off(if is_one { 4 } else { 2 }), "{seq}");
+        let select = Select::Queue(QueueName::new("a").unwrap());
+        let read = ReadOp {
+            select,
+            ..read(durable.get())
+        };
+        let StoreReply::Page(page) = call(&mut s, StoreOp::Read(read)).unwrap() else {
+            unreachable!()
+        };
+        let ReadItems::Records(found) = page.items else {
+            unreachable!()
+        };
+        let found = found.iter().map(|record| record.position().offset().get());
+        let wanted: &[u64] = if is_one { &[2, 3] } else { &[2] };
+        assert!(found.eq(wanted.iter().copied()), "{seq}");
+        assert_eq!(page.scanned_through, durable);
+        // One answer can stop before the end.
+        let mut after = off(0);
+        let mut counted = 0;
+        while after < durable {
+            let count = StoreOp::Count(CountOp {
+                key,
+                after,
+                through: durable,
+                of: counts::all(),
+                deadline: MonoTime::from_millis(60_000),
+            });
+            let StoreReply::Counted(count) = call(&mut s, count).unwrap() else {
+                unreachable!()
+            };
+            assert!(count.missing.is_empty() && count.scanned_through > after);
+            counted += count.queues.iter().map(|of| of.records).sum::<u64>();
+            after = count.scanned_through;
+        }
+        assert_eq!(counted, durable.get(), "{seq}");
+    }
+}
+
 // However wrong a list is, it costs only what the block has of that epoch, and
 // each record of that is either there or named as damaged.
 #[test]

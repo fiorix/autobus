@@ -582,7 +582,11 @@ impl Index {
         listed: Listed,
     ) -> io::Result<()> {
         let len = block.addr.len as usize;
+        // A block is found by its place behind the first one, so there can be
+        // none missing in between.
+        let last = self.open.last().map(|last| last.addr.seq + 1);
         if self.window + len > cfg.segment_bytes
+            || last.is_some_and(|next| next != block.addr.seq)
             || now.saturating_since(self.since) >= Duration::from_secs(10)
         {
             self.cut(d).await?;
@@ -619,12 +623,10 @@ impl Index {
         Ok(())
     }
 
-    // The first block of the segment that is open, and how many there are from
-    // that on. One can be missing in between that nobody could make out.
+    // The first block of the segment that is open, and how many there are.
     fn extent(&self) -> (u64, u32) {
-        let seq = |block: Option<&Arc<Block>>| block.map_or(0, |block| block.addr.seq);
-        let first = seq(self.open.first());
-        (first, (seq(self.open.last()) - first) as u32 + 1)
+        let first = self.open.first().map_or(0, |block| block.addr.seq);
+        (first, self.open.len() as u32)
     }
 
     pub async fn tick(&mut self, d: &Device, now: MonoTime) -> io::Result<()> {

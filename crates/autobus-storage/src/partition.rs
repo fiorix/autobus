@@ -831,19 +831,23 @@ fn follow(d: &dyn Reads, part: u64, confirmed: u64) -> io::Result<Heads> {
     };
     let mut offset = 0;
     let mut seq = 0;
-    let mut resync = false;
+    // Where the search for the next block began, if there was none where one
+    // should be.
+    let mut lost = None;
     while heads.len - offset >= d.alignment() as u64 {
         let left = heads.len - offset;
         let look = || head(d, part, offset, left, heads.len < confirmed);
         let found = match look()? {
             // Between two heads there is none at most places.
-            Err(Trouble::NoHeader) if resync => Err(Trouble::NoHeader),
+            Err(Trouble::NoHeader) if lost.is_some() => Err(Trouble::NoHeader),
             Err(_) => look()?,
             found => found,
         };
         let found = found.and_then(|head| {
             let a = head.address;
-            if a.seq != seq && !(resync && a.seq > seq) {
+            // Each of those in between took a page at least.
+            let most = lost.map_or(0, |from| (offset - from) / d.alignment() as u64);
+            if a.seq.checked_sub(seq).is_none_or(|more| more > most) {
                 Err(Trouble::Gap {
                     expected: seq,
                     found: a.seq,
@@ -867,13 +871,13 @@ fn follow(d: &dyn Reads, part: u64, confirmed: u64) -> io::Result<Heads> {
                     .seq
                     .checked_add(1)
                     .ok_or_else(|| invalid(format!("block sequence overflow in {path}")))?;
-                resync = false;
+                lost = None;
                 if counts {
                     heads.whole = offset;
                 }
             }
             Err(trouble) => {
-                resync = true;
+                lost.get_or_insert(offset);
                 heads.unreadable |= trouble == Trouble::Unreadable;
                 heads.unknown.get_or_insert(offset);
                 if counts {
