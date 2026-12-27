@@ -889,6 +889,7 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
+    use crate::codec::fixed::{assert_bytes, assert_complete};
     use crate::codec::{Decode, Encode};
     use crate::id::{Epoch, GenerationId, NodeId, ShardId};
     use crate::peer::LinkClass;
@@ -973,7 +974,8 @@ mod tests {
     }
 
     #[test]
-    fn requests_round_trip_under_their_tags() {
+    fn requests_have_fixed_bytes() {
+        let queue = QueueName::new("orders").expect("valid");
         let requests = [
             Request::Store(Store {
                 member: member(),
@@ -995,9 +997,7 @@ mod tests {
                 required_slot: Slot(41),
             }),
             Request::Verify(call(7)),
-            Request::Fetch(fetch(Select::Queue(
-                QueueName::new("orders").expect("valid"),
-            ))),
+            Request::Fetch(fetch(Select::Queue(queue.clone()))),
             Request::Repair(Repair {
                 call: call(9),
                 source: incarnation(3, 7),
@@ -1005,7 +1005,7 @@ mod tests {
             Request::Count(Count {
                 call: call(11),
                 of: CountOf::Names {
-                    after: Some(QueueName::new("orders").expect("valid")),
+                    after: Some(queue.clone()),
                     max_items: 100,
                     max_bytes: 1 << 20,
                 },
@@ -1025,51 +1025,64 @@ mod tests {
                 LinkClass::Bulk
             ]
         );
-        for (tag, request) in requests.into_iter().enumerate() {
-            let encoded = request.to_bytes();
-            assert_eq!(usize::from(encoded[0]), tag);
-            assert_eq!(Request::from_slice(&encoded), Ok(request));
-        }
-        for select in [Select::Ids, Select::Copy] {
-            let request = Request::Fetch(fetch(select));
-            assert_eq!(Request::from_slice(&request.to_bytes()), Ok(request));
-        }
+        assert_complete(&requests);
+        assert_bytes(&requests, 0x03cf_d681_ed21_26a6);
+
+        let selects = [Select::Queue(queue.clone()), Select::Ids, Select::Copy];
+        assert_complete(&selects);
+        assert_bytes(&selects, 0x1e54_b050_0954_8217);
+        let counts = [
+            CountOf::Queue(queue.clone()),
+            CountOf::Names {
+                after: None,
+                max_items: 100,
+                max_bytes: 1 << 20,
+            },
+        ];
+        assert_complete(&counts);
+        assert_bytes(&counts, 0x0f0f_6053_e3cc_b71b);
     }
 
     #[test]
-    fn range_answers_round_trip_and_repeat_their_call() {
+    fn range_answers_have_fixed_bytes_and_repeat_their_call() {
         let range = OffsetRange::new(offset(41), offset(42)).expect("range");
-        let mut results = vec![
-            Ok(RangeDone::Verified(RepairReceipt {
+        let items = [
+            ReadItems::Records(vec![record(40), record(41)]),
+            ReadItems::Ids(vec![IdHit {
+                offset: offset(40),
+                queue: QueueName::new("orders").expect("valid"),
+                msg_id: Bytes::from_static(b"m-1"),
+            }]),
+        ];
+        assert_complete(&items);
+        let [first, second] = items.map(|items| {
+            RangeDone::Page(ReadPage {
+                items,
+                scanned_through: offset(43),
+            })
+        });
+        let done = [
+            RangeDone::Verified(RepairReceipt {
                 key: member().key,
                 decided_at: Slot(44),
                 holder: incarnation(2, 6),
                 ranges: vec![call(7).range],
-            })),
-            Ok(RangeDone::Page(ReadPage {
-                items: ReadItems::Records(vec![record(40), record(41)]),
-                scanned_through: offset(41),
-            })),
-            Ok(RangeDone::Page(ReadPage {
-                items: ReadItems::Ids(vec![IdHit {
-                    offset: offset(40),
+            }),
+            first,
+            second,
+            RangeDone::Counted(CountPage {
+                queues: vec![QueueCount {
                     queue: QueueName::new("orders").expect("valid"),
-                    msg_id: Bytes::from_static(b"m-1"),
-                }]),
+                    span: range,
+                    records: 2,
+                }],
+                more: true,
+                trimmed: None,
+                missing: vec![range],
                 scanned_through: offset(43),
-            })),
+            }),
         ];
-        results.push(Ok(RangeDone::Counted(CountPage {
-            queues: vec![QueueCount {
-                queue: QueueName::new("orders").expect("valid"),
-                span: range,
-                records: 2,
-            }],
-            more: true,
-            trimmed: None,
-            missing: vec![range],
-            scanned_through: offset(43),
-        })));
+        assert_complete(&done);
         let reasons = [
             RangeError::Behind { applied: Slot(40) },
             RangeError::Busy,
@@ -1086,23 +1099,19 @@ mod tests {
             RangeError::OutOfTime,
             RangeError::Unfinished,
         ];
-        for (tag, reason) in reasons.into_iter().enumerate() {
-            assert_eq!(usize::from(reason.to_bytes()[0]), tag);
-            results.push(Err(reason));
-        }
-        for result in results {
-            let reply = Reply::Range(Box::new(RangeReply {
+        assert_complete(&reasons);
+        let results = done.map(Ok).into_iter().chain(reasons.map(Err));
+        let replies = results.map(|result| {
+            Reply::Range(Box::new(RangeReply {
                 call: call(7),
                 result,
-            }));
-            let encoded = reply.to_bytes();
-            assert_eq!(encoded[0], 8);
-            assert_eq!(Reply::from_slice(&encoded), Ok(reply));
-        }
+            }))
+        });
+        assert_bytes(&Vec::from_iter(replies), 0xa227_018e_1186_3d5a);
     }
 
     #[test]
-    fn registry_messages_round_trip_under_their_tags() {
+    fn registry_messages_have_fixed_bytes() {
         let id = ProposalId {
             process: [0x55; 16],
             seq: 3,
@@ -1152,11 +1161,8 @@ mod tests {
                 replica: ReplicaId(7),
             },
         ];
-        for (tag, message) in messages.into_iter().enumerate() {
-            let encoded = message.to_bytes();
-            assert_eq!(usize::from(encoded[0]), tag, "{message:?}");
-            assert_eq!(RegistryMessage::from_slice(&encoded), Ok(message));
-        }
+        assert_complete(&messages);
+        assert_bytes(&messages, 0xd910_4fb5_600e_6287);
         let refusals = [
             RelayRefusal::NotVoter,
             RelayRefusal::Busy,
@@ -1165,15 +1171,12 @@ mod tests {
             RelayRefusal::VersionTooOld { need: 2 },
             RelayRefusal::Unknown,
         ];
-        for (tag, refusal) in refusals.into_iter().enumerate() {
-            let message = RegistryMessage::Relayed {
-                id,
-                result: Err(refusal),
-            };
-            let encoded = message.to_bytes();
-            assert_eq!(usize::from(refusal.to_bytes()[0]), tag);
-            assert_eq!(RegistryMessage::from_slice(&encoded), Ok(message));
-        }
+        assert_complete(&refusals);
+        let relayed = refusals.map(|refusal| RegistryMessage::Relayed {
+            id,
+            result: Err(refusal),
+        });
+        assert_bytes(&relayed, 0xb580_7fcf_d8fb_7121);
     }
 
     #[test]
@@ -1195,10 +1198,9 @@ mod tests {
             last_boot: Some(incarnation(2, 40)),
         };
         let requests = [SeedRequest::Join(request), SeedRequest::Rebind(rebind)];
-        for (tag, request) in requests.iter().enumerate() {
-            let encoded = request.to_bytes();
-            assert_eq!(usize::from(encoded[0]), tag);
-            assert_eq!(SeedRequest::from_slice(&encoded).as_ref(), Ok(request));
+        assert_complete(&requests);
+        assert_bytes(&requests, 0xe4cc_5050_f1ae_0b9a);
+        for request in &requests {
             assert_eq!(request.cluster(), ClusterId([0x22; 16]));
         }
         let shown = format!("{:?}", requests[0]);
@@ -1244,29 +1246,40 @@ mod tests {
                 operation: Some([0x12; 16]),
             }),
         ];
-        for answer in answers {
-            assert_eq!(JoinAnswer::from_slice(&answer.to_bytes()), Ok(answer));
-        }
+        assert_complete(&answers);
+        assert_bytes(&answers, 0xd717_c35e_d47e_d45b);
+        let refusals = answers.into_iter().filter_map(|answer| match answer {
+            JoinAnswer::Refused(refusal) => Some(refusal),
+            JoinAnswer::Admitted { .. } => None,
+        });
+        assert_complete(&Vec::from_iter(refusals));
     }
 
     #[test]
-    fn replies_round_trip_under_their_tags() {
-        let answers = [
-            StoreAnswer::Stored { tail: offset(43) },
-            StoreAnswer::Lag(Lag::Behind { applied: Slot(8) }),
-            StoreAnswer::Lag(Lag::Busy),
-            StoreAnswer::Lag(Lag::RecoveryStalled),
-            StoreAnswer::Refused(Refusal::Fenced),
-            StoreAnswer::Refused(Refusal::Stale),
-            StoreAnswer::Refused(Refusal::Dirty),
-            StoreAnswer::Refused(Refusal::Full),
-            StoreAnswer::Refused(Refusal::Hole {
-                expected: offset(40),
-            }),
-            StoreAnswer::Refused(Refusal::Conflict),
-            StoreAnswer::Refused(Refusal::Trimmed { floor: offset(10) }),
-            StoreAnswer::Refused(Refusal::Invalid),
+    fn replies_have_fixed_bytes() {
+        let lags = [
+            Lag::Behind { applied: Slot(8) },
+            Lag::Busy,
+            Lag::RecoveryStalled,
         ];
+        assert_complete(&lags);
+        let refusals = [
+            Refusal::Fenced,
+            Refusal::Stale,
+            Refusal::Dirty,
+            Refusal::Full,
+            Refusal::Hole {
+                expected: offset(40),
+            },
+            Refusal::Conflict,
+            Refusal::Trimmed { floor: offset(10) },
+            Refusal::Invalid,
+        ];
+        assert_complete(&refusals);
+        let mut answers = vec![StoreAnswer::Stored { tail: offset(43) }];
+        answers.extend(lags.map(StoreAnswer::Lag));
+        answers.extend(refusals.map(StoreAnswer::Refused));
+        assert_complete(&answers);
         let mut replies: Vec<Reply> = answers
             .into_iter()
             .map(|answer| Reply::Store {
@@ -1313,10 +1326,13 @@ mod tests {
                 sequencer: incarnation(1, 5),
                 attested_by: incarnation(1, 40),
             },
+            Reply::Range(Box::new(RangeReply {
+                call: call(7),
+                result: Err(RangeError::Busy),
+            })),
         ]);
-        for reply in replies {
-            assert_eq!(Reply::from_slice(&reply.to_bytes()), Ok(reply));
-        }
+        assert_complete(&replies);
+        assert_bytes(&replies, 0x6264_810c_bea6_cccb);
     }
 
     #[test]

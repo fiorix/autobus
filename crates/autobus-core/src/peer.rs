@@ -239,7 +239,8 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
-    use crate::codec::{Decode, Encode};
+    use crate::codec::Encode;
+    use crate::codec::fixed::{assert_bytes, assert_complete};
     use crate::id::{Epoch, Member, Offset, ReplicaId, ShardId};
     use crate::ingress::InvalidPublish;
     use crate::position::Position;
@@ -274,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn messages_round_trip_under_their_tags() {
+    fn messages_have_fixed_bytes() {
         let key = EpochKey {
             generation: generation(),
             shard: ShardId(3),
@@ -319,21 +320,22 @@ mod tests {
                 }),
             }),
         ];
-        for (tag, message) in messages.into_iter().enumerate() {
-            let encoded = message.to_bytes();
-            assert_eq!(usize::from(encoded[0]), tag, "{message:?}");
-            assert_eq!(PeerMessage::from_slice(&encoded), Ok(message));
-        }
+        assert_complete(&messages);
+        assert_bytes(&messages, 0xdac6_c495_7b11_191e);
     }
 
     #[test]
-    fn every_publish_outcome_crosses_a_link() {
-        let errors = [
-            PublishError::Invalid(InvalidPublish::Subject),
-            PublishError::Invalid(InvalidPublish::TooLarge),
-            PublishError::Invalid(InvalidPublish::Headers),
-            PublishError::Invalid(InvalidPublish::MsgId),
-            PublishError::Invalid(InvalidPublish::UnsupportedCondition),
+    fn every_publish_outcome_has_fixed_bytes() {
+        let reasons = [
+            InvalidPublish::Subject,
+            InvalidPublish::TooLarge,
+            InvalidPublish::Headers,
+            InvalidPublish::MsgId,
+            InvalidPublish::UnsupportedCondition,
+        ];
+        assert_complete(&reasons);
+        let mut errors = Vec::from(reasons.map(PublishError::Invalid));
+        errors.extend([
             PublishError::GenerationChanged {
                 active: generation(),
             },
@@ -344,14 +346,25 @@ mod tests {
             PublishError::WriteCapReached,
             PublishError::CapacityExhausted,
             PublishError::UnknownOutcome,
-        ];
-        for error in errors {
-            let outcome = Forwarded {
-                id: 1,
-                result: Err(error),
-            };
-            assert_eq!(Forwarded::from_slice(&outcome.to_bytes()), Ok(outcome));
-        }
+        ]);
+        assert_complete(&errors);
+        let outcomes = errors.into_iter().map(|error| Forwarded {
+            id: 1,
+            result: Err(error),
+        });
+        assert_bytes(&Vec::from_iter(outcomes), 0x8dec_a221_7d95_609f);
+    }
+
+    #[test]
+    fn what_names_a_link_has_fixed_bytes() {
+        let classes = [LinkClass::Control, LinkClass::Data, LinkClass::Bulk];
+        assert_complete(&classes);
+        assert_bytes(&classes, 0xe5c7_bb45_33bc_65dd);
+        let peers = [None, Some(Slot(5))].map(|boot| PeerId {
+            node: NodeId(1),
+            boot,
+        });
+        assert_bytes(&peers, 0xc293_652b_ac04_a088);
     }
 
     #[test]

@@ -597,6 +597,51 @@ macro_rules! codec_enum {
     };
 }
 
+/// What the tests of everything that is sent or stored check of its bytes.
+#[cfg(test)]
+pub(crate) mod fixed {
+    use std::any::type_name;
+    use std::collections::BTreeSet;
+    use std::fmt::Debug;
+
+    use super::{Decode, DecodeError, Encode};
+    use crate::hash::xxh64;
+
+    /// Checks that each of `samples` is read as it was written, and that their
+    /// bytes are those that `sum` was taken of.
+    #[track_caller]
+    pub(crate) fn assert_bytes<T: Encode + Decode + PartialEq + Debug>(samples: &[T], sum: u64) {
+        let mut all = Vec::new();
+        for sample in samples {
+            let encoded = sample.to_bytes();
+            assert_eq!(T::from_slice(&encoded).as_ref(), Ok(sample));
+            all.extend(encoded);
+        }
+        let found = xxh64(&all, 0);
+        assert!(
+            found == sum,
+            "{found:#018x} for {}: during an update the nodes of a cluster run different \
+             binaries, and each has to read what the other says. Take the change back, or give \
+             the messages between nodes a new version, in which alone it is used.",
+            type_name::<T>()
+        );
+    }
+
+    /// Checks that there is one of every variant among `samples`.
+    #[track_caller]
+    pub(crate) fn assert_complete<T: Encode + Decode>(samples: &[T]) {
+        // Behind a tag that is known, something is missing.
+        let is_known = |tag: &u8| {
+            let read = T::from_slice(&[*tag]);
+            !matches!(read, Err(DecodeError::InvalidTag { .. }))
+        };
+        let known: BTreeSet<u8> = (0..=u8::MAX).filter(is_known).collect();
+        let seen: BTreeSet<u8> = samples.iter().map(|value| value.to_bytes()[0]).collect();
+        let missing = &known - &seen;
+        assert!(missing.is_empty(), "{}: {missing:?}", type_name::<T>());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
