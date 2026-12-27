@@ -355,10 +355,6 @@ pub(crate) async fn load(
             bad: decoded.as_mut().map(|of| std::mem::take(&mut of.bad)),
         });
     }
-    // Hardly anybody needs so much, and it would be kept for good.
-    if slot.bytes() > 2 * AT_ONCE.max(d.alignment()) {
-        *slot = ReadSlot::default();
-    }
     Ok(decoded)
 }
 
@@ -386,7 +382,7 @@ async fn look(d: &Device, slot: &mut ReadSlot, block: &Block) -> io::Result<Opti
 
 // The most that is read at once, unless one record is larger. What lies
 // between two places is read as well if it is no more than the gap.
-const AT_ONCE: usize = if cfg!(test) { 1600 } else { 1 << 20 };
+pub(crate) const AT_ONCE: usize = if cfg!(test) { 1600 } else { 1 << 20 };
 const GAP: usize = if cfg!(test) { 200 } else { 64 << 10 };
 
 // How much of a block is read for its head, before it says how long that is.

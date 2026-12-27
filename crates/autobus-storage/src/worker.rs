@@ -69,10 +69,14 @@ impl Look {
     }
 
     pub async fn run_on(self, ticket: Ticket, d: &Device, slot: &mut ReadSlot) -> Output {
-        match self {
+        let output = match self {
             Self::Read(scan) => Output::Read(ticket, scan.run_on(d, slot).await),
             Self::Count(count) => Output::Counted(ticket, count.run_on(d, slot).await),
-        }
+        };
+        // Hardly any other needs as much as one large record, and it would be
+        // kept for good.
+        slot.shrink(2 * read::AT_ONCE.max(d.alignment()));
+        output
     }
 }
 

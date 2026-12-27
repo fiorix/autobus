@@ -156,6 +156,13 @@ impl ReadSlot {
         self.0.as_ref().map_or(0, |buf| buf.bytes.len())
     }
 
+    /// Gives the memory back if it is more than `most`.
+    pub fn shrink(&mut self, most: usize) {
+        if self.bytes() > most {
+            self.0 = None;
+        }
+    }
+
     /// What was read last.
     pub fn last(&self) -> &[u8] {
         self.0.as_deref().unwrap_or(&[])

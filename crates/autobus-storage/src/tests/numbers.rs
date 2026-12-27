@@ -393,6 +393,57 @@ fn a_read_is_counted_by_where_it_looked_and_why_it_was_turned_away() {
     assert_eq!(shed(&s), [only("late", 5.0), only("room", 2.0)].concat());
 }
 
+// One large record was read once, or counted.
+#[test]
+fn a_slot_does_not_keep_what_only_a_large_record_needed() {
+    let cfg = Config {
+        max_payload: 65_536,
+        buffer_bytes: 1 << 20,
+        segment_bytes: 1 << 18,
+        partition_bytes: 1 << 20,
+        index_bytes: 1 << 20,
+        tail_bytes: 0,
+        ..config()
+    };
+    let old = record(1);
+    let large = Record::new(RecordFields {
+        position: old.position(),
+        queue: old.queue().clone(),
+        timestamp_ms: old.timestamp_ms(),
+        headers: Bytes::new(),
+        payload: Bytes::from(vec![7; 40_000]),
+        msg_id: None,
+    });
+    let look = StoreOp::Read(ReadOp {
+        max_bytes: 1 << 20,
+        ..read(1)
+    });
+    let count = StoreOp::Count(CountOp {
+        key: member().key,
+        after: off(0),
+        through: off(1),
+        of: counts::all(),
+        deadline: ms(60_000),
+    });
+    // The head has to tell, so a count reads the record as well.
+    for op in [look, count] {
+        let d = Memory::default();
+        let mut s = d.open(cfg.clone()).unwrap();
+        call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+        let append = Append {
+            member: member(),
+            required_slot: Slot(12),
+            committed: off(0),
+            records: vec![large.clone()],
+        };
+        call(&mut s, StoreOp::Append(append)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+        call(&mut s, op).unwrap();
+        let kept = shown(&s, "memory_bytes{pool=\"read\"}");
+        assert!(kept <= 2.0 * 4_096.0 + 4_095.0, "{kept}");
+    }
+}
+
 #[test]
 fn the_records_that_are_kept_are_shown_with_their_limit() {
     let d = Memory::default();
