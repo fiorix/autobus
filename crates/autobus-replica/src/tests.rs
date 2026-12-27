@@ -252,19 +252,93 @@ impl Host {
     }
 
     fn seal(&mut self, origin: Origin) {
+        self.close();
+        self.send(origin, seal());
+        self.drive();
+    }
+
+    fn close(&mut self) {
         let mut closing = epoch();
         closing.phase = Phase::Closing;
         closing.superseded = Some(Slot(9));
         self.replica.on_view(view(closing, 9));
-        self.send(
-            origin,
-            Request::Seal(Seal {
-                member: member(),
-                required_slot: Slot(9),
-            }),
-        );
-        self.drive();
     }
+
+    // Lets the store go on until it has told somebody of the fence.
+    fn drive_to_the_fence(&mut self) {
+        let is_fenced = |of: &Output| {
+            matches!(
+                of,
+                Output::Reply {
+                    reply: Reply::Fenced(_),
+                    ..
+                }
+            )
+        };
+        while !self.out.iter().any(is_fenced) {
+            assert!(self.store.step(Worker::Flusher), "{:?}", self.out);
+            while let Some(event) = self.store.poll() {
+                self.replica
+                    .on_store_event(&mut self.store, self.now, event, &mut self.out);
+            }
+        }
+    }
+
+    // Who was told of the fence and who of the tail, in this order.
+    fn told_of_the_end(&mut self) -> (Vec<Origin>, Vec<Origin>) {
+        let (mut fenced, mut sealed) = (Vec::new(), Vec::new());
+        for output in self.out.drain(..) {
+            match output {
+                Output::Reply {
+                    origin,
+                    reply: Reply::Fenced(_),
+                } => fenced.push(origin),
+                Output::Reply {
+                    origin,
+                    reply: Reply::Sealed(answer),
+                } => {
+                    assert_eq!(answer.tail.unwrap().tail, offset(1));
+                    assert!(fenced.contains(&origin));
+                    sealed.push(origin);
+                }
+                Output::Report { .. } => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        (fenced, sealed)
+    }
+}
+
+fn seal() -> Request {
+    Request::Seal(Seal {
+        member: member(),
+        required_slot: Slot(9),
+    })
+}
+
+// The nodes that close an epoch, each over a link of its own.
+fn coordinators() -> [Origin; 2] {
+    let one = origin(LinkClass::Control, 12);
+    let peer = PeerId {
+        node: NodeId(3),
+        boot: Some(Slot(7)),
+    };
+    let other = Origin {
+        peer,
+        link: 13,
+        ..one
+    };
+    [one, other]
+}
+
+// One record that is accepted and not written yet, in an epoch that is over.
+fn closing() -> Host {
+    let mut host = Host::new();
+    host.send(origin(LinkClass::Data, 1), append(1));
+    host.drive();
+    host.out.clear();
+    host.close();
+    host
 }
 
 #[test]
@@ -550,6 +624,64 @@ fn a_later_boot_seals_in_its_own_name_what_an_earlier_one_fenced() {
         drop(host);
         image.crash();
     }
+}
+
+#[test]
+fn all_who_ask_for_the_end_of_an_epoch_at_once_get_it() {
+    let mut host = closing();
+    let both = coordinators();
+    for link in both {
+        host.send(link, seal());
+    }
+    host.drive();
+    assert_eq!(host.told_of_the_end(), (both.to_vec(), both.to_vec()));
+    assert!(host.replica.pending.is_empty());
+}
+
+#[test]
+fn who_asks_while_the_tail_is_written_gets_the_same_answer_as_the_first() {
+    let mut host = closing();
+    let [one, other] = coordinators();
+    host.send(one, seal());
+    host.drive_to_the_fence();
+    host.send(other, seal());
+    host.drive();
+    assert_eq!(host.told_of_the_end(), (vec![one, other], vec![one, other]));
+    assert!(host.replica.pending.is_empty());
+}
+
+#[test]
+fn who_asks_again_before_the_answer_gets_one() {
+    let mut host = closing();
+    let both = coordinators();
+    let ask = |host: &mut Host| {
+        for link in [both[0], both[1], both[0], both[1]] {
+            host.send(link, seal());
+        }
+        assert_eq!(host.replica.pending.len(), 2);
+    };
+    ask(&mut host);
+    host.drive_to_the_fence();
+    ask(&mut host);
+    host.drive();
+    assert_eq!(host.told_of_the_end(), (both.to_vec(), both.to_vec()));
+    // It is no repeat any more, and the journal has it.
+    host.send(both[0], seal());
+    assert_eq!(host.told_of_the_end(), (vec![both[0]], vec![both[0]]));
+}
+
+#[test]
+fn a_fence_that_fails_answers_nobody() {
+    let image = Memory::default();
+    let mut host = Host::open(&image, member().replica);
+    host.close();
+    for link in coordinators() {
+        host.send(link, seal());
+    }
+    image.inject(autobus_storage::Fault::MetaSync);
+    host.drive();
+    assert!(!image.is_armed() && host.out.is_empty(), "{:?}", host.out);
+    assert!(host.replica.halted);
 }
 
 mod ranges;
