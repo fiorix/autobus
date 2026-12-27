@@ -2621,17 +2621,7 @@ fn handle_publish_op<B: Backend>(
                         Ok(resp) => serde_json::to_vec(&resp)
                             .expect("ShardForceEndPlanResponse serialization cannot fail"),
                         Err(ForceEndPlanError::NodeIsUp { node }) => {
-                            ErrorEnvelope::from_body(ErrorBody::new(
-                                409,
-                                ERR_CODE_CONFLICT,
-                                format!(
-                                    "node {} is currently up in the registry view and may still answer; cannot build a destroyed-node plan for a live node",
-                                    node.0
-                                ),
-                                false,
-                                "node_is_up",
-                            ))
-                            .to_json_bytes()
+                            ErrorEnvelope::node_is_up(node).to_json_bytes()
                         }
                         Err(ForceEndPlanError::TooLarge { required_bytes }) => {
                             ErrorEnvelope::too_large(
