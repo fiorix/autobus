@@ -228,8 +228,10 @@ fn a_change_of_the_format_has_a_new_number() {
 }
 
 // For a disk that has them.
-fn large_steps() -> Config {
+pub(super) fn large_steps() -> Config {
     Config {
+        max_payload: 1 << 14,
+        buffer_bytes: 1 << 16,
         segment_bytes: 1 << 16,
         partition_bytes: 1 << 17,
         index_bytes: 1 << 18,

@@ -839,7 +839,7 @@ fn whole(d: &dyn Reads, addr: Address) -> io::Result<Option<io::Result<Decoded>>
         io::Result::Ok(data.map(|data| block::decode(d.home(), &data, addr)))
     };
     match look()? {
-        Some(Ok(decoded)) if decoded.bad.is_empty() => Ok(Some(Ok(decoded))),
+        Some(Ok(decoded)) if decoded.bad.is_empty() && !decoded.rebuilt => Ok(Some(Ok(decoded))),
         _ => look(),
     }
 }

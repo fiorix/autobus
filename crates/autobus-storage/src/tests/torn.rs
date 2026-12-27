@@ -2,6 +2,7 @@
 //! they are, and that every later start makes the same of them.
 
 use super::damage::Written;
+use super::format::large_steps;
 use super::numbers::shown;
 use super::removal::{append_to, remove};
 use super::schedules::small;
@@ -36,14 +37,59 @@ fn unconfirmed() -> (Memory, Config, Vec<Written>) {
     let d = image.after_process_loss();
     (2..=BLOCKS).for_each(block);
     drop(s);
-    let from = d.bytes(FILE).unwrap().len();
-    let bytes = image.bytes(FILE).unwrap();
-    let mut more = AlignedBuf::new(bytes.len() - from, 4096).unwrap();
-    more.copy_from_slice(&bytes[from..]);
-    d.write_at(FILE, from as u64, more).1.unwrap();
+    write_rest(&d, &image);
     let blocks = damage::written(&d);
     assert_eq!(blocks.len() as u64, BLOCKS);
     (d, cfg, blocks)
+}
+
+// What the disk took of the file before it went down, and nobody was told of.
+fn write_rest(d: &Memory, image: &Memory) {
+    let from = d.bytes(FILE).unwrap().len();
+    let bytes = image.bytes(FILE).unwrap();
+    if bytes.len() > from {
+        let mut more = AlignedBuf::new(bytes.len() - from, 4096).unwrap();
+        more.copy_from_slice(&bytes[from..]);
+        d.write_at(FILE, from as u64, more).1.unwrap();
+    }
+}
+
+// Blocks of so many pages with one record in each. The journal vouches for the
+// first ones.
+pub(super) fn blocks_of(pages: &[usize], confirmed: u64) -> (Memory, Vec<Written>) {
+    let image = Memory::default();
+    let mut s = image.open(large_steps()).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+    let mut d = Memory::default();
+    for (n, pages) in (1..).zip(pages) {
+        let records = vec![Record::new(RecordFields {
+            position: record(n).position(),
+            queue: QueueName::new("a").unwrap(),
+            timestamp_ms: n,
+            headers: Bytes::new(),
+            payload: vec![n as u8; pages * 4096 - 3000].into(),
+            msg_id: Some(vec![n as u8].into()),
+        })];
+        let append = Append {
+            records,
+            ..append_to(member(), 0)
+        };
+        call(&mut s, StoreOp::Append(append)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+        if n == confirmed {
+            d = image.after_process_loss();
+        }
+    }
+    drop(s);
+    write_rest(&d, &image);
+    let blocks = damage::written(&d);
+    assert!(
+        blocks
+            .iter()
+            .map(|of| of.len)
+            .eq(pages.iter().map(|n| n * 4096))
+    );
+    (d, blocks)
 }
 
 fn members() -> [Member; 2] {
@@ -75,6 +121,33 @@ fn pages(s: &mut Store, member: Member) -> Vec<Result<StoreReply, StoreError>> {
     };
     let mut pages = (0..BLOCKS).map(|after| call(s, StoreOp::Read(page(after))));
     pages.by_ref().collect()
+}
+
+// What is left out is so for good, so one bad read is not enough, wherever in
+// the block it is.
+#[test]
+fn a_block_that_is_read_wrongly_once_is_not_left_out() {
+    for fault in [Fault::ReadFlip, Fault::ReadGlitch] {
+        for part in 0..5 {
+            let (d, blocks) = blocks_of(&[1, 2, 2], 1);
+            let bytes = d.bytes(FILE).unwrap();
+            let at = blocks[1].at;
+            let summary = damage::end(&bytes[at..]) + 1;
+            assert!(summary > 4096);
+            // Three in the page that begins with the head, and two behind it.
+            let at = at + [8, 40, 4000, 5000, summary][part];
+            d.inject(fault(at as u64));
+            let s = d.open(large_steps()).unwrap();
+            assert!(!d.is_armed());
+            let of = &s.startup().epochs[0];
+            assert_eq!(
+                (of.durable, of.beyond.len()),
+                (off(3), 0),
+                "{fault:?} at {at}",
+                fault = fault(0)
+            );
+        }
+    }
 }
 
 #[test]
