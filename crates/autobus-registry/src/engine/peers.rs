@@ -355,6 +355,12 @@ impl<F: Files> Engine<F> {
         }
     }
 
+    /// Has what a transfer brings arrive without one.
+    #[cfg(test)]
+    pub(crate) fn bring(&mut self, snapshot: Snapshot) {
+        self.arrived = Some(snapshot);
+    }
+
     /// Goes on from the snapshot of another node, unless the log has caught
     /// up in the meantime.
     pub(super) fn install(
@@ -362,14 +368,11 @@ impl<F: Files> Engine<F> {
         snapshot: Snapshot,
         events: &mut Vec<RegistryEvent>,
     ) -> Result<(), Failure> {
-        let through = quepaxa::Slot(snapshot.through.0);
-        let is_newer = self
-            .replica
-            .can_install_snapshot(through, &snapshot.core)
-            .unwrap_or(false);
-        if !is_newer {
+        if self.registry.applied() >= Some(snapshot.through) {
             return Ok(());
         }
+        // The version comes first. With a later one the consensus state can be
+        // of a kind that this binary does not read, and it is not damaged then.
         let registry = match Registry::read(&snapshot.state, self.registry.latest()) {
             Ok(registry) if self.can_follow(&registry, snapshot.through) => registry,
             Err(SnapshotError::Unsupported { needed }) => {
@@ -378,6 +381,14 @@ impl<F: Files> Engine<F> {
             // The other node is damaged, or of another cluster.
             _ => return Ok(()),
         };
+        let through = quepaxa::Slot(snapshot.through.0);
+        let is_newer = self
+            .replica
+            .can_install_snapshot(through, &snapshot.core)
+            .unwrap_or(false);
+        if !is_newer {
+            return Ok(());
+        }
         self.registry = registry;
         #[cfg(test)]
         self.trail.applied(&self.registry);

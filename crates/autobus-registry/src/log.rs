@@ -54,6 +54,11 @@ const BOUNDARY_TMP: &str = "boundary.tmp";
 /// and what a command does goes by the version of the cluster, which the state
 /// tells.
 ///
+/// The records and the state of the consensus crate are part of the layout,
+/// although they have numbers of their own. A binary with another release of it
+/// that writes any of them in another way needs a new number here. Under the
+/// same one, a start would take what it cannot read for damage.
+///
 /// Once there is another layout, a node must not write it before the cluster is
 /// in a version that comes with it. Until then the binary from before may have
 /// to go on with the files.
