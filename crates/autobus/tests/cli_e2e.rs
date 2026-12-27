@@ -14958,7 +14958,7 @@ async fn cli_node_block_and_remove_wait_for_compare_and_report_lacking() {
 
 #[tokio::test]
 async fn cli_json_outputs_match_pinned_v1_fields() {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     use autobus_core::id::{EpochKey, Incarnation, NodeId, ReplicaId, ShardId, Slot};
     use autobus_core::ingress::QueueInfo;
@@ -15040,6 +15040,28 @@ async fn cli_json_outputs_match_pinned_v1_fields() {
             ..plain_node(1)
         },
     );
+    nodes.insert(
+        NodeId(2),
+        NodeView {
+            replica: ReplicaId(2),
+            key: autobus_core::id::NodeKey([0x02; 32]),
+            url: "wss://n2.example.com:7422".into(),
+            zone: Some("zone-b".into()),
+            roles: autobus_core::id::Roles::STORAGE,
+            weight: 1,
+            state: NodeState::Blocked,
+            changed: Slot(12),
+            up: false,
+            boot: Some(Slot(5)),
+            stopped: false,
+            compared: false,
+            binary: Some(BinaryVersion {
+                name: "0.1.0".into(),
+                max_cluster: 1,
+            }),
+            ..plain_node(2)
+        },
+    );
 
     let k0_e1 = EpochKey {
         generation: gen_id,
@@ -15113,14 +15135,32 @@ async fn cli_json_outputs_match_pinned_v1_fields() {
             cluster_version: 1,
             generations: vec![gen_id],
             begins: vec![Slot(0)],
-            destroyed: BTreeSet::new(),
+            destroyed: [NodeId(2)].into_iter().collect(),
             admins_only: false,
             shard_count: 1,
             max_payload: 1_048_576,
             max_dedup_window_ms: 120_000,
             settings: Settings {
                 replication: 1,
-                ..Settings::default()
+                retention_ms: 60_000,
+                dedup_window_ms: 96_000,
+                liveness_interval_ms: 1_500,
+                tick_interval_ms: 2_000,
+                node_timeout_ms: 9_000,
+                store_timeout_ms: 4_000,
+                reseat_cooldown_ms: 20_000,
+                follow_interval_ms: 350,
+                max_tick_delta_ms: 45_000,
+                placement_holddown_ms: 25_000,
+                trickle_rebalance_rate: 3,
+                recovery_takeover_timeout_ms: 20_000,
+                fresh_dial_interval_ms: 45_000,
+                lag_reply_budget_ms: 12_000,
+                seal_clean_wait_ms: 750,
+                max_planned_moves: 5,
+                max_stalled_moves: 3,
+                unrecovered_write_cap_bytes: 33_554_432,
+                unrecovered_write_cap_age_ms: 300_000,
             },
             configured: Slot(1),
             voters: vec![ReplicaId(1)],
@@ -15179,8 +15219,25 @@ async fn cli_json_outputs_match_pinned_v1_fields() {
             "voter_nodes": [1],
             "settings": {
                 "replication": 1,
-                "retention_ms": 259200000,
-                "dedup_window_ms": 120000
+                "retention_ms": 60000,
+                "dedup_window_ms": 96000,
+                "liveness_interval_ms": 1500,
+                "tick_interval_ms": 2000,
+                "node_timeout_ms": 9000,
+                "store_timeout_ms": 4000,
+                "reseat_cooldown_ms": 20000,
+                "follow_interval_ms": 350,
+                "max_tick_delta_ms": 45000,
+                "placement_holddown_ms": 25000,
+                "trickle_rebalance_rate": 3,
+                "recovery_takeover_timeout_ms": 20000,
+                "fresh_dial_interval_ms": 45000,
+                "lag_reply_budget_ms": 12000,
+                "seal_clean_wait_ms": 750,
+                "max_planned_moves": 5,
+                "max_stalled_moves": 3,
+                "unrecovered_write_cap_bytes": 33554432,
+                "unrecovered_write_cap_age_ms": 300000
             },
             "moves": {
                 "waiting": 0,
@@ -15188,10 +15245,10 @@ async fn cli_json_outputs_match_pinned_v1_fields() {
                 "stalled": 0,
                 "unresolved": 0,
                 "blocked": 0,
-                "may_start": 8,
+                "may_start": 5,
                 "has_place": true
             },
-            "node_count": 1,
+            "node_count": 2,
             "active_tokens": 0,
             "admins_only": false
         }"#,
@@ -15228,6 +15285,13 @@ async fn cli_json_outputs_match_pinned_v1_fields() {
                     "voter": true,
                     "suspected_by": [],
                     "destroyed": false
+                },
+                {
+                    "node_id": 2,
+                    "replica_id": 2,
+                    "state": "blocked",
+                    "up": false,
+                    "destroyed": true
                 }
             ]
         }"#,
@@ -15235,7 +15299,7 @@ async fn cli_json_outputs_match_pinned_v1_fields() {
     .expect("pinned node list");
     check_json_superset(&nl_json, &pinned_nl, "cli.node_list").expect("cli node list schema");
 
-    // 3. autobus --json node info 1
+    // 3. autobus --json node info 1 and 2 (active + destroyed)
     let ni_json = run_json(&["node", "info", "1"]).await;
     let pinned_ni: Value = serde_json::from_str(
         r#"{
@@ -15268,6 +15332,22 @@ async fn cli_json_outputs_match_pinned_v1_fields() {
     )
     .expect("pinned node info");
     check_json_superset(&ni_json, &pinned_ni, "cli.node_info").expect("cli node info schema");
+
+    let ni2_json = run_json(&["node", "info", "2"]).await;
+    let pinned_ni2: Value = serde_json::from_str(
+        r#"{
+            "applied_slot": 30,
+            "node_id": 2,
+            "state": "blocked",
+            "up": false,
+            "destroyed": true,
+            "sequencer_shards": 0,
+            "replica_shards": 0
+        }"#,
+    )
+    .expect("pinned destroyed node info");
+    check_json_superset(&ni2_json, &pinned_ni2, "cli.node_info_destroyed")
+        .expect("cli destroyed node info schema");
 
     // 4. autobus --json shard list
     let sl_json = run_json(&["shard", "list"]).await;
@@ -15311,7 +15391,8 @@ async fn cli_json_outputs_match_pinned_v1_fields() {
             "high_water": 2,
             "trim_hold": {
                 "reason": "no_mark",
-                "retention_ms": 259200000
+                "retention_ms": 60000,
+                "trim_after_ms": 121875
             },
             "store_gate": 8,
             "id_ready": true,
