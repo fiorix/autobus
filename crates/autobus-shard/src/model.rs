@@ -237,7 +237,9 @@ impl ModelStore {
                     answered_by: boot,
                     applied,
                 };
-                epoch.fence = Some(receipt);
+                // One is enough. Whoever asked while it was being synced
+                // gets the same.
+                let receipt = *epoch.fence.get_or_insert(receipt);
                 self.highest_slot = self.highest_slot.max(applied);
                 Ok(StoreReply::Fenced(receipt))
             }
@@ -549,10 +551,6 @@ impl LocalStore for ModelStore {
                         ..receipt
                     };
                     return Ok(Started::Ready(StoreReply::Fenced(receipt)));
-                }
-                // One fence at a time: the first is still being synced.
-                if epoch.fencing {
-                    return Err(StoreError::Busy);
                 }
                 // Admission closes now. The receipt exists once it is synced.
                 epoch.fencing = true;
