@@ -79,7 +79,7 @@ const MARKS: [&str; 2] = [
     "20000000179a521dfb0b3d420700000000000000020000000000000099020000000000008330a9046e13c353",
 ];
 
-fn bytes(hex: &str) -> Vec<u8> {
+pub(super) fn bytes(hex: &str) -> Vec<u8> {
     let digit = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).expect("hex");
     (0..hex.len()).step_by(2).map(digit).collect()
 }

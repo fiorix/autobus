@@ -211,6 +211,18 @@ impl Network {
         begun.expect("a generation to go on in")
     }
 
+    /// The cluster of `genesis` that goes on from `snapshot`, which every node
+    /// that is not out for good has.
+    #[cfg(test)]
+    pub(crate) fn adopted(genesis: &Genesis, snapshot: &Snapshot, seed: u64) -> Self {
+        let registry = Registry::from_snapshot(&snapshot.state).expect("it decodes");
+        let view = registry.view().expect("a cluster");
+        let begun = Self::begin(genesis, &view, seed, |disk, seat| {
+            Engine::adopt(disk, seat, snapshot.clone())
+        });
+        begun.expect("a snapshot of this group")
+    }
+
     /// Starts all nodes of `state` that are not out for good, each with the
     /// engine that `create` makes on its empty disk.
     fn begin(
