@@ -17,12 +17,13 @@ use autobus_nats::{
     Client, ClientError, ClusterAdmitClientsRequest, ClusterAdmitClientsResponse,
     ClusterCancelVotersRequest, ClusterCancelVotersResponse, ClusterInfoResponse,
     ClusterSettingsInfo, ClusterUpgradeFinalizeRequest, ClusterUpgradeFinalizeResponse,
-    ConcernInfo, ConfigSetRequest, ConfigSetResponse, DEFAULT_QUEUE_LIST_TIMEOUT, ErrorEnvelope,
-    ForceEndPlanEntry, ForceEndPlanExcluded, KeyAddRequest, KeyAddResponse, KeyInfo,
-    KeyListRequest, KeyListResponse, KeyRevokeRequest, KeyRevokeResponse, LossRangeInfo,
-    MAX_OPERATOR_REASON_BYTES, MAX_QUEUE_LIST_LIMIT, NKeySeed, NodeBlockRequest, NodeBlockResponse,
-    NodeDemoteRequest, NodeDemoteResponse, NodeDrainRequest, NodeDrainResponse, NodeInfo,
-    NodeListRequest, NodeListResponse, NodePromoteRequest, NodePromoteResponse, NodeRemoveRequest,
+    ConcernInfo, ConfigSetRequest, ConfigSetResponse, DEFAULT_FORCE_END_RANGE_TIMEOUT,
+    DEFAULT_QUEUE_LIST_TIMEOUT, ErrorEnvelope, ForceEndPlanEntry, ForceEndPlanExcluded,
+    HolderCheckInfo, KeyAddRequest, KeyAddResponse, KeyInfo, KeyListRequest, KeyListResponse,
+    KeyRevokeRequest, KeyRevokeResponse, LossRangeInfo, MAX_OPERATOR_REASON_BYTES,
+    MAX_QUEUE_LIST_LIMIT, NKeySeed, NodeBlockRequest, NodeBlockResponse, NodeDemoteRequest,
+    NodeDemoteResponse, NodeDrainRequest, NodeDrainResponse, NodeInfo, NodeListRequest,
+    NodeListResponse, NodePromoteRequest, NodePromoteResponse, NodeRemoveRequest,
     NodeRemoveResponse, NodeRolesRequest, NodeRolesResponse, NodeUnblockRequest,
     NodeUnblockResponse, NodeUndrainRequest, NodeUndrainResponse, NodeUpdateRequest,
     NodeUpdateResponse, OffsetRangeInfo, QueueEntryInfo, QueueInfoRequest, QueueInfoResponse,
@@ -1563,6 +1564,13 @@ async fn run_node_undrain(global: &GlobalOpts, args: NodeUndrainArgs) -> u8 {
 }
 
 async fn run_node_block(global: &GlobalOpts, args: NodeBlockArgs) -> u8 {
+    let compare_wait = match resolve_timeout(global, DEFAULT_COMPARE_WAIT) {
+        Ok(t) => t,
+        Err((code, msg)) => {
+            eprintln!("autobus node block: {msg}");
+            return code;
+        }
+    };
     let (mut client, op_timeout) = match connect_admin_client(global, "node block").await {
         Ok(pair) => pair,
         Err(code) => return code,
@@ -1587,20 +1595,21 @@ async fn run_node_block(global: &GlobalOpts, args: NodeBlockArgs) -> u8 {
         dry_run: args.dry_run,
     };
 
-    let resp = match retry_admin(
+    let resp = match retry_admin_waiting_for_compare(
         &mut client,
         global,
         "node block",
         op_timeout,
+        compare_wait,
         write_retry_policy(args.dry_run),
         async |c| c.block_node(&req).await,
     )
     .await
     {
         Ok(resp) => resp,
-        Err(code) => {
+        Err(err) => {
             client.close().await;
-            return code;
+            return report_client_error("node block", err);
         }
     };
     client.close().await;
@@ -1687,6 +1696,13 @@ async fn run_node_unblock(global: &GlobalOpts, args: NodeUnblockArgs) -> u8 {
 }
 
 async fn run_node_remove(global: &GlobalOpts, args: NodeRemoveArgs) -> u8 {
+    let compare_wait = match resolve_timeout(global, DEFAULT_COMPARE_WAIT) {
+        Ok(t) => t,
+        Err((code, msg)) => {
+            eprintln!("autobus node remove: {msg}");
+            return code;
+        }
+    };
     let (mut client, op_timeout) = match connect_admin_client(global, "node remove").await {
         Ok(pair) => pair,
         Err(code) => return code,
@@ -1711,11 +1727,12 @@ async fn run_node_remove(global: &GlobalOpts, args: NodeRemoveArgs) -> u8 {
         dry_run: args.dry_run,
     };
 
-    let resp = match retry_admin_raw(
+    let resp = match retry_admin_waiting_for_compare(
         &mut client,
         global,
         "node remove",
         op_timeout,
+        compare_wait,
         write_retry_policy(args.dry_run),
         async |c| c.remove_node(&req).await,
     )
@@ -2820,6 +2837,19 @@ async fn run_shard_force_end(global: &GlobalOpts, args: ShardForceEndArgs) -> u8
         }
     };
 
+    let is_range = loss_range.is_some();
+    let range_timeout = if is_range {
+        match resolve_timeout(global, DEFAULT_FORCE_END_RANGE_TIMEOUT) {
+            Ok(t) => Some(t),
+            Err((code, msg)) => {
+                eprintln!("autobus shard force-end: {msg}");
+                return code;
+            }
+        }
+    } else {
+        None
+    };
+
     let Some(confirm_token) = args.confirm_force_end.as_deref() else {
         // Review step: ask the edge to evaluate EpochView::review / EpochView::may_hold
         // without proposing anything, display the exact review, and exit 2.
@@ -2827,13 +2857,20 @@ async fn run_shard_force_end(global: &GlobalOpts, args: ShardForceEndArgs) -> u8
             Ok(pair) => pair,
             Err(code) => return code,
         };
+        let req_timeout = range_timeout.unwrap_or(op_timeout);
+        if let Some(r) = loss_range {
+            eprintln!(
+                "autobus shard force-end: asking nodes on record to read shard {shard} epoch {epoch} range {}:{} (may take up to 30s)...",
+                r.first, r.last
+            );
+        }
         let review = match retry_admin_raw(
             &mut client,
             global,
             "shard force-end",
-            op_timeout,
+            req_timeout,
             RetryPolicy::Standard,
-            async |c| c.force_end(&preview_req).await,
+            async |c| c.force_end_with_timeout(&preview_req, req_timeout).await,
         )
         .await
         {
@@ -2848,7 +2885,7 @@ async fn run_shard_force_end(global: &GlobalOpts, args: ShardForceEndArgs) -> u8
                 return report_client_error("shard force-end", err);
             }
         };
-        let nodes = if parsed_preview.gone.is_empty() {
+        let nodes = if review.gone.is_empty() {
             Vec::new()
         } else {
             match fetch_all_nodes(&mut client, global, "shard force-end", op_timeout).await {
@@ -2861,10 +2898,21 @@ async fn run_shard_force_end(global: &GlobalOpts, args: ShardForceEndArgs) -> u8
         };
         client.close().await;
 
-        let live_gone = find_live_gone_nodes(&parsed_preview.gone, &nodes);
+        let review_gone: Vec<Incarnation> = review
+            .gone
+            .iter()
+            .filter_map(|s| s.parse::<Incarnation>().ok())
+            .collect();
+        let live_gone = find_live_gone_nodes(&review_gone, &nodes);
         let token = format_force_end_confirm_token(&review, &nodes);
         let mut stderr = io::stderr().lock();
-        let _ = write_shard_force_end_review_text(&mut stderr, &review, &live_gone, &token);
+        let _ = write_shard_force_end_review_text(
+            &mut stderr,
+            &review,
+            &live_gone,
+            &token,
+            parsed_preview.gone.is_empty(),
+        );
         return EXIT_INVALID_ARG;
     };
 
@@ -2957,13 +3005,20 @@ async fn run_shard_force_end(global: &GlobalOpts, args: ShardForceEndArgs) -> u8
     // Only the exact same request (same request_id, same reviewed/expect/range)
     // is ever retried on transient transport/503 errors. ReviewChanged and
     // WrongState are non-retryable and return straight to the operator.
+    let req_timeout = range_timeout.unwrap_or(op_timeout);
+    if let Some(r) = loss_range {
+        eprintln!(
+            "autobus shard force-end: asking nodes on record to read shard {shard} epoch {epoch} range {}:{} (may take up to 30s)...",
+            r.first, r.last
+        );
+    }
     let resp = match retry_admin_raw(
         &mut client,
         global,
         "shard force-end",
-        op_timeout,
+        req_timeout,
         RetryPolicy::Mutate,
-        async |c| c.force_end(&apply_req).await,
+        async |c| c.force_end_with_timeout(&apply_req, req_timeout).await,
     )
     .await
     {
@@ -2992,11 +3047,41 @@ async fn run_shard_force_end(global: &GlobalOpts, args: ShardForceEndArgs) -> u8
     })
 }
 
+fn write_force_end_holders_text(
+    out: &mut impl Write,
+    holders: &[HolderCheckInfo],
+) -> io::Result<()> {
+    if holders.is_empty() {
+        return Ok(());
+    }
+    writeln!(out, "  holders:")?;
+    for h in holders {
+        let liveness = if h.up { "up" } else { "down" };
+        let status_desc = match h.status.as_str() {
+            "all" => "has all".to_owned(),
+            "parts" => format!("has parts {}", format_offset_ranges(&h.has_ranges)),
+            "none" => "has nothing".to_owned(),
+            "no_answer" => "did not say".to_owned(),
+            other => other.to_owned(),
+        };
+        match h.incarnation.as_deref() {
+            Some(inc) => writeln!(
+                out,
+                "    node {} ({inc}, {liveness}): {status_desc}",
+                h.node_id
+            )?,
+            None => writeln!(out, "    node {} ({liveness}): {status_desc}", h.node_id)?,
+        }
+    }
+    Ok(())
+}
+
 fn write_shard_force_end_review_text(
     out: &mut impl Write,
     review: &ShardForceEndResponse,
     live_gone: &[Incarnation],
     token: &str,
+    omitted_gone: bool,
 ) -> io::Result<()> {
     writeln!(
         out,
@@ -3056,7 +3141,18 @@ fn write_shard_force_end_review_text(
     } else {
         writeln!(out, "  gone: [{}]", review.gone.join(","))?;
     }
+    write_force_end_holders_text(out, &review.holders)?;
+    for warning in &review.warnings {
+        writeln!(out, "  WARNING: {warning}")?;
+    }
     for inc in live_gone {
+        if review
+            .holders
+            .iter()
+            .any(|h| h.node_id == inc.node.0 && h.status == "none")
+        {
+            continue;
+        }
         if review.phase == "fenced" {
             writeln!(
                 out,
@@ -3076,10 +3172,30 @@ fn write_shard_force_end_review_text(
     {
         writeln!(out, "  WARNING: {warning}")?;
     }
-    writeln!(
-        out,
-        "To apply this exact force-end, re-run with:\n  --confirm-force-end {token}"
-    )
+    if let Some(seq) = review.stop_required_sequencer.as_deref() {
+        let when = if review.phase == "recovered" {
+            "before applying this force-end"
+        } else {
+            "before recovery can finish after declaring loss"
+        };
+        writeln!(
+            out,
+            "  NOTE: the old sequencer {seq} must be known to have stopped {when} (it could still acknowledge records); first make sure that process no longer runs, then run:\n    autobus shard confirm-stop {} --generation {} --epoch {} --sequencer {seq} --confirm-fenced --reason \"...\"",
+            review.shard, review.generation, review.epoch
+        )?;
+    }
+    if omitted_gone && !review.gone.is_empty() {
+        writeln!(
+            out,
+            "To apply this exact force-end, re-run with:\n  --gone {} --confirm-force-end {token}",
+            review.gone.join(",")
+        )
+    } else {
+        writeln!(
+            out,
+            "To apply this exact force-end, re-run with:\n  --confirm-force-end {token}"
+        )
+    }
 }
 
 fn write_shard_force_end_text(
@@ -3355,6 +3471,13 @@ async fn run_shard_force_end_plan_apply(global: &GlobalOpts, args: ShardForceEnd
             return EXIT_INVALID_ARG;
         }
     };
+    let range_timeout = match resolve_timeout(global, DEFAULT_FORCE_END_RANGE_TIMEOUT) {
+        Ok(t) => t,
+        Err((code, msg)) => {
+            eprintln!("autobus shard force-end: {msg}");
+            return code;
+        }
+    };
 
     let (mut client, op_timeout) = match connect_admin_client(global, "shard force-end").await {
         Ok(pair) => pair,
@@ -3407,6 +3530,17 @@ async fn run_shard_force_end_plan_apply(global: &GlobalOpts, args: ShardForceEnd
     let mut saw_retryable_failure = false;
 
     for entry in &plan.entries {
+        let entry_timeout = if entry.loss_range.is_some() {
+            range_timeout
+        } else {
+            op_timeout
+        };
+        if let Some(r) = entry.loss_range {
+            eprintln!(
+                "autobus shard force-end: asking nodes on record to read shard {} epoch {} range {}:{} (may take up to 30s)...",
+                entry.shard, entry.epoch, r.first, r.last
+            );
+        }
         let req = ShardForceEndRequest {
             request_id: Some(entry.request_id.clone()),
             shard: entry.shard,
@@ -3424,7 +3558,7 @@ async fn run_shard_force_end_plan_apply(global: &GlobalOpts, args: ShardForceEnd
         let start = Instant::now();
         let mut attempt: u32 = 0;
         let outcome = loop {
-            match client.force_end(&req).await {
+            match client.force_end_with_timeout(&req, entry_timeout).await {
                 Ok(resp) => {
                     applied += 1;
                     break ForceEndPlanItemOutcome {
@@ -3493,7 +3627,7 @@ async fn run_shard_force_end_plan_apply(global: &GlobalOpts, args: ShardForceEnd
                     };
                 }
                 Err(ClientError::Server(env)) if env.error.retryable => {
-                    if start.elapsed() < op_timeout {
+                    if start.elapsed() < entry_timeout {
                         attempt = attempt.saturating_add(1);
                         if global.verbose {
                             eprintln!(
@@ -3546,7 +3680,7 @@ async fn run_shard_force_end_plan_apply(global: &GlobalOpts, args: ShardForceEnd
                     | ClientError::Timeout
                     | ClientError::ServiceUnavailable(_)),
                 ) => {
-                    if start.elapsed() < op_timeout {
+                    if start.elapsed() < entry_timeout {
                         attempt = attempt.saturating_add(1);
                         let _ = client.reconnect().await;
                         tokio::time::sleep(Duration::from_millis(
@@ -5002,6 +5136,120 @@ fn finish_refusal_after_uncertain(cmd: &str, err: ClientError) -> ClientError {
     }
 }
 
+const DEFAULT_COMPARE_WAIT: Duration = Duration::from_secs(15);
+const COMPARE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+fn uncompared_last_copy_nodes(err: &ClientError) -> Option<Vec<u64>> {
+    let ClientError::Server(env) = err else {
+        return None;
+    };
+    if env.error.reason != "unsafe" {
+        return None;
+    }
+    let concerns = env.error.concerns.as_deref()?;
+    let mut nodes = BTreeSet::new();
+    for concern in concerns {
+        if (concern.kind == "takes_last_copy" || concern.kind == "hides_last_copy")
+            && !concern.uncompared_nodes.is_empty()
+        {
+            nodes.extend(concern.uncompared_nodes.iter().copied());
+        }
+    }
+    (!nodes.is_empty()).then(|| nodes.into_iter().collect())
+}
+
+fn is_bare_last_copy_refusal(err: &ClientError) -> bool {
+    let ClientError::Server(env) = err else {
+        return false;
+    };
+    if env.error.reason != "unsafe" {
+        return false;
+    }
+    let Some(concerns) = env.error.concerns.as_deref() else {
+        return false;
+    };
+    concerns.iter().any(|concern| {
+        (concern.kind == "takes_last_copy" || concern.kind == "hides_last_copy")
+            && concern.uncompared_nodes.is_empty()
+            && concern.lacking_nodes.is_empty()
+    })
+}
+
+fn format_node_list(nodes: &[u64]) -> String {
+    if let [only] = nodes {
+        format!("node {only}")
+    } else {
+        let joined = nodes
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("nodes {joined}")
+    }
+}
+
+async fn retry_admin_waiting_for_compare<T, F>(
+    client: &mut Client,
+    global: &GlobalOpts,
+    cmd: &str,
+    op_timeout: Duration,
+    compare_wait: Duration,
+    policy: RetryPolicy,
+    mut call: F,
+) -> Result<T, ClientError>
+where
+    F: AsyncFnMut(&Client) -> Result<T, ClientError>,
+{
+    let deadline = Instant::now() + compare_wait;
+    let mut announced = false;
+    let mut final_try = false;
+    let mut confirmed_bare_last_copy = false;
+    loop {
+        match retry_admin_raw(client, global, cmd, op_timeout, policy, async |c| {
+            call(c).await
+        })
+        .await
+        {
+            Ok(resp) => return Ok(resp),
+            Err(err) => {
+                if let Some(uncompared) = uncompared_last_copy_nodes(&err) {
+                    confirmed_bare_last_copy = false;
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if final_try || remaining.is_zero() {
+                        return Err(err);
+                    }
+                    if !announced {
+                        announced = true;
+                        let who = format_node_list(&uncompared);
+                        let what = if uncompared.len() == 1 {
+                            "what it holds"
+                        } else {
+                            "what they hold"
+                        };
+                        eprintln!("autobus {cmd}: waiting for {who} to finish comparing {what}...");
+                    }
+                    let sleep_for = if remaining <= COMPARE_POLL_INTERVAL {
+                        final_try = true;
+                        remaining
+                    } else {
+                        COMPARE_POLL_INTERVAL
+                    };
+                    tokio::time::sleep(sleep_for).await;
+                    continue;
+                }
+                if is_bare_last_copy_refusal(&err) && !confirmed_bare_last_copy {
+                    // The registry refusal can predate the view that found both
+                    // lists empty (a peer finished comparing or mending in
+                    // between); ask once more immediately before reporting it.
+                    confirmed_bare_last_copy = true;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
 async fn retry_admin_raw<T, F>(
     client: &mut Client,
     global: &GlobalOpts,
@@ -5962,6 +6210,12 @@ fn write_node_info_text(
             .map_or_else(|| "-".to_owned(), |v| v.to_string())
     )?;
     writeln!(out, "stopped: {}", if node.stopped { "yes" } else { "no" })?;
+    writeln!(
+        out,
+        "compared: {}",
+        if node.compared { "yes" } else { "no" }
+    )?;
+    writeln!(out, "lacking_epochs: {}", node.lacking_epochs)?;
     writeln!(out, "full: {}", if node.full { "yes" } else { "no" })?;
     writeln!(
         out,
@@ -6302,6 +6556,31 @@ fn write_shard_info_text(out: &mut impl Write, info: &ShardInfoResponse) -> io::
                 losses.join(",")
             )?;
         }
+        if !ep.locations.is_empty() {
+            let copies: Vec<String> = ep
+                .locations
+                .iter()
+                .map(|loc| format!("node {} ({}:{})", loc.node_id, loc.first, loc.last))
+                .collect();
+            writeln!(out, "  copies: {}", copies.join(", "))?;
+        } else if let Some(dec) = &ep.decision
+            && !dec.sources.is_empty()
+        {
+            let copies: Vec<String> = dec
+                .sources
+                .iter()
+                .map(|loc| format!("node {} ({}:{})", loc.node_id, loc.first, loc.last))
+                .collect();
+            writeln!(out, "  copies: {}", copies.join(", "))?;
+        }
+        if !ep.lacking.is_empty() {
+            let lacking: Vec<String> = ep
+                .lacking
+                .iter()
+                .map(|l| format!("node {} ({})", l.node_id, format_offset_ranges(&l.ranges)))
+                .collect();
+            writeln!(out, "  lacking: {}", lacking.join(", "))?;
+        }
         if !ep.repair_ranges.is_empty() {
             let ranges: Vec<String> = ep
                 .repair_ranges
@@ -6501,8 +6780,41 @@ fn write_unsafe_refusal(
     let mut forceable_count = 0usize;
     let mut blocking_count = 0usize;
     let has_takes_last_copy = concerns.iter().any(|c| c.kind == "takes_last_copy");
+    let has_true_takes_last_copy = concerns.iter().any(|c| {
+        c.kind == "takes_last_copy" && c.uncompared_nodes.is_empty() && c.lacking_nodes.is_empty()
+    });
     for concern in concerns {
-        let formatted = if concern.kind == "has_copies"
+        let formatted = if (concern.kind == "takes_last_copy" || concern.kind == "hides_last_copy")
+            && !concern.uncompared_nodes.is_empty()
+        {
+            let who = format_node_list(&concern.uncompared_nodes);
+            let verb = if concern.uncompared_nodes.len() == 1 {
+                "has not compared what it holds"
+            } else {
+                "have not compared what they hold"
+            };
+            let shards_part = concern.shards.map_or_else(String::new, |n| {
+                format!(" on {n} {}", if n == 1 { "shard" } else { "shards" })
+            });
+            format!(
+                "cannot confirm another copy{shards_part}: {who} still {verb} since starting; check {who} and try again"
+            )
+        } else if (concern.kind == "takes_last_copy" || concern.kind == "hides_last_copy")
+            && !concern.lacking_nodes.is_empty()
+        {
+            let who = format_node_list(&concern.lacking_nodes);
+            let (lack_verb, get_verb, finish_verb) = if concern.lacking_nodes.len() == 1 {
+                ("lacks", "is getting", "it finishes")
+            } else {
+                ("lack", "are getting", "they finish")
+            };
+            let shards_part = concern.shards.map_or_else(String::new, |n| {
+                format!(" on {n} {}", if n == 1 { "shard" } else { "shards" })
+            });
+            format!(
+                "{who} {lack_verb} some of the records{shards_part} and {get_verb} them again from others, which takes a moment; try again once {finish_verb}"
+            )
+        } else if concern.kind == "has_copies"
             && let Some(shards) = concern.shards
         {
             let noun = if shards == 1 { "shard" } else { "shards" };
@@ -6545,7 +6857,7 @@ fn write_unsafe_refusal(
             writeln!(out, "  - {formatted} (cannot be overridden)")?;
         }
     }
-    if has_takes_last_copy {
+    if has_true_takes_last_copy {
         writeln!(
             out,
             "declare lost records with `autobus shard force-end` first, or wait until they expire"
@@ -6575,6 +6887,18 @@ fn report_client_error(cmd: &str, err: ClientError) -> u8 {
             EXIT_INVALID_ARG
         }
         ClientError::Server(env) => {
+            if matches!(env.error.reason.as_str(), "still_held" | "holder_no_answer") {
+                let mut stderr = io::stderr().lock();
+                let _ = writeln!(stderr, "autobus {cmd}: {}", env.error.description);
+                if let Some(holders) = env.error.holders.as_deref() {
+                    let _ = write_force_end_holders_text(&mut stderr, holders);
+                }
+                return if env.error.reason == "holder_no_answer" {
+                    EXIT_RETRYABLE
+                } else {
+                    EXIT_ERR
+                };
+            }
             if env.error.reason == "unsafe"
                 && let Some(concerns) = env.error.concerns.as_deref()
                 && !concerns.is_empty()
@@ -6659,6 +6983,8 @@ mod tests {
             binary_version: None,
             max_cluster_version: None,
             stopped: false,
+            compared: true,
+            lacking_epochs: 0,
             voter,
             suspected_by: Vec::new(),
             banned: Vec::new(),
@@ -6770,6 +7096,9 @@ mod tests {
             losses: Vec::new(),
             gone: vec![g3.to_string()],
             unheld_down_nodes: Vec::new(),
+            holders: Vec::new(),
+            warnings: Vec::new(),
+            stop_required_sequencer: None,
         };
         let tok_clean = format_force_end_confirm_token(&clean_resp, &nodes_1_up_3_down);
         assert_eq!(
@@ -6909,6 +7238,9 @@ mod tests {
             }],
             gone: vec![g1.to_string()],
             unheld_down_nodes: Vec::new(),
+            holders: Vec::new(),
+            warnings: Vec::new(),
+            stop_required_sequencer: None,
         };
         let tok_rec = format_force_end_confirm_token(&rec_resp, &nodes_1_up_3_down);
         assert_eq!(
@@ -7313,11 +7645,14 @@ mod tests {
             losses: losses.clone(),
             gone: vec![g3.clone()],
             unheld_down_nodes: Vec::new(),
+            holders: Vec::new(),
+            warnings: Vec::new(),
+            stop_required_sequencer: None,
         };
         let nodes = vec![mk_node(3, false, Some(20), true)];
         let token = format_force_end_confirm_token(&review_resp, &nodes);
         let mut review_buf = Vec::new();
-        write_shard_force_end_review_text(&mut review_buf, &review_resp, &[], &token)
+        write_shard_force_end_review_text(&mut review_buf, &review_resp, &[], &token, false)
             .expect("review text");
         let review_text = String::from_utf8(review_buf).expect("utf8");
         assert!(review_text.contains("  end: 4\n"), "text={review_text}");
@@ -7406,6 +7741,9 @@ mod tests {
             }],
             gone: Vec::new(),
             unheld_down_nodes: Vec::new(),
+            holders: Vec::new(),
+            warnings: Vec::new(),
+            stop_required_sequencer: None,
         };
         let token = format_force_end_confirm_token(&resp, &[]);
         assert_eq!(
@@ -7429,7 +7767,7 @@ mod tests {
             })
         );
         let mut review_buf = Vec::new();
-        write_shard_force_end_review_text(&mut review_buf, &resp, &[], &token)
+        write_shard_force_end_review_text(&mut review_buf, &resp, &[], &token, true)
             .expect("review text");
         let review_text = String::from_utf8(review_buf).expect("utf8");
         assert!(
@@ -7442,7 +7780,7 @@ mod tests {
         let mut resp_down1 = resp.clone();
         resp_down1.unheld_down_nodes = vec![4];
         let mut review_down1_buf = Vec::new();
-        write_shard_force_end_review_text(&mut review_down1_buf, &resp_down1, &[], &token)
+        write_shard_force_end_review_text(&mut review_down1_buf, &resp_down1, &[], &token, true)
             .expect("review down1 text");
         let review_down1_text = String::from_utf8(review_down1_buf).expect("utf8");
         let warn1_pos = review_down1_text
@@ -7457,7 +7795,7 @@ mod tests {
         let mut resp_many = resp;
         resp_many.unheld_down_nodes = vec![3, 4, 7, 11];
         let mut review_many_buf = Vec::new();
-        write_shard_force_end_review_text(&mut review_many_buf, &resp_many, &[], &token)
+        write_shard_force_end_review_text(&mut review_many_buf, &resp_many, &[], &token, true)
             .expect("review many text");
         let review_many_text = String::from_utf8(review_many_buf).expect("utf8");
         let warn_many_pos = review_many_text
@@ -7526,6 +7864,7 @@ mod tests {
                     retained_bytes: None,
                 }),
                 locations: Vec::new(),
+                lacking: Vec::new(),
                 blocked_on: vec!["repair:1:7".into()],
                 member_evidence: Vec::new(),
                 reported_bytes: None,
@@ -7701,6 +8040,7 @@ mod tests {
                 recovered_slot: None,
                 decision: None,
                 locations: Vec::new(),
+                lacking: Vec::new(),
                 blocked_on: Vec::new(),
                 member_evidence: Vec::new(),
                 reported_bytes: None,
@@ -9558,6 +9898,269 @@ mod tests {
         assert!(
             ntext.contains("cluster_version: 2 (nothing to do)\n"),
             "ntext={ntext}"
+        );
+    }
+
+    #[test]
+    fn damage_display_range_review_holders_timeout_and_last_copy_tiers_format_text() {
+        use autobus_core::registry::Concern;
+        use autobus_nats::{DecisionInfo, EpochInfo, LackingInfo, LocationInfo};
+
+        // 1. node info renders compared and lacking_epochs.
+        let mut node = mk_node(2, true, Some(12), true);
+        node.compared = false;
+        node.lacking_epochs = 3;
+        let mut nbuf = Vec::new();
+        write_node_info_text(&mut nbuf, 40, &node, 1, 2).expect("node info");
+        let ntext = String::from_utf8(nbuf).expect("utf8");
+        assert!(ntext.contains("compared: no\n"), "ntext={ntext}");
+        assert!(ntext.contains("lacking_epochs: 3\n"), "ntext={ntext}");
+
+        // 2. shard info renders copies and lacking beside each other.
+        let gen_id = GenerationId([0xee; 16]);
+        let sinfo = ShardInfoResponse {
+            applied_slot: 40,
+            registry_time_ms: 10_000,
+            shard: 0,
+            current_generation: None,
+            current_epoch: None,
+            high_water: Some(1),
+            trim: None,
+            earlier_trims: Vec::new(),
+            trim_ms: None,
+            trim_hold: None,
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+            id_ready: false,
+            stalled: false,
+            has_to_move: false,
+            move_waiting_for: None,
+            epochs: vec![EpochInfo {
+                generation: gen_id.to_string(),
+                shard: 0,
+                epoch: 1,
+                phase: "recovered".into(),
+                sequencer: format!("{gen_id}:1:11"),
+                replicas: vec![format!("{gen_id}:1:11"), format!("{gen_id}:2:12")],
+                dedup_window_ms: 120_000,
+                created_slot: 10,
+                floor: 0,
+                superseded_slot: Some(15),
+                last_transition_ms: 5_000,
+                fenced: vec![1, 2],
+                committed_prefix: 50,
+                durable: Vec::new(),
+                durable_prefix: 50,
+                repair_from: 50,
+                repair_ranges: Vec::new(),
+                unheld_repair_ranges: Vec::new(),
+                unheld_search_remaining_s: None,
+                unheld_down_nodes: Vec::new(),
+                stopped: true,
+                recovered_slot: Some(20),
+                decision: Some(DecisionInfo {
+                    decided_at_slot: 18,
+                    version: 0,
+                    end: 50,
+                    losses: Vec::new(),
+                    sources: Vec::new(),
+                    retained_bytes: Some(500),
+                }),
+                locations: vec![
+                    LocationInfo {
+                        node_id: 1,
+                        first: 1,
+                        last: 50,
+                    },
+                    LocationInfo {
+                        node_id: 2,
+                        first: 1,
+                        last: 50,
+                    },
+                ],
+                lacking: vec![LackingInfo {
+                    node_id: 2,
+                    ranges: vec![
+                        OffsetRangeInfo {
+                            first: 10,
+                            last: 12,
+                        },
+                        OffsetRangeInfo {
+                            first: 20,
+                            last: 25,
+                        },
+                    ],
+                    at_slot: 22,
+                }],
+                blocked_on: Vec::new(),
+                member_evidence: Vec::new(),
+                reported_bytes: None,
+                stop_evidence: None,
+                final_commit: None,
+                receipts: Vec::new(),
+                forced_losses: Vec::new(),
+                abandoned: None,
+            }],
+        };
+        let mut sbuf = Vec::new();
+        write_shard_info_text(&mut sbuf, &sinfo).expect("shard info");
+        let stext = String::from_utf8(sbuf).expect("utf8");
+        assert!(
+            stext.contains(
+                "  copies: node 1 (1:50), node 2 (1:50)\n  lacking: node 2 (10:12,20:25)\n"
+            ),
+            "stext={stext}"
+        );
+
+        // 3. Range review without --gone shows holders, warnings, no false live-node
+        //    warning for confirmed-empty up holders, and suggests --gone + --confirm-force-end.
+        let g1 = format!("{gen_id}:1:11");
+        let g3 = format!("{gen_id}:3:13");
+        let range_review = ShardForceEndResponse {
+            dry_run: true,
+            shard: 0,
+            generation: gen_id.to_string(),
+            epoch: 1,
+            phase: "recovered".into(),
+            decision_version: Some(0),
+            end: Some(50),
+            loss_range: Some(OffsetRangeInfo {
+                first: 20,
+                last: 30,
+            }),
+            losses: vec![LossRangeInfo {
+                first: 20,
+                last: Some(30),
+            }],
+            gone: vec![g1.clone(), g3.clone()],
+            unheld_down_nodes: Vec::new(),
+            holders: vec![
+                HolderCheckInfo {
+                    node_id: 1,
+                    incarnation: Some(g1.clone()),
+                    up: true,
+                    status: "none".into(),
+                    has_ranges: Vec::new(),
+                },
+                HolderCheckInfo {
+                    node_id: 3,
+                    incarnation: Some(g3.clone()),
+                    up: false,
+                    status: "no_answer".into(),
+                    has_ranges: Vec::new(),
+                },
+            ],
+            warnings: vec![format!(
+                "node 3 ({g3}) is down and did not say; nobody knows what it has of 20:30"
+            )],
+            stop_required_sequencer: Some(g1.clone()),
+        };
+        let rnodes = vec![
+            mk_node(1, true, Some(11), true),
+            mk_node(3, false, Some(13), true),
+        ];
+        let rtok = format_force_end_confirm_token(&range_review, &rnodes);
+        let live_g = vec![Incarnation {
+            generation: gen_id,
+            node: NodeId(1),
+            boot_slot: Slot(11),
+        }];
+        let mut rbuf = Vec::new();
+        write_shard_force_end_review_text(&mut rbuf, &range_review, &live_g, &rtok, true)
+            .expect("review");
+        let rtext = String::from_utf8(rbuf).expect("utf8");
+        assert!(
+            rtext.contains(&format!("    node 1 ({g1}, up): has nothing\n")),
+            "rtext={rtext}"
+        );
+        assert!(
+            rtext.contains(&format!("    node 3 ({g3}, down): did not say\n")),
+            "rtext={rtext}"
+        );
+        assert!(
+            rtext.contains("WARNING: node 3") && !rtext.contains("WARNING: node 1"),
+            "rtext={rtext}"
+        );
+        let stop_cmd = format!(
+            "autobus shard confirm-stop 0 --generation {gen_id} --epoch 1 --sequencer {g1} --confirm-fenced --reason \"...\""
+        );
+        let stop_pos = rtext
+            .find(&stop_cmd)
+            .expect("confirm-stop command in preview");
+        let confirm_pos = rtext
+            .find(&format!("--gone {g1},{g3} --confirm-force-end {rtok}"))
+            .expect("confirm-force-end at end of preview");
+        assert!(
+            stop_pos < confirm_pos,
+            "preview must not end with confirm-stop note: {rtext}"
+        );
+        assert!(
+            rtext.contains("could still acknowledge records")
+                && rtext.contains("no longer runs")
+                && !rtext.contains("has loss"),
+            "rtext={rtext}"
+        );
+
+        // 4. Default range force-end timeout is >= 60s and compare wait is 15s
+        //    when --timeout is omitted, and respects --timeout when provided.
+        let default_global = GlobalOpts {
+            server: Vec::new(),
+            key: None,
+            ca: None,
+            timeout: None,
+            json: false,
+            verbose: false,
+        };
+        assert!(
+            resolve_timeout(&default_global, DEFAULT_FORCE_END_RANGE_TIMEOUT)
+                .expect("default range timeout")
+                >= Duration::from_secs(60)
+        );
+        assert_eq!(
+            resolve_timeout(&default_global, DEFAULT_COMPARE_WAIT).expect("default compare wait"),
+            Duration::from_secs(15)
+        );
+        let custom_global = GlobalOpts {
+            timeout: Some("2s".into()),
+            ..default_global
+        };
+        assert_eq!(
+            resolve_timeout(&custom_global, DEFAULT_COMPARE_WAIT).expect("custom compare wait"),
+            Duration::from_secs(2)
+        );
+
+        // 5. write_unsafe_refusal renders priority 1 (uncompared), priority 2 (lacking),
+        //    and priority 3 (genuine last copy) distinctly.
+        let mut c_uncomp = ConcernInfo::from(Concern::TakesLastCopy { shards: 1 });
+        c_uncomp.uncompared_nodes = vec![2, 3];
+        c_uncomp.lacking_nodes = vec![2];
+        let mut buf1 = Vec::new();
+        write_unsafe_refusal(&mut buf1, "node remove", &[c_uncomp]).expect("uncompared");
+        let t1 = String::from_utf8(buf1).expect("utf8");
+        assert!(
+            t1.contains("nodes 2, 3 still have not compared") && !t1.contains("shard force-end"),
+            "t1={t1}"
+        );
+
+        let mut c_lack = ConcernInfo::from(Concern::TakesLastCopy { shards: 2 });
+        c_lack.lacking_nodes = vec![2];
+        let mut buf2 = Vec::new();
+        write_unsafe_refusal(&mut buf2, "node remove", &[c_lack]).expect("lacking");
+        let t2 = String::from_utf8(buf2).expect("utf8");
+        assert!(
+            t2.contains("node 2 lacks some of the records on 2 shards and is getting them again from others, which takes a moment")
+                && !t2.contains("shard force-end"),
+            "t2={t2}"
+        );
+
+        let c_true = ConcernInfo::from(Concern::TakesLastCopy { shards: 1 });
+        let mut buf3 = Vec::new();
+        write_unsafe_refusal(&mut buf3, "node remove", &[c_true]).expect("true last copy");
+        let t3 = String::from_utf8(buf3).expect("utf8");
+        assert!(
+            t3.contains("holds the only copy") && t3.contains("autobus shard force-end"),
+            "t3={t3}"
         );
     }
 }

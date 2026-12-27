@@ -62,9 +62,10 @@ use crate::admin::{
     build_node_list, build_shard_info, build_shard_list, build_token_list, describe_missing_gone,
     encode_queue_list_page, enrich_node_unsafe_concerns, evaluate_range_holdings,
     explain_invalid_settings, format_holder_no_answer_envelope, format_missing_gone_after_check,
-    format_missing_gone_description, format_still_held_envelope, parse_canonical_u32,
-    parse_empty_json_request, parse_optional_json_request, permissions_to_strings, phase_str,
-    plan_upgrade_finalize, roles_to_strings, validate_force_end_range_preview,
+    format_missing_gone_description, format_still_held_envelope, format_stop_required_description,
+    parse_canonical_u32, parse_empty_json_request, parse_optional_json_request,
+    permissions_to_strings, phase_str, plan_upgrade_finalize, roles_to_strings,
+    validate_force_end_range_preview,
 };
 use crate::envelope::{
     ERR_CODE_CONFLICT, ErrorBody, ErrorEnvelope, PublishInfoResponse, PublishReply,
@@ -2715,16 +2716,35 @@ fn handle_publish_op<B: Backend>(
                             match validate_force_end_range_preview(&view, &parsed) {
                                 Ok(()) => match backend.who_has(parsed.key, range).await {
                                     Ok(holdings) => {
-                                        match build_force_end_range_review(
-                                            &view, &parsed, &holdings,
-                                        ) {
-                                            Ok(resp) => serde_json::to_vec(&resp).expect(
-                                                "ShardForceEndResponse serialization cannot fail",
-                                            ),
-                                            Err(err) => force_end_review_error_bytes(
-                                                err,
-                                                Some((&view, parsed.key, range, &holdings)),
-                                            ),
+                                        match fresh_authorized_view(
+                                            &*backend,
+                                            caller,
+                                            API_SHARD_FORCE_END,
+                                            Permissions::ADMIN,
+                                        )
+                                        .await
+                                        {
+                                            Ok(after_view) => {
+                                                match build_force_end_range_review(
+                                                    &after_view,
+                                                    &parsed,
+                                                    &holdings,
+                                                ) {
+                                                    Ok(resp) => serde_json::to_vec(&resp).expect(
+                                                        "ShardForceEndResponse serialization cannot fail",
+                                                    ),
+                                                    Err(err) => force_end_review_error_bytes(
+                                                        err,
+                                                        Some((
+                                                            &after_view,
+                                                            parsed.key,
+                                                            range,
+                                                            &holdings,
+                                                        )),
+                                                    ),
+                                                }
+                                            }
+                                            Err(body) => body,
                                         }
                                     }
                                     Err(_) => ErrorEnvelope::from_admin_error(AdminError::NotReady)
@@ -2792,9 +2812,41 @@ fn handle_publish_op<B: Backend>(
             reason: parsed.reason,
         };
         rt.spawn_inflight(inflight_guard, async move {
+            let mut checked_view: Option<Arc<RegistryView>> = None;
             let mut checked_holders = Vec::new();
             if let Some(range) = parsed.range {
-                let view = match fresh_authorized_view(
+                if let Err(body) = fresh_authorized_view(
+                    &*backend,
+                    caller,
+                    API_SHARD_FORCE_END,
+                    Permissions::ADMIN,
+                )
+                .await
+                {
+                    return CompletedOp {
+                        reply: reply_subj,
+                        inflight_bytes: op_bytes,
+                        messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+                        publish_started: None,
+                    };
+                }
+                let holdings = match backend.who_has(parsed.key, range).await {
+                    Ok(holdings) => holdings,
+                    Err(_) => {
+                        let body =
+                            ErrorEnvelope::from_admin_error(AdminError::NotReady).to_json_bytes();
+                        return CompletedOp {
+                            reply: reply_subj,
+                            inflight_bytes: op_bytes,
+                            messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+                            publish_started: None,
+                        };
+                    }
+                };
+                // Re-read the registry view after who_has (which can take up
+                // to 30 s) so a holder that returned with the same boot while
+                // the others read is seen as up and refused as holder_no_answer.
+                let after_view = match fresh_authorized_view(
                     &*backend,
                     caller,
                     API_SHARD_FORCE_END,
@@ -2812,21 +2864,11 @@ fn handle_publish_op<B: Backend>(
                         };
                     }
                 };
-                let holdings = match backend.who_has(parsed.key, range).await {
-                    Ok(holdings) => holdings,
-                    Err(_) => {
-                        let body =
-                            ErrorEnvelope::from_admin_error(AdminError::NotReady).to_json_bytes();
-                        return CompletedOp {
-                            reply: reply_subj,
-                            inflight_bytes: op_bytes,
-                            messages: vec![ReplyPayload::Msg(Bytes::from(body))],
-                            publish_started: None,
-                        };
+                match evaluate_range_holdings(&after_view, parsed.key, range, &holdings) {
+                    Ok(holders) => {
+                        checked_holders = holders;
+                        checked_view = Some(after_view);
                     }
-                };
-                match evaluate_range_holdings(&view, parsed.key, range, &holdings) {
-                    Ok(holders) => checked_holders = holders,
                     Err(err) => {
                         let body = force_end_review_error_bytes(err, None);
                         return CompletedOp {
@@ -2854,6 +2896,7 @@ fn handle_publish_op<B: Backend>(
                         unheld_down_nodes: Vec::new(),
                         holders: checked_holders,
                         warnings: Vec::new(),
+                        stop_required_sequencer: None,
                     })
                     .expect("ShardForceEndResponse serialization cannot fail")
                 }
@@ -2861,6 +2904,34 @@ fn handle_publish_op<B: Backend>(
                     "unexpected registry outcome for ForceEnd: {other:?}"
                 ))
                 .to_json_bytes(),
+                Ok(Err(Rejected::StopRequired)) => {
+                    let view = match checked_view {
+                        Some(view) => Ok(view),
+                        None => {
+                            fresh_authorized_view(
+                                &*backend,
+                                caller,
+                                API_SHARD_FORCE_END,
+                                Permissions::ADMIN,
+                            )
+                            .await
+                        }
+                    };
+                    let env = match view {
+                        Ok(view) => match view.epoch(parsed.key) {
+                            Some(epoch) => ErrorEnvelope::from_body(ErrorBody::new(
+                                409,
+                                ERR_CODE_CONFLICT,
+                                format_stop_required_description(parsed.key, epoch.sequencer),
+                                false,
+                                "stop_required",
+                            )),
+                            None => force_end_rejected_envelope(Rejected::StopRequired),
+                        },
+                        Err(_) => force_end_rejected_envelope(Rejected::StopRequired),
+                    };
+                    env.to_json_bytes()
+                }
                 Ok(Err(Rejected::IncompleteEvidence { missing })) => {
                     match fresh_authorized_view(
                         &*backend,

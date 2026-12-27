@@ -440,7 +440,7 @@ impl ErrorEnvelope {
                 ERR_CODE_CONFLICT,
                 false,
                 "stop_required",
-                "epoch has loss and requires sequencer stop evidence first".to_owned(),
+                "the old sequencer must be known to have stopped before giving up records (it could still acknowledge records); first make sure that process no longer runs, then run `autobus shard confirm-stop`".to_owned(),
             ),
             Rejected::Exhausted => (
                 409,
@@ -1087,6 +1087,15 @@ mod tests {
         assert_eq!(stop_req.error.code, 409);
         assert!(!stop_req.error.retryable);
         assert_eq!(stop_req.error.reason, "stop_required");
+        assert!(!stop_req.error.description.contains("has loss"));
+        assert!(
+            stop_req
+                .error
+                .description
+                .contains("could still acknowledge records")
+        );
+        assert!(stop_req.error.description.contains("no longer runs"));
+        assert!(stop_req.error.description.contains("confirm-stop"));
         assert!(stop_req.error.end.is_none());
         assert!(stop_req.error.losses.is_none());
 

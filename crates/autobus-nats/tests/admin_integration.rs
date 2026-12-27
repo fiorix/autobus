@@ -2732,9 +2732,13 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
     );
     assert_eq!(s0_info.epochs[0].forced_losses[0].reason, None);
 
-    // 6. Recovered form on shard 2 epoch 1: unstopped -> 409 stop_required;
-    //    after confirm-stop, missing silent durable node 4 -> incomplete_evidence;
-    //    with both 1:11 and 4:24 -> dry_run preview & apply bump version 0 -> 1.
+    // 6. Recovered form on shard 2 epoch 1: unstopped preview still runs
+    //    who_has and returns stop_required_sequencer alongside holders/warnings,
+    //    while apply before confirm-stop fails with 409 stop_required naming
+    //    the exact confirm-stop command; after confirm-stop, preview clears
+    //    stop_required_sequencer, missing silent durable node 4 ->
+    //    incomplete_evidence, and with both 1:11 and 4:24 -> apply bumps
+    //    version 0 -> 1.
     let rec_preview_req = ShardForceEndRequest {
         request_id: None,
         shard: 2,
@@ -2752,11 +2756,48 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
         reason: "segment damaged".into(),
         dry_run: true,
     };
-    assert!(matches!(
-        admin_client.force_end(&rec_preview_req).await,
-        Err(ClientError::Server(ref env))
-            if env.error.code == 409 && env.error.reason == "stop_required"
-    ));
+    let unstopped_preview = admin_client
+        .force_end(&rec_preview_req)
+        .await
+        .expect("unstopped range preview succeeds with stop_required_sequencer");
+    assert!(unstopped_preview.dry_run);
+    assert_eq!(
+        unstopped_preview.stop_required_sequencer.as_deref(),
+        Some(format!("{GEN2}:2:12").as_str())
+    );
+    assert_eq!(unstopped_preview.holders.len(), 2);
+    assert_eq!(unstopped_preview.warnings.len(), 1);
+
+    let mut unstopped_apply = rec_preview_req.clone();
+    unstopped_apply.dry_run = false;
+    unstopped_apply.request_id = Some("01".repeat(16));
+    let stop_err = admin_client
+        .force_end(&unstopped_apply)
+        .await
+        .expect_err("unstopped apply must fail with stop_required");
+    match stop_err {
+        ClientError::Server(ref env) => {
+            assert_eq!(env.error.code, 409);
+            assert_eq!(env.error.reason, "stop_required");
+            assert!(
+                !env.error.description.contains("has loss"),
+                "desc={}",
+                env.error.description
+            );
+            assert!(
+                env.error
+                    .description
+                    .contains("could still acknowledge records")
+                    && env.error.description.contains("no longer runs")
+                    && env.error.description.contains(&format!(
+                        "autobus shard confirm-stop 2 --generation {GEN2} --epoch 1 --sequencer {GEN2}:2:12 --confirm-fenced --reason \"...\""
+                    )),
+                "desc={}",
+                env.error.description
+            );
+        }
+        other => panic!("expected 409 stop_required, got {other:?}"),
+    }
 
     // Confirm stop on shard 2 epoch 1, then verify may_hold requires silent durable node 4.
     admin_client
@@ -2781,6 +2822,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
         .await
         .expect("empty-gone range preview succeeds and names incarnations");
     assert!(rec_suggested.dry_run);
+    assert_eq!(rec_suggested.stop_required_sequencer, None);
     assert_eq!(
         rec_suggested.gone,
         vec![format!("{GEN2}:1:11"), format!("{GEN2}:4:24")]
@@ -8964,8 +9006,66 @@ async fn node_list_shard_info_and_uncompared_remove_block_refusals_at_edge() {
         ));
     }
 
-    // 5. Once node 2 is down, remove refusal leaves uncompared_nodes empty
-    //    and adds no note.
+    // 4b. Once node 2 has compared, it is still up and lacks offsets in shard 0 ->
+    //     uncompared_nodes is empty, lacking_nodes names node 2, and description notes it.
+    Arc::make_mut(&mut view.nodes)
+        .get_mut(&NodeId(2))
+        .expect("n2")
+        .compared = true;
+    Arc::make_mut(&mut Arc::make_mut(&mut view.shards[0]).epochs[0])
+        .lacking
+        .push(Lacking {
+            node: NodeId(2),
+            ranges: vec![range(45, 50)],
+            at: Slot(12),
+        });
+    backend.set_registry_view(Some(Arc::new(view.clone())));
+    backend.script_admin(Ok(Err(Rejected::Unsafe {
+        concerns: vec![Concern::TakesLastCopy { shards: 1 }],
+    })));
+    let lacking_remove = admin_client
+        .remove_node(&NodeRemoveRequest {
+            node: 1,
+            expect: Some(1),
+            force: false,
+            dry_run: false,
+        })
+        .await
+        .expect_err("lacking remove");
+    let ClientError::Server(env) = lacking_remove else {
+        panic!("expected server error");
+    };
+    let concerns = env.error.concerns.as_ref().expect("concerns");
+    assert_eq!(concerns[0].kind, "takes_last_copy");
+    assert!(concerns[0].uncompared_nodes.is_empty());
+    assert_eq!(concerns[0].lacking_nodes, vec![2]);
+    assert!(
+        concerns[0]
+            .description
+            .contains("node 2 lacks some of it and is getting it again from others")
+    );
+
+    backend.script_admin(Ok(Err(Rejected::Unsafe {
+        concerns: vec![Concern::HidesLastCopy { shards: 1 }],
+    })));
+    let lacking_block = admin_client
+        .block_node(&NodeBlockRequest {
+            node: 1,
+            expect: Some(1),
+            force: false,
+            dry_run: false,
+        })
+        .await
+        .expect_err("lacking block");
+    let ClientError::Server(env) = lacking_block else {
+        panic!("expected server error");
+    };
+    let concerns = env.error.concerns.as_ref().expect("concerns");
+    assert_eq!(concerns[0].kind, "hides_last_copy");
+    assert!(concerns[0].uncompared_nodes.is_empty());
+    assert_eq!(concerns[0].lacking_nodes, vec![2]);
+
+    // 5. Once node 2 is down, remove refusal leaves both lists empty and adds no note.
     Arc::make_mut(&mut view.nodes)
         .get_mut(&NodeId(2))
         .expect("n2")
@@ -8989,8 +9089,10 @@ async fn node_list_shard_info_and_uncompared_remove_block_refusals_at_edge() {
     let concerns = env.error.concerns.as_ref().expect("concerns");
     assert_eq!(concerns[0].kind, "takes_last_copy");
     assert!(concerns[0].uncompared_nodes.is_empty());
+    assert!(concerns[0].lacking_nodes.is_empty());
     assert!(concerns[0].description.contains("only copy"));
     assert!(!concerns[0].description.contains("not compared"));
+    assert!(!concerns[0].description.contains("lacks some of it"));
 
     admin_client.close().await;
     read_client.close().await;
@@ -9593,6 +9695,64 @@ async fn shard_force_end_range_who_has_rules_one_to_four() {
         backend.recorded_admin_commands().is_empty(),
         "NotReady on apply must propose nothing"
     );
+
+    // 6b. A holder (node 3, same boot) that was down before who_has and comes
+    //     back UP while who_has runs must be seen in the post-who_has view and
+    //     refused as 503 holder_no_answer on both preview and apply, proposing nothing.
+    let base_view = backend.registry_view_snapshot().expect("view");
+    let mut returned_view = (*base_view).clone();
+    Arc::make_mut(&mut returned_view.nodes)
+        .get_mut(&NodeId(3))
+        .expect("node 3")
+        .up = true;
+    let returned_view = Arc::new(returned_view);
+
+    for dry_run in [true, false] {
+        backend.set_registry_view(Some(Arc::clone(&base_view)));
+        backend.clear_admin_commands();
+        backend.script_who_has(Ok(vec![
+            Holding {
+                node: NodeId(1),
+                has: Some(Vec::new()),
+            },
+            Holding {
+                node: NodeId(2),
+                has: Some(Vec::new()),
+            },
+            Holding {
+                node: NodeId(3),
+                has: None,
+            },
+        ]));
+        backend.script_who_has_view_after(Arc::clone(&returned_view));
+        let req = if dry_run {
+            preview_req.clone()
+        } else {
+            apply_req.clone()
+        };
+        let err_returned = admin_client
+            .force_end(&req)
+            .await
+            .expect_err("node returning during who_has must refuse");
+        let ClientError::Server(env_ret) = err_returned else {
+            panic!("expected server error for dry_run={dry_run}");
+        };
+        assert_eq!(env_ret.error.code, 503);
+        assert_eq!(env_ret.error.reason, "holder_no_answer");
+        assert!(
+            env_ret
+                .error
+                .description
+                .contains("node 3 is up and did not say"),
+            "dry_run={dry_run} desc={}",
+            env_ret.error.description
+        );
+        assert!(
+            backend.recorded_admin_commands().is_empty(),
+            "returning node refusal must propose nothing"
+        );
+    }
+    backend.set_registry_view(Some(base_view));
 
     // 7. Apply succeeds once who_has confirms no up holder has any part (and down node 3 is in gone).
     backend.script_who_has(Ok(vec![

@@ -18,7 +18,7 @@ use autobus_core::position::{Cursor, Position};
 use autobus_core::queue::QueueName;
 use autobus_nats::{IngressHandle, NKeySeed, Server, ServerConfig};
 use bytes::Bytes;
-use stub::StubBackend;
+use stub::{StubBackend, plain_epoch, plain_node};
 use tempfile::tempdir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_autobus");
@@ -1432,12 +1432,12 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
     use std::collections::BTreeMap;
 
     use autobus_core::id::{
-        ClientKey, EpochKey, Incarnation, JoinToken, NodeId, NodeKey, ReplicaId, Roles, ShardId,
-        Slot, TokenId,
+        ClientKey, EpochKey, Incarnation, JoinToken, NodeId, ReplicaId, Roles, ShardId, Slot,
+        TokenId,
     };
     use autobus_core::registry::{
-        ClusterView, Command as RegCommand, EpochView, KeyAuthor, KeyView, NodeState, NodeView,
-        Phase, Rebind, RegistryView, Rejected, Settings, ShardView, TokenView,
+        ClusterView, Command as RegCommand, EpochView, KeyAuthor, KeyView, NodeView, Rebind,
+        RegistryView, Rejected, Settings, ShardView, TokenView,
     };
     use autobus_nats::{
         ClusterInfoResponse, KeyListResponse, NodeListResponse, NodePromoteResponse,
@@ -1463,22 +1463,11 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
         nodes.insert(
             NodeId(id),
             NodeView {
-                replica: ReplicaId(id as u32),
-                rebind: None,
-                key: NodeKey([id as u8; 32]),
                 url: format!("wss://n{id}.example.com:7422"),
                 zone: Some(format!("z{id}")),
-                roles: Roles::ALL,
                 weight: 10,
-                state: NodeState::Active,
-                changed: Slot(1),
-                full: false,
-                up: true,
                 boot: Some(Slot(5 + id)),
-                binary: None,
-                stopped: false,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..plain_node(id)
             },
         );
     }
@@ -1496,27 +1485,15 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
         shard: ShardId(0),
         current: Some(s0_key),
         epochs: vec![Arc::new(EpochView {
-            key: s0_key,
-            sequencer: inc(1, 6),
-            replicas: vec![inc(1, 6), inc(2, 7), inc(3, 8)],
-            dedup_window_ms: 120_000,
             created: Slot(10),
-            floor: Offset::ZERO,
-            superseded: None,
-            phase: Phase::Open,
             last_transition_ms: 1_000,
-            fenced: Vec::new(),
             committed_prefix: Offset::new(12).expect("o"),
             durable: vec![
                 Offset::new(12).expect("o"),
                 Offset::new(12).expect("o"),
                 Offset::new(12).expect("o"),
             ],
-            decision: None,
-            stopped: false,
-            recovered: None,
-            locations: Vec::new(),
-            evidence: Arc::default(),
+            ..plain_epoch(s0_key, inc(1, 6), vec![inc(1, 6), inc(2, 7), inc(3, 8)])
         })],
         high_water: Some(Epoch::FIRST),
         trim: None,
@@ -2411,13 +2388,11 @@ async fn pub_and_read_retry_503_on_connect_and_treat_other_http_refusals_as_fina
 async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
     use std::collections::BTreeMap;
 
-    use autobus_core::id::{
-        EpochKey, Incarnation, NodeId, NodeKey, ReplicaId, Roles, ShardId, Slot,
-    };
+    use autobus_core::id::{EpochKey, Incarnation, NodeId, ReplicaId, ShardId, Slot};
     use autobus_core::ingress::AdminError;
     use autobus_core::registry::{
-        ClusterView, Command as RegCommand, EpochView, NodeState, NodeView, Phase, RegistryView,
-        Rejected, Settings, ShardView, StopEvidence,
+        ClusterView, Command as RegCommand, EpochView, NodeView, Phase, RegistryView, Rejected,
+        Settings, ShardView, StopEvidence,
     };
     use autobus_nats::{MAX_OPERATOR_REASON_BYTES, ShardConfirmStopResponse};
 
@@ -2445,22 +2420,10 @@ async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
         nodes.insert(
             NodeId(id),
             NodeView {
-                replica: ReplicaId(id as u32),
-                rebind: None,
-                key: NodeKey([id as u8; 32]),
                 url: format!("ws://127.0.0.1:{}", 17_000 + id),
-                zone: None,
-                roles: Roles::ALL,
                 weight: 10,
-                state: NodeState::Active,
-                changed: Slot(1),
-                full: false,
-                up: true,
                 boot: Some(Slot(10 + id)),
-                binary: None,
-                stopped: false,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..plain_node(id)
             },
         );
     }
@@ -2479,12 +2442,7 @@ async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
         current: Some(ep2_key),
         epochs: vec![
             Arc::new(EpochView {
-                key: ep1_key,
-                sequencer: inc(1, 11),
-                replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
-                dedup_window_ms: 120_000,
                 created: Slot(20),
-                floor: Offset::ZERO,
                 superseded: Some(Slot(30)),
                 phase: Phase::Decided,
                 last_transition_ms: 10_000,
@@ -2495,30 +2453,20 @@ async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
                     Offset::new(10).expect("o"),
                     Offset::new(10).expect("o"),
                 ],
-                decision: None,
-                stopped: false,
-                recovered: None,
-                locations: Vec::new(),
-                evidence: Arc::default(),
+                ..plain_epoch(
+                    ep1_key,
+                    inc(1, 11),
+                    vec![inc(1, 11), inc(2, 12), inc(3, 13)],
+                )
             }),
             Arc::new(EpochView {
-                key: ep2_key,
-                sequencer: inc(2, 12),
-                replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
-                dedup_window_ms: 120_000,
                 created: Slot(30),
-                floor: Offset::ZERO,
-                superseded: None,
-                phase: Phase::Open,
                 last_transition_ms: 10_000,
-                fenced: Vec::new(),
-                committed_prefix: Offset::ZERO,
-                durable: vec![Offset::ZERO, Offset::ZERO, Offset::ZERO],
-                decision: None,
-                stopped: false,
-                recovered: None,
-                locations: Vec::new(),
-                evidence: Arc::default(),
+                ..plain_epoch(
+                    ep2_key,
+                    inc(2, 12),
+                    vec![inc(1, 11), inc(2, 12), inc(3, 13)],
+                )
             }),
         ],
         high_water: Epoch::new(2),
@@ -3061,14 +3009,14 @@ async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
 #[tokio::test]
 async fn cli_shard_evidence_inspection_and_abandon_epoch() {
     use autobus_core::id::{
-        Epoch, EpochKey, Incarnation, NodeId, NodeKey, Offset, ReplicaId, Roles, ShardId, Slot,
+        Epoch, EpochKey, Incarnation, NodeId, Offset, ReplicaId, ShardId, Slot,
     };
     use autobus_core::ingress::AdminError;
     use autobus_core::range::OffsetRange;
     use autobus_core::registry::{
         Abandoned, ClusterView, Command as RegistryCommand, EpochEvidence, EpochView, FenceReceipt,
-        ForcedLoss, MemberEvidence, NodeState, NodeView, Phase, RegistryView, RepairReceipt,
-        Settings, ShardView, StopEvidence, TailReport,
+        ForcedLoss, MemberEvidence, NodeView, Phase, RegistryView, RepairReceipt, Settings,
+        ShardView, StopEvidence, TailReport,
     };
     use autobus_nats::{
         MAX_OPERATOR_REASON_BYTES, ShardAbandonEpochResponse, ShardInfoResponse, ShardListResponse,
@@ -3104,22 +3052,10 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
         nodes.insert(
             NodeId(id),
             NodeView {
-                replica: ReplicaId(id as u32),
-                rebind: None,
-                key: NodeKey([id as u8; 32]),
                 url: format!("ws://127.0.0.1:{}", 18_000 + id),
-                zone: None,
-                roles: Roles::ALL,
                 weight: 10,
-                state: NodeState::Active,
-                changed: Slot(1),
-                full: false,
-                up: true,
                 boot: Some(Slot(10 + id)),
-                binary: None,
-                stopped: false,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..plain_node(id)
             },
         );
     }
@@ -3155,22 +3091,14 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
         current: Some(s0_k2),
         epochs: vec![
             Arc::new(EpochView {
-                key: s0_k1,
-                sequencer: inc(1, 11),
-                replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
-                dedup_window_ms: 120_000,
                 created: Slot(20),
-                floor: Offset::ZERO,
                 superseded: Some(Slot(30)),
                 phase: Phase::Decided,
                 last_transition_ms: 10_000,
                 fenced: vec![NodeId(1)],
                 committed_prefix: off(40),
                 durable: vec![off(40), off(20), off(20)],
-                decision: None,
                 stopped: true,
-                recovered: None,
-                locations: Vec::new(),
                 evidence: Arc::new(EpochEvidence {
                     members: vec![
                         MemberEvidence {
@@ -3221,25 +3149,12 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
                         reason: abandon_secret.into(),
                     }),
                 }),
+                ..plain_epoch(s0_k1, inc(1, 11), vec![inc(1, 11), inc(2, 12), inc(3, 13)])
             }),
             Arc::new(EpochView {
-                key: s0_k2,
-                sequencer: inc(2, 12),
-                replicas: vec![inc(1, 11), inc(2, 12), inc(4, 14)],
-                dedup_window_ms: 120_000,
                 created: Slot(30),
-                floor: Offset::ZERO,
-                superseded: None,
-                phase: Phase::Open,
                 last_transition_ms: 10_000,
-                fenced: Vec::new(),
-                committed_prefix: Offset::ZERO,
-                durable: vec![Offset::ZERO, Offset::ZERO, Offset::ZERO],
-                decision: None,
-                stopped: false,
-                recovered: None,
-                locations: Vec::new(),
-                evidence: Arc::default(),
+                ..plain_epoch(s0_k2, inc(2, 12), vec![inc(1, 11), inc(2, 12), inc(4, 14)])
             }),
         ],
         high_water: Epoch::new(2),
@@ -3258,42 +3173,16 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
         current: Some(s1_k2),
         epochs: vec![
             Arc::new(EpochView {
-                key: s1_k1,
-                sequencer: inc(1, 11),
-                replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
-                dedup_window_ms: 120_000,
                 created: Slot(20),
-                floor: Offset::ZERO,
                 superseded: Some(Slot(35)),
                 phase: Phase::Closing,
                 last_transition_ms: 12_000,
-                fenced: Vec::new(),
-                committed_prefix: Offset::ZERO,
-                durable: vec![Offset::ZERO, Offset::ZERO, Offset::ZERO],
-                decision: None,
-                stopped: false,
-                recovered: None,
-                locations: Vec::new(),
-                evidence: Arc::default(),
+                ..plain_epoch(s1_k1, inc(1, 11), vec![inc(1, 11), inc(2, 12), inc(3, 13)])
             }),
             Arc::new(EpochView {
-                key: s1_k2,
-                sequencer: inc(4, 14),
-                replicas: vec![inc(2, 12), inc(3, 13), inc(4, 14)],
-                dedup_window_ms: 120_000,
                 created: Slot(35),
-                floor: Offset::ZERO,
-                superseded: None,
-                phase: Phase::Open,
                 last_transition_ms: 12_000,
-                fenced: Vec::new(),
-                committed_prefix: Offset::ZERO,
-                durable: vec![Offset::ZERO, Offset::ZERO, Offset::ZERO],
-                decision: None,
-                stopped: false,
-                recovered: None,
-                locations: Vec::new(),
-                evidence: Arc::default(),
+                ..plain_epoch(s1_k2, inc(4, 14), vec![inc(2, 12), inc(3, 13), inc(4, 14)])
             }),
         ],
         high_water: Epoch::new(2),
@@ -4194,14 +4083,13 @@ async fn cli_shard_confirm_stop_against_real_node() {
 #[tokio::test]
 async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stub() {
     use autobus_core::id::{
-        Epoch, EpochKey, Incarnation, NodeId, NodeKey, Offset, ReplicaId, Roles, ShardId, Slot,
+        Epoch, EpochKey, Incarnation, NodeId, Offset, ReplicaId, ShardId, Slot,
     };
     use autobus_core::ingress::AdminError;
     use autobus_core::range::OffsetRange;
     use autobus_core::registry::{
         ClusterView, Command as RegistryCommand, Decision, EpochEvidence, EpochView, FenceReceipt,
-        Location, MemberEvidence, NodeState, NodeView, Phase, RegistryView, Settings, ShardView,
-        TailReport,
+        Location, MemberEvidence, NodeView, Phase, RegistryView, Settings, ShardView, TailReport,
     };
     use autobus_nats::ShardForceEndResponse;
     use std::collections::BTreeMap;
@@ -4233,22 +4121,11 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
         nodes.insert(
             NodeId(id),
             NodeView {
-                replica: ReplicaId(id as u32),
-                rebind: None,
-                key: NodeKey([id as u8; 32]),
                 url: format!("ws://127.0.0.1:{}", 19_000 + id),
-                zone: None,
-                roles: Roles::ALL,
                 weight: 10,
-                state: NodeState::Active,
-                changed: Slot(1),
-                full: false,
                 up: id != 3,
                 boot: Some(Slot(10 + id)),
-                binary: None,
-                stopped: false,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..plain_node(id)
             },
         );
     }
@@ -4264,22 +4141,14 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
         shard: ShardId(0),
         current: None,
         epochs: vec![Arc::new(EpochView {
-            key: s0_k1,
-            sequencer: inc(1, 11),
-            replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
-            dedup_window_ms: 120_000,
             created: Slot(20),
-            floor: Offset::ZERO,
             superseded: Some(Slot(30)),
             phase: Phase::Fenced,
             last_transition_ms: 10_000,
             fenced: vec![NodeId(1), NodeId(2)],
             committed_prefix: off(80),
             durable: vec![off(100), off(80), off(50)],
-            decision: None,
             stopped: true,
-            recovered: None,
-            locations: Vec::new(),
             evidence: Arc::new(EpochEvidence {
                 members: vec![
                     MemberEvidence {
@@ -4324,6 +4193,7 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
                 ],
                 ..EpochEvidence::default()
             }),
+            ..plain_epoch(s0_k1, inc(1, 11), vec![inc(1, 11), inc(2, 12), inc(3, 13)])
         })],
         high_water: Some(Epoch::FIRST),
         trim: None,
@@ -4345,12 +4215,7 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
         shard: ShardId(1),
         current: None,
         epochs: vec![Arc::new(EpochView {
-            key: s1_k1,
-            sequencer: inc(1, 11),
-            replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
-            dedup_window_ms: 120_000,
             created: Slot(20),
-            floor: Offset::ZERO,
             superseded: Some(Slot(30)),
             phase: Phase::Decided,
             last_transition_ms: 10_000,
@@ -4369,8 +4234,6 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
                 retained_bytes: Some(2_048),
             }),
             stopped: true,
-            recovered: None,
-            locations: Vec::new(),
             evidence: Arc::new(EpochEvidence {
                 members: vec![
                     MemberEvidence {
@@ -4418,6 +4281,7 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
                 ],
                 ..EpochEvidence::default()
             }),
+            ..plain_epoch(s1_k1, inc(1, 11), vec![inc(1, 11), inc(2, 12), inc(3, 13)])
         })],
         high_water: Some(Epoch::FIRST),
         trim: None,
@@ -4867,10 +4731,11 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
     assert_eq!(id1, id2, "retry must reuse exact same request_id");
 
     // 8. Decided form on shard 1 epoch 1 (version 1, range 10:20, live node 2):
-    //    omitting live node 2 refuses saying up / surviving copy without offering g2;
-    //    review naming live node 2 prints WARNING and token with `2:12=up`;
-    //    apply with token -> exit 0, version 2.
-    let dec_missing_live2 = run_cli(
+    //    preview without --gone asks who_has, shows holders, names g2 to pass in
+    //    --gone, and prints the token with `2:12=up`; apply with --gone and token
+    //    asks who_has again and succeeds with exit 0, version 2.
+    let dec_token = format!("shard-1/{gen_str}/e1:decided:v1:range=10:20:gone=2:12=up");
+    let dec_preview_no_gone = run_cli(
         &[
             "--server",
             &url,
@@ -4894,16 +4759,21 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
         None,
     )
     .await;
-    assert_eq!(dec_missing_live2.status.code(), Some(2));
-    let dml_err = String::from_utf8_lossy(&dec_missing_live2.stderr);
-    assert!(dml_err.contains("node 2 is up"), "stderr={dml_err}");
-    assert!(dml_err.contains("surviving copy"), "stderr={dml_err}");
+    assert_eq!(dec_preview_no_gone.status.code(), Some(2));
+    let dpng_err = String::from_utf8_lossy(&dec_preview_no_gone.stderr);
     assert!(
-        !dml_err.contains(&g2),
-        "live node boot must not be offered in range form: {dml_err}"
+        dpng_err.contains("asking nodes on record to read"),
+        "stderr={dpng_err}"
+    );
+    assert!(
+        dpng_err.contains(&format!("node 2 ({g2}, up): has nothing")),
+        "stderr={dpng_err}"
+    );
+    assert!(
+        dpng_err.contains(&format!("--gone {g2} --confirm-force-end {dec_token}")),
+        "stderr={dpng_err}"
     );
 
-    let dec_token = format!("shard-1/{gen_str}/e1:decided:v1:range=10:20:gone=2:12=up");
     let dec_review = run_cli(
         &[
             "--server",
@@ -4933,11 +4803,7 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
     assert_eq!(dec_review.status.code(), Some(2));
     let dec_rev_err = String::from_utf8_lossy(&dec_review.stderr);
     assert!(
-        dec_rev_err.contains("WARNING: node 2"),
-        "stderr={dec_rev_err}"
-    );
-    assert!(
-        dec_rev_err.contains("surviving copy"),
+        dec_rev_err.contains(&format!("node 2 ({g2}, up): has nothing")),
         "stderr={dec_rev_err}"
     );
     assert!(
@@ -4992,7 +4858,7 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
 #[tokio::test]
 async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_against_stub() {
     use autobus_core::id::{
-        Epoch, EpochKey, Incarnation, NodeId, NodeKey, Offset, ReplicaId, Roles, ShardId, Slot,
+        Epoch, EpochKey, Incarnation, NodeId, Offset, ReplicaId, Roles, ShardId, Slot,
     };
     use autobus_core::range::OffsetRange;
     use autobus_core::registry::{
@@ -5028,86 +4894,42 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
         nodes.insert(
             NodeId(id),
             NodeView {
-                replica: ReplicaId(id as u32),
-                rebind: None,
-                key: NodeKey([id as u8; 32]),
                 url: format!("ws://127.0.0.1:{}", 19_600 + id),
-                zone: None,
-                roles: Roles::ALL,
                 weight: 10,
-                state: NodeState::Active,
-                changed: Slot(1),
-                full: false,
-                up: true,
                 boot: Some(Slot(10 + id)),
-                binary: None,
-                stopped: false,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..plain_node(id)
             },
         );
     }
     nodes.insert(
         NodeId(4),
         NodeView {
-            replica: ReplicaId(4),
-            rebind: None,
-            key: NodeKey([4; 32]),
             url: "ws://127.0.0.1:19604".into(),
-            zone: None,
             roles: Roles::STORAGE,
             weight: 10,
-            state: NodeState::Active,
-            changed: Slot(1),
-            full: false,
-            up: true,
             boot: Some(Slot(14)),
-            binary: None,
-            stopped: false,
-            suspected_by: BTreeMap::new(),
-            banned: Vec::new(),
+            ..plain_node(4)
         },
     );
     nodes.insert(
         NodeId(5),
         NodeView {
-            replica: ReplicaId(5),
-            rebind: None,
-            key: NodeKey([5; 32]),
             url: "ws://127.0.0.1:19605".into(),
-            zone: None,
             roles: Roles::STORAGE,
             weight: 0,
             state: NodeState::Draining,
-            changed: Slot(1),
-            full: false,
-            up: true,
             boot: Some(Slot(15)),
-            binary: None,
-            stopped: false,
-            suspected_by: BTreeMap::new(),
-            banned: Vec::new(),
+            ..plain_node(5)
         },
     );
     nodes.insert(
         NodeId(6),
         NodeView {
-            replica: ReplicaId(6),
-            rebind: None,
-            key: NodeKey([6; 32]),
             url: "ws://127.0.0.1:19606".into(),
-            zone: None,
             roles: Roles::SEQUENCER,
             weight: 0,
-            state: NodeState::Active,
-            changed: Slot(1),
-            full: false,
-            up: true,
             boot: Some(Slot(16)),
-            binary: None,
-            stopped: false,
-            suspected_by: BTreeMap::new(),
-            banned: Vec::new(),
+            ..plain_node(6)
         },
     );
 
@@ -5122,12 +4944,7 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
         epoch: Epoch::new(2).expect("epoch 2"),
     };
     let ep1 = Arc::new(EpochView {
-        key: k1,
-        sequencer: inc(1, 11),
-        replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
-        dedup_window_ms: 120_000,
         created: Slot(10),
-        floor: Offset::ZERO,
         superseded: Some(Slot(15)),
         phase: Phase::Recovered,
         last_transition_ms: 5_000,
@@ -5151,23 +4968,17 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
             node: NodeId(1),
             range: range(1, 10),
         }],
-        evidence: Arc::default(),
+        ..plain_epoch(k1, inc(1, 11), vec![inc(1, 11), inc(2, 12), inc(3, 13)])
     });
     // Epoch 2 is Decided (end=7, retained_bytes=None) with source node 1 (1..=7),
     // but node 1 withdrew 5:5 in its latest tail report (tail=4, beyond=[6:7],
     // unavailable=[5:5]), leaving nobody on record for 5:5 while every node is UP.
     let ep2 = Arc::new(EpochView {
-        key: k2,
-        sequencer: inc(1, 11),
-        replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
-        dedup_window_ms: 120_000,
         created: Slot(20),
-        floor: Offset::ZERO,
         superseded: Some(Slot(25)),
         phase: Phase::Decided,
         last_transition_ms: 10_000,
         fenced: vec![NodeId(1), NodeId(2), NodeId(3)],
-        committed_prefix: Offset::ZERO,
         durable: vec![off(4), off(4), off(4)],
         decision: Some(Decision {
             decided_at: Slot(26),
@@ -5181,8 +4992,6 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
             retained_bytes: None,
         }),
         stopped: true,
-        recovered: None,
-        locations: Vec::new(),
         evidence: Arc::new(EpochEvidence {
             members: vec![
                 MemberEvidence {
@@ -5230,6 +5039,7 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
             ],
             ..EpochEvidence::default()
         }),
+        ..plain_epoch(k2, inc(1, 11), vec![inc(1, 11), inc(2, 12), inc(3, 13)])
     });
 
     backend.set_registry_view(Some(Arc::new(RegistryView {
@@ -5605,13 +5415,12 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
 async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_replays_idempotently()
  {
     use autobus_core::id::{
-        Epoch, EpochKey, Incarnation, NodeId, NodeKey, Offset, ReplicaId, Roles, ShardId, Slot,
+        Epoch, EpochKey, Incarnation, NodeId, Offset, ReplicaId, ShardId, Slot,
     };
     use autobus_core::range::OffsetRange;
     use autobus_core::registry::{
         ClusterView, Command as RegistryCommand, Decision, EpochEvidence, EpochView, FenceReceipt,
-        Location, MemberEvidence, NodeState, NodeView, Phase, RegistryView, Settings, ShardView,
-        TailReport,
+        Location, MemberEvidence, NodeView, Phase, RegistryView, Settings, ShardView, TailReport,
     };
     use std::collections::BTreeMap;
 
@@ -5664,22 +5473,11 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
         nodes.insert(
             NodeId(id),
             NodeView {
-                replica: ReplicaId(id as u32),
-                rebind: None,
-                key: NodeKey([id as u8; 32]),
                 url: format!("ws://127.0.0.1:{}", 19_500 + id),
-                zone: None,
-                roles: Roles::ALL,
                 weight: 10,
-                state: NodeState::Active,
-                changed: Slot(1),
-                full: false,
                 up: id != 3,
                 boot: Some(Slot(10 + id)),
-                binary: None,
-                stopped: false,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..plain_node(id)
             },
         );
     }
@@ -5690,23 +5488,13 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
         shard: ShardId(0),
         current: None,
         epochs: vec![Arc::new(EpochView {
-            key: mk_key(0),
-            sequencer: inc(1, 11),
-            replicas: reps.clone(),
-            dedup_window_ms: 120_000,
             created: Slot(15),
-            floor: Offset::ZERO,
             superseded: Some(Slot(20)),
             phase: Phase::Closing,
             last_transition_ms: 10_000,
-            fenced: Vec::new(),
             committed_prefix: off(30),
             durable: vec![off(30), off(30), off(30)],
-            decision: None,
-            stopped: false,
-            recovered: None,
-            locations: Vec::new(),
-            evidence: Arc::default(),
+            ..plain_epoch(mk_key(0), inc(1, 11), reps.clone())
         })],
         high_water: Epoch::new(1),
         trim: None,
@@ -5724,22 +5512,14 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
         shard: ShardId(1),
         current: None,
         epochs: vec![Arc::new(EpochView {
-            key: k1,
-            sequencer: inc(1, 11),
-            replicas: reps.clone(),
-            dedup_window_ms: 120_000,
             created: Slot(15),
-            floor: Offset::ZERO,
             superseded: Some(Slot(20)),
             phase: Phase::Fenced,
             last_transition_ms: 10_000,
             fenced: vec![NodeId(1), NodeId(2)],
             committed_prefix: off(60),
             durable: vec![off(80), off(60), off(50)],
-            decision: None,
             stopped: true,
-            recovered: None,
-            locations: Vec::new(),
             evidence: Arc::new(EpochEvidence {
                 members: vec![
                     MemberEvidence {
@@ -5756,6 +5536,7 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
                 ],
                 ..EpochEvidence::default()
             }),
+            ..plain_epoch(k1, inc(1, 11), reps.clone())
         })],
         high_water: Epoch::new(1),
         trim: None,
@@ -5774,12 +5555,7 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
         shard: ShardId(2),
         current: None,
         epochs: vec![Arc::new(EpochView {
-            key: k2,
-            sequencer: inc(1, 11),
-            replicas: reps.clone(),
-            dedup_window_ms: 120_000,
             created: Slot(15),
-            floor: Offset::ZERO,
             superseded: Some(Slot(20)),
             phase: Phase::Decided,
             last_transition_ms: 10_000,
@@ -5808,8 +5584,6 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
                 retained_bytes: Some(10_000),
             }),
             stopped: true,
-            recovered: None,
-            locations: Vec::new(),
             evidence: Arc::new(EpochEvidence {
                 members: vec![
                     MemberEvidence {
@@ -5830,6 +5604,7 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
                 ],
                 ..EpochEvidence::default()
             }),
+            ..plain_epoch(k2, inc(1, 11), reps.clone())
         })],
         high_water: Epoch::new(1),
         trim: None,
@@ -5847,12 +5622,7 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
         shard: ShardId(3),
         current: None,
         epochs: vec![Arc::new(EpochView {
-            key: k3,
-            sequencer: inc(1, 11),
-            replicas: reps.clone(),
-            dedup_window_ms: 120_000,
             created: Slot(15),
-            floor: Offset::ZERO,
             superseded: Some(Slot(20)),
             phase: Phase::Decided,
             last_transition_ms: 10_000,
@@ -5881,8 +5651,6 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
                 retained_bytes: Some(10_000),
             }),
             stopped: true,
-            recovered: None,
-            locations: Vec::new(),
             evidence: Arc::new(EpochEvidence {
                 members: vec![
                     MemberEvidence {
@@ -5903,6 +5671,7 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
                 ],
                 ..EpochEvidence::default()
             }),
+            ..plain_epoch(k3, inc(1, 11), reps.clone())
         })],
         high_water: Epoch::new(1),
         trim: None,
@@ -5920,12 +5689,7 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
         shard: ShardId(4),
         current: None,
         epochs: vec![Arc::new(EpochView {
-            key: k4,
-            sequencer: inc(1, 11),
-            replicas: reps,
-            dedup_window_ms: 120_000,
             created: Slot(15),
-            floor: Offset::ZERO,
             superseded: Some(Slot(20)),
             phase: Phase::Decided,
             last_transition_ms: 10_000,
@@ -5954,8 +5718,6 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
                 retained_bytes: Some(6_000),
             }),
             stopped: true,
-            recovered: None,
-            locations: Vec::new(),
             evidence: Arc::new(EpochEvidence {
                 members: vec![
                     MemberEvidence {
@@ -5976,6 +5738,7 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
                 ],
                 ..EpochEvidence::default()
             }),
+            ..plain_epoch(k4, inc(1, 11), reps)
         })],
         high_water: Epoch::new(1),
         trim: None,
@@ -6619,12 +6382,17 @@ async fn cli_shard_force_end_against_real_node() {
         }
     };
 
-    // Start 1: publish 5 records into shard 0 epoch 1, then stop cleanly.
+    // Start 1: publish 5 records into shard 0 epoch 1 across 3 blocks
+    // (msg-1 alone, msg-2 and msg-3 together, msg-4 and msg-5 together),
+    // then stop cleanly.
     let node1 = spawn_real_node(&data);
     let info1 = wait_shard_info(url.clone(), admin_key.to_owned()).await;
     let gen_str = info1.epochs[0].generation.clone();
     let seq1 = info1.epochs[0].sequencer.clone();
     for i in 1..=5 {
+        if i == 2 || i == 4 {
+            tokio::time::sleep(Duration::from_millis(1_300)).await;
+        }
         let pub_out = run_cli(
             &[
                 "--server",
@@ -6704,66 +6472,9 @@ async fn cli_shard_force_end_against_real_node() {
     .await;
     assert_eq!(fenced_wrong.status.code(), Some(1));
 
-    // 2. Unstopped recovered epoch is refused with StopRequired before confirm-stop.
-    let unstopped_out = run_cli(
-        &[
-            "--server",
-            &url,
-            "--key",
-            admin_key,
-            "shard",
-            "force-end",
-            "0",
-            "--generation",
-            &gen_str,
-            "--epoch",
-            "1",
-            "--expected-state",
-            "recovered",
-            "--decision-version",
-            "0",
-            "--loss-range",
-            "2:3",
-            "--gone",
-            &gone_boot2,
-            "--accept-loss",
-        ],
-        None,
-    )
-    .await;
-    assert_eq!(unstopped_out.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&unstopped_out.stderr).contains("stop"),
-        "stderr={}",
-        String::from_utf8_lossy(&unstopped_out.stderr)
-    );
-
-    // 3. Record sequencer stop on real node, then verify missing --gone names node 1 + boot2.
-    let stop_ok = run_cli(
-        &[
-            "--server",
-            &url,
-            "--key",
-            admin_key,
-            "shard",
-            "confirm-stop",
-            "0",
-            "--generation",
-            &gen_str,
-            "--epoch",
-            "1",
-            "--sequencer",
-            &seq1,
-            "--confirm-fenced",
-            "--reason",
-            "old process stopped",
-        ],
-        None,
-    )
-    .await;
-    assert_eq!(stop_ok.status.code(), Some(0));
-
-    let missing_gone = run_cli(
+    // 2. While node 1 still holds 2:3 intact on disk (even before confirm-stop),
+    //    who_has runs on preview and refuses giving up 2:3 as still_held.
+    let intact_refused = run_cli(
         &[
             "--server",
             &url,
@@ -6787,16 +6498,18 @@ async fn cli_shard_force_end_against_real_node() {
         None,
     )
     .await;
-    assert_eq!(missing_gone.status.code(), Some(2));
-    let mg_real = String::from_utf8_lossy(&missing_gone.stderr);
-    assert!(mg_real.contains("node 1 is up"), "stderr={mg_real}");
-    assert!(mg_real.contains("surviving copy"), "stderr={mg_real}");
+    assert_eq!(intact_refused.status.code(), Some(1));
+    let ir_real = String::from_utf8_lossy(&intact_refused.stderr);
     assert!(
-        !mg_real.contains(&gone_boot2),
-        "live node boot must not be offered: {mg_real}"
+        ir_real.contains("node 1 still has all of 2:3"),
+        "stderr={ir_real}"
+    );
+    assert!(
+        ir_real.contains(&format!("node 1 ({gone_boot2}, up): has all")),
+        "stderr={ir_real}"
     );
 
-    // 4. Using stale epoch boot seq1 instead of current last boot gone_boot2 -> StaleIncarnation.
+    // 3. Using stale epoch boot seq1 instead of current last boot gone_boot2 -> StaleIncarnation.
     let stale_boot = run_cli(
         &[
             "--server",
@@ -6825,8 +6538,194 @@ async fn cli_shard_force_end_against_real_node() {
     .await;
     assert_eq!(stale_boot.status.code(), Some(1));
 
-    // 5. Preflight review prints end 5, range 2:3, live-node WARNING, and exact token with `=up`, exiting 2.
+    // 4. Damage records 2 and 3 in node 1's partition data file while the old
+    //    sequencer stop is NOT yet on record:
+    //    - range 1:3 is refused as still_held naming 1:1 held and 2:3 unheld;
+    //    - preview without --gone for 2:3 still succeeds with exit 2, shows
+    //      end 5, gone, holders, AND the confirm-stop note/command before
+    //      ending with --gone + --confirm-force-end;
+    //    - applying 2:3 before confirm-stop is refused (exit 1) naming why,
+    //      what to make sure of, and the exact confirm-stop command (not "has loss").
+    let corrupt_needle = |needle: &[u8]| {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut hits = 0usize;
+        for entry in fs::read_dir(data.join("log")).expect("read log dir") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("data") {
+                continue;
+            }
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .expect("open data file");
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf).expect("read data file");
+            let mut pos = 0usize;
+            while let Some(rel) = buf[pos..].windows(needle.len()).position(|w| w == needle) {
+                let at = pos + rel;
+                file.seek(SeekFrom::Start(at as u64)).expect("seek");
+                file.write_all(b"#").expect("corrupt byte");
+                hits += 1;
+                pos = at + needle.len();
+            }
+            if hits > 0 {
+                file.sync_all().expect("sync data file");
+            }
+        }
+        assert!(hits > 0, "did not find {needle:?} in log data files");
+    };
+    corrupt_needle(b"msg-2");
+    corrupt_needle(b"msg-3");
+
+    let partial_refused = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "force-end",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--expected-state",
+            "recovered",
+            "--decision-version",
+            "0",
+            "--loss-range",
+            "1:3",
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(partial_refused.status.code(), Some(1));
+    let pr_err = String::from_utf8_lossy(&partial_refused.stderr);
+    assert!(pr_err.contains("node 1 still has 1:1"), "stderr={pr_err}");
+    assert!(pr_err.contains("2:3"), "stderr={pr_err}");
+
     let expected_token = format!("shard-0/{gen_str}/e1:recovered:v0:range=2:3:gone=1:{boot2}=up");
+    let expected_stop_cmd = format!(
+        "autobus shard confirm-stop 0 --generation {gen_str} --epoch 1 --sequencer {seq1} --confirm-fenced --reason \"...\""
+    );
+    let preview_no_gone = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "force-end",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--expected-state",
+            "recovered",
+            "--decision-version",
+            "0",
+            "--loss-range",
+            "2:3",
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(preview_no_gone.status.code(), Some(2));
+    let png_err = String::from_utf8_lossy(&preview_no_gone.stderr);
+    assert!(png_err.contains("end: 5"), "stderr={png_err}");
+    assert!(
+        png_err.contains(&format!("gone: [{gone_boot2}]")),
+        "stderr={png_err}"
+    );
+    assert!(
+        png_err.contains(&format!("node 1 ({gone_boot2}, up): has nothing")),
+        "stderr={png_err}"
+    );
+    assert!(
+        !png_err.contains("has loss")
+            && png_err.contains("could still acknowledge records")
+            && png_err.contains("no longer runs"),
+        "stderr={png_err}"
+    );
+    let stop_pos = png_err
+        .find(&expected_stop_cmd)
+        .expect("confirm-stop command in unstopped preview");
+    let tok_pos = png_err
+        .find(&format!(
+            "--gone {gone_boot2} --confirm-force-end {expected_token}"
+        ))
+        .expect("--gone and --confirm-force-end in preview");
+    assert!(stop_pos < tok_pos, "stderr={png_err}");
+
+    let apply_unstopped = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "force-end",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--expected-state",
+            "recovered",
+            "--decision-version",
+            "0",
+            "--loss-range",
+            "2:3",
+            "--gone",
+            &gone_boot2,
+            "--accept-loss",
+            "--confirm-force-end",
+            &expected_token,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(apply_unstopped.status.code(), Some(1));
+    let au_err = String::from_utf8_lossy(&apply_unstopped.stderr);
+    assert!(
+        !au_err.contains("has loss")
+            && au_err.contains("could still acknowledge records")
+            && au_err.contains("no longer runs")
+            && au_err.contains(&expected_stop_cmd),
+        "stderr={au_err}"
+    );
+
+    // 5. Record sequencer stop on the real node; preview with --gone now omits
+    //    the confirm-stop note and prints end 5 and exact token.
+    let stop_ok = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-fenced",
+            "--reason",
+            "old process stopped",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(stop_ok.status.code(), Some(0));
+
     let review = run_cli(
         &[
             "--server",
@@ -6856,7 +6755,11 @@ async fn cli_shard_force_end_against_real_node() {
     assert_eq!(review.status.code(), Some(2));
     let rev_err = String::from_utf8_lossy(&review.stderr);
     assert!(rev_err.contains("end: 5"), "stderr={rev_err}");
-    assert!(rev_err.contains("WARNING: node 1"), "stderr={rev_err}");
+    assert!(
+        rev_err.contains(&format!("node 1 ({gone_boot2}, up): has nothing")),
+        "stderr={rev_err}"
+    );
+    assert!(!rev_err.contains("confirm-stop"), "stderr={rev_err}");
     assert!(rev_err.contains(&expected_token), "stderr={rev_err}");
 
     // 6. Apply with exact confirmation token and omitted --reason against real registry.
@@ -8133,11 +8036,9 @@ fn build_cli_ops_view(
 ) -> autobus_core::registry::RegistryView {
     use std::collections::BTreeMap;
 
-    use autobus_core::id::{
-        EpochKey, Incarnation, NodeId, NodeKey, ReplicaId, Roles, ShardId, Slot,
-    };
+    use autobus_core::id::{EpochKey, Incarnation, NodeId, ReplicaId, ShardId, Slot};
     use autobus_core::registry::{
-        ClusterView, EpochView, NodeState, NodeView, Phase, RegistryView, Settings, ShardView,
+        ClusterView, EpochView, NodeView, RegistryView, Settings, ShardView,
     };
 
     let inc = |node: u64, slot: u64| Incarnation {
@@ -8153,22 +8054,13 @@ fn build_cli_ops_view(
         nodes.insert(
             NodeId(id),
             NodeView {
-                replica: ReplicaId(id as u32),
-                rebind: None,
-                key: NodeKey([id as u8; 32]),
                 url: format!("wss://node-{id}.example:7422"),
                 zone: Some(format!("az-{id}")),
-                roles: Roles::ALL,
                 weight: 10,
-                state: NodeState::Active,
                 changed: Slot(10 + id),
                 full: id == 4,
-                up: true,
                 boot: Some(Slot(5 + id)),
-                binary: None,
-                stopped: false,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..plain_node(id)
             },
         );
     }
@@ -8182,23 +8074,11 @@ fn build_cli_ops_view(
         shard: ShardId(0),
         current: Some(k0),
         epochs: vec![Arc::new(EpochView {
-            key: k0,
-            sequencer: inc(1, 6),
-            replicas: vec![inc(1, 6), inc(2, 7), inc(3, 8)],
-            dedup_window_ms: 120_000,
             created: Slot(20),
-            floor: Offset::ZERO,
-            superseded: None,
-            phase: Phase::Open,
             last_transition_ms: 10_000,
-            fenced: Vec::new(),
             committed_prefix: off(10),
             durable: vec![off(10); 3],
-            decision: None,
-            stopped: false,
-            recovered: None,
-            locations: Vec::new(),
-            evidence: Arc::default(),
+            ..plain_epoch(k0, inc(1, 6), vec![inc(1, 6), inc(2, 7), inc(3, 8)])
         })],
         high_water: Some(Epoch::FIRST),
         trim: None,
@@ -8219,23 +8099,11 @@ fn build_cli_ops_view(
         shard: ShardId(1),
         current: Some(k1),
         epochs: vec![Arc::new(EpochView {
-            key: k1,
-            sequencer: inc(3, 8),
-            replicas: vec![inc(1, 6), inc(2, 7), inc(3, 8)],
-            dedup_window_ms: 120_000,
             created: Slot(21),
-            floor: Offset::ZERO,
-            superseded: None,
-            phase: Phase::Open,
             last_transition_ms: 10_000,
-            fenced: Vec::new(),
             committed_prefix: off(5),
             durable: vec![off(5); 3],
-            decision: None,
-            stopped: false,
-            recovered: None,
-            locations: Vec::new(),
-            evidence: Arc::default(),
+            ..plain_epoch(k1, inc(3, 8), vec![inc(1, 6), inc(2, 7), inc(3, 8)])
         })],
         high_water: Some(Epoch::FIRST),
         trim: None,
@@ -9719,12 +9587,14 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
         "stderr={bp_err}"
     );
 
-    backend.script_admin(Ok(Err(Rejected::Unsafe {
-        concerns: vec![
-            Concern::Unfinished { shards: 2 },
-            Concern::HidesLastCopy { shards: 1 },
-        ],
-    })));
+    for _ in 0..2 {
+        backend.script_admin(Ok(Err(Rejected::Unsafe {
+            concerns: vec![
+                Concern::Unfinished { shards: 2 },
+                Concern::HidesLastCopy { shards: 1 },
+            ],
+        })));
+    }
     let block_unsafe = run_cli(
         &["--server", &url, "--key", admin, "node", "block", "4"],
         None,
@@ -9776,16 +9646,18 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
         "stderr={ra_err}"
     );
 
-    backend.script_admin(Ok(Err(Rejected::Unsafe {
-        concerns: vec![
-            Concern::TakesLastCopy { shards: 1 },
-            Concern::HasCopies {
-                shards: 3,
-                left: 0,
-                for_ms: Some(122_000),
-            },
-        ],
-    })));
+    for _ in 0..2 {
+        backend.script_admin(Ok(Err(Rejected::Unsafe {
+            concerns: vec![
+                Concern::TakesLastCopy { shards: 1 },
+                Concern::HasCopies {
+                    shards: 3,
+                    left: 0,
+                    for_ms: Some(122_000),
+                },
+            ],
+        })));
+    }
     let rem_last = run_cli(
         &["--server", &url, "--key", admin, "node", "remove", "4"],
         None,
@@ -9990,9 +9862,7 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
 
 #[tokio::test]
 async fn cli_node_update_roles_keys_tokens_rebalance_and_multipage_lists() {
-    use std::collections::BTreeMap;
-
-    use autobus_core::id::{NodeId, NodeKey, ReplicaId, Roles, Slot, TokenId};
+    use autobus_core::id::{NodeId, Roles, Slot, TokenId};
     use autobus_core::ingress::AdminError;
     use autobus_core::registry::{KeyAuthor, KeyView, NodeState, NodeView, Rebalance, TokenView};
     use autobus_nats::{
@@ -10085,22 +9955,15 @@ async fn cli_node_update_roles_keys_tokens_rebalance_and_multipage_lists() {
         nodes.insert(
             NodeId(5),
             NodeView {
-                replica: ReplicaId(5),
-                rebind: None,
-                key: NodeKey([5; 32]),
                 url: "ws://127.0.0.1:7425".into(),
                 zone: Some("z3".into()),
                 roles: Roles::STORAGE,
                 weight: 10,
                 state: NodeState::Removed,
                 changed: Slot(15),
-                full: false,
                 up: false,
                 boot: None,
-                binary: None,
-                stopped: false,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..plain_node(5)
             },
         );
         let keys = Arc::make_mut(&mut view.keys);
@@ -11737,7 +11600,7 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
     use std::collections::BTreeMap;
 
     use autobus_core::id::{
-        Epoch, EpochKey, Incarnation, NodeId, NodeKey, Offset, ReplicaId, ShardId, Slot,
+        Epoch, EpochKey, Incarnation, NodeId, Offset, ReplicaId, ShardId, Slot,
     };
     use autobus_core::range::OffsetRange;
     use autobus_core::registry::{
@@ -11778,22 +11641,14 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
         nodes.insert(
             NodeId(id),
             NodeView {
-                replica: ReplicaId(id as u32),
-                rebind: None,
-                key: NodeKey([id as u8; 32]),
                 url: format!("ws://127.0.0.1:{}", 18_200 + id),
-                zone: None,
-                roles: autobus_core::id::Roles::ALL,
                 weight: 10,
                 state,
                 changed: Slot(50),
-                full: false,
                 up,
                 boot: Some(Slot(boot_slot)),
-                binary: None,
                 stopped: !up,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..plain_node(id)
             },
         );
     }
@@ -11808,12 +11663,7 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
         shard: ShardId(0),
         current: None,
         epochs: vec![Arc::new(EpochView {
-            key: k0,
-            sequencer: inc(gen1, 2, 12),
-            replicas: vec![inc(gen1, 1, 11), inc(gen1, 2, 12), inc(gen1, 3, 13)],
-            dedup_window_ms: 120_000,
             created: Slot(15),
-            floor: Offset::ZERO,
             superseded: Some(Slot(50)),
             phase: Phase::Fenced,
             last_transition_ms: 1_000,
@@ -11821,9 +11671,6 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
             committed_prefix: off(50),
             durable: vec![off(100), Offset::ZERO, off(80)],
             stopped: true,
-            decision: None,
-            recovered: None,
-            locations: Vec::new(),
             evidence: Arc::new(EpochEvidence {
                 members: vec![
                     MemberEvidence {
@@ -11862,6 +11709,11 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
                 }),
                 ..EpochEvidence::default()
             }),
+            ..plain_epoch(
+                k0,
+                inc(gen1, 2, 12),
+                vec![inc(gen1, 1, 11), inc(gen1, 2, 12), inc(gen1, 3, 13)],
+            )
         })],
         high_water: Epoch::new(1),
         trim: None,
@@ -11883,22 +11735,12 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
         shard: ShardId(1),
         current: None,
         epochs: vec![Arc::new(EpochView {
-            key: k1,
-            sequencer: inc(gen1, 2, 12),
-            replicas: vec![inc(gen1, 1, 11), inc(gen1, 2, 12), inc(gen1, 3, 13)],
-            dedup_window_ms: 120_000,
             created: Slot(15),
-            floor: Offset::ZERO,
             superseded: Some(Slot(50)),
             phase: Phase::Fenced,
             last_transition_ms: 1_000,
             fenced: vec![NodeId(1), NodeId(3)],
-            committed_prefix: Offset::ZERO,
-            durable: vec![Offset::ZERO, Offset::ZERO, Offset::ZERO],
             stopped: true,
-            decision: None,
-            recovered: None,
-            locations: Vec::new(),
             evidence: Arc::new(EpochEvidence {
                 members: vec![
                     MemberEvidence {
@@ -11937,6 +11779,11 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
                 }),
                 ..EpochEvidence::default()
             }),
+            ..plain_epoch(
+                k1,
+                inc(gen1, 2, 12),
+                vec![inc(gen1, 1, 11), inc(gen1, 2, 12), inc(gen1, 3, 13)],
+            )
         })],
         high_water: Epoch::new(1),
         trim: None,
@@ -11958,12 +11805,7 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
         shard: ShardId(2),
         current: None,
         epochs: vec![Arc::new(EpochView {
-            key: k2,
-            sequencer: inc(gen1, 1, 11),
-            replicas: vec![inc(gen1, 1, 11), inc(gen1, 2, 12), inc(gen1, 3, 13)],
-            dedup_window_ms: 120_000,
             created: Slot(15),
-            floor: Offset::ZERO,
             superseded: Some(Slot(30)),
             phase: Phase::Decided,
             last_transition_ms: 1_000,
@@ -11982,7 +11824,6 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
                 }],
                 retained_bytes: Some(6_000),
             }),
-            recovered: None,
             locations: vec![Location {
                 node: NodeId(5),
                 range: range(41, 60),
@@ -12038,6 +11879,11 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
                 }),
                 ..EpochEvidence::default()
             }),
+            ..plain_epoch(
+                k2,
+                inc(gen1, 1, 11),
+                vec![inc(gen1, 1, 11), inc(gen1, 2, 12), inc(gen1, 3, 13)],
+            )
         })],
         high_water: Epoch::new(1),
         trim: None,
@@ -12267,7 +12113,7 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
 #[tokio::test]
 async fn cli_force_end_plan_handles_recovered_epochs_and_confirm_stop_prerequisite() {
     use autobus_core::id::{
-        Epoch, EpochKey, Incarnation, NodeId, NodeKey, Offset, ReplicaId, Roles, ShardId, Slot,
+        Epoch, EpochKey, Incarnation, NodeId, Offset, ReplicaId, ShardId, Slot,
     };
     use autobus_core::range::OffsetRange;
     use autobus_core::registry::{
@@ -12304,22 +12150,14 @@ async fn cli_force_end_plan_handles_recovered_epochs_and_confirm_stop_prerequisi
         nodes.insert(
             NodeId(id),
             NodeView {
-                replica: ReplicaId(id as u32),
-                rebind: None,
-                key: NodeKey([id as u8; 32]),
                 url: format!("wss://n{id}.example.com:7422"),
-                zone: None,
-                roles: Roles::ALL,
                 weight: 10,
                 state,
                 changed: Slot(50),
-                full: false,
                 up,
                 boot: Some(Slot(boot_slot)),
-                binary: None,
                 stopped: !up,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..plain_node(id)
             },
         );
     }
@@ -12330,20 +12168,10 @@ async fn cli_force_end_plan_handles_recovered_epochs_and_confirm_stop_prerequisi
         shard: ShardId(0),
         current: None,
         epochs: vec![Arc::new(EpochView {
-            key: EpochKey {
-                generation: gen1,
-                shard: ShardId(0),
-                epoch: Epoch::FIRST,
-            },
-            sequencer: inc(gen1, 1, 11),
-            replicas: vec![inc(gen1, 1, 11), n2_g1],
-            dedup_window_ms: 120_000,
             created: Slot(15),
-            floor: Offset::ZERO,
             superseded: Some(Slot(30)),
             phase: Phase::Recovered,
             last_transition_ms: 1_000,
-            fenced: Vec::new(),
             committed_prefix: off(30),
             durable: vec![off(10), off(30)],
             stopped: true,
@@ -12383,6 +12211,15 @@ async fn cli_force_end_plan_handles_recovered_epochs_and_confirm_stop_prerequisi
                 }),
                 ..EpochEvidence::default()
             }),
+            ..plain_epoch(
+                EpochKey {
+                    generation: gen1,
+                    shard: ShardId(0),
+                    epoch: Epoch::FIRST,
+                },
+                inc(gen1, 1, 11),
+                vec![inc(gen1, 1, 11), n2_g1],
+            )
         })],
         high_water: Epoch::new(1),
         trim: None,
@@ -12402,23 +12239,12 @@ async fn cli_force_end_plan_handles_recovered_epochs_and_confirm_stop_prerequisi
         shard: ShardId(1),
         current: None,
         epochs: vec![Arc::new(EpochView {
-            key: EpochKey {
-                generation: gen2,
-                shard: ShardId(1),
-                epoch: Epoch::FIRST,
-            },
-            sequencer: n3_g2,
-            replicas: vec![n2_g1, n3_g2],
-            dedup_window_ms: 120_000,
             created: Slot(55),
-            floor: Offset::ZERO,
             superseded: Some(Slot(58)),
             phase: Phase::Recovered,
             last_transition_ms: 2_000,
-            fenced: Vec::new(),
             committed_prefix: off(20),
             durable: vec![off(20), Offset::ZERO],
-            stopped: false,
             decision: Some(Decision {
                 decided_at: Slot(59),
                 version: 0,
@@ -12440,6 +12266,15 @@ async fn cli_force_end_plan_handles_recovered_epochs_and_confirm_stop_prerequisi
                 stop: None,
                 ..EpochEvidence::default()
             }),
+            ..plain_epoch(
+                EpochKey {
+                    generation: gen2,
+                    shard: ShardId(1),
+                    epoch: Epoch::FIRST,
+                },
+                n3_g2,
+                vec![n2_g1, n3_g2],
+            )
         })],
         high_water: Epoch::new(1),
         trim: None,
@@ -12632,7 +12467,7 @@ async fn cli_force_end_plan_handles_recovered_epochs_and_confirm_stop_prerequisi
 
 #[tokio::test]
 async fn cli_cluster_admit_clients_info_admins_only_and_destroyed_node_list() {
-    use autobus_core::id::{NodeId, NodeKey, ReplicaId, Roles, Slot};
+    use autobus_core::id::{NodeId, ReplicaId, Slot};
     use autobus_core::registry::{
         ClusterView, KeyView, NodeState, NodeView, RegistryView, Settings,
     };
@@ -12659,22 +12494,14 @@ async fn cli_cluster_admit_clients_info_admins_only_and_destroyed_node_list() {
         nodes.insert(
             NodeId(id),
             NodeView {
-                replica: ReplicaId(id as u32),
-                rebind: None,
-                key: NodeKey([id as u8; 32]),
                 url: format!("wss://n{id}.example.com:7422"),
-                zone: None,
-                roles: Roles::ALL,
                 weight: 10,
                 state,
                 changed: Slot(50),
-                full: false,
                 up,
                 boot: Some(Slot(boot_slot)),
-                binary: None,
                 stopped: !up,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..plain_node(id)
             },
         );
     }
@@ -12928,8 +12755,8 @@ async fn cli_node_info_shows_node_fields_shard_counts_pagination_and_unknown_err
         EpochKey, Incarnation, NodeId, NodeKey, Paths, ReplicaId, Roles, ShardId, Slot,
     };
     use autobus_core::registry::{
-        BinaryVersion, ClusterView, EpochEvidence, EpochView, NodeState, NodeView, Phase, Rebind,
-        RegistryView, Settings, ShardView, Suspicion,
+        BinaryVersion, ClusterView, EpochView, NodeState, NodeView, Rebind, RegistryView, Settings,
+        ShardView, Suspicion,
     };
 
     let dir = tempdir().expect("tempdir");
@@ -12952,23 +12779,13 @@ async fn cli_node_info_shows_node_fields_shard_counts_pagination_and_unknown_err
             epoch: Epoch::FIRST,
         };
         let ep = Arc::new(EpochView {
-            key,
-            phase: Phase::Open,
-            sequencer: inc(seq, 10 + seq),
-            replicas: reps.iter().map(|&r| inc(r, 10 + r)).collect(),
-            dedup_window_ms: 120_000,
             created: Slot(20),
-            floor: Offset::ZERO,
-            superseded: None,
             last_transition_ms: 2_000,
-            fenced: Vec::new(),
-            committed_prefix: Offset::ZERO,
-            durable: vec![Offset::ZERO; reps.len()],
-            decision: None,
-            stopped: false,
-            recovered: None,
-            locations: Vec::new(),
-            evidence: Arc::new(EpochEvidence::default()),
+            ..plain_epoch(
+                key,
+                inc(seq, 10 + seq),
+                reps.iter().map(|&r| inc(r, 10 + r)).collect(),
+            )
         });
         (key, ep)
     };
@@ -12977,7 +12794,6 @@ async fn cli_node_info_shows_node_fields_shard_counts_pagination_and_unknown_err
     nodes.insert(
         NodeId(1),
         NodeView {
-            replica: ReplicaId(1),
             rebind: Some(Rebind {
                 operation: [0xaa; 16],
                 previous: ReplicaId(9),
@@ -12985,20 +12801,15 @@ async fn cli_node_info_shows_node_fields_shard_counts_pagination_and_unknown_err
             key: NodeKey([0x11; 32]),
             url: "ws://127.0.0.1:9101".into(),
             zone: Some("az-a".into()),
-            roles: Roles::ALL,
             weight: 2,
-            state: NodeState::Active,
             changed: Slot(4),
-            full: false,
-            up: true,
             boot: Some(Slot(11)),
             binary: Some(BinaryVersion {
                 name: "0.1.0".into(),
                 max_cluster: 1,
             }),
-            stopped: false,
-            suspected_by: BTreeMap::new(),
             banned: vec![inc(1, 2)],
+            ..plain_node(1)
         },
     );
     let mut n2_susp = BTreeMap::new();
@@ -13013,46 +12824,33 @@ async fn cli_node_info_shows_node_fields_shard_counts_pagination_and_unknown_err
     nodes.insert(
         NodeId(2),
         NodeView {
-            replica: ReplicaId(2),
-            rebind: None,
             key: NodeKey([0x22; 32]),
             url: "ws://127.0.0.1:9102".into(),
             zone: Some("az-b".into()),
             roles: Roles::STORAGE,
-            weight: 1,
             state: NodeState::Draining,
             changed: Slot(7),
             full: true,
-            up: true,
             boot: Some(Slot(12)),
             binary: Some(BinaryVersion {
                 name: "0.2.0".into(),
                 max_cluster: 2,
             }),
-            stopped: false,
             suspected_by: n2_susp,
-            banned: Vec::new(),
+            ..plain_node(2)
         },
     );
     nodes.insert(
         NodeId(3),
         NodeView {
-            replica: ReplicaId(3),
-            rebind: None,
             key: NodeKey([0x33; 32]),
             url: "ws://127.0.0.1:9103".into(),
-            zone: None,
-            roles: Roles::ALL,
-            weight: 1,
             state: NodeState::Blocked,
             changed: Slot(9),
-            full: false,
             up: false,
             boot: None,
-            binary: None,
             stopped: true,
-            suspected_by: BTreeMap::new(),
-            banned: Vec::new(),
+            ..plain_node(3)
         },
     );
 
@@ -13269,7 +13067,7 @@ async fn cli_node_info_shows_node_fields_shard_counts_pagination_and_unknown_err
 async fn cli_cluster_upgrade_finalize_and_node_binary_versions() {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use autobus_core::id::{NodeId, NodeKey, ReplicaId, Roles, Slot};
+    use autobus_core::id::{NodeId, ReplicaId, Slot};
     use autobus_core::ingress::AdminError;
     use autobus_core::registry::{
         BinaryVersion, ClusterView, NodeState, NodeView, RegistryView, Settings,
@@ -13287,16 +13085,9 @@ async fn cli_cluster_upgrade_finalize_and_node_binary_versions() {
     let reader = read_path.to_str().expect("utf8");
 
     let mk_node = |id: u64, state: NodeState, up: bool, binary: Option<(&str, u32)>| NodeView {
-        replica: ReplicaId(id as u32),
-        rebind: None,
-        key: NodeKey([id as u8; 32]),
         url: format!("ws://127.0.0.1:{}", 19_800 + id),
-        zone: None,
-        roles: Roles::ALL,
         weight: 10,
         state,
-        changed: Slot(1),
-        full: false,
         up,
         boot: binary.map(|_| Slot(10 + id)),
         binary: binary.map(|(name, max_cluster)| BinaryVersion {
@@ -13304,8 +13095,7 @@ async fn cli_cluster_upgrade_finalize_and_node_binary_versions() {
             max_cluster,
         }),
         stopped: !up,
-        suspected_by: BTreeMap::new(),
-        banned: Vec::new(),
+        ..plain_node(id)
     };
 
     let set_view = |cluster_version: u32, nodes: Vec<(u64, NodeView)>| {
@@ -13824,6 +13614,1344 @@ async fn cli_read_and_follow_defaults_handle_max_payload_with_max_headers() {
     assert_eq!(follow_val["headers"][0][1], big_hdr_val);
 
     client.close().await;
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn cli_node_info_and_shard_info_show_compared_and_lacking() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use autobus_core::id::{EpochKey, Incarnation, NodeId, ReplicaId, ShardId, Slot};
+    use autobus_core::range::OffsetRange;
+    use autobus_core::registry::{
+        ClusterView, Decision, EpochView, Lacking, Location, NodeView, Phase, RegistryView,
+        Settings, ShardView,
+    };
+
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x81; 16]);
+    let gen_id = GenerationId([0x82; 16]);
+    let backend = StubBackend::new(cluster, gen_id);
+    let admin_seed = NKeySeed::generate_user();
+    let admin_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
+    let admin = admin_path.to_str().expect("utf8");
+
+    let off = |v: u64| Offset::new(v).expect("offset");
+    let range = |a: u64, b: u64| OffsetRange::new(off(a), off(b)).expect("range");
+    let inc = |node: u64, slot: u64| Incarnation {
+        generation: gen_id,
+        node: NodeId(node),
+        boot_slot: Slot(slot),
+    };
+
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        NodeView {
+            compared: true,
+            boot: Some(Slot(11)),
+            ..plain_node(1)
+        },
+    );
+    nodes.insert(
+        NodeId(2),
+        NodeView {
+            compared: false,
+            boot: Some(Slot(12)),
+            ..plain_node(2)
+        },
+    );
+    nodes.insert(
+        NodeId(3),
+        NodeView {
+            compared: true,
+            boot: Some(Slot(13)),
+            ..plain_node(3)
+        },
+    );
+
+    let k1 = EpochKey {
+        generation: gen_id,
+        shard: ShardId(0),
+        epoch: Epoch::FIRST,
+    };
+    let k2 = EpochKey {
+        generation: gen_id,
+        shard: ShardId(0),
+        epoch: Epoch::new(2).expect("e2"),
+    };
+    let locs = vec![
+        Location {
+            node: NodeId(1),
+            range: range(1, 50),
+        },
+        Location {
+            node: NodeId(2),
+            range: range(1, 50),
+        },
+        Location {
+            node: NodeId(3),
+            range: range(1, 50),
+        },
+    ];
+    let s0 = Arc::new(ShardView {
+        shard: ShardId(0),
+        current: Some(k2),
+        epochs: vec![
+            Arc::new(EpochView {
+                phase: Phase::Recovered,
+                superseded: Some(Slot(15)),
+                recovered: Some(Slot(20)),
+                stopped: true,
+                committed_prefix: off(50),
+                durable: vec![off(50); 3],
+                decision: Some(Decision {
+                    decided_at: Slot(18),
+                    version: 0,
+                    end: off(50),
+                    losses: Vec::new(),
+                    sources: locs.clone(),
+                    retained_bytes: Some(500),
+                }),
+                locations: locs,
+                lacking: vec![
+                    Lacking {
+                        node: NodeId(2),
+                        ranges: vec![range(10, 20), range(35, 40)],
+                        at: Slot(21),
+                    },
+                    Lacking {
+                        node: NodeId(3),
+                        ranges: vec![range(5, 8)],
+                        at: Slot(22),
+                    },
+                ],
+                ..plain_epoch(k1, inc(1, 11), vec![inc(1, 11), inc(2, 12), inc(3, 13)])
+            }),
+            Arc::new(EpochView {
+                committed_prefix: off(10),
+                durable: vec![off(10); 3],
+                lacking: vec![Lacking {
+                    node: NodeId(2),
+                    ranges: vec![range(1, 4)],
+                    at: Slot(23),
+                }],
+                ..plain_epoch(k2, inc(1, 11), vec![inc(1, 11), inc(2, 12), inc(3, 13)])
+            }),
+        ],
+        high_water: Epoch::new(2),
+        trim: None,
+        earlier_trims: Vec::new(),
+        trim_ms: 0,
+        marks: Vec::new(),
+        store_gate: Some(Slot(20)),
+        write_cap: None,
+        id_hold: None,
+    });
+
+    backend.set_registry_view(Some(Arc::new(RegistryView {
+        applied: Slot(30),
+        time_ms: 10_000,
+        tick_seq: 2,
+        cluster: Arc::new(ClusterView {
+            cluster_id: cluster,
+            cluster_version: 1,
+            generations: vec![gen_id],
+            begins: vec![Slot(1)],
+            destroyed: BTreeSet::new(),
+            admins_only: false,
+            shard_count: 1,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            settings: Settings::default(),
+            configured: Slot(1),
+            voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+            elected: Slot(1),
+            change: None,
+            rebalance: None,
+        }),
+        nodes: Arc::new(nodes),
+        keys: Arc::new(BTreeMap::new()),
+        tokens: Arc::new(BTreeMap::new()),
+        shards: vec![s0],
+    })));
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // 1. node info text and JSON show compared and lacking_epochs.
+    let n1_txt = run_cli(
+        &["--server", &url, "--key", admin, "node", "info", "1"],
+        None,
+    )
+    .await;
+    assert_eq!(n1_txt.status.code(), Some(0));
+    let n1_out = String::from_utf8(n1_txt.stdout).expect("utf8");
+    assert!(n1_out.contains("compared: yes\n"), "out={n1_out}");
+    assert!(n1_out.contains("lacking_epochs: 0\n"), "out={n1_out}");
+
+    let n2_txt = run_cli(
+        &["--server", &url, "--key", admin, "node", "info", "2"],
+        None,
+    )
+    .await;
+    assert_eq!(n2_txt.status.code(), Some(0));
+    let n2_out = String::from_utf8(n2_txt.stdout).expect("utf8");
+    assert!(n2_out.contains("compared: no\n"), "out={n2_out}");
+    assert!(n2_out.contains("lacking_epochs: 2\n"), "out={n2_out}");
+
+    let n2_json = run_cli(
+        &[
+            "--server", &url, "--key", admin, "--json", "node", "info", "2",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(n2_json.status.code(), Some(0));
+    let n2_v: serde_json::Value = serde_json::from_slice(&n2_json.stdout).expect("json");
+    assert_eq!(n2_v["compared"], false);
+    assert_eq!(n2_v["lacking_epochs"], 2);
+
+    // 2. shard info text and JSON show copies and lacking beside each other.
+    let si_txt = run_cli(
+        &["--server", &url, "--key", admin, "shard", "info", "0"],
+        None,
+    )
+    .await;
+    assert_eq!(si_txt.status.code(), Some(0));
+    let si_out = String::from_utf8(si_txt.stdout).expect("utf8");
+    assert!(
+        si_out.contains("  copies: node 1 (1:50), node 2 (1:50), node 3 (1:50)\n"),
+        "out={si_out}"
+    );
+    assert!(
+        si_out.contains("  lacking: node 2 (10:20,35:40), node 3 (5:8)\n"),
+        "out={si_out}"
+    );
+    assert!(si_out.contains("  lacking: node 2 (1:4)\n"), "out={si_out}");
+
+    let si_json = run_cli(
+        &[
+            "--server", &url, "--key", admin, "--json", "shard", "info", "0",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(si_json.status.code(), Some(0));
+    let si_v: serde_json::Value = serde_json::from_slice(&si_json.stdout).expect("json");
+    assert_eq!(si_v["epochs"][0]["lacking"][0]["node_id"], 2);
+    assert_eq!(si_v["epochs"][0]["lacking"][0]["ranges"][0]["first"], 10);
+    assert_eq!(si_v["epochs"][0]["lacking"][0]["ranges"][0]["last"], 20);
+    assert_eq!(si_v["epochs"][0]["lacking"][1]["node_id"], 3);
+    assert_eq!(si_v["epochs"][1]["lacking"][0]["node_id"], 2);
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn cli_shard_force_end_range_who_has_preview_refusals_and_plan_apply() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use autobus_core::id::{EpochKey, Incarnation, NodeId, ReplicaId, ShardId, Slot};
+    use autobus_core::ingress::Holding;
+    use autobus_core::range::OffsetRange;
+    use autobus_core::registry::{
+        ClusterView, Decision, EpochView, Location, NodeView, Phase, RegistryView, Settings,
+        ShardView,
+    };
+    use autobus_nats::ShardForceEndResponse;
+
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x83; 16]);
+    let gen_id = GenerationId([0x84; 16]);
+    let gen_str = gen_id.to_string();
+    let backend = StubBackend::new(cluster, gen_id);
+    let admin_seed = NKeySeed::generate_user();
+    let admin_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
+    let admin = admin_path.to_str().expect("utf8");
+
+    let off = |v: u64| Offset::new(v).expect("offset");
+    let range = |a: u64, b: u64| OffsetRange::new(off(a), off(b)).expect("range");
+    let inc = |node: u64, slot: u64| Incarnation {
+        generation: gen_id,
+        node: NodeId(node),
+        boot_slot: Slot(slot),
+    };
+
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        NodeView {
+            up: true,
+            boot: Some(Slot(11)),
+            ..plain_node(1)
+        },
+    );
+    nodes.insert(
+        NodeId(2),
+        NodeView {
+            up: true,
+            boot: Some(Slot(12)),
+            ..plain_node(2)
+        },
+    );
+    nodes.insert(
+        NodeId(3),
+        NodeView {
+            up: false,
+            boot: Some(Slot(13)),
+            ..plain_node(3)
+        },
+    );
+
+    let n1 = inc(1, 11).to_string();
+    let n2 = inc(2, 12).to_string();
+    let n3 = inc(3, 13).to_string();
+    let all_gone = format!("{n1},{n2},{n3}");
+
+    // Shard 0: recovered epoch held by up nodes 1, 2 and down node 3 (1..=50).
+    let k0 = EpochKey {
+        generation: gen_id,
+        shard: ShardId(0),
+        epoch: Epoch::FIRST,
+    };
+    let locs0 = vec![
+        Location {
+            node: NodeId(1),
+            range: range(1, 50),
+        },
+        Location {
+            node: NodeId(2),
+            range: range(1, 50),
+        },
+        Location {
+            node: NodeId(3),
+            range: range(1, 50),
+        },
+    ];
+    let s0 = Arc::new(ShardView {
+        shard: ShardId(0),
+        current: None,
+        epochs: vec![Arc::new(EpochView {
+            phase: Phase::Recovered,
+            superseded: Some(Slot(15)),
+            recovered: Some(Slot(20)),
+            stopped: true,
+            committed_prefix: off(50),
+            durable: vec![off(50); 3],
+            decision: Some(Decision {
+                decided_at: Slot(18),
+                version: 0,
+                end: off(50),
+                losses: Vec::new(),
+                sources: locs0.clone(),
+                retained_bytes: Some(500),
+            }),
+            locations: locs0,
+            ..plain_epoch(k0, inc(1, 11), vec![inc(1, 11), inc(2, 12), inc(3, 13)])
+        })],
+        high_water: Some(Epoch::FIRST),
+        trim: None,
+        earlier_trims: Vec::new(),
+        trim_ms: 0,
+        marks: Vec::new(),
+        store_gate: None,
+        write_cap: None,
+        id_hold: None,
+    });
+
+    // Shards 1 and 2: recovered epochs where down node 3 is sole holder of 41..=60
+    // (for plan-apply testing with one refused entry and one succeeding entry).
+    let mk_plan_shard = |shard: u32| {
+        let key = EpochKey {
+            generation: gen_id,
+            shard: ShardId(shard),
+            epoch: Epoch::FIRST,
+        };
+        let locs = vec![
+            Location {
+                node: NodeId(1),
+                range: range(1, 40),
+            },
+            Location {
+                node: NodeId(2),
+                range: range(1, 40),
+            },
+            Location {
+                node: NodeId(3),
+                range: range(1, 60),
+            },
+        ];
+        Arc::new(ShardView {
+            shard: ShardId(shard),
+            current: None,
+            epochs: vec![Arc::new(EpochView {
+                phase: Phase::Recovered,
+                superseded: Some(Slot(15)),
+                recovered: Some(Slot(20)),
+                stopped: true,
+                committed_prefix: off(60),
+                durable: vec![off(40), off(40), off(60)],
+                decision: Some(Decision {
+                    decided_at: Slot(18),
+                    version: 0,
+                    end: off(60),
+                    losses: Vec::new(),
+                    sources: locs.clone(),
+                    retained_bytes: Some(600),
+                }),
+                locations: locs,
+                ..plain_epoch(key, inc(1, 11), vec![inc(1, 11), inc(2, 12), inc(3, 13)])
+            })],
+            high_water: Some(Epoch::FIRST),
+            trim: None,
+            earlier_trims: Vec::new(),
+            trim_ms: 0,
+            marks: Vec::new(),
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        })
+    };
+
+    backend.set_registry_view(Some(Arc::new(RegistryView {
+        applied: Slot(30),
+        time_ms: 20_000,
+        tick_seq: 2,
+        cluster: Arc::new(ClusterView {
+            cluster_id: cluster,
+            cluster_version: 1,
+            generations: vec![gen_id],
+            begins: vec![Slot(1)],
+            destroyed: BTreeSet::new(),
+            admins_only: false,
+            shard_count: 3,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            settings: Settings::default(),
+            configured: Slot(1),
+            voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+            elected: Slot(1),
+            change: None,
+            rebalance: None,
+        }),
+        nodes: Arc::new(nodes),
+        keys: Arc::new(BTreeMap::new()),
+        tokens: Arc::new(BTreeMap::new()),
+        shards: vec![s0, mk_plan_shard(1), mk_plan_shard(2)],
+    })));
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // 1. Preview without --gone: prints reading line on stderr, shows all holders
+    //    and down-holder warning, and prints --gone + --confirm-force-end to re-run.
+    backend.script_who_has(Ok(vec![
+        Holding {
+            node: NodeId(1),
+            has: Some(Vec::new()),
+        },
+        Holding {
+            node: NodeId(2),
+            has: Some(Vec::new()),
+        },
+        Holding {
+            node: NodeId(3),
+            has: None,
+        },
+    ]));
+    let preview = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "shard",
+            "force-end",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--expected-state",
+            "recovered",
+            "--decision-version",
+            "0",
+            "--loss-range",
+            "20:30",
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(preview.status.code(), Some(2));
+    let p_err = String::from_utf8_lossy(&preview.stderr);
+    let expected_token =
+        format!("shard-0/{gen_str}/e1:recovered:v0:range=20:30:gone=1:11=up,2:12=up,3:13");
+    assert!(
+        p_err.contains("asking nodes on record to read shard 0 epoch 1 range 20:30"),
+        "stderr={p_err}"
+    );
+    assert!(
+        p_err.contains(&format!("node 1 ({n1}, up): has nothing")),
+        "stderr={p_err}"
+    );
+    assert!(
+        p_err.contains(&format!("node 2 ({n2}, up): has nothing")),
+        "stderr={p_err}"
+    );
+    assert!(
+        p_err.contains(&format!("node 3 ({n3}, down): did not say")),
+        "stderr={p_err}"
+    );
+    assert!(
+        p_err.contains("nobody knows what it has of 20:30")
+            && p_err.contains("given up with the rest if it comes back"),
+        "stderr={p_err}"
+    );
+    assert!(
+        p_err.contains(&format!(
+            "--gone {all_gone} --confirm-force-end {expected_token}"
+        )),
+        "stderr={p_err}"
+    );
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // 2. Partial holding refuses with exit 1, showing held parts, unheld sub-ranges,
+    //    and per-holder status.
+    backend.script_who_has(Ok(vec![
+        Holding {
+            node: NodeId(1),
+            has: Some(vec![range(22, 25)]),
+        },
+        Holding {
+            node: NodeId(2),
+            has: Some(Vec::new()),
+        },
+        Holding {
+            node: NodeId(3),
+            has: None,
+        },
+    ]));
+    let still_held = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "shard",
+            "force-end",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--expected-state",
+            "recovered",
+            "--decision-version",
+            "0",
+            "--loss-range",
+            "20:30",
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(still_held.status.code(), Some(1));
+    let sh_err = String::from_utf8_lossy(&still_held.stderr);
+    assert!(sh_err.contains("node 1 still has 22:25"), "stderr={sh_err}");
+    assert!(sh_err.contains("20:21, 26:30"), "stderr={sh_err}");
+    assert!(
+        sh_err.contains(&format!("node 1 ({n1}, up): has parts 22:25")),
+        "stderr={sh_err}"
+    );
+
+    // 3. Up silent holder refuses with exit 3 (retryable) asking operator to ask again later.
+    backend.script_who_has(Ok(vec![
+        Holding {
+            node: NodeId(1),
+            has: Some(Vec::new()),
+        },
+        Holding {
+            node: NodeId(2),
+            has: None,
+        },
+        Holding {
+            node: NodeId(3),
+            has: None,
+        },
+    ]));
+    let no_ans = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "shard",
+            "force-end",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--expected-state",
+            "recovered",
+            "--decision-version",
+            "0",
+            "--loss-range",
+            "20:30",
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(no_ans.status.code(), Some(3));
+    let na_err = String::from_utf8_lossy(&no_ans.stderr);
+    assert!(
+        na_err.contains("node 2 is up and did not say")
+            && na_err.contains("ask again later")
+            && na_err.contains(&format!("node 2 ({n2}, up): did not say")),
+        "stderr={na_err}"
+    );
+
+    // 4. Apply with exact --gone and --confirm-force-end from preview:
+    //    first fails if who_has changed (proposes nothing), then succeeds once empty.
+    backend.script_who_has(Ok(vec![
+        Holding {
+            node: NodeId(1),
+            has: Some(vec![range(24, 26)]),
+        },
+        Holding {
+            node: NodeId(2),
+            has: Some(Vec::new()),
+        },
+        Holding {
+            node: NodeId(3),
+            has: None,
+        },
+    ]));
+    let apply_raced = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "shard",
+            "force-end",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--expected-state",
+            "recovered",
+            "--decision-version",
+            "0",
+            "--loss-range",
+            "20:30",
+            "--gone",
+            &all_gone,
+            "--accept-loss",
+            "--confirm-force-end",
+            &expected_token,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(apply_raced.status.code(), Some(1));
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    backend.script_who_has(Ok(vec![
+        Holding {
+            node: NodeId(1),
+            has: Some(Vec::new()),
+        },
+        Holding {
+            node: NodeId(2),
+            has: Some(Vec::new()),
+        },
+        Holding {
+            node: NodeId(3),
+            has: None,
+        },
+    ]));
+    let apply_ok = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--json",
+            "shard",
+            "force-end",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--expected-state",
+            "recovered",
+            "--decision-version",
+            "0",
+            "--loss-range",
+            "20:30",
+            "--gone",
+            &all_gone,
+            "--accept-loss",
+            "--confirm-force-end",
+            &expected_token,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        apply_ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&apply_ok.stderr)
+    );
+    let ao_err = String::from_utf8_lossy(&apply_ok.stderr);
+    assert!(
+        ao_err.contains("asking nodes on record to read shard 0 epoch 1 range 20:30"),
+        "stderr={ao_err}"
+    );
+    let ao_resp: ShardForceEndResponse =
+        serde_json::from_slice(&apply_ok.stdout).expect("apply json");
+    assert_eq!(ao_resp.phase, "recovered");
+    assert_eq!(ao_resp.decision_version, Some(1));
+
+    // 5. Plan apply asks who_has on every range entry; a refused entry (still_held)
+    //    is reported as failed and the remaining entry still applies.
+    let plan_path = dir.path().join("plan-who-has.json");
+    let plan_str = plan_path.to_str().expect("plan path");
+    let gen_plan = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "shard",
+            "force-end",
+            "--destroyed-node",
+            &n3,
+            "--dry-run",
+            "--plan-out",
+            plan_str,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        gen_plan.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&gen_plan.stderr)
+    );
+
+    // Shard 1 entry: node 1 unexpectedly holds 41:50 -> refused (still_held).
+    // Shard 2 entry: down node 3 silent -> succeeds!
+    backend.script_who_has(Ok(vec![
+        Holding {
+            node: NodeId(1),
+            has: Some(vec![range(41, 50)]),
+        },
+        Holding {
+            node: NodeId(3),
+            has: None,
+        },
+    ]));
+    backend.script_who_has(Ok(vec![Holding {
+        node: NodeId(3),
+        has: None,
+    }]));
+    let plan_apply = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--json",
+            "shard",
+            "force-end",
+            "--plan",
+            plan_str,
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(plan_apply.status.code(), Some(1));
+    let pa_err = String::from_utf8_lossy(&plan_apply.stderr);
+    assert!(
+        pa_err.contains("asking nodes on record to read shard 1 epoch 1 range 41:60")
+            && pa_err.contains("asking nodes on record to read shard 2 epoch 1 range 41:60"),
+        "stderr={pa_err}"
+    );
+    let pa_v: serde_json::Value = serde_json::from_slice(&plan_apply.stdout).expect("plan json");
+    assert_eq!(pa_v["total"], 2);
+    assert_eq!(pa_v["applied"], 1);
+    assert_eq!(pa_v["failed"], 1);
+    assert_eq!(pa_v["outcomes"][0]["shard"], 1);
+    assert_eq!(pa_v["outcomes"][0]["status"], "failed");
+    assert!(
+        pa_v["outcomes"][0]["detail"]
+            .as_str()
+            .expect("detail")
+            .contains("node 1 still has 41:50")
+    );
+    assert_eq!(pa_v["outcomes"][1]["shard"], 2);
+    assert_eq!(pa_v["outcomes"][1]["status"], "applied");
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn cli_node_block_and_remove_wait_for_compare_and_report_lacking() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use autobus_core::id::{EpochKey, Incarnation, NodeId, ReplicaId, ShardId, Slot};
+    use autobus_core::range::OffsetRange;
+    use autobus_core::registry::{
+        Applied, ClusterView, Concern, Decision, EpochView, Lacking, Location, NodeState, NodeView,
+        Phase, RegistryView, Rejected, Settings, ShardView,
+    };
+
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x85; 16]);
+    let gen_id = GenerationId([0x86; 16]);
+    let backend = StubBackend::new(cluster, gen_id);
+    let admin_seed = NKeySeed::generate_user();
+    let admin_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
+    let admin = admin_path.to_str().expect("utf8");
+
+    let off = |v: u64| Offset::new(v).expect("offset");
+    let range = |a: u64, b: u64| OffsetRange::new(off(a), off(b)).expect("range");
+    let inc = |node: u64, slot: u64| Incarnation {
+        generation: gen_id,
+        node: NodeId(node),
+        boot_slot: Slot(slot),
+    };
+
+    let build_view = |n1_state: NodeState,
+                      n1_up: bool,
+                      n1_lacking: bool,
+                      n2_up: bool,
+                      n2_compared: bool,
+                      n2_lacking: bool,
+                      phase: Phase| {
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            NodeId(1),
+            NodeView {
+                state: n1_state,
+                up: n1_up,
+                boot: Some(Slot(11)),
+                ..plain_node(1)
+            },
+        );
+        nodes.insert(
+            NodeId(2),
+            NodeView {
+                up: n2_up,
+                compared: n2_compared,
+                boot: Some(Slot(12)),
+                ..plain_node(2)
+            },
+        );
+        let k0 = EpochKey {
+            generation: gen_id,
+            shard: ShardId(0),
+            epoch: Epoch::FIRST,
+        };
+        let mut lacking = Vec::new();
+        if n1_lacking {
+            lacking.push(Lacking {
+                node: NodeId(1),
+                ranges: vec![range(5, 10)],
+                at: Slot(21),
+            });
+        }
+        if n2_lacking {
+            lacking.push(Lacking {
+                node: NodeId(2),
+                ranges: vec![range(5, 10)],
+                at: Slot(20),
+            });
+        }
+        let locs = vec![
+            Location {
+                node: NodeId(1),
+                range: range(1, 20),
+            },
+            Location {
+                node: NodeId(2),
+                range: range(1, 20),
+            },
+        ];
+        let epoch_view = if phase == Phase::Recovered {
+            EpochView {
+                phase: Phase::Recovered,
+                superseded: Some(Slot(15)),
+                recovered: Some(Slot(18)),
+                committed_prefix: off(20),
+                durable: vec![off(20), off(20)],
+                decision: Some(Decision {
+                    decided_at: Slot(16),
+                    version: 0,
+                    end: off(20),
+                    losses: Vec::new(),
+                    sources: locs.clone(),
+                    retained_bytes: Some(200),
+                }),
+                locations: locs,
+                lacking,
+                ..plain_epoch(k0, inc(1, 11), vec![inc(1, 11), inc(2, 12)])
+            }
+        } else {
+            EpochView {
+                phase: Phase::Open,
+                committed_prefix: off(20),
+                durable: vec![off(20), off(20)],
+                lacking,
+                ..plain_epoch(k0, inc(1, 11), vec![inc(1, 11), inc(2, 12)])
+            }
+        };
+        let s0 = Arc::new(ShardView {
+            shard: ShardId(0),
+            current: (phase == Phase::Open).then_some(k0),
+            epochs: vec![Arc::new(epoch_view)],
+            high_water: Some(Epoch::FIRST),
+            trim: None,
+            earlier_trims: Vec::new(),
+            trim_ms: 0,
+            marks: Vec::new(),
+            store_gate: Some(Slot(10)),
+            write_cap: None,
+            id_hold: None,
+        });
+        Arc::new(RegistryView {
+            applied: Slot(30),
+            time_ms: 10_000,
+            tick_seq: 2,
+            cluster: Arc::new(ClusterView {
+                cluster_id: cluster,
+                cluster_version: 1,
+                generations: vec![gen_id],
+                begins: vec![Slot(1)],
+                destroyed: BTreeSet::new(),
+                admins_only: false,
+                shard_count: 1,
+                max_payload: 1 << 20,
+                max_dedup_window_ms: 120_000,
+                settings: Settings::default(),
+                configured: Slot(1),
+                voters: vec![ReplicaId(1), ReplicaId(2)],
+                elected: Slot(1),
+                change: None,
+                rebalance: None,
+            }),
+            nodes: Arc::new(nodes),
+            keys: Arc::new(BTreeMap::new()),
+            tokens: Arc::new(BTreeMap::new()),
+            shards: vec![s0],
+        })
+    };
+
+    backend.set_registry_view(Some(build_view(
+        NodeState::Active,
+        true,
+        false,
+        true,
+        false,
+        false,
+        Phase::Recovered,
+    )));
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // 1. node block: uncompared refusal clears on retry (no mention of --force,
+    //    exactly one waiting line on stderr). Works in text AND --json.
+    for json_mode in [false, true] {
+        backend.clear_scripts();
+        backend.script_admin(Ok(Err(Rejected::Unsafe {
+            concerns: vec![Concern::HidesLastCopy { shards: 1 }],
+        })));
+        backend.script_admin(Ok(Ok(Applied::Block { changed: Slot(31) })));
+        let mut args = vec!["--server", &url, "--key", admin, "--timeout", "5s"];
+        if json_mode {
+            args.push("--json");
+        }
+        args.extend_from_slice(&["node", "block", "1"]);
+        let out = run_cli(&args, None).await;
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "json={json_mode} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            err.lines()
+                .filter(|l| l.contains("waiting for node 2"))
+                .count(),
+            1,
+            "expected one waiting line, stderr={err}"
+        );
+        assert!(
+            !err.contains("--force"),
+            "must not mention --force while waiting: {err}"
+        );
+        if json_mode {
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+            assert_eq!(v["node"], 1);
+            assert_eq!(v["changed_slot"], 31);
+        }
+    }
+
+    // 2. node remove: uncompared refusal clears on retry (both text and --json).
+    for json_mode in [false, true] {
+        backend.clear_scripts();
+        backend.script_admin(Ok(Err(Rejected::Unsafe {
+            concerns: vec![Concern::TakesLastCopy { shards: 1 }],
+        })));
+        backend.script_admin(Ok(Ok(Applied::Remove { changed: Slot(32) })));
+        let mut args = vec!["--server", &url, "--key", admin, "--timeout", "5s"];
+        if json_mode {
+            args.push("--json");
+        }
+        args.extend_from_slice(&["node", "remove", "1"]);
+        let out = run_cli(&args, None).await;
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "json={json_mode} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            err.lines()
+                .filter(|l| l.contains("waiting for node 2"))
+                .count(),
+            1,
+            "expected one waiting line, stderr={err}"
+        );
+        if json_mode {
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+            assert_eq!(v["node"], 1);
+            assert_eq!(v["changed_slot"], 32);
+        }
+    }
+
+    // 3. Refusal still there after --timeout expires:
+    //    prints one waiting line, polls every 1s (and once more at the end if
+    //    less than 1s remains), then prints the refusal; node block mentions
+    //    --force only after waiting; node remove does not suggest shard force-end.
+    backend.clear_scripts();
+    for _ in 0..5 {
+        backend.script_admin(Ok(Err(Rejected::Unsafe {
+            concerns: vec![Concern::HidesLastCopy { shards: 1 }],
+        })));
+    }
+    let t_block = std::time::Instant::now();
+    let block_timeout = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "2s",
+            "node",
+            "block",
+            "1",
+        ],
+        None,
+    )
+    .await;
+    let block_elapsed = t_block.elapsed();
+    assert_eq!(block_timeout.status.code(), Some(1));
+    assert!(
+        block_elapsed >= Duration::from_millis(1900) && block_elapsed < Duration::from_secs(6),
+        "expected ~2s wait, got {block_elapsed:?}"
+    );
+    let bt_err = String::from_utf8_lossy(&block_timeout.stderr);
+    assert_eq!(
+        bt_err
+            .lines()
+            .filter(|l| l.contains("waiting for node 2"))
+            .count(),
+        1,
+        "stderr={bt_err}"
+    );
+    let wait_pos = bt_err.find("waiting for node 2").expect("wait line");
+    let force_pos = bt_err.find("--force").expect("force after wait");
+    assert!(wait_pos < force_pos, "stderr={bt_err}");
+
+    backend.clear_scripts();
+    for _ in 0..5 {
+        backend.script_admin(Ok(Err(Rejected::Unsafe {
+            concerns: vec![Concern::TakesLastCopy { shards: 1 }],
+        })));
+    }
+    let t_remove = std::time::Instant::now();
+    let remove_timeout = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "1500ms",
+            "--json",
+            "node",
+            "remove",
+            "1",
+        ],
+        None,
+    )
+    .await;
+    let remove_elapsed = t_remove.elapsed();
+    assert_eq!(remove_timeout.status.code(), Some(1));
+    assert!(
+        remove_elapsed >= Duration::from_millis(1400) && remove_elapsed < Duration::from_secs(5),
+        "expected ~1.5s wait (1s + final 500ms retry), got {remove_elapsed:?}"
+    );
+    let rt_err = String::from_utf8_lossy(&remove_timeout.stderr);
+    assert_eq!(
+        rt_err
+            .lines()
+            .filter(|l| l.contains("waiting for node 2"))
+            .count(),
+        1,
+        "stderr={rt_err}"
+    );
+    assert!(rt_err.contains("still has not compared"), "stderr={rt_err}");
+    assert!(
+        !rt_err.contains("shard force-end"),
+        "must not suggest shard force-end while uncompared: {rt_err}"
+    );
+
+    // 4. Up node has compared and lacks records that up active target holds in a
+    //    recovered epoch -> returns at once without waiting, names node 2 getting
+    //    records again from others.
+    backend.set_registry_view(Some(build_view(
+        NodeState::Active,
+        true,
+        false,
+        true,
+        true,
+        true,
+        Phase::Recovered,
+    )));
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+    backend.clear_scripts();
+    backend.script_admin(Ok(Err(Rejected::Unsafe {
+        concerns: vec![Concern::TakesLastCopy { shards: 1 }],
+    })));
+    let lacking_remove = run_cli(
+        &["--server", &url, "--key", admin, "node", "remove", "1"],
+        None,
+    )
+    .await;
+    assert_eq!(lacking_remove.status.code(), Some(1));
+    let lr_err = String::from_utf8_lossy(&lacking_remove.stderr);
+    assert!(!lr_err.contains("waiting for"), "stderr={lr_err}");
+    assert!(
+        lr_err.contains("node 2")
+            && lr_err.contains("getting them again from others")
+            && lr_err.contains("takes a moment"),
+        "stderr={lr_err}"
+    );
+    assert!(
+        !lr_err.contains("shard force-end"),
+        "must not suggest shard force-end while another up node is copying: {lr_err}"
+    );
+
+    backend.script_admin(Ok(Err(Rejected::Unsafe {
+        concerns: vec![Concern::HidesLastCopy { shards: 1 }],
+    })));
+    let lacking_block = run_cli(
+        &["--server", &url, "--key", admin, "node", "block", "1"],
+        None,
+    )
+    .await;
+    assert_eq!(lacking_block.status.code(), Some(1));
+    let lb_err = String::from_utf8_lossy(&lacking_block.stderr);
+    assert!(!lb_err.contains("waiting for"), "stderr={lb_err}");
+    assert!(
+        lb_err.contains("node 2") && lb_err.contains("getting them again from others"),
+        "stderr={lb_err}"
+    );
+
+    // 4b. The three states where nobody can give node 2 its missing records:
+    //     (a) target is blocked or down, (b) target lacks the same records,
+    //     (c) epoch is still open. In all three, node remove does NOT claim
+    //     node 2 is getting them again and MUST show `autobus shard force-end`.
+    for (label, view, expect_drain_note) in [
+        (
+            "target blocked and down",
+            build_view(
+                NodeState::Blocked,
+                false,
+                false,
+                true,
+                true,
+                true,
+                Phase::Recovered,
+            ),
+            false,
+        ),
+        (
+            "target lacks same range",
+            build_view(
+                NodeState::Active,
+                true,
+                true,
+                true,
+                true,
+                true,
+                Phase::Recovered,
+            ),
+            false,
+        ),
+        (
+            "epoch still open",
+            build_view(
+                NodeState::Active,
+                true,
+                false,
+                true,
+                true,
+                true,
+                Phase::Open,
+            ),
+            true,
+        ),
+    ] {
+        backend.set_registry_view(Some(view));
+        grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+        backend.clear_scripts();
+        for _ in 0..2 {
+            backend.script_admin(Ok(Err(Rejected::Unsafe {
+                concerns: vec![Concern::TakesLastCopy { shards: 1 }],
+            })));
+        }
+        let rem = run_cli(
+            &["--server", &url, "--key", admin, "node", "remove", "1"],
+            None,
+        )
+        .await;
+        assert_eq!(rem.status.code(), Some(1), "case={label}");
+        let err = String::from_utf8_lossy(&rem.stderr);
+        assert!(
+            !err.contains("getting them again"),
+            "case={label} stderr={err}"
+        );
+        assert!(
+            err.contains("holds the only copy") && err.contains("autobus shard force-end"),
+            "case={label} stderr={err}"
+        );
+        if expect_drain_note {
+            assert!(
+                err.contains("draining node 1 ends the epoch"),
+                "case={label} stderr={err}"
+            );
+        }
+    }
+
+    // 4c. Stale bare last-copy refusal race (peer finished comparing between
+    //     the registry refusal and the view fetch): CLI asks once more
+    //     immediately and succeeds without showing --force or shard force-end.
+    backend.set_registry_view(Some(build_view(
+        NodeState::Active,
+        true,
+        false,
+        true,
+        true,
+        false,
+        Phase::Recovered,
+    )));
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+    backend.clear_scripts();
+    backend.script_admin(Ok(Err(Rejected::Unsafe {
+        concerns: vec![Concern::HidesLastCopy { shards: 1 }],
+    })));
+    backend.script_admin(Ok(Ok(Applied::Block { changed: Slot(33) })));
+    let race_block = run_cli(
+        &["--server", &url, "--key", admin, "node", "block", "1"],
+        None,
+    )
+    .await;
+    assert_eq!(
+        race_block.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&race_block.stderr)
+    );
+    let rb_err = String::from_utf8_lossy(&race_block.stderr);
+    assert!(
+        !rb_err.contains("waiting for") && !rb_err.contains("--force"),
+        "stderr={rb_err}"
+    );
+
+    backend.clear_scripts();
+    backend.script_admin(Ok(Err(Rejected::Unsafe {
+        concerns: vec![Concern::TakesLastCopy { shards: 1 }],
+    })));
+    backend.script_admin(Ok(Ok(Applied::Remove { changed: Slot(34) })));
+    let race_remove = run_cli(
+        &["--server", &url, "--key", admin, "node", "remove", "1"],
+        None,
+    )
+    .await;
+    assert_eq!(
+        race_remove.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&race_remove.stderr)
+    );
+    let rr_err = String::from_utf8_lossy(&race_remove.stderr);
+    assert!(
+        !rr_err.contains("waiting for") && !rr_err.contains("shard force-end"),
+        "stderr={rr_err}"
+    );
+
+    // 5. Genuine last copy (node 2 is down; confirmed on immediate re-ask):
+    //    keeps today's text and shard force-end hint.
+    backend.set_registry_view(Some(build_view(
+        NodeState::Active,
+        true,
+        false,
+        false,
+        true,
+        false,
+        Phase::Recovered,
+    )));
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+    backend.clear_scripts();
+    for _ in 0..2 {
+        backend.script_admin(Ok(Err(Rejected::Unsafe {
+            concerns: vec![Concern::TakesLastCopy { shards: 1 }],
+        })));
+    }
+    let genuine_remove = run_cli(
+        &["--server", &url, "--key", admin, "node", "remove", "1"],
+        None,
+    )
+    .await;
+    assert_eq!(genuine_remove.status.code(), Some(1));
+    let gr_err = String::from_utf8_lossy(&genuine_remove.stderr);
+    assert!(
+        gr_err.contains("holds the only copy") && gr_err.contains("autobus shard force-end"),
+        "stderr={gr_err}"
+    );
+
     handle.shutdown();
     task.await.expect("stopped");
 }
