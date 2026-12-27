@@ -19,7 +19,7 @@ use autobus_core::position::Position;
 use autobus_core::queue::QueueName;
 use autobus_core::record::{Record, RecordFields};
 use autobus_core::registry::{
-    Command, CommitReport, DurableReport, EpochView, Phase, RegistryView, window_over_ms,
+    Command, CommitReport, DurableReport, EpochView, Phase, RegistryView, ShardView, window_over_ms,
 };
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{Commit, Lag, Refusal, Reply, Request, Stop, Store, StoreAnswer};
@@ -114,6 +114,14 @@ pub enum IdReadiness {
     /// are loaded with [`Sequencer::load_ids`], publishes with a message ID
     /// wait a full window from the moment every earlier epoch is recovered.
     Incomplete,
+}
+
+// Whether the record at `position` is in a loss that the registry shows.
+fn is_lost(shard: &ShardView, position: Position) -> bool {
+    let epoch = shard.epoch(position.epoch_key(shard.shard));
+    let decision = epoch.and_then(|epoch| epoch.decision.as_ref());
+    let mut losses = decision.iter().flat_map(|decision| &decision.losses);
+    losses.any(|loss| loss.contains(position.offset()))
 }
 
 // A hold of the registry on message IDs, as this sequencer honours it. Two
@@ -557,7 +565,10 @@ impl Sequencer {
         let ids_ready = self.ids_ready(now);
         if let Some(msg_id) = publish.msg_id.as_ref().filter(|_| ids_ready) {
             let id_key = (publish.queue.clone(), msg_id.clone());
-            match self.ids.get(&id_key) {
+            // One whose record was declared lost after the history was read is
+            // free again: nothing is left that this could be a repetition of.
+            let known = self.ids.get(&id_key);
+            match known.filter(|entry| !is_lost(shard, entry.position)) {
                 Some(entry) if matches!(entry.state, IdState::Pending) => {
                     // The retry joins the append in flight and learns its
                     // outcome with it.
@@ -1304,6 +1315,8 @@ impl Sequencer {
 
 #[cfg(test)]
 mod tests {
+    use autobus_core::id::Epoch;
+    use autobus_core::range::{LossRange, OffsetRange};
     use autobus_core::registry::{Decision, IdHold, WriteCap};
 
     use super::*;
@@ -3323,5 +3336,80 @@ mod tests {
         out.clear();
         stored(&mut seq, at(504), 1, 2, &mut out);
         assert_eq!(stores(&out), [(1, vec![3], 2)]);
+    }
+
+    #[test]
+    fn an_id_is_free_once_its_record_is_declared_lost() {
+        let (n1, n2) = (incarnation(1, 5), incarnation(2, 11));
+        let ended = |version, losses| {
+            let mut epoch = epoch_view(1, n1, &[n1], 8, Phase::Recovered);
+            epoch.recovered = Some(Slot(10));
+            epoch.decision = Some(Decision {
+                decided_at: Slot(9),
+                version,
+                end: offset(5),
+                losses,
+                sources: Vec::new(),
+                retained_bytes: None,
+            });
+            epoch
+        };
+        let current = epoch_view(2, n2, &[n2], 12, Phase::Open);
+        let at_time = |applied, epoch, ms, hold| {
+            let mut view = (*view(applied, vec![epoch, current.clone()])).clone();
+            view.time_ms = ms;
+            let mut shard = (*view.shards[0]).clone();
+            shard.id_hold = hold;
+            view.shards[0] = Arc::new(shard);
+            Arc::new(view)
+        };
+        let window_ms = 120_000;
+        let begun = at_time(12, ended(0, Vec::new()), 10_000, None);
+        let (limits, ids) = (Limits::default(), IdReadiness::Incomplete);
+        let mut sequencer = Sequencer::new(&current, n2, begun, limits, ids, at(10_000));
+        // The history is read 3 s after the registry has declared one of its
+        // records lost, and before this node hears of that. So the ID is known
+        // for longer than the hold lasts.
+        let place = |n| Position::new(generation(), Epoch::FIRST, offset(n)).expect("a position");
+        let known = [("m4", 4), ("m5", 5)];
+        let known = known.map(|(id, n)| (queue("orders"), Bytes::from(id), place(n), window_ms));
+        assert!(sequencer.load_ids(known, at(13_000)));
+        let loss = OffsetRange::new(offset(5), offset(5)).expect("a range");
+        let lost = || ended(1, vec![LossRange::bounded(loss)]);
+        let hold = Some(IdHold {
+            since: Slot(13),
+            base_ms: Some(10_000),
+            window_ms,
+        });
+        let mut out = Vec::new();
+        sequencer.on_view(at(13_000), at_time(13, lost(), 13_000, hold), &mut out);
+        assert!(!sequencer.ids_ready(at(13_000)));
+        let over = 10_000 + window_over_ms(window_ms);
+        sequencer.on_view(at(over), at_time(14, lost(), over, hold), &mut out);
+        assert!(sequencer.ids_ready(at(over)));
+
+        let mut again = |token, id: &'static str| {
+            let publish = Publish {
+                queue: queue("orders"),
+                msg_id: Some(Bytes::from(id)),
+                headers: Bytes::new(),
+                payload: Bytes::from_static(b"again"),
+                expected_generation: None,
+                min_dedup_ms: None,
+            };
+            let mut out = Vec::new();
+            sequencer.publish(at(over), 1_800_000_000_000, token, publish, &mut out);
+            out.into_iter().find_map(|output| match output {
+                Output::Ack { result, .. } => Some(result),
+                _ => None,
+            })
+        };
+        let kept = PublishAck {
+            shard: key(0, 1).shard,
+            position: place(4),
+            duplicate: true,
+        };
+        assert_eq!(again(1, "m4"), Some(Ok(kept)));
+        assert_eq!(again(2, "m5"), None, "it is on its way as a new record");
     }
 }
