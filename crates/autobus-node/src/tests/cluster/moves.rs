@@ -473,6 +473,57 @@ fn after_a_stop_of_all_nodes_shards_are_back_at_once_and_go_to_a_late_one_unnoti
     }
 }
 
+/// One node is dead for good, so whoever of the others stops takes every shard
+/// with it. A record arrives when its store is closed already and nobody knows
+/// yet that it stops. The sequencer reseats because of it, and that must not
+/// keep the shard waiting once the node is there again.
+#[test]
+fn a_record_during_the_stop_of_a_node_does_not_keep_its_shard_closed() {
+    let mut cluster = Cluster::with(4, Settings::default());
+    cluster.strict = true;
+    let names = one_queue_per_shard();
+    let all_open = |cluster: &Cluster| names.iter().all(|name| cluster.current(name).is_some());
+    cluster.crash(4);
+    let is_missed = |cluster: &Cluster| !cluster.view().nodes[&NodeId(4)].up;
+    cluster.pass_until(1_000, 60_000, "a word of the dead node", is_missed);
+    cluster.pass(1_000);
+    assert!(all_open(&cluster));
+    for node in 1..=3 {
+        let elsewhere = |name: &&String| cluster.sequencer(name) != Some(node);
+        let name = names.iter().find(elsewhere).expect("three sequence");
+        let sequencer = cluster.sequencer(name).expect("an epoch");
+        let epoch = cluster.current(name);
+
+        // What the node proposes is on its way for a moment.
+        cluster.strict = false;
+        let others = (1..=3).filter(|other| *other != node).map(NodeId);
+        cluster.log.borrow_mut().served = Some(others.collect());
+        cluster.core(node).stop();
+        cluster.submit(sequencer, name, None);
+        cluster.settle();
+        assert!(cluster.view().nodes[&NodeId(node)].up);
+        assert!(cluster.current(name) > epoch, "it was not reseated");
+        cluster.strict = true;
+        // It waits for the seals of what it had, but not for ever.
+        for _ in 0..6 {
+            cluster.pass(1_000);
+        }
+        cluster.stop(node);
+        assert!(names.iter().all(|name| cluster.current(name).is_none()));
+
+        cluster.pass(1_000);
+        cluster.start(node);
+        assert!(all_open(&cluster), "after a restart of {node}");
+        // The next one follows before the reseat is forgotten.
+        for _ in 0..10 {
+            cluster.pass(1_000);
+        }
+        for name in &names {
+            assert!(cluster.publish(node, name, None).is_ok(), "{name}");
+        }
+    }
+}
+
 #[test]
 fn shards_come_back_by_a_rebalance_and_leave_a_node_that_stores_no_more() {
     let mut cluster = Cluster::strict(4);

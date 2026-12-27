@@ -774,8 +774,11 @@ impl State {
     /// Creates the next epoch of a shard that has no open one, if placement
     /// and the epoch space allow.
     fn assign(&mut self, slot: Slot, id: ShardId, leave: Option<NodeId>) -> Option<EpochKey> {
-        if self.placement_is_held() && !self.has_its_seats_back(id) {
-            return None;
+        if self.placement_is_held() {
+            if !self.has_its_seats_back(id) {
+                return None;
+            }
+            self.forget_who_is_gone(id);
         }
         let seats = self.seats(id, Cause::Handoff, leave)?;
         let epoch = self.successor(slot, id, &seats)?;
@@ -890,19 +893,39 @@ impl State {
     /// have it again. It would get it after a wait as well, whoever else is
     /// back by then, so there is nothing to wait for. A node that timed out on
     /// the shard lately would not: it gets a seat only if nobody else is there.
+    ///
+    /// That only counts against the process that timed out. It is noted by the
+    /// reseat of an open epoch, and an epoch closes at the latest when one of
+    /// its nodes starts again. So a node that runs as another process than in
+    /// the last epoch started after everything that was noted.
     fn has_its_seats_back(&self, id: ShardId) -> bool {
         let exclusions = &self.shards[id.0 as usize].exclusions;
-        let is_back = |node: NodeId, role: Roles| {
-            let known = self.nodes.get(&node);
-            known.is_some_and(|known| known.is_eligible(role)) && !exclusions.contains_key(&node)
+        let is_back = |seat: Incarnation, role: Roles| {
+            let known = self.nodes.get(&seat.node);
+            let is_slow =
+                exclusions.contains_key(&seat.node) && self.incarnation(seat.node) == Some(seat);
+            known.is_some_and(|known| known.is_eligible(role)) && !is_slow
         };
         self.last_epoch(id).is_some_and(|last| {
-            let mut members = last.members.iter().map(|member| member.replica.node);
+            let mut members = last.members.iter().map(|member| member.replica);
             last.key.generation == self.generation()
                 && last.members.len() == usize::from(self.cluster.settings.replication)
-                && is_back(last.sequencer.node, Roles::SEQUENCER)
-                && members.all(|node| is_back(node, Roles::STORAGE))
+                && is_back(last.sequencer, Roles::SEQUENCER)
+                && members.all(|seat| is_back(seat, Roles::STORAGE))
         })
+    }
+
+    /// Takes the nodes of the last epoch off the list of those that timed out
+    /// on the shard, which [has its seats back](Self::has_its_seats_back). They
+    /// would lose these to others otherwise, and once the next epoch has begun
+    /// nobody can tell any more that another process was meant.
+    fn forget_who_is_gone(&mut self, id: ShardId) {
+        let shard = &mut self.shards[id.0 as usize];
+        let Some(last) = shard.epochs.last() else {
+            return;
+        };
+        let has_seat = |node| last.sequencer.node == node || last.member(node).is_some();
+        shard.exclusions.retain(|node, _| !has_seat(*node));
     }
 
     /// Has placement wait if there is no assignment left. The first nodes
