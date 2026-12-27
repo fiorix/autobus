@@ -34,10 +34,21 @@ pub(crate) fn take(reader: &mut Reader<'_>) -> Result<u64, DecodeError> {
     Err(DecodeError::InvalidValue("packed number"))
 }
 
+/// How many bytes `put` takes for this.
+pub(crate) fn len(value: u64) -> usize {
+    let bits = u64::BITS - (value | 1).leading_zeros();
+    bits.div_ceil(7) as usize
+}
+
 /// How far `to` is from `from`, which mostly is a little ahead of it.
 pub(crate) fn put_step(bytes: &mut Vec<u8>, from: u64, to: u64) {
+    put(bytes, step(from, to));
+}
+
+/// What `put_step` puts.
+pub(crate) fn step(from: u64, to: u64) -> u64 {
     let step = to.wrapping_sub(from) as i64;
-    put(bytes, (step << 1 ^ step >> 63) as u64);
+    (step << 1 ^ step >> 63) as u64
 }
 
 pub(crate) fn take_step(reader: &mut Reader<'_>, from: u64) -> Result<u64, DecodeError> {

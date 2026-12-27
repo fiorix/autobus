@@ -10,7 +10,7 @@ use crate::batch::Batch;
 use crate::block::{self, Address, Bad, Decoded, Header, Keyed, Listed};
 use crate::blocks::{Blocks, Placed};
 use crate::inspect::Trouble;
-use crate::io::{Device, Reads, finish, invalid, step};
+use crate::io::{AlignedBuf, Device, Reads, finish, invalid, step};
 use crate::journal::{Entry, Journal, State, Status};
 use crate::kept::Kept;
 use crate::pins::{self, File, Files, Update, Window};
@@ -247,6 +247,8 @@ impl Partitions {
             });
         let mut rest = flush.batch.iter().peekable();
         let is_crowded = flush.commits.len() > block::MAX_EPOCHS;
+        // For one block after the other.
+        let mut buf = AlignedBuf::default();
         while rest.peek().is_some() {
             let mut size = block::ENVELOPE;
             let mut records: Vec<&Keyed> = Vec::new();
@@ -287,7 +289,7 @@ impl Partitions {
                 offset: self.offset,
                 len: 0,
             };
-            let block = block::encode(
+            let block = block::lay_out(
                 d.home(),
                 addr,
                 flush.estimate,
@@ -296,11 +298,12 @@ impl Partitions {
                 stamp,
                 d.alignment(),
             );
+            buf.refill(block.len(), d.alignment(), |out| block.write(out))?;
             let path = data_path(self.part);
             let ranges = block.header.epochs.iter();
             let ranges = ranges.map(|(key, of)| (*key, of.span.last()));
             self.changed.entry(self.part).or_default().holds(ranges);
-            let end = self.offset + block.bytes.len() as u64;
+            let end = self.offset + block.len() as u64;
             if end > self.allocated {
                 let target = end
                     .checked_next_multiple_of(self.config.allocation_step)
@@ -323,7 +326,9 @@ impl Partitions {
                 d.sync_dir(true)?;
             }
             step().await;
-            d.write(&path, self.offset, &block.bytes)?;
+            let (free, written) = d.write_all(&path, self.offset, buf);
+            buf = free;
+            written?;
             self.offset = end;
             self.seq += 1;
             ends.insert(self.part, end);
