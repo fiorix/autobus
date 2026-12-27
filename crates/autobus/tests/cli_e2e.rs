@@ -1608,7 +1608,7 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
     );
     let info: ClusterInfoResponse = serde_json::from_slice(&info_out.stdout).expect("info json");
     assert_eq!(info.cluster_id, cluster.to_string());
-    assert_eq!(info.voters, vec![1]);
+    assert_eq!(info.voter_replicas, vec![1]);
     assert_eq!(info.node_count, 4);
 
     let mut nl_rebound = (*backend.registry_view_snapshot().expect("view")).clone();
@@ -1680,7 +1680,7 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
         String::from_utf8_lossy(&pr_out.stderr)
     );
     let pr: NodePromoteResponse = serde_json::from_slice(&pr_out.stdout).expect("promote json");
-    assert_eq!(pr.voters, vec![1, 2, 3]);
+    assert_eq!(pr.voter_replicas, vec![1, 2, 3]);
 
     // Refusal printed on stderr with non-zero exit code.
     backend.script_admin(Ok(Err(Rejected::ChangePending)));
@@ -8631,7 +8631,7 @@ async fn ops_cli_commands_text_json_dry_run_concerns_force_listings_and_exit_cod
     let pr: NodePromoteResponse = serde_json::from_slice(&prom_real.stdout).expect("json");
     assert!(!pr.dry_run);
     assert_eq!(pr.expect, 30);
-    assert_eq!(pr.voters, vec![1, 2, 3, 4]);
+    assert_eq!(pr.voter_replicas, vec![1, 2, 3, 4]);
 
     // While a voter change is pending, a READ-only key gets exit 4 on cancel-voters.
     let reader_cancel = run_cli(
@@ -8774,7 +8774,7 @@ async fn ops_cli_commands_text_json_dry_run_concerns_force_listings_and_exit_cod
     assert!(!demj.dry_run);
     assert_eq!(demj.node, 3);
     assert_eq!(demj.expect, 30);
-    assert_eq!(demj.voters, vec![1, 2]);
+    assert_eq!(demj.voter_replicas, vec![1, 2]);
 
     {
         let mut v = (*backend.registry_view_snapshot().expect("view")).clone();
@@ -8790,7 +8790,7 @@ async fn ops_cli_commands_text_json_dry_run_concerns_force_listings_and_exit_cod
     assert!(
         String::from_utf8(demote_text.stdout)
             .expect("utf8")
-            .contains("voters: 1,2")
+            .contains("voter_replicas: 1,2")
     );
 
     // 6. `config set`: all 20 flags -> multi-concern refusal (Replication + ShorterRetention),
@@ -10953,7 +10953,7 @@ async fn cli_queue_list_and_info_text_json_paging_uncounted_errors_and_retries()
     assert_eq!(parsed_list.queues.len(), 2);
     assert_eq!(parsed_list.queues[0].queue, "alpha.q");
     assert_eq!(parsed_list.queues[1].queue, "zeta.q");
-    assert_eq!(parsed_list.next_after, None);
+    assert_eq!(parsed_list.next_cursor, None);
     assert_eq!(parsed_list.uncounted, 9);
     let lj_stderr = String::from_utf8_lossy(&list_json.stderr);
     assert!(
@@ -11031,7 +11031,7 @@ async fn cli_queue_list_and_info_text_json_paging_uncounted_errors_and_retries()
     let cut_resp: QueueListResponse = serde_json::from_slice(&cut_out.stdout).expect("cut json");
     assert_eq!(cut_resp.queues.len(), 6);
     assert_eq!(cut_resp.queues[0].queue, "alpha.q");
-    assert_eq!(cut_resp.next_after, None);
+    assert_eq!(cut_resp.next_cursor, None);
     assert!(cut_out.stderr.is_empty());
     backend.set_max_payload(1 << 20);
 
@@ -13255,15 +13255,15 @@ async fn cli_cluster_upgrade_finalize_and_node_binary_versions() {
     assert_eq!(rbv["current_version"], 1);
     assert_eq!(rbv["target_version"], 1);
     let rbn = rbv["nodes"].as_array().expect("nodes");
-    assert_eq!(rbn[0]["node"], 1);
+    assert_eq!(rbn[0]["node_id"], 1);
     assert_eq!(rbn[0]["blocking"], false);
-    assert_eq!(rbn[1]["node"], 2);
+    assert_eq!(rbn[1]["node_id"], 2);
     assert_eq!(rbn[1]["blocking"], true);
-    assert_eq!(rbn[2]["node"], 3);
+    assert_eq!(rbn[2]["node_id"], 3);
     assert_eq!(rbn[2]["blocking"], true);
-    assert_eq!(rbn[3]["node"], 4);
+    assert_eq!(rbn[3]["node_id"], 4);
     assert_eq!(rbn[3]["blocking"], false);
-    assert_eq!(rbn[4]["node"], 5);
+    assert_eq!(rbn[4]["node_id"], 5);
     assert_eq!(rbn[4]["blocking"], false);
 
     // Scenario 2: all counting nodes support 2 (blocked/removed stay on v1 / unbooted).
@@ -15215,7 +15215,7 @@ async fn cli_json_outputs_match_pinned_v1_fields() {
             "max_dedup_window_ms": 120000,
             "configured_slot": 1,
             "elected_slot": 1,
-            "voters": [1],
+            "voter_replicas": [1],
             "voter_nodes": [1],
             "settings": {
                 "replication": 1,
@@ -15365,7 +15365,7 @@ async fn cli_json_outputs_match_pinned_v1_fields() {
                     "replicas": ["22222222222222222222222222222222:1:11"],
                     "retained_epochs": 2,
                     "unresolved_count": 0,
-                    "high_water": 2,
+                    "highest_epoch": 2,
                     "store_gate": 8,
                     "id_ready": true,
                     "stalled": false,
@@ -15388,7 +15388,7 @@ async fn cli_json_outputs_match_pinned_v1_fields() {
             "shard": 0,
             "current_generation": "22222222222222222222222222222222",
             "current_epoch": 2,
-            "high_water": 2,
+            "highest_epoch": 2,
             "trim_hold": {
                 "reason": "no_mark",
                 "retention_ms": 60000,

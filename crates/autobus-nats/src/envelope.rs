@@ -1246,13 +1246,13 @@ mod tests {
 
         assert_eq!(concerns[3].kind, "replication");
         assert!(concerns[3].forceable);
-        assert_eq!(concerns[3].now, Some(3));
+        assert_eq!(concerns[3].current, Some(3));
         assert!(concerns[3].description.contains('3'));
         assert!(concerns[3].description.contains("force"));
 
         assert_eq!(concerns[4].kind, "shorter_retention");
         assert!(concerns[4].forceable);
-        assert_eq!(concerns[4].now_ms, Some(86_400_000));
+        assert_eq!(concerns[4].current_ms, Some(86_400_000));
         assert!(concerns[4].description.contains("86400000"));
         assert!(concerns[4].description.contains("force"));
 

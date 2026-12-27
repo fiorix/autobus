@@ -520,13 +520,13 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
     assert_eq!(info.applied_slot, 50);
     assert_eq!(info.registry_time_ms, 90_000);
     assert_eq!(info.shard_count, 4);
-    assert_eq!(info.voters, vec![1, 2, 3]);
+    assert_eq!(info.voter_replicas, vec![1, 2, 3]);
     assert_eq!(info.voter_nodes, vec![1, 2, 3]);
     assert_eq!(info.node_count, 6);
     assert_eq!(info.active_tokens, 5);
     let vc = info.voter_change.expect("pending voter change");
     assert_eq!(vc.requested_slot, 45);
-    assert_eq!(vc.voters, vec![1, 2, 5]);
+    assert_eq!(vc.voter_replicas, vec![1, 2, 5]);
     assert_eq!(vc.effective_slot, None);
 
     // 4. $AB.API.NODE.LIST paginates cleanly by explicit limit.
@@ -793,7 +793,7 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
         .expect("promote ok");
     assert!(!promoted.dry_run);
     assert_eq!(promoted.expect, 35);
-    assert_eq!(promoted.voters, vec![1, 2, 3, 4, 5]);
+    assert_eq!(promoted.voter_replicas, vec![1, 2, 3, 4, 5]);
     let cmds = backend.recorded_admin_commands();
     assert_eq!(cmds.len(), 1);
     assert_eq!(
@@ -3105,7 +3105,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
         backend.set_registry_view(Some(Arc::new(cur)));
     }
     // While recovery_takeover_timeout_ms has not elapsed (10 s < 15 s),
-    // SHARD.INFO reports unheld_search_remaining_s = Some(5).
+    // SHARD.INFO reports unheld_search_remaining_ms = Some(5_000).
     let s1_early = admin_client
         .shard_info(ShardId(1))
         .await
@@ -3114,7 +3114,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
         s1_early.epochs[0].unheld_repair_ranges,
         vec![OffsetRangeInfo { first: 5, last: 5 }]
     );
-    assert_eq!(s1_early.epochs[0].unheld_search_remaining_s, Some(5));
+    assert_eq!(s1_early.epochs[0].unheld_search_remaining_ms, Some(5_000));
     assert_eq!(s1_early.epochs[0].unheld_down_nodes, vec![3, 4]);
 
     // After the wait (15 s >= 15 s), search wait clears while down member 3 and
@@ -3128,7 +3128,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
         .shard_info(ShardId(1))
         .await
         .expect("s1 down info");
-    assert_eq!(s1_down.epochs[0].unheld_search_remaining_s, None);
+    assert_eq!(s1_down.epochs[0].unheld_search_remaining_ms, None);
     assert_eq!(s1_down.epochs[0].unheld_down_nodes, vec![3, 4]);
 
     let unheld_review_req = ShardForceEndRequest {
@@ -3173,7 +3173,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
         s1_info.epochs[0].unheld_repair_ranges,
         vec![OffsetRangeInfo { first: 5, last: 5 }]
     );
-    assert_eq!(s1_info.epochs[0].unheld_search_remaining_s, None);
+    assert_eq!(s1_info.epochs[0].unheld_search_remaining_ms, None);
     assert!(s1_info.epochs[0].unheld_down_nodes.is_empty());
     let s_list = admin_client
         .shard_list(&ShardListRequest::default())
@@ -3787,7 +3787,7 @@ async fn ops_endpoints_enforce_permissions_expect_dry_run_concerns_and_all_setti
             assert!(matches!(
                 client
                     .cancel_voters(&ClusterCancelVotersRequest {
-                        requested: None,
+                        requested_slot: None,
                         dry_run,
                     })
                     .await,
@@ -4147,7 +4147,7 @@ async fn ops_endpoints_enforce_permissions_expect_dry_run_concerns_and_all_setti
         .expect("dry promote");
     assert!(dry_promote.dry_run);
     assert_eq!(dry_promote.expect, 30);
-    assert_eq!(dry_promote.voters, vec![1, 2, 3, 4]);
+    assert_eq!(dry_promote.voter_replicas, vec![1, 2, 3, 4]);
     assert!(backend.recorded_admin_commands().is_empty());
     assert!(
         read_client
@@ -4169,7 +4169,7 @@ async fn ops_endpoints_enforce_permissions_expect_dry_run_concerns_and_all_setti
         .expect("real promote");
     assert!(!real_promote.dry_run);
     assert_eq!(real_promote.expect, 30);
-    assert_eq!(real_promote.voters, vec![1, 2, 3, 4]);
+    assert_eq!(real_promote.voter_replicas, vec![1, 2, 3, 4]);
     let change_info = read_client
         .cluster_info()
         .await
@@ -4185,7 +4185,7 @@ async fn ops_endpoints_enforce_permissions_expect_dry_run_concerns_and_all_setti
     assert!(matches!(
         admin_client
             .cancel_voters(&ClusterCancelVotersRequest {
-                requested: Some(1),
+                requested_slot: Some(1),
                 dry_run: true,
             })
             .await,
@@ -4196,16 +4196,16 @@ async fn ops_endpoints_enforce_permissions_expect_dry_run_concerns_and_all_setti
     ));
     backend.clear_rehearse_commands();
 
-    // dry_run CANCEL_VOTERS with omitted requested reads change_slot and does not mutate view.
+    // dry_run CANCEL_VOTERS with omitted requested_slot reads change_slot and does not mutate view.
     let dry_cancel = admin_client
         .cancel_voters(&ClusterCancelVotersRequest {
-            requested: None,
+            requested_slot: None,
             dry_run: true,
         })
         .await
         .expect("dry cancel");
     assert!(dry_cancel.dry_run);
-    assert_eq!(dry_cancel.requested, change_slot);
+    assert_eq!(dry_cancel.requested_slot, change_slot);
     assert!(backend.recorded_admin_commands().is_empty());
     assert!(
         !read_client
@@ -4221,13 +4221,13 @@ async fn ops_endpoints_enforce_permissions_expect_dry_run_concerns_and_all_setti
     // Real CANCEL_VOTERS sets cancelled = true in INFO.
     let real_cancel = admin_client
         .cancel_voters(&ClusterCancelVotersRequest {
-            requested: None,
+            requested_slot: None,
             dry_run: false,
         })
         .await
         .expect("real cancel");
     assert!(!real_cancel.dry_run);
-    assert_eq!(real_cancel.requested, change_slot);
+    assert_eq!(real_cancel.requested_slot, change_slot);
     assert!(
         read_client
             .cluster_info()
@@ -4291,7 +4291,7 @@ async fn ops_endpoints_enforce_permissions_expect_dry_run_concerns_and_all_setti
     assert!(dry_demote.dry_run);
     assert_eq!(dry_demote.node, 3);
     assert_eq!(dry_demote.expect, 30);
-    assert_eq!(dry_demote.voters, vec![1, 2]);
+    assert_eq!(dry_demote.voter_replicas, vec![1, 2]);
     assert!(backend.recorded_admin_commands().is_empty());
     backend.clear_rehearse_commands();
 
@@ -4306,7 +4306,7 @@ async fn ops_endpoints_enforce_permissions_expect_dry_run_concerns_and_all_setti
     assert!(!real_demote.dry_run);
     assert_eq!(real_demote.node, 3);
     assert_eq!(real_demote.expect, 30);
-    assert_eq!(real_demote.voters, vec![1, 2]);
+    assert_eq!(real_demote.voter_replicas, vec![1, 2]);
     backend.clear_admin_commands();
 
     // 6. CONFIG.SET: Concern::Replication + Concern::ShorterRetention, every one of
@@ -4355,10 +4355,10 @@ async fn ops_endpoints_enforce_permissions_expect_dry_run_concerns_and_all_setti
         assert_eq!(concerns.len(), 2);
         assert_eq!(concerns[0].kind, "replication");
         assert!(concerns[0].forceable);
-        assert_eq!(concerns[0].now, Some(3));
+        assert_eq!(concerns[0].current, Some(3));
         assert_eq!(concerns[1].kind, "shorter_retention");
         assert!(concerns[1].forceable);
-        assert_eq!(concerns[1].now_ms, Some(default_retention));
+        assert_eq!(concerns[1].current_ms, Some(default_retention));
         assert!(env.error.description.contains('3'));
         assert!(
             env.error
@@ -6737,7 +6737,7 @@ async fn fresh_view_permissions_govern_every_view_backed_api_subject() {
         assert_403(
             client
                 .cancel_voters(&ClusterCancelVotersRequest {
-                    requested: None,
+                    requested_slot: None,
                     dry_run: false,
                 })
                 .await,
@@ -7174,30 +7174,30 @@ async fn queue_info_and_list_edge_covers_pages_empty_middle_cutting_permissions_
         .await
         .expect("page 1");
     assert_eq!(p1.queues.len(), 2);
-    assert_eq!(p1.next_after.as_deref(), Some("b.two"));
+    assert_eq!(p1.next_cursor.as_deref(), Some("b.two"));
     assert_eq!(p1.uncounted, 1);
 
     let p2 = read_client
         .queue_list(&QueueListRequest {
-            after: p1.next_after.clone(),
+            after: p1.next_cursor.clone(),
             limit: Some(10),
         })
         .await
         .expect("page 2 empty middle");
     assert!(p2.queues.is_empty());
-    assert_eq!(p2.next_after.as_deref(), Some("m.empty-middle"));
+    assert_eq!(p2.next_cursor.as_deref(), Some("m.empty-middle"));
     assert_eq!(p2.uncounted, 3);
 
     let p3 = read_client
         .queue_list(&QueueListRequest {
-            after: p2.next_after.clone(),
+            after: p2.next_cursor.clone(),
             limit: Some(10),
         })
         .await
         .expect("page 3 final");
     assert_eq!(p3.queues.len(), 1);
     assert_eq!(p3.queues[0].queue, "z.last");
-    assert_eq!(p3.next_after, None);
+    assert_eq!(p3.next_cursor, None);
     assert_eq!(p3.uncounted, 4);
 
     let log = backend.queues_log();
@@ -7235,15 +7235,15 @@ async fn queue_info_and_list_edge_covers_pages_empty_middle_cutting_permissions_
             .expect("cut page");
         page_count += 1;
         assert!(!page.queues.is_empty());
-        if let Some(ref next) = page.next_after {
+        if let Some(ref next) = page.next_cursor {
             assert_eq!(
                 next,
                 &page.queues.last().expect("last").queue,
-                "cut page must set next_after to last kept queue"
+                "cut page must set next_cursor to last kept queue"
             );
         }
         seen.extend(page.queues.into_iter().map(|e| e.queue));
-        after = page.next_after;
+        after = page.next_cursor;
         if after.is_none() {
             break;
         }
