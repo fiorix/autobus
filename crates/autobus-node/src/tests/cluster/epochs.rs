@@ -1290,8 +1290,11 @@ fn a_forced_end_does_not_give_up_a_member_that_came_back() {
     }
 }
 
-#[test]
-fn a_repaired_copy_outside_the_members_outlives_the_loss_of_all_of_theirs() {
+// A cluster in which all nodes are down. The members of the first epoch of
+// "orders" had both of its records and lost them. One node outside, the last
+// of what is returned, has a copy of the second, and nothing on record tells
+// of it. The end of the epoch is fixed.
+fn only_copy_is_outside() -> (Cluster, [u64; 3], u64) {
     let mut cluster = Cluster::strict(6);
     let members = cluster.copies("orders");
     let [old, away, slow] = members;
@@ -1321,16 +1324,11 @@ fn a_repaired_copy_outside_the_members_outlives_the_loss_of_all_of_theirs() {
     assert_eq!(epoch.phase, Phase::Decided);
     assert_eq!(epoch.decision.as_ref().map(|d| d.end.get()), Some(2));
     assert!(epoch.locations.is_empty());
-    let on_disk = |cluster: &Cluster, token| -> Vec<u64> {
-        let nodes = cluster.nodes();
-        nodes
-            .filter(|node| cluster.on_disk(*node, token).is_some())
-            .collect()
-    };
     let mut everywhere = members.to_vec();
     everywhere.sort_unstable();
-    assert_eq!(on_disk(&cluster, 1), everywhere);
-    let spare: Vec<u64> = on_disk(&cluster, 2)
+    assert_eq!(cluster.disks_with(1), everywhere);
+    let spare: Vec<u64> = cluster
+        .disks_with(2)
         .into_iter()
         .filter(|node| !members.contains(node))
         .collect();
@@ -1347,25 +1345,31 @@ fn a_repaired_copy_outside_the_members_outlives_the_loss_of_all_of_theirs() {
         cluster.damage(node, 2);
     }
     assert_eq!(
-        (on_disk(&cluster, 1), on_disk(&cluster, 2)),
+        (cluster.disks_with(1), cluster.disks_with(2)),
         (vec![], spare.clone())
     );
+    (cluster, members, spare[0])
+}
+
+#[test]
+fn a_repaired_copy_outside_the_members_outlives_the_loss_of_all_of_theirs() {
+    let (mut cluster, [old, away, slow], spare) = only_copy_is_outside();
     // The one with the copy comes back once two of the members have said what
     // they lack.
-    let late = [slow, spare[0]];
+    let late = [slow, spare];
     for node in cluster.nodes().filter(|node| !late.contains(node)) {
         cluster.start(node);
     }
     cluster.seconds(10);
     assert_eq!(cluster.shown(2).phase, Phase::Decided);
-    cluster.start(spare[0]);
+    cluster.start(spare);
     cluster.seconds(5);
     // The second record is found there and copied back. Nobody has the
     // first, and nobody but an operator may say that it is lost.
     let epoch = cluster.shown(2);
     assert_eq!(epoch.phase, Phase::Recovered);
-    let copies = BTreeSet::from_iter(on_disk(&cluster, 2));
-    assert_eq!(copies, BTreeSet::from([old, away, spare[0]]));
+    let copies = BTreeSet::from_iter(cluster.disks_with(2));
+    assert_eq!(copies, BTreeSet::from([old, away, spare]));
     cluster.start(slow);
     cluster.seconds(1);
     cluster.core(2).read(1, orders_from(ReadStart::Oldest, 0));
@@ -1418,6 +1422,48 @@ fn a_repaired_copy_outside_the_members_outlives_the_loss_of_all_of_theirs() {
     cluster.pass(1);
     let acked = cluster.publish(next, "orders", Some("one"));
     assert!(matches!(acked, Ok((_, 1, false))), "{acked:?}");
+}
+
+#[test]
+fn what_the_members_lost_is_on_record_whoever_ends_the_epoch() {
+    let (mut cluster, members, _) = only_copy_is_outside();
+    // No node has another make a copy, so whoever hears the members does not
+    // get to the end. Somebody else steps in, whom they told nothing.
+    cluster.lost.insert("Repair");
+    let before = cluster.log.borrow().registry.steps().len();
+    for node in cluster.nodes() {
+        cluster.start(node);
+    }
+    cluster.seconds(10);
+    let epoch = cluster.shown(2);
+    assert_eq!(epoch.phase, Phase::Recovered);
+    let (mut heard_by, mut ended_by) = (BTreeSet::new(), BTreeSet::new());
+    for step in &cluster.log.borrow().registry.steps()[before..] {
+        for landed in &step.landed {
+            for command in &landed.commands {
+                match command {
+                    Command::Fenced { key, .. } if *key == epoch.key => {
+                        heard_by.insert(landed.node);
+                    }
+                    Command::Recovered { key, .. } if *key == epoch.key => {
+                        ended_by.insert(landed.node);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert_eq!((heard_by.len(), ended_by.len()), (1, 1));
+    assert_ne!(heard_by, ended_by);
+    // All members said that they lost the first record, so an operator can
+    // declare it lost and gives up none of them.
+    let first = Offset::new(1).expect("an offset");
+    let range = OffsetRange::new(first, first).expect("a range");
+    let lost = cluster.admin(2, declare_lost(&epoch, range, Vec::new()));
+    let Ok(Applied::ForceEnd { version: 1, losses }) = &lost else {
+        panic!("{lost:?}, members {members:?}");
+    };
+    assert_eq!(losses.first(), Some(&LossRange::bounded(range)));
 }
 
 // An epoch that ended at 2 on the word of its sequencer, which alone has
@@ -2546,6 +2592,12 @@ impl Cluster {
         }
         told.retain(|_, commands| !commands.is_empty());
         told
+    }
+
+    // The nodes that have the record `token` on their disk.
+    fn disks_with(&self, token: u64) -> Vec<u64> {
+        let has = |node: &u64| self.on_disk(*node, token).is_some();
+        self.nodes().filter(has).collect()
     }
 
     // The epochs of which `node` was a member and that were recovered while it
