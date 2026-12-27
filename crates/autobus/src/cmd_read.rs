@@ -4,13 +4,13 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
-use autobus_core::ingress::{Gap, GapKind, GapReason};
+use autobus_core::ingress::GapKind;
 use autobus_core::position::Cursor;
 use autobus_core::queue::QueueName;
 use autobus_nats::envelope::{ERR_CODE_INVALID_CURSOR, ERR_CODE_INVALID_REQUEST};
 use autobus_nats::{
-    Client, ClientConfig, ClientError, EdgeLimits, ReadRequestPayload, VerifiedBatch, VerifiedItem,
-    VerifiedRecord,
+    Client, ClientConfig, ClientError, EdgeLimits, ReadRequestPayload, VerifiedBatch, VerifiedGap,
+    VerifiedItem, VerifiedRecord,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -122,13 +122,13 @@ struct JsonlRecord<'a> {
 }
 
 #[derive(Serialize)]
-struct JsonlGap {
+struct JsonlGap<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
     gap: &'static str,
     next_after: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<&'static str>,
+    reason: Option<&'a str>,
 }
 
 /// Persistent signal listeners installed once before entering the follow loop
@@ -472,7 +472,7 @@ pub async fn run(global: &GlobalOpts, args: ReadArgs) -> u8 {
         }
 
         // Determine if --fail-on-gap stops inside this verified batch.
-        let mut fail_gap_at: Option<(usize, Gap)> = None;
+        let mut fail_gap_at: Option<(usize, VerifiedGap)> = None;
         if args.fail_on_gap {
             if batch.items.is_empty() {
                 // Disarm --skip-gap once we observe a verified gap-free batch
@@ -488,7 +488,7 @@ pub async fn run(global: &GlobalOpts, args: ReadArgs) -> u8 {
                             if skip_leading_gaps {
                                 continue;
                             }
-                            fail_gap_at = Some((idx, *gap));
+                            fail_gap_at = Some((idx, gap.clone()));
                             break;
                         }
                     }
@@ -899,14 +899,12 @@ fn emit_record(
     }
 }
 
-fn emit_gap(stdout: &mut impl Write, gap: &Gap, format: OutputFormat) -> io::Result<()> {
+fn emit_gap(stdout: &mut impl Write, gap: &VerifiedGap, format: OutputFormat) -> io::Result<()> {
     let kind_str = match gap.kind {
         GapKind::Loss => "loss",
         GapKind::Trimmed => "trimmed",
     };
-    let reason_str = gap.reason.map(|r| match r {
-        GapReason::ClusterRecovery => "cluster_recovery",
-    });
+    let reason_str = gap.reason.as_deref();
 
     match format {
         OutputFormat::Raw => {
@@ -937,15 +935,15 @@ fn emit_gap(stdout: &mut impl Write, gap: &Gap, format: OutputFormat) -> io::Res
     }
 }
 
-fn report_gap_stderr(gap: &Gap) {
+fn report_gap_stderr(gap: &VerifiedGap) {
     let kind_str = match gap.kind {
         GapKind::Loss => "loss",
         GapKind::Trimmed => "trimmed",
     };
-    match gap.reason {
-        Some(GapReason::ClusterRecovery) => {
+    match gap.reason.as_deref() {
+        Some(reason) => {
             eprintln!(
-                "autobus read: gap ({kind_str}, reason=cluster_recovery) next_after={}",
+                "autobus read: gap ({kind_str}, reason={reason}) next_after={}",
                 gap.next_after
             );
         }
@@ -955,5 +953,40 @@ fn report_gap_stderr(gap: &Gap) {
                 gap.next_after
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use autobus_core::id::{Epoch, GenerationId, Offset};
+
+    use super::*;
+
+    #[test]
+    fn emit_gap_preserves_unknown_reason_in_jsonl_and_pretty() {
+        let gap = VerifiedGap {
+            kind: GapKind::Loss,
+            next_after: Cursor::At {
+                generation: GenerationId([0xaa; 16]),
+                epoch: Epoch::FIRST,
+                offset: Offset::new(7).expect("offset"),
+            },
+            reason: Some("future_reason_v2".to_owned()),
+        };
+
+        let mut jsonl = Vec::new();
+        emit_gap(&mut jsonl, &gap, OutputFormat::Jsonl).expect("jsonl");
+        let parsed: serde_json::Value = serde_json::from_slice(&jsonl).expect("valid json");
+        assert_eq!(parsed["type"], "gap");
+        assert_eq!(parsed["gap"], "loss");
+        assert_eq!(parsed["reason"], "future_reason_v2");
+
+        let mut pretty = Vec::new();
+        emit_gap(&mut pretty, &gap, OutputFormat::Pretty).expect("pretty");
+        let pretty_str = String::from_utf8(pretty).expect("utf8");
+        assert!(
+            pretty_str.contains("[GAP loss reason=future_reason_v2]"),
+            "pretty={pretty_str}"
+        );
     }
 }

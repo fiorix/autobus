@@ -14955,3 +14955,443 @@ async fn cli_node_block_and_remove_wait_for_compare_and_report_lacking() {
     handle.shutdown();
     task.await.expect("stopped");
 }
+
+#[tokio::test]
+async fn cli_json_outputs_match_pinned_v1_fields() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use autobus_core::id::{EpochKey, Incarnation, NodeId, ReplicaId, ShardId, Slot};
+    use autobus_core::ingress::QueueInfo;
+    use autobus_core::range::OffsetRange;
+    use autobus_core::registry::{
+        BinaryVersion, ClusterView, Decision, EpochView, Lacking, Location, NodeState, NodeView,
+        Phase, RegistryView, Settings, ShardView,
+    };
+    use serde_json::Value;
+
+    fn check_json_superset(actual: &Value, expected: &Value, path: &str) -> Result<(), String> {
+        match (actual, expected) {
+            (Value::Object(act), Value::Object(exp)) => {
+                for (key, exp_val) in exp {
+                    let child_path = format!("{path}.{key}");
+                    let Some(act_val) = act.get(key) else {
+                        return Err(format!(
+                            "missing or renamed CLI --json field {child_path}: keep v1 field names or bump version"
+                        ));
+                    };
+                    check_json_superset(act_val, exp_val, &child_path)?;
+                }
+                Ok(())
+            }
+            (Value::Array(act), Value::Array(exp)) => {
+                if act.len() != exp.len() {
+                    return Err(format!(
+                        "JSON array length changed at {path}: got {}, pinned {}",
+                        act.len(),
+                        exp.len()
+                    ));
+                }
+                for (idx, (a, e)) in act.iter().zip(exp.iter()).enumerate() {
+                    check_json_superset(a, e, &format!("{path}[{idx}]"))?;
+                }
+                Ok(())
+            }
+            (a, e) if a == e => Ok(()),
+            (a, e) => Err(format!("JSON value changed at {path}: got {a}, pinned {e}")),
+        }
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0xaa; 16]);
+    let gen_id = GenerationId([0x22; 16]);
+    let backend = StubBackend::new(cluster, gen_id);
+    let admin_seed = NKeySeed::generate_user();
+    let admin_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
+    let admin = admin_path.to_str().expect("utf8");
+
+    let off = |v: u64| Offset::new(v).expect("offset");
+    let range = |a: u64, b: u64| OffsetRange::new(off(a), off(b)).expect("range");
+    let inc = |node: u64, slot: u64| Incarnation {
+        generation: gen_id,
+        node: NodeId(node),
+        boot_slot: Slot(slot),
+    };
+
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        NodeView {
+            replica: ReplicaId(1),
+            key: autobus_core::id::NodeKey([0x01; 32]),
+            url: "wss://n1.example.com:7422".into(),
+            zone: Some("zone-a".into()),
+            roles: autobus_core::id::Roles::ALL,
+            weight: 1,
+            state: NodeState::Active,
+            changed: Slot(10),
+            up: true,
+            boot: Some(Slot(11)),
+            stopped: false,
+            compared: true,
+            binary: Some(BinaryVersion {
+                name: "0.1.0".into(),
+                max_cluster: 1,
+            }),
+            ..plain_node(1)
+        },
+    );
+
+    let k0_e1 = EpochKey {
+        generation: gen_id,
+        shard: ShardId(0),
+        epoch: Epoch::FIRST,
+    };
+    let k0_e2 = EpochKey {
+        generation: gen_id,
+        shard: ShardId(0),
+        epoch: Epoch::new(2).expect("e2"),
+    };
+    let locs = vec![Location {
+        node: NodeId(1),
+        range: range(1, 20),
+    }];
+    let s0 = Arc::new(ShardView {
+        shard: ShardId(0),
+        current: Some(k0_e2),
+        epochs: vec![
+            Arc::new(EpochView {
+                created: Slot(1),
+                superseded: Some(Slot(5)),
+                phase: Phase::Recovered,
+                last_transition_ms: 10_000,
+                fenced: vec![NodeId(1)],
+                committed_prefix: off(20),
+                durable: vec![off(20)],
+                decision: Some(Decision {
+                    decided_at: Slot(6),
+                    version: 0,
+                    end: off(20),
+                    losses: Vec::new(),
+                    sources: locs.clone(),
+                    retained_bytes: Some(500),
+                }),
+                stopped: true,
+                recovered: Some(Slot(7)),
+                locations: locs,
+                lacking: vec![Lacking {
+                    node: NodeId(1),
+                    ranges: vec![range(3, 4)],
+                    at: Slot(9),
+                }],
+                ..plain_epoch(k0_e1, inc(1, 11), vec![inc(1, 11)])
+            }),
+            Arc::new(EpochView {
+                created: Slot(8),
+                phase: Phase::Open,
+                last_transition_ms: 20_000,
+                committed_prefix: off(5),
+                durable: vec![off(5)],
+                ..plain_epoch(k0_e2, inc(1, 11), vec![inc(1, 11)])
+            }),
+        ],
+        high_water: Some(Epoch::new(2).expect("e2")),
+        trim: None,
+        earlier_trims: Vec::new(),
+        trim_ms: 0,
+        marks: Vec::new(),
+        store_gate: Some(Slot(8)),
+        write_cap: None,
+        id_hold: None,
+    });
+
+    backend.set_registry_view(Some(Arc::new(RegistryView {
+        applied: Slot(30),
+        time_ms: 50_000,
+        tick_seq: 4,
+        cluster: Arc::new(ClusterView {
+            cluster_id: cluster,
+            cluster_version: 1,
+            generations: vec![gen_id],
+            begins: vec![Slot(0)],
+            destroyed: BTreeSet::new(),
+            admins_only: false,
+            shard_count: 1,
+            max_payload: 1_048_576,
+            max_dedup_window_ms: 120_000,
+            settings: Settings {
+                replication: 1,
+                ..Settings::default()
+            },
+            configured: Slot(1),
+            voters: vec![ReplicaId(1)],
+            elected: Slot(1),
+            change: None,
+            rebalance: None,
+        }),
+        nodes: Arc::new(nodes),
+        keys: Arc::new(BTreeMap::new()),
+        tokens: Arc::new(BTreeMap::new()),
+        shards: vec![s0],
+    })));
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+    backend.script_queue_info(Ok(QueueInfo {
+        first: Some(Position::new(gen_id, Epoch::FIRST, off(1)).expect("p1")),
+        last: Some(Position::new(gen_id, Epoch::FIRST, off(20)).expect("p2")),
+        records: 20,
+        uncounted: 0,
+    }));
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    let run_json = |subargs: &[&'static str]| {
+        let mut args = vec!["--server", url.as_str(), "--key", admin, "--json"];
+        args.extend_from_slice(subargs);
+        async move {
+            let out = run_cli(&args, None).await;
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "args={args:?} stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice::<Value>(&out.stdout).expect("valid json stdout")
+        }
+    };
+
+    // 1. autobus --json info
+    let info_json = run_json(&["info"]).await;
+    let pinned_info: Value = serde_json::from_str(
+        r#"{
+            "cluster_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "cluster_version": 1,
+            "active_generation": "22222222222222222222222222222222",
+            "generations": ["22222222222222222222222222222222"],
+            "applied_slot": 30,
+            "registry_time_ms": 50000,
+            "tick_seq": 4,
+            "shard_count": 1,
+            "max_payload": 1048576,
+            "max_dedup_window_ms": 120000,
+            "configured_slot": 1,
+            "elected_slot": 1,
+            "voters": [1],
+            "voter_nodes": [1],
+            "settings": {
+                "replication": 1,
+                "retention_ms": 259200000,
+                "dedup_window_ms": 120000
+            },
+            "moves": {
+                "waiting": 0,
+                "running": 0,
+                "stalled": 0,
+                "unresolved": 0,
+                "blocked": 0,
+                "may_start": 8,
+                "has_place": true
+            },
+            "node_count": 1,
+            "active_tokens": 0,
+            "admins_only": false
+        }"#,
+    )
+    .expect("pinned info");
+    check_json_superset(&info_json, &pinned_info, "cli.info").expect("cli info schema");
+
+    // 2. autobus --json node list
+    let nl_json = run_json(&["node", "list"]).await;
+    let pinned_nl: Value = serde_json::from_str(
+        r#"{
+            "applied_slot": 30,
+            "nodes": [
+                {
+                    "node_id": 1,
+                    "replica_id": 1,
+                    "key": "0101010101010101010101010101010101010101010101010101010101010101",
+                    "url": "wss://n1.example.com:7422",
+                    "zone": "zone-a",
+                    "roles": ["storage", "sequencer"],
+                    "weight": 1,
+                    "state": "active",
+                    "changed_slot": 10,
+                    "full": false,
+                    "draining": false,
+                    "shards_to_give_up": 0,
+                    "up": true,
+                    "boot_slot": 11,
+                    "binary_version": "0.1.0",
+                    "max_cluster_version": 1,
+                    "stopped": false,
+                    "compared": true,
+                    "lacking_epochs": 1,
+                    "voter": true,
+                    "suspected_by": [],
+                    "destroyed": false
+                }
+            ]
+        }"#,
+    )
+    .expect("pinned node list");
+    check_json_superset(&nl_json, &pinned_nl, "cli.node_list").expect("cli node list schema");
+
+    // 3. autobus --json node info 1
+    let ni_json = run_json(&["node", "info", "1"]).await;
+    let pinned_ni: Value = serde_json::from_str(
+        r#"{
+            "applied_slot": 30,
+            "node_id": 1,
+            "replica_id": 1,
+            "key": "0101010101010101010101010101010101010101010101010101010101010101",
+            "url": "wss://n1.example.com:7422",
+            "zone": "zone-a",
+            "roles": ["storage", "sequencer"],
+            "weight": 1,
+            "state": "active",
+            "changed_slot": 10,
+            "full": false,
+            "draining": false,
+            "shards_to_give_up": 0,
+            "up": true,
+            "boot_slot": 11,
+            "binary_version": "0.1.0",
+            "max_cluster_version": 1,
+            "stopped": false,
+            "compared": true,
+            "lacking_epochs": 1,
+            "voter": true,
+            "suspected_by": [],
+            "destroyed": false,
+            "sequencer_shards": 1,
+            "replica_shards": 1
+        }"#,
+    )
+    .expect("pinned node info");
+    check_json_superset(&ni_json, &pinned_ni, "cli.node_info").expect("cli node info schema");
+
+    // 4. autobus --json shard list
+    let sl_json = run_json(&["shard", "list"]).await;
+    let pinned_sl: Value = serde_json::from_str(
+        r#"{
+            "applied_slot": 30,
+            "registry_time_ms": 50000,
+            "shards": [
+                {
+                    "shard": 0,
+                    "current_generation": "22222222222222222222222222222222",
+                    "current_epoch": 2,
+                    "phase": "open",
+                    "sequencer": "22222222222222222222222222222222:1:11",
+                    "replicas": ["22222222222222222222222222222222:1:11"],
+                    "retained_epochs": 2,
+                    "unresolved_count": 0,
+                    "high_water": 2,
+                    "store_gate": 8,
+                    "id_ready": true,
+                    "stalled": false,
+                    "has_to_move": false,
+                    "blocked_on": [],
+                    "retained_bytes": 500
+                }
+            ]
+        }"#,
+    )
+    .expect("pinned shard list");
+    check_json_superset(&sl_json, &pinned_sl, "cli.shard_list").expect("cli shard list schema");
+
+    // 5. autobus --json shard info 0
+    let si_json = run_json(&["shard", "info", "0"]).await;
+    let pinned_si: Value = serde_json::from_str(
+        r#"{
+            "applied_slot": 30,
+            "registry_time_ms": 50000,
+            "shard": 0,
+            "current_generation": "22222222222222222222222222222222",
+            "current_epoch": 2,
+            "high_water": 2,
+            "trim_hold": {
+                "reason": "no_mark",
+                "retention_ms": 259200000
+            },
+            "store_gate": 8,
+            "id_ready": true,
+            "stalled": false,
+            "has_to_move": false,
+            "epochs": [
+                {
+                    "generation": "22222222222222222222222222222222",
+                    "shard": 0,
+                    "epoch": 1,
+                    "phase": "recovered",
+                    "sequencer": "22222222222222222222222222222222:1:11",
+                    "replicas": ["22222222222222222222222222222222:1:11"],
+                    "dedup_window_ms": 120000,
+                    "created_slot": 1,
+                    "floor": 0,
+                    "superseded_slot": 5,
+                    "last_transition_ms": 10000,
+                    "fenced": [1],
+                    "committed_prefix": 20,
+                    "durable": [
+                        {
+                            "node_id": 1,
+                            "incarnation": "22222222222222222222222222222222:1:11",
+                            "offset": 20
+                        }
+                    ],
+                    "durable_prefix": 20,
+                    "repair_from": 20,
+                    "repair_ranges": [],
+                    "stopped": true,
+                    "recovered_slot": 7,
+                    "decision": {
+                        "decided_at_slot": 6,
+                        "version": 0,
+                        "end": 20,
+                        "losses": [],
+                        "sources": [{"node_id": 1, "first": 1, "last": 20}],
+                        "retained_bytes": 500
+                    },
+                    "locations": [{"node_id": 1, "first": 1, "last": 20}],
+                    "lacking": [
+                        {
+                            "node_id": 1,
+                            "ranges": [{"first": 3, "last": 4}],
+                            "at_slot": 9
+                        }
+                    ],
+                    "blocked_on": []
+                },
+                {
+                    "generation": "22222222222222222222222222222222",
+                    "shard": 0,
+                    "epoch": 2,
+                    "phase": "open",
+                    "committed_prefix": 5,
+                    "durable_prefix": 5,
+                    "repair_from": 5,
+                    "stopped": false
+                }
+            ]
+        }"#,
+    )
+    .expect("pinned shard info");
+    check_json_superset(&si_json, &pinned_si, "cli.shard_info").expect("cli shard info schema");
+
+    // 6. autobus --json queue info orders
+    let qi_json = run_json(&["queue", "info", "orders"]).await;
+    let pinned_qi: Value = serde_json::from_str(
+        r#"{
+            "queue": "orders",
+            "first": "22222222222222222222222222222222:1:1",
+            "last": "22222222222222222222222222222222:1:20",
+            "records": 20,
+            "uncounted": 0
+        }"#,
+    )
+    .expect("pinned queue info");
+    check_json_superset(&qi_json, &pinned_qi, "cli.queue_info").expect("cli queue info schema");
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autobus_core::id::{ClusterId, Epoch, GenerationId, Offset, Permissions};
-use autobus_core::ingress::{Gap, GapKind, GapReason, PublishError, ReadError};
+use autobus_core::ingress::{Gap, GapKind, PublishError, ReadError};
 use autobus_core::position::{Cursor, Position};
 use autobus_core::queue::QueueName;
 use autobus_nats::envelope::{
@@ -433,7 +433,7 @@ async fn publish_read_follow_gaps_errors_and_high_epoch_round_trip() {
         matches!(&full.items[1], VerifiedItem::Gap(g) if g.kind == GapKind::Loss && g.reason.is_none())
     );
     assert!(
-        matches!(&full.items[2], VerifiedItem::Gap(g) if g.reason == Some(GapReason::ClusterRecovery))
+        matches!(&full.items[2], VerifiedItem::Gap(g) if g.reason.as_deref() == Some("cluster_recovery"))
     );
     assert!(matches!(&full.items[3], VerifiedItem::Record(r) if r.payload == b"second-gen"[..]));
 

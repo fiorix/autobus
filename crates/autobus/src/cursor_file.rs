@@ -11,6 +11,11 @@ use serde::{Deserialize, Serialize};
 
 const CURSOR_FILE_VERSION: u32 = 1;
 
+#[derive(Deserialize)]
+struct CursorFileVersion {
+    version: u32,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct CursorFileData {
     version: u32,
@@ -56,16 +61,19 @@ pub fn load_cursor_file(
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(CursorFileError::Io(err)),
     };
-    let data: CursorFileData = serde_json::from_str(&raw).map_err(|e| {
+    let header: CursorFileVersion = serde_json::from_str(&raw).map_err(|e| {
         CursorFileError::Invalid(format!("invalid cursor file {}: {e}", path.display()))
     })?;
-    if data.version != CURSOR_FILE_VERSION {
+    if header.version != CURSOR_FILE_VERSION {
         return Err(CursorFileError::Invalid(format!(
-            "unsupported cursor file version {} in {}",
-            data.version,
+            "unsupported cursor file version {} in {} (expected {CURSOR_FILE_VERSION})",
+            header.version,
             path.display()
         )));
     }
+    let data: CursorFileData = serde_json::from_str(&raw).map_err(|e| {
+        CursorFileError::Invalid(format!("invalid cursor file {}: {e}", path.display()))
+    })?;
     if data.queue != expected_queue.as_str() {
         return Err(CursorFileError::Invalid(format!(
             "cursor file {} belongs to queue {:?}, not {:?}",
@@ -209,5 +217,39 @@ mod tests {
         // No leftover temp files.
         let count = fs::read_dir(dir.path()).expect("dir").count();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn unsupported_version_is_named_before_parsing_remaining_fields() {
+        let dir = tempdir().expect("tempdir");
+        let queue = QueueName::new("orders").expect("valid");
+
+        // Future version with missing v1 fields and new fields names version 2,
+        // never "missing field".
+        let v2_path = dir.path().join("v2.cursor");
+        fs::write(&v2_path, r#"{"version":2,"future_field":"hello"}"#).expect("write v2");
+        let err2 = load_cursor_file(&v2_path, "c1", &queue)
+            .expect_err("v2 cursor must be rejected")
+            .to_string();
+        assert!(
+            err2.contains("unsupported cursor file version 2"),
+            "err={err2}"
+        );
+        assert!(!err2.contains("missing field"), "err={err2}");
+
+        // Future version with incompatible field types still names version 9.
+        let v9_path = dir.path().join("v9.cursor");
+        fs::write(
+            &v9_path,
+            r#"{"version":9,"cluster_id":123,"queue":["a"],"cursor":{"v":9}}"#,
+        )
+        .expect("write v9");
+        let err9 = load_cursor_file(&v9_path, "c1", &queue)
+            .expect_err("v9 cursor must be rejected")
+            .to_string();
+        assert!(
+            err9.contains("unsupported cursor file version 9"),
+            "err={err9}"
+        );
     }
 }

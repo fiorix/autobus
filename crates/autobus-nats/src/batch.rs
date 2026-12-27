@@ -7,7 +7,7 @@
 use std::cmp::Ordering;
 use std::fmt;
 
-use autobus_core::ingress::{Gap, GapKind, GapReason};
+use autobus_core::ingress::GapKind;
 use autobus_core::position::{Cursor, Position};
 use autobus_core::queue::QueueName;
 use bytes::Bytes;
@@ -36,13 +36,32 @@ pub struct VerifiedRecord {
     pub payload: Bytes,
 }
 
+/// One verified gap received in a read batch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerifiedGap {
+    /// Why the stretch was not delivered (`Loss` or `Trimmed`).
+    pub kind: GapKind,
+    /// Cursor that resumes after the gap.
+    pub next_after: Cursor,
+    /// Wire `Autobus-Gap-Reason` value, if present (known or unknown future
+    /// reasons are passed on verbatim).
+    pub reason: Option<String>,
+}
+
+impl VerifiedGap {
+    /// Returns `true` when this gap carries the `cluster_recovery` reason.
+    pub fn is_cluster_recovery(&self) -> bool {
+        self.reason.as_deref() == Some("cluster_recovery")
+    }
+}
+
 /// One verified item of a read batch, in delivery order.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum VerifiedItem {
     /// A queue record.
     Record(VerifiedRecord),
-    /// A gap (`loss` or `trimmed`, optionally `cluster_recovery`).
-    Gap(Gap),
+    /// A gap (`loss` or `trimmed`, with optional reason).
+    Gap(VerifiedGap),
 }
 
 /// A complete, verified read batch ready to be emitted and checkpointed.
@@ -306,17 +325,9 @@ impl BatchVerifier {
                     let next_after: Cursor = next_str.parse().map_err(|_| {
                         BatchVerifyError::Malformed("invalid gap Autobus-Next-After".into())
                     })?;
-                    let reason = match parsed.get(HDR_GAP_REASON) {
-                        None => None,
-                        Some("cluster_recovery") => Some(GapReason::ClusterRecovery),
-                        Some(other) => {
-                            return Err(BatchVerifyError::Malformed(format!(
-                                "unknown Autobus-Gap-Reason {other:?}"
-                            )));
-                        }
-                    };
+                    let reason = parsed.get(HDR_GAP_REASON).map(str::to_owned);
 
-                    if reason == Some(GapReason::ClusterRecovery) {
+                    if reason.as_deref() == Some("cluster_recovery") {
                         if kind != GapKind::Loss {
                             return Err(BatchVerifyError::Malformed(
                                 "cluster_recovery gap must have kind loss".into(),
@@ -352,7 +363,7 @@ impl BatchVerifier {
 
                     self.total_bytes = new_total;
                     self.current_cursor = Some(next_after);
-                    self.items.push(VerifiedItem::Gap(Gap {
+                    self.items.push(VerifiedItem::Gap(VerifiedGap {
                         kind,
                         next_after,
                         reason,
@@ -469,6 +480,7 @@ fn is_delivery_header(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use autobus_core::id::{Epoch, GenerationId, Offset};
+    use autobus_core::ingress::{Gap, GapReason};
     use autobus_core::record::{Record, RecordFields};
 
     use super::*;
@@ -640,5 +652,85 @@ mod tests {
                 actual: "_INBOX.old".into(),
             })
         );
+    }
+
+    #[test]
+    fn unknown_gap_reason_passes_through_while_unknown_kind_is_refused() {
+        let g = gen_id(0x33);
+        let inbox = "_INBOX.gap";
+        let queue = QueueName::new("orders").expect("valid");
+        let after1 = Cursor::At {
+            generation: g,
+            epoch: Epoch::new(1).expect("epoch"),
+            offset: Offset::new(15).expect("offset"),
+        };
+        let after2 = Cursor::At {
+            generation: g,
+            epoch: Epoch::new(1).expect("epoch"),
+            offset: Offset::new(20).expect("offset"),
+        };
+        let eob_cursor = Cursor::At {
+            generation: g,
+            epoch: Epoch::new(1).expect("epoch"),
+            offset: Offset::new(25).expect("offset"),
+        };
+
+        let make_raw_gap = |kind: &str, next: Cursor, reason: Option<&str>| {
+            let mut hdr =
+                format!("NATS/1.0\r\nAutobus-Gap: {kind}\r\nAutobus-Next-After: {next}\r\n");
+            if let Some(r) = reason {
+                hdr.push_str(&format!("Autobus-Gap-Reason: {r}\r\n"));
+            }
+            hdr.push_str("\r\n");
+            ServerOp::Hmsg {
+                subject: inbox.to_owned(),
+                sid: "1".into(),
+                reply: None,
+                headers: Bytes::from(hdr),
+                payload: Bytes::new(),
+            }
+        };
+
+        let mut v = BatchVerifier::new(inbox.into(), queue.clone(), None, 10, 1024 * 1024);
+        assert_eq!(v.push(make_record_op(inbox, g, 1, 10)), Ok(None));
+        assert_eq!(
+            v.push(make_raw_gap("loss", after1, Some("future_reason_v2"))),
+            Ok(None)
+        );
+        assert_eq!(
+            v.push(make_raw_gap("trimmed", after2, Some("retention_tier"))),
+            Ok(None)
+        );
+        assert_eq!(v.push(make_record_op(inbox, g, 1, 25)), Ok(None));
+        let batch = v
+            .push(make_eob_op(inbox, eob_cursor, 4))
+            .expect("unknown gap reasons must not break reading")
+            .expect("complete");
+        assert_eq!(
+            batch.items[1],
+            VerifiedItem::Gap(VerifiedGap {
+                kind: GapKind::Loss,
+                next_after: after1,
+                reason: Some("future_reason_v2".to_owned()),
+            })
+        );
+        assert_eq!(
+            batch.items[2],
+            VerifiedItem::Gap(VerifiedGap {
+                kind: GapKind::Trimmed,
+                next_after: after2,
+                reason: Some("retention_tier".to_owned()),
+            })
+        );
+
+        // An unknown gap KIND is still refused as malformed.
+        let mut v_bad = BatchVerifier::new(inbox.into(), queue, None, 10, 1024 * 1024);
+        let err = v_bad
+            .push(make_raw_gap("future_kind", after1, None))
+            .expect_err("unknown gap kind must be refused");
+        assert!(matches!(
+            err,
+            BatchVerifyError::Malformed(ref msg) if msg.contains("future_kind")
+        ));
     }
 }

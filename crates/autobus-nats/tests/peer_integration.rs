@@ -4988,3 +4988,283 @@ async fn inbound_preboot_copy_does_not_displace_booted_peer_until_new_boot_appli
     n2_preboot.stop().await;
     n1.stop().await;
 }
+
+#[tokio::test]
+async fn client_and_join_hello_ignore_trailing_bytes_and_name_incompatible_versions() {
+    use autobus_nats::peer::HandshakeReject;
+    use autobus_nats::peer::proto::{
+        LOCAL_CAPABILITIES, ProbeHello, ServerAuthAck, ServerHandshakeMsg, TranscriptInput,
+        WIRE_VERSION_MAX, WIRE_VERSION_MIN, build_link_transcript,
+    };
+
+    let cluster = ClusterId([0x71; 16]);
+    let gen_id = GenerationId([0x72; 16]);
+    let s1 = NodeSigner::generate();
+    let s2 = NodeSigner::generate();
+    let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let a1 = l1.local_addr().expect("addr");
+    let ws_url = format!("ws://{a1}/_autobus/peer");
+
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        node_view(
+            1,
+            s1.node_key(),
+            format!("ws://{a1}"),
+            NodeState::Active,
+            Some(Slot(1)),
+        ),
+    );
+    nodes.insert(
+        NodeId(2),
+        node_view(
+            2,
+            s2.node_key(),
+            "ws://127.0.0.1:1".into(),
+            NodeState::Active,
+            Some(Slot(2)),
+        ),
+    );
+    let view = build_view(cluster, gen_id, Slot(10), nodes);
+    let backend = StubBackend::new(cluster, gen_id);
+    backend.set_registry_view(Some(Arc::clone(&view)));
+    let peer_cfg = PeerConfig::new(
+        s1,
+        Arc::clone(&view),
+        PeerId {
+            node: NodeId(1),
+            boot: Some(Slot(1)),
+        },
+    );
+    let n1 = spawn_peer_node(l1, backend, EdgeLimits::default(), peer_cfg).await;
+
+    let trailing = [0x2a, 0x00, 0x01, 0x02];
+
+    // 1. ClientHello with compatible version range [10, 11] plus trailing bytes
+    //    from a newer version completes the full authenticated link handshake.
+    {
+        let (mut ws, _) = connect_async(&ws_url).await.expect("ws connect");
+        let dialer_nonce = [0x11u8; 32];
+        let hello = ClientHello {
+            min_version: WIRE_VERSION_MIN,
+            max_version: WIRE_VERSION_MAX + 1,
+            capabilities: LOCAL_CAPABILITIES,
+            cluster_id: cluster,
+            recovery_generation: gen_id,
+            node: NodeId(2),
+            boot_slot: Some(Slot(2)),
+            nonce: dialer_nonce,
+            dialed_url: ws_url.clone(),
+            class: LinkClass::Control,
+            registry_slot: Slot(10),
+        };
+        let mut bytes = ConnectHello::Link(hello).to_bytes();
+        bytes.extend_from_slice(&trailing);
+        ws.send(Message::Binary(bytes.into()))
+            .await
+            .expect("send ClientHello+trailing");
+
+        let reply = match tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .expect("reply timeout")
+            .expect("reply frame")
+            .expect("reply ok")
+        {
+            Message::Binary(b) => b,
+            other => panic!("expected binary ServerHandshakeMsg, got {other:?}"),
+        };
+        let ServerHandshakeMsg::Hello(sh) =
+            ServerHandshakeMsg::from_slice(&reply).expect("decode ServerHandshakeMsg")
+        else {
+            panic!("expected ServerHandshakeMsg::Hello");
+        };
+        assert_eq!(sh.version, WIRE_VERSION_MAX);
+
+        let transcript = build_link_transcript(&TranscriptInput {
+            cluster_id: cluster,
+            recovery_generation: gen_id,
+            version: sh.version,
+            capabilities: sh.capabilities,
+            dialer_node: NodeId(2),
+            acceptor_node: sh.node,
+            dialer_boot: Some(Slot(2)),
+            acceptor_boot: sh.boot_slot,
+            dialer_nonce: &dialer_nonce,
+            acceptor_nonce: &sh.nonce,
+            dialed_url: &ws_url,
+            class: LinkClass::Control,
+            dialer_slot: Slot(10),
+            acceptor_slot: sh.registry_slot,
+            role: HandshakeRole::Dialer,
+        });
+        let sig = s2.sign(&transcript).expect("sign");
+        ws.send(Message::Binary(
+            ClientAuth { signature: sig }.to_bytes().into(),
+        ))
+        .await
+        .expect("send ClientAuth");
+
+        let ack_raw = match tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .expect("ack timeout")
+            .expect("ack frame")
+            .expect("ack ok")
+        {
+            Message::Binary(b) => b,
+            other => panic!("expected binary ServerAuthAck, got {other:?}"),
+        };
+        assert_eq!(
+            ServerAuthAck::from_slice(&ack_raw).expect("decode ack"),
+            ServerAuthAck::Ok
+        );
+    }
+
+    // 2. ClientHello with incompatible version range [11, 12] plus trailing bytes
+    //    is refused with IncompatibleVersion naming 10..=10, NOT Protocol(trailing bytes).
+    {
+        let (mut ws, _) = connect_async(&ws_url).await.expect("ws connect");
+        let hello = ClientHello {
+            min_version: WIRE_VERSION_MAX + 1,
+            max_version: WIRE_VERSION_MAX + 2,
+            capabilities: LOCAL_CAPABILITIES,
+            cluster_id: cluster,
+            recovery_generation: gen_id,
+            node: NodeId(2),
+            boot_slot: Some(Slot(2)),
+            nonce: [0x22u8; 32],
+            dialed_url: ws_url.clone(),
+            class: LinkClass::Control,
+            registry_slot: Slot(10),
+        };
+        let mut bytes = ConnectHello::Link(hello).to_bytes();
+        bytes.extend_from_slice(&trailing);
+        ws.send(Message::Binary(bytes.into()))
+            .await
+            .expect("send incompatible ClientHello+trailing");
+
+        let reply = match tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .expect("reply timeout")
+            .expect("reply frame")
+            .expect("reply ok")
+        {
+            Message::Binary(b) => b,
+            other => panic!("expected binary ServerHandshakeMsg, got {other:?}"),
+        };
+        let msg = ServerHandshakeMsg::from_slice(&reply).expect("decode ServerHandshakeMsg");
+        assert_eq!(
+            msg,
+            ServerHandshakeMsg::Reject(HandshakeReject::IncompatibleVersion {
+                local_min: WIRE_VERSION_MIN,
+                local_max: WIRE_VERSION_MAX,
+            })
+        );
+        let ServerHandshakeMsg::Reject(rej) = msg else {
+            unreachable!()
+        };
+        assert!(
+            rej.to_string()
+                .contains(&format!("{WIRE_VERSION_MIN}..={WIRE_VERSION_MAX}")),
+            "display={rej}"
+        );
+    }
+
+    // 3. JoinHello with compatible version range [10, 11] plus trailing bytes
+    //    receives JoinServerHello::Challenge at version 10.
+    {
+        let joiner = NodeSigner::generate();
+        let (mut ws, _) = connect_async(&ws_url).await.expect("ws connect");
+        let join = JoinHello {
+            min_version: WIRE_VERSION_MIN,
+            max_version: WIRE_VERSION_MAX + 1,
+            key: joiner.node_key(),
+            nonce: [0x33u8; 32],
+            dialed_url: ws_url.clone(),
+        };
+        let mut bytes = ConnectHello::Join(join).to_bytes();
+        bytes.extend_from_slice(&trailing);
+        ws.send(Message::Binary(bytes.into()))
+            .await
+            .expect("send JoinHello+trailing");
+
+        let reply = match tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .expect("reply timeout")
+            .expect("reply frame")
+            .expect("reply ok")
+        {
+            Message::Binary(b) => b,
+            other => panic!("expected binary JoinServerHello, got {other:?}"),
+        };
+        assert!(matches!(
+            JoinServerHello::from_slice(&reply).expect("decode JoinServerHello"),
+            JoinServerHello::Challenge { version, .. } if version == WIRE_VERSION_MAX
+        ));
+    }
+
+    // 4. JoinHello with incompatible version range [11, 12] plus trailing bytes
+    //    receives JoinServerHello::Reject(IncompatibleVersion) naming 10..=10.
+    {
+        let joiner = NodeSigner::generate();
+        let (mut ws, _) = connect_async(&ws_url).await.expect("ws connect");
+        let join = JoinHello {
+            min_version: WIRE_VERSION_MAX + 1,
+            max_version: WIRE_VERSION_MAX + 2,
+            key: joiner.node_key(),
+            nonce: [0x44u8; 32],
+            dialed_url: ws_url.clone(),
+        };
+        let mut bytes = ConnectHello::Join(join).to_bytes();
+        bytes.extend_from_slice(&trailing);
+        ws.send(Message::Binary(bytes.into()))
+            .await
+            .expect("send incompatible JoinHello+trailing");
+
+        let reply = match tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .expect("reply timeout")
+            .expect("reply frame")
+            .expect("reply ok")
+        {
+            Message::Binary(b) => b,
+            other => panic!("expected binary JoinServerHello, got {other:?}"),
+        };
+        assert_eq!(
+            JoinServerHello::from_slice(&reply).expect("decode JoinServerHello"),
+            JoinServerHello::Reject(HandshakeReject::IncompatibleVersion {
+                local_min: WIRE_VERSION_MIN,
+                local_max: WIRE_VERSION_MAX,
+            })
+        );
+    }
+
+    // 5. ProbeHello carries no version and still rejects trailing bytes.
+    {
+        let (mut ws, _) = connect_async(&ws_url).await.expect("ws connect");
+        let mut bytes = ConnectHello::Probe(ProbeHello {
+            nonce: [0x55u8; 32],
+            dialed_url: ws_url.clone(),
+        })
+        .to_bytes();
+        bytes.push(0x00);
+        ws.send(Message::Binary(bytes.into()))
+            .await
+            .expect("send ProbeHello+trailing");
+        let reply = match tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .expect("reply timeout")
+            .expect("reply frame")
+            .expect("reply ok")
+        {
+            Message::Binary(b) => b,
+            other => panic!("expected reject for probe with trailing byte, got {other:?}"),
+        };
+        assert!(matches!(
+            ServerHandshakeMsg::from_slice(&reply).expect("decode reject"),
+            ServerHandshakeMsg::Reject(HandshakeReject::Protocol(ref d)) if d.contains("trailing")
+        ));
+    }
+
+    n1.stop().await;
+}

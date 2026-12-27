@@ -1448,7 +1448,7 @@ pub(crate) async fn run_inbound_connection<S>(
         }
     };
 
-    let hello = match ConnectHello::from_slice(&first) {
+    let hello = match ConnectHello::decode_hello(&first) {
         Ok(ConnectHello::Probe(probe)) => {
             let (_, local) = state.snapshot();
             let _ = answer_probe(&mut ws, &state.signer, Some(local), &probe, deadline).await;

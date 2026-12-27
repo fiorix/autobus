@@ -53,7 +53,9 @@ pub use admin::{
     parse_roles, paths_to_strings, permissions_to_strings, phase_str, plan_upgrade_finalize,
     roles_to_strings, token_hash, validate_force_end_range_preview,
 };
-pub use batch::{BatchVerifier, BatchVerifyError, VerifiedBatch, VerifiedItem, VerifiedRecord};
+pub use batch::{
+    BatchVerifier, BatchVerifyError, VerifiedBatch, VerifiedGap, VerifiedItem, VerifiedRecord,
+};
 pub use client::{
     Client, ClientConfig, ClientError, ClientPublish, DEFAULT_FORCE_END_RANGE_TIMEOUT,
     DEFAULT_QUEUE_LIST_TIMEOUT,
