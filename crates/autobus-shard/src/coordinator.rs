@@ -2145,7 +2145,7 @@ pub fn absent(me: Incarnation, view: &RegistryView, stop: &Stop) -> Option<Reply
             applied,
         });
     }
-    let epoch = view.epoch(key)?;
+    let epoch = view.epoch(key).filter(|epoch| epoch.sequencer == me)?;
     let is_over = epoch.superseded.is_some() && epoch.recovered.is_none();
     is_over.then_some(Reply::Stopped {
         key,
