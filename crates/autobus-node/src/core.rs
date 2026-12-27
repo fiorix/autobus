@@ -297,6 +297,9 @@ pub enum Alert {
     /// New connections of this node reach too few of the others, or, with
     /// `None`, enough again.
     DialsFew(Option<Reached>),
+    /// Whether the disk is full, down to what the store leaves free. The
+    /// node admits no clients then.
+    DiskFull(bool),
 }
 
 /// A question the registry has, before it lets a boot through or to see
@@ -785,7 +788,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             rehearsed: BTreeMap::new(),
             answers: Vec::new(),
             probes: Vec::new(),
-            alerts: Vec::new(),
+            alerts: full.then_some(Alert::DiskFull(true)).into_iter().collect(),
             numbers: Numbers::default(),
             reads: BTreeMap::new(),
             asking: BTreeMap::new(),
@@ -2956,6 +2959,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 }
             }
             StoreEvent::Capacity { full } => {
+                if self.full != full {
+                    self.alerts.push(Alert::DiskFull(full));
+                }
                 self.full = full;
                 self.replica_event(StoreEvent::Capacity { full });
             }

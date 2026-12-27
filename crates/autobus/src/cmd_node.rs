@@ -587,6 +587,13 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
         Notice::Alert(Alert::DialsFew(None)) => {
             eprintln!("autobus: new connections of this node reach enough other nodes again");
         }
+        Notice::Alert(Alert::DiskFull(true)) => eprintln!(
+            "autobus: the disk with the records is full, down to the part that is always left \
+             free: this node takes no records and no clients until there is room again"
+        ),
+        Notice::Alert(Alert::DiskFull(false)) => {
+            eprintln!("autobus: there is room on the disk with the records again");
+        }
         Notice::KeyTaken { key, error } => {
             let key = encode_user_public_key(key);
             eprintln!("autobus: the admin key {key} that was left with this node is on record");

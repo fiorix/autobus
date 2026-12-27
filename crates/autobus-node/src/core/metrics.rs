@@ -225,8 +225,9 @@ impl Numbers {
         match alert {
             Alert::DigestDiffers { .. } => self.alerts.count("digest_differs"),
             Alert::DialsFew(Some(_)) => self.alerts.count("dials_few"),
-            // That it is over is no alert.
-            Alert::DialsFew(None) => {}
+            // That it is over is no alert, and a full disk has a number of
+            // its own.
+            Alert::DialsFew(None) | Alert::DiskFull(_) => {}
         }
     }
 }

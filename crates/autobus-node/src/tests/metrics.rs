@@ -169,15 +169,29 @@ fn a_node_that_admits_nobody_says_why() {
     machine.poll();
     not_ready(&mut machine, &[]);
     for full in [true, false] {
-        machine.store().inject = Some(StoreEvent::Capacity { full });
-        machine.poll();
-        not_ready(&mut machine, if full { &["store_full"] } else { &[] });
+        for news in [&[Alert::DiskFull(full)][..], &[]] {
+            machine.store().inject = Some(StoreEvent::Capacity { full });
+            machine.poll();
+            not_ready(&mut machine, if full { &["store_full"] } else { &[] });
+            assert_eq!(machine.core().take_alerts(), news);
+        }
     }
     machine.durable.borrow_mut().hold_barriers = true;
     machine.pass(60_000);
     not_ready(&mut machine, &["no_contact"]);
     machine.core().stop();
     not_ready(&mut machine, &["stopping", "no_contact"]);
+}
+
+#[test]
+fn a_node_that_starts_on_a_full_disk_says_so() {
+    let mut machine = Machine::init();
+    assert!(machine.core().take_alerts().is_empty());
+    machine.crash();
+    machine.disk.set_full(true);
+    machine.start();
+    assert_eq!(machine.core().take_alerts(), [Alert::DiskFull(true)]);
+    not_ready(&mut machine, &["store_full"]);
 }
 
 #[test]
