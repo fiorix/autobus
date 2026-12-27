@@ -3,6 +3,8 @@
 
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::task::Waker;
 use std::thread::{self, JoinHandle};
@@ -10,6 +12,7 @@ use std::time::Instant;
 
 use autobus_core::store::{StoreError, Ticket};
 
+use crate::batch::Chunk;
 use crate::check::{Check, Checked, pause};
 use crate::io::{ReadSlot, Role, finish};
 use crate::partition;
@@ -28,6 +31,10 @@ pub(crate) struct Threaded {
     writer: Option<Sender<Job>>,
     readers: Vec<Sender<(Ticket, Look)>>,
     available: Vec<usize>,
+    freer: Option<Sender<Vec<Chunk>>>,
+    // What it was given and has not done, and how much that may be.
+    unfreed: Arc<AtomicUsize>,
+    most_unfreed: usize,
     remover: Option<Sender<u64>>,
     checker: Option<Sender<Box<Check>>>,
     results: Receiver<(Option<Slot>, Output)>,
@@ -41,6 +48,7 @@ impl Threaded {
     pub fn new(mut writer: Writer, waker: Waker) -> io::Result<Self> {
         let slots = writer.files.config.cold_slots;
         let check_pct = writer.files.config.check_pct;
+        let buffer_bytes = writer.files.config.buffer_bytes;
         let device = writer.device.only(Role::Read);
         let files = writer.device.only(Role::Remove);
         let checked = writer.device.only(Role::Check);
@@ -63,6 +71,21 @@ impl Threaded {
                     if fatal {
                         break;
                     }
+                }
+            })?;
+        let (freer, waste) = mpsc::channel::<Vec<Chunk>>();
+        let unfreed = Arc::new(AtomicUsize::new(0));
+        let left = unfreed.clone();
+        // To free the records of a flush takes longer than to take in as many.
+        // Neither those who append nor the next flush wait for that.
+        let freeing = thread::Builder::new()
+            .name("autobus-free".into())
+            .spawn(move || {
+                for chunk in waste.into_iter().flatten() {
+                    let bytes = chunk.bytes;
+                    // It is gone after this, whatever its memory says to that.
+                    let _freed = catch_unwind(AssertUnwindSafe(|| drop(chunk)));
+                    left.fetch_sub(bytes, Ordering::Relaxed);
                 }
             })?;
         let (remover, parts) = mpsc::channel();
@@ -118,6 +141,9 @@ impl Threaded {
             })?;
         let mut driver = Self {
             writer: Some(tx),
+            freer: Some(freer),
+            unfreed,
+            most_unfreed: buffer_bytes,
             remover: Some(remover),
             checker: Some(checker),
             readers: vec![],
@@ -125,7 +151,7 @@ impl Threaded {
             results,
             memory: vec![0; slots],
             piece: 0,
-            threads: vec![flusher, removing, checking],
+            threads: vec![flusher, freeing, removing, checking],
         };
         for slot in 0..slots {
             let (tx, rx) = mpsc::channel::<(Ticket, Look)>();
@@ -180,6 +206,25 @@ impl Driver for Threaded {
             .send((ticket, look))
             .map_err(|_| StoreError::Io)
     }
+    fn free(&mut self, chunks: Vec<Chunk>) {
+        let bytes = chunks.iter().map(|chunk| chunk.bytes).sum();
+        let waiting = self.unfreed();
+        // This is far quicker than anybody who appends, unless the thread gets
+        // no time. Then it is better to wait here than to run out of memory.
+        if chunks.is_empty() || waiting > 0 && waiting + bytes > self.most_unfreed {
+            return;
+        }
+        self.unfreed.fetch_add(bytes, Ordering::Relaxed);
+        let freer = self.freer.as_ref().expect("owned until drop");
+        if freer.send(chunks).is_err() {
+            // The thread is gone, and all that it was given went with it. These
+            // are free by now as well.
+            self.unfreed.store(0, Ordering::Relaxed);
+        }
+    }
+    fn unfreed(&self) -> usize {
+        self.unfreed.load(Ordering::Relaxed)
+    }
     fn remove(&mut self, part: u64) {
         let remover = self.remover.as_ref().expect("owned until drop");
         remover.send(part).expect("it runs until the sender closes");
@@ -213,6 +258,7 @@ impl Driver for Threaded {
 impl Drop for Threaded {
     fn drop(&mut self) {
         self.writer.take();
+        self.freer.take();
         self.remover.take();
         self.checker.take();
         self.readers.clear();

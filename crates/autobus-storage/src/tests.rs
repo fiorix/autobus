@@ -3126,6 +3126,36 @@ fn aligned_slices_fit_their_allocation() {
 }
 
 #[test]
+fn memory_that_was_written_is_taken_for_the_next_block_if_it_fits() {
+    let mut buf = crate::io::AlignedBuf::new(8192, 4096).unwrap();
+    buf.fill(9);
+    let (at, memory) = (buf.as_ptr(), buf.memory());
+    let some = |out: &mut Vec<u8>| {
+        out.extend_from_slice(&[1; 100]);
+        out.resize(out.len() + 3996, 0);
+    };
+    buf.refill(4096, 4096, some).unwrap();
+    assert_eq!((buf.as_ptr(), buf.memory()), (at, memory));
+    assert_eq!(*buf, [&[1; 100][..], &[0; 3996]].concat());
+    // Whoever writes this would write what was there before, or too little.
+    for other in [4095, 4097, 1 << 20] {
+        let more = |out: &mut Vec<u8>| out.resize(out.len() + other, 7);
+        assert!(buf.refill(4096, 4096, more).is_err());
+        assert!(buf.is_empty());
+    }
+    // Without the bytes in front, and with memory that nobody has.
+    assert!(buf.refill(4096, 4096, Vec::clear).is_err());
+    assert!(buf.is_empty());
+    buf.refill(4096, 4096, some).unwrap();
+    assert!(buf.refill(1 << 63, 4096, some).is_err());
+    assert!(buf.is_empty());
+    let much = |out: &mut Vec<u8>| out.resize(out.len() + (4 << 20), 5);
+    buf.refill(4 << 20, 4096, much).unwrap();
+    assert!(buf.as_ptr().addr().is_multiple_of(4096));
+    assert!(buf.len() == 4 << 20 && buf.iter().all(|byte| *byte == 5));
+}
+
+#[test]
 fn recovery_persists_a_complete_frame_left_in_cache_after_a_failed_sync() {
     let d = Memory::default();
     let mut s = running(&d);
@@ -3214,6 +3244,7 @@ fn halt_follows_all_faults_and_tickets_even_with_a_read_in_flight() {
     assert_eq!(s.poll(), None);
 }
 
+mod batches;
 mod blocks;
 mod checks;
 mod counts;

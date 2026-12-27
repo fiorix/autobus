@@ -15,6 +15,7 @@ use autobus_core::registry::{FenceReceipt, RepairReceipt, TailReport, Trimmed};
 use autobus_core::store::*;
 use autobus_core::time::MonoTime;
 
+use crate::batch::Batch;
 use crate::blocks::{Blocks, Part, Placed};
 use crate::check::{self, Checked, Checks};
 use crate::count::{self, Count};
@@ -23,7 +24,7 @@ use crate::io::{AlignedBuf, Device, finish, invalid};
 use crate::journal::{self, Entry, Journal, Status};
 use crate::kept::Kept;
 use crate::numbers::{Failed, Moment, Numbers, Shed, Timed};
-use crate::partition::{self, Batch, Flush};
+use crate::partition::{self, Flush};
 use crate::pins::{PinUsage, Pins};
 use crate::read::{self, Broken, Collector, Purpose, Scan};
 use crate::recent::Recent;
@@ -276,7 +277,6 @@ pub struct Store {
     // The count that is under way, and until when it is wanted.
     counting: Option<(Ticket, MonoTime)>,
     buffer: Batch,
-    spare: Option<Batch>,
     recent: Recent,
     blocks: Blocks,
     pins: Pins,
@@ -354,8 +354,6 @@ impl Store {
         let floors = journal.state.floors.clone();
         let left = journal.state.left.clone();
         let full = recovery.startup.full;
-        let buffer = Batch::new(cfg.buffer_bytes)?;
-        let spare = Some(Batch::new(cfg.buffer_bytes)?);
         // Nobody needs those that could not be removed.
         let mut found: Vec<_> = recovery.allocations.keys().copied().collect();
         found.retain(|part| !recovery.left.contains(part));
@@ -403,8 +401,7 @@ impl Store {
             barriers: Vec::new(),
             reads: BTreeMap::new(),
             counting: None,
-            buffer,
-            spare,
+            buffer: Batch::default(),
             recent: Recent::default(),
             blocks: recovery.blocks,
             pins: Pins::new(recovery.allocations, recovery.headroom, floors),
@@ -458,10 +455,10 @@ impl Store {
         }
         self.pins.replace(applied, unresolved, capped)?;
         let writing = match &self.active {
-            Some(Active::Flush(writing, _)) => writing.batch.records.as_slice(),
-            _ => &[],
+            Some(Active::Flush(writing, _)) => Some(&*writing.batch),
+            _ => None,
         };
-        self.pins.rebuild(&self.buffer.records, writing, &self.cfg);
+        self.pins.rebuild(&self.buffer, writing, &self.cfg);
         Ok(())
     }
 
@@ -543,7 +540,7 @@ impl Store {
         // Those that are on their way came before all that are still here.
         let oldest = match &self.active {
             Some(Active::Flush(writing, _)) => Some(writing.buffered_at),
-            _ => (!self.buffer.records.is_empty()).then_some(self.buffered_at),
+            _ => (!self.buffer.is_empty()).then_some(self.buffered_at),
         };
         let (journal, flush, copy) = match &self.active {
             Some(Active::Journal(changes)) => (changes.len(), 0, false),
@@ -551,7 +548,7 @@ impl Store {
             Some(Active::Install(..)) => (0, 0, true),
             Some(Active::Capacity) | None => (0, 0, false),
         };
-        let is_due = self.is_due() && !self.buffer.records.is_empty();
+        let is_due = self.is_due() && !self.buffer.is_empty();
         let writing = self.writing().map_or(0, |batch| batch.bytes);
         // Blocks can be larger than those that are written now.
         let allocated = |len| AlignedBuf::allocated(len, self.d.alignment());
@@ -560,6 +557,7 @@ impl Store {
             0 => 0,
             _ => allocated(check::PIECE),
         };
+        let recent = self.recent.bytes() + self.driver.unfreed();
         let waiting = [
             ("journal", self.changes.len() + journal),
             ("flush", self.barriers.len() + usize::from(is_due) + flush),
@@ -574,7 +572,7 @@ impl Store {
                 self.buffer.bytes + writing,
                 2 * self.cfg.buffer_bytes,
             ),
-            ("recent", self.recent.bytes(), self.cfg.tail_bytes),
+            ("recent", recent, self.cfg.tail_bytes),
             ("read", self.driver.read_memory(), slots + piece),
         ];
         Moment {
@@ -745,7 +743,7 @@ impl Store {
         if a.records.is_empty() {
             return Ok(Started::Ready(StoreReply::Stored { tail }));
         }
-        if self.buffer.records.is_empty() {
+        if self.buffer.is_empty() {
             self.buffered_at = self.now;
         }
         e.last = self.now;
@@ -1406,7 +1404,7 @@ impl Store {
         if self.active.is_some() || self.halted {
             return;
         }
-        if self.changes.is_empty() && self.buffer.records.is_empty() && !self.barriers.is_empty() {
+        if self.changes.is_empty() && self.buffer.is_empty() && !self.barriers.is_empty() {
             let barriers = std::mem::take(&mut self.barriers);
             self.barrier_done(barriers, None);
         }
@@ -1427,10 +1425,9 @@ impl Store {
             }
             self.active = Some(Active::Install(ticket, job.receipt.clone(), Vec::new()));
             self.driver.write(Job::Install(job));
-        } else if self.is_due() && !self.buffer.records.is_empty() {
+        } else if self.is_due() && !self.buffer.is_empty() {
             self.swap = false;
-            let spare = self.spare.take().expect("no flush in progress");
-            let batch = Arc::new(std::mem::replace(&mut self.buffer, spare));
+            let batch = Arc::new(std::mem::take(&mut self.buffer));
             let now = self.pins.shared_at().unwrap_or(self.now);
             self.pins.start_flush();
             let commits = batch.keys();
@@ -1682,40 +1679,38 @@ impl Store {
                     Some(_) => self.numbers.fail(Failed::Records),
                 }
                 self.pins.end_flush();
-                let mut changed = BTreeMap::new();
-                for (key, r) in &batch.records {
-                    let e = self.epochs.get_mut(key).expect("flushed member");
-                    let through = r.position().offset();
-                    if err.is_none() && through > e.durable {
-                        e.durable = through;
-                        e.durable_bytes += r.encoded_len() as u64;
-                    }
-                    changed.insert(*key, (e.member, e.durable));
-                }
-                for (key, (member, through)) in changed {
+                for (key, through, size) in batch.ends() {
                     if let Some(error) = err {
                         self.fault(key, error);
-                    } else {
-                        self.events
-                            .push_back(StoreEvent::Durable { member, through });
+                        continue;
                     }
+                    let e = self.epochs.get_mut(&key).expect("flushed member");
+                    // The floor can have risen beyond some of them, or all.
+                    if through > e.durable {
+                        e.durable = through;
+                        e.durable_bytes += size;
+                    }
+                    self.events.push_back(StoreEvent::Durable {
+                        member: e.member,
+                        through: e.durable,
+                    });
                 }
-                let mut batch = Arc::unwrap_or_clone(batch);
-                if let Ok(blocks) = result {
-                    if self.cfg.tail_bytes != 0 {
-                        let mut records = batch.records.drain(..);
-                        for (block, held) in &blocks {
-                            self.recent.add(held, records.by_ref().take(block.count));
-                            self.recent.shrink(self.cfg.tail_bytes);
-                        }
-                    }
+                let batch = Arc::unwrap_or_clone(batch);
+                let gone = if let Ok(blocks) = result {
+                    let ends = blocks.iter().map(|(block, held)| {
+                        let keys = held.iter().map(|(key, _)| *key);
+                        (block.count, keys.collect())
+                    });
+                    self.recent.add(batch, ends);
+                    let gone = self.recent.shrink(self.cfg.tail_bytes);
                     self.place(blocks);
+                    gone
                 } else {
                     self.buffer.retain(|key| !self.epochs[&key].failed);
-                    self.pins.rebuild(&self.buffer.records, &[], &self.cfg);
-                }
-                batch.clear();
-                self.spare = Some(batch);
+                    self.pins.rebuild(&self.buffer, None, &self.cfg);
+                    batch.chunks
+                };
+                self.driver.free(gone);
                 if let Some(error) = err {
                     // A later flush or shutdown was also waiting for
                     // this batch. A pending seal still needs its report.
@@ -1925,7 +1920,7 @@ impl Store {
                 }
                 self.barriers.push(Barrier::Seal(t, member));
             }
-            StoreOp::Flush if self.buffer.records.is_empty() && self.active.is_none() => {
+            StoreOp::Flush if self.buffer.is_empty() && self.active.is_none() => {
                 return Ok(Started::Ready(StoreReply::Done));
             }
             StoreOp::Flush => self.barriers.push(Barrier::Flush(t)),
@@ -2109,7 +2104,7 @@ impl LocalStore for Store {
         if self.shutdown || self.halted || self.boot.is_none() {
             return;
         }
-        if !self.buffer.records.is_empty()
+        if !self.buffer.is_empty()
             && self.now.saturating_since(self.buffered_at) >= self.cfg.flush_interval
         {
             self.swap = true;

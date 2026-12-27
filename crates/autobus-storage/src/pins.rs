@@ -10,7 +10,8 @@ use autobus_core::record::Record;
 use autobus_core::store::{StoreError, Ticket};
 use autobus_core::time::MonoTime;
 
-use crate::block::{self, Keyed};
+use crate::batch::Batch;
+use crate::block;
 use crate::io::{Device, Reads, step};
 use crate::numbers::Space;
 use crate::trim::Floors;
@@ -188,6 +189,10 @@ struct View {
 }
 
 impl View {
+    fn is_empty(&self) -> bool {
+        self.capped.is_empty() && self.unresolved.is_empty()
+    }
+
     fn pins(&self, key: &EpochKey) -> bool {
         self.unresolved.contains(key) || self.capped.contains(key)
     }
@@ -497,15 +502,21 @@ impl Pins {
         usage
     }
 
-    pub fn rebuild(&mut self, buffer: &[Keyed], active: &[Keyed], cfg: &Config) {
-        for (plan, records) in [(&mut self.buffer, buffer), (&mut self.flushing, active)] {
+    pub fn rebuild(&mut self, buffer: &Batch, active: Option<&Batch>, cfg: &Config) {
+        // Mostly there is nothing to recover, and the records are many.
+        let view = self.view.as_ref().filter(|view| !view.is_empty());
+        let plans = [
+            (&mut self.buffer, Some(buffer)),
+            (&mut self.flushing, active),
+        ];
+        for (plan, batch) in plans {
             *plan = Plan {
                 shared: plan.shared,
                 ..Plan::default()
             };
-            for (key, record) in records {
-                let pinned = self.view.as_ref().is_some_and(|v| v.pins(key));
-                plan.push(record, pinned, cfg.segment_bytes);
+            let Some(view) = view else { continue };
+            for (key, record) in batch.into_iter().flat_map(Batch::iter) {
+                plan.push(record, view.pins(key), cfg.segment_bytes);
             }
         }
     }
@@ -540,7 +551,7 @@ impl Pins {
         let Some(view) = &self.view else {
             return Ok(());
         };
-        if view.capped.is_empty() && view.unresolved.is_empty() {
+        if view.is_empty() {
             return Ok(());
         }
         let pinned = view.pins(&key);

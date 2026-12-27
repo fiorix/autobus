@@ -401,14 +401,15 @@ its oldest record when it is done, 'taken' the time until a record is in memory,
 due. 'memory' is what the store counts and what the process had, in MiB; the second includes the
 records that this program made ahead. 'disk' is what takes room there for a byte of payload:
 index, the rest of the files with records, journal. 'busy' is the thread that drives the store,
-the one that writes, those that read and the one that looks for damage, in percent of a core, and
-the disk in percent of the time. 'waits' is how much of the time the store waited for syncs, and
-how much its first two threads wanted to run and had no core: with more than a little of that,
-something else is going on on the machine.\n\n",
+the one that writes, those that read and the one that looks for damage, in percent of a core, the
+disk in percent of the time, and the thread that frees old records, in percent of a core again.
+'waits' is how much of the time the store waited for syncs, and how much its first two threads
+wanted to run and had no core: with more than a little of that, something else is going on on the
+machine.\n\n",
     );
     let _ = write!(
         text,
-        "{:3} {:>6} {:>6} {:3} {:9} {:>9} {:>7} | {:^20} | {:^20} | {:^20} | {:^11} | {:^18} | {:^19} | {:^7} |",
+        "{:3} {:>6} {:>6} {:3} {:9} {:>9} {:>7} | {:^20} | {:^20} | {:^20} | {:^11} | {:^18} | {:^23} | {:^7} |",
         "",
         "queues",
         "bytes",
@@ -457,7 +458,7 @@ fn line(what: &str, shape: Shape, rate: u64, beside: Beside, run: &Outcome) -> S
     let of = |name: &str| run.threads.get(name).copied().unwrap_or(0.0);
     let _ = write!(
         text,
-        " {:>5.0} {:>5.0} | {:>6.4} {:>5.3} {:>5.3} | {:>3.0} {:>3.0} {:>3.0} {:>3.0} {:>3.0} | {:>3.0} {:>3.0} |",
+        " {:>5.0} {:>5.0} | {:>6.4} {:>5.3} {:>5.3} | {:>3.0} {:>3.0} {:>3.0} {:>3.0} {:>3.0} {:>3.0} | {:>3.0} {:>3.0} |",
         run.memory / MIB,
         run.process / MIB,
         run.index,
@@ -468,6 +469,7 @@ fn line(what: &str, shape: Shape, rate: u64, beside: Beside, run: &Outcome) -> S
         of("autobus-cold"),
         of("autobus-check"),
         run.disk,
+        of("autobus-free"),
         run.syncs,
         run.no_core,
     );

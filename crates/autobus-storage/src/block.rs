@@ -332,10 +332,42 @@ codec_struct!(Stamp {
     required_slot
 });
 
-pub(crate) struct Encoded {
+/// A block that is still to be written. All lengths are known, so that every
+/// payload is copied only once, to where the disk takes it from.
+pub(crate) struct Layout<'a> {
     pub header: Header,
-    pub bytes: Vec<u8>,
     pub listed: Listed,
+    head: Vec<u8>,
+    epochs: Vec<Parts<'a>>,
+}
+
+// What a block has of an epoch: the list, and the records of each chunk with
+// the length that the chunk will have.
+struct Parts<'a> {
+    seed: u32,
+    list: Vec<u8>,
+    chunks: Vec<(u32, &'a QueueName, Vec<&'a Record>)>,
+}
+
+impl Layout<'_> {
+    pub fn len(&self) -> usize {
+        self.header.address.len as usize
+    }
+
+    /// Appends the block.
+    pub fn write(&self, out: &mut Vec<u8>) {
+        let end = out.len() + self.len();
+        out.extend_from_slice(&self.head);
+        for of in &self.epochs {
+            out.extend_from_slice(&of.list);
+            for (len, queue, records) in &of.chunks {
+                put_chunk(out, of.seed, *len, queue, records);
+            }
+        }
+        // What fills the block up says nothing, so there is no CRC of it. If
+        // there is more than was announced, whoever gets it has to see that.
+        out.resize(end.max(out.len()), 0);
+    }
 }
 
 /// The most that a block takes besides its records: what comes before the
@@ -368,16 +400,26 @@ pub(crate) fn seed(home: Home, address: Address, stamp: Option<Stamp>, key: Epoc
     crc32c_append(home.0, &of)
 }
 
-fn put_chunk(out: &mut Vec<u8>, seed: u32, queue: &QueueName, records: &[&Record]) {
+// How long a chunk with these is.
+fn chunk_len(queue: &QueueName, records: &[&Record]) -> usize {
+    let mut name = Vec::new();
+    queue.encode(&mut name);
+    let mut near = Near::default();
+    let records = records.iter().map(|record| near.len(record));
+    FRAME + name.len() + records.sum::<usize>()
+}
+
+fn put_chunk(out: &mut Vec<u8>, seed: u32, len: u32, queue: &QueueName, records: &[&Record]) {
     let at = out.len();
-    out.extend_from_slice(&[0; FRAME]);
+    len.encode(out);
+    out.extend_from_slice(&[0; FRAME - 4]);
     queue.encode(out);
     let mut near = Near::default();
     for record in records {
         near.put(record, out);
     }
-    let len = (out.len() - at) as u32;
-    out[at..at + 4].copy_from_slice(&len.to_le_bytes());
+    // The head and the list have it already.
+    assert_eq!(out.len() - at, len as usize, "length of a chunk");
     let crc = chunk_crc(seed, &out[at..]);
     out[at + 4..at + FRAME].copy_from_slice(&crc.to_le_bytes());
 }
@@ -423,26 +465,46 @@ struct Near {
     ms: u64,
 }
 
+// What a record has besides numbers.
+fn parts(record: &Record) -> impl Iterator<Item = &Bytes> {
+    let parts = [record.headers(), record.payload()];
+    record.msg_id().into_iter().chain(parts)
+}
+
 impl Near {
     // The generation, the epoch and the queue are those of the chunk. The CRC
     // is that of the whole record as it was accepted, so it also tells if
     // anything went wrong in here.
     fn put(&mut self, record: &Record, out: &mut Vec<u8>) {
-        let offset = record.position().offset().get();
-        put(out, offset - self.offset);
-        put_step(out, self.ms, record.timestamp_ms());
-        let id = record.msg_id();
-        put(out, id.map_or(0, |id| 1 + id.len() as u64));
-        put(out, record.headers().len() as u64);
-        put(out, record.payload().len() as u64);
-        for part in id.into_iter().chain([record.headers(), record.payload()]) {
+        for number in self.numbers(record) {
+            put(out, number);
+        }
+        for part in parts(record) {
             out.extend_from_slice(part);
         }
         record.crc().encode(out);
-        *self = Self {
-            offset,
-            ms: record.timestamp_ms(),
-        };
+    }
+
+    // How many bytes `put` takes for this.
+    fn len(&mut self, record: &Record) -> usize {
+        let numbers = self.numbers(record).map(packed::len);
+        let parts = parts(record).map(Bytes::len);
+        numbers.into_iter().chain(parts).sum::<usize>() + size_of::<u32>()
+    }
+
+    // Goes on to this record, which begins with these.
+    fn numbers(&mut self, record: &Record) -> [u64; 5] {
+        let offset = record.position().offset().get();
+        let ms = record.timestamp_ms();
+        let numbers = [
+            offset - self.offset,
+            packed::step(self.ms, ms),
+            record.msg_id().map_or(0, |id| 1 + id.len() as u64),
+            record.headers().len() as u64,
+            record.payload().len() as u64,
+        ];
+        *self = Self { offset, ms };
+        numbers
     }
 
     fn take(
@@ -510,29 +572,31 @@ fn ranges(records: &[&Record]) -> Vec<OffsetRange> {
     records.chunk_by(follows).filter_map(of).collect()
 }
 
-pub(crate) fn encode(
+pub(crate) fn lay_out<'a>(
     home: Home,
     mut address: Address,
     estimate: u64,
-    records: &[Keyed],
+    records: impl IntoIterator<Item = &'a Keyed>,
     commits: &BTreeMap<EpochKey, Offset>,
     stamp: Option<Stamp>,
     alignment: usize,
-) -> Encoded {
+) -> Layout<'a> {
     let mut of_epoch: BTreeMap<EpochKey, Vec<&Record>> = BTreeMap::new();
     for (key, record) in records {
         of_epoch.entry(*key).or_default().push(record);
     }
     let mut epochs = BTreeMap::new();
     let mut listed = Listed::new();
-    let mut payload = Vec::new();
-    let mut chunks = Vec::new();
+    let mut parts = Vec::new();
+    // How long all epochs are together so far.
+    let mut size = 0;
     for (key, records) in of_epoch {
-        let seed = seed(home, address, stamp, key);
+        let mut chunks = Vec::new();
+        let mut at = 0;
         let from = listed.len();
         let mut runs = Runs::new();
         for records in cut(&records, RUN) {
-            let start = chunks.len();
+            let start = at;
             let mut queues: BTreeMap<&QueueName, Vec<&Record>> = BTreeMap::new();
             for record in records {
                 queues.entry(record.queue()).or_default().push(record);
@@ -540,18 +604,18 @@ pub(crate) fn encode(
             let mut run = Vec::new();
             for (queue, records) in queues {
                 for records in cut(&records, CHUNK) {
-                    let at = chunks.len();
-                    put_chunk(&mut chunks, seed, queue, records);
-                    let len = chunks.len() - at;
+                    let len = chunk_len(queue, records);
                     let place = Place::of(at, len, records).expect("it has a record");
+                    at += len;
                     listed.push((key, Some(queue.clone()), place));
                     run.push(Chunk {
                         len: len as u32,
                         offsets: ranges(records),
                     });
+                    chunks.push((len as u32, queue, records.to_vec()));
                 }
             }
-            let place = Place::of(start, chunks.len() - start, records);
+            let place = Place::of(start, at - start, records);
             listed.push((key, None, place.expect("it has a record")));
             runs.push(run);
         }
@@ -560,19 +624,23 @@ pub(crate) fn encode(
         let mut list = Vec::new();
         put_runs(&runs, first, &mut list);
         for (_, _, place) in &mut listed[from..] {
-            place.at += (payload.len() + list.len()) as u32;
+            place.at += (size + list.len()) as u32;
         }
         let own = Own {
             span: OffsetRange::new(first, offset(records.last()))
                 .expect("accepted records have contiguous ascending offsets"),
             commit: commits[&key],
-            len: (list.len() + chunks.len()) as u32,
+            len: (list.len() + at) as u32,
             list: list.len() as u32,
             crc: crc32c(&list),
         };
+        size += own.len as usize;
         epochs.insert(key, own);
-        payload.append(&mut list);
-        payload.append(&mut chunks);
+        parts.push(Parts {
+            seed: seed(home, address, stamp, key),
+            list,
+            chunks,
+        });
     }
     let mut header = Header {
         address,
@@ -587,28 +655,25 @@ pub(crate) fn encode(
     };
     header.encode(&mut body);
     stamp_into(&mut body);
-    let head = PREFIX + body.len();
-    let len = (head + payload.len()).next_multiple_of(alignment);
+    let len = (PREFIX + body.len() + size).next_multiple_of(alignment);
     address.len = len as u32;
     header.address = address;
     body.clear();
     header.encode(&mut body);
     stamp_into(&mut body);
-    let mut bytes = Vec::with_capacity(len);
-    if stamp.is_some() { COPY_MAGIC } else { MAGIC }.encode(&mut bytes);
-    (body.len() as u32).encode(&mut bytes);
-    home.head(&bytes, &body).encode(&mut bytes);
-    bytes.extend_from_slice(&body);
-    bytes.extend_from_slice(&payload);
-    // What fills the block up says nothing, so there is no CRC of it.
-    bytes.resize(len, 0);
+    let mut head = Vec::new();
+    if stamp.is_some() { COPY_MAGIC } else { MAGIC }.encode(&mut head);
+    (body.len() as u32).encode(&mut head);
+    home.head(&head, &body).encode(&mut head);
+    head.append(&mut body);
     for (_, _, place) in &mut listed {
-        place.at += head as u32;
+        place.at += head.len() as u32;
     }
-    Encoded {
+    Layout {
         header,
-        bytes,
         listed,
+        head,
+        epochs: parts,
     }
 }
 
@@ -767,4 +832,32 @@ pub(crate) fn decode(home: Home, data: &[u8], expected: Address) -> io::Result<D
         bad: in_order(bad),
         listed,
     })
+}
+
+/// A block as bytes.
+#[cfg(test)]
+pub(crate) struct Encoded {
+    pub header: Header,
+    pub bytes: Vec<u8>,
+    pub listed: Listed,
+}
+
+#[cfg(test)]
+pub(crate) fn encode(
+    home: Home,
+    address: Address,
+    estimate: u64,
+    records: &[Keyed],
+    commits: &BTreeMap<EpochKey, Offset>,
+    stamp: Option<Stamp>,
+    alignment: usize,
+) -> Encoded {
+    let block = lay_out(home, address, estimate, records, commits, stamp, alignment);
+    let mut bytes = Vec::new();
+    block.write(&mut bytes);
+    Encoded {
+        header: block.header,
+        bytes,
+        listed: block.listed,
+    }
 }
