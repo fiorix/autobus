@@ -2312,6 +2312,7 @@ fn write_shard_confirm_stop_text(
 }
 
 const FORCE_END_PLAN_VERSION: u32 = 1;
+const PLAN_STATUS_FAILED: &str = "failed";
 
 #[derive(Deserialize)]
 struct ForceEndPlanVersion {
@@ -2448,12 +2449,6 @@ fn validate_force_end_plan_file(plan: &ForceEndPlanFile) -> Result<ValidatedForc
             .map_err(|_| format!("excluded[{idx}]: invalid generation {:?}", ex.generation))?;
         if Epoch::new(ex.epoch).is_none() {
             return Err(format!("excluded[{idx}]: invalid epoch {}", ex.epoch));
-        }
-        if !matches!(
-            ex.phase.as_str(),
-            "closing" | "fenced" | "decided" | "recovered"
-        ) {
-            return Err(format!("excluded[{idx}]: invalid phase {:?}", ex.phase));
         }
         excluded_keys.insert((ex_gen, ex.shard, ex.epoch));
     }
@@ -3620,7 +3615,7 @@ async fn run_shard_force_end_plan_apply(global: &GlobalOpts, args: ShardForceEnd
                         epoch: entry.epoch,
                         expected_state: entry.expected_state.clone(),
                         decision_version: entry.decision_version,
-                        status: "failed".to_owned(),
+                        status: PLAN_STATUS_FAILED.to_owned(),
                         resulting_phase: None,
                         resulting_version: None,
                         detail: env.error.description,
@@ -3636,7 +3631,7 @@ async fn run_shard_force_end_plan_apply(global: &GlobalOpts, args: ShardForceEnd
                         epoch: entry.epoch,
                         expected_state: entry.expected_state.clone(),
                         decision_version: entry.decision_version,
-                        status: "failed".to_owned(),
+                        status: PLAN_STATUS_FAILED.to_owned(),
                         resulting_phase: None,
                         resulting_version: None,
                         detail: msg,
@@ -3669,7 +3664,7 @@ async fn run_shard_force_end_plan_apply(global: &GlobalOpts, args: ShardForceEnd
                         epoch: entry.epoch,
                         expected_state: entry.expected_state.clone(),
                         decision_version: entry.decision_version,
-                        status: "failed".to_owned(),
+                        status: PLAN_STATUS_FAILED.to_owned(),
                         resulting_phase: None,
                         resulting_version: None,
                         detail: env.error.description,
@@ -3685,7 +3680,7 @@ async fn run_shard_force_end_plan_apply(global: &GlobalOpts, args: ShardForceEnd
                         epoch: entry.epoch,
                         expected_state: entry.expected_state.clone(),
                         decision_version: entry.decision_version,
-                        status: "failed".to_owned(),
+                        status: PLAN_STATUS_FAILED.to_owned(),
                         resulting_phase: None,
                         resulting_version: None,
                         detail: env.error.description,
@@ -3714,7 +3709,7 @@ async fn run_shard_force_end_plan_apply(global: &GlobalOpts, args: ShardForceEnd
                         epoch: entry.epoch,
                         expected_state: entry.expected_state.clone(),
                         decision_version: entry.decision_version,
-                        status: "failed".to_owned(),
+                        status: PLAN_STATUS_FAILED.to_owned(),
                         resulting_phase: None,
                         resulting_version: None,
                         detail: err.to_string(),
@@ -3730,7 +3725,7 @@ async fn run_shard_force_end_plan_apply(global: &GlobalOpts, args: ShardForceEnd
                         epoch: entry.epoch,
                         expected_state: entry.expected_state.clone(),
                         decision_version: entry.decision_version,
-                        status: "failed".to_owned(),
+                        status: PLAN_STATUS_FAILED.to_owned(),
                         resulting_phase: None,
                         resulting_version: None,
                         detail: err.to_string(),
@@ -10208,5 +10203,72 @@ mod tests {
         let bad_v1 = br#"{"plan_version":1,"extra_field":true}"#;
         let err1 = parse_force_end_plan_file(bad_v1).expect_err("v1 unknown field must fail");
         assert!(err1.contains("unknown field"), "err={err1}");
+    }
+
+    #[test]
+    fn force_end_plan_accepts_unknown_excluded_phase_and_fields_but_rejects_unknown_entry_phase() {
+        let gen_hex = "ab".repeat(16);
+        let cluster_hex = "cd".repeat(16);
+        let destroyed = format!("{gen_hex}:3:1");
+        let plan_json = format!(
+            r#"{{
+                "plan_version": 1,
+                "cluster_id": "{cluster_hex}",
+                "applied_slot": 12,
+                "destroyed_node": "{destroyed}",
+                "entries": [{{
+                    "request_id": "{}",
+                    "generation": "{gen_hex}",
+                    "shard": 1,
+                    "epoch": 1,
+                    "expected_state": "fenced",
+                    "reviewed": {{ "end": 0, "losses": [{{ "first": 1 }}] }},
+                    "surviving_ranges": [],
+                    "proposed_losses": [{{ "first": 1 }}],
+                    "gone": ["{destroyed}"]
+                }}],
+                "excluded": [{{
+                    "generation": "{gen_hex}",
+                    "shard": 0,
+                    "epoch": 1,
+                    "phase": "future_phase",
+                    "reason": "future_reason",
+                    "detail": "not touched by this plan",
+                    "future_extra": 99
+                }}]
+            }}"#,
+            "11".repeat(16)
+        );
+        let parsed =
+            parse_force_end_plan_file(plan_json.as_bytes()).expect("excluded extras must parse");
+        assert_eq!(parsed.excluded[0].phase, "future_phase");
+        validate_force_end_plan_file(&parsed).expect("unknown excluded phase must validate");
+        let mut rendered = Vec::new();
+        write_force_end_plan_text(&mut rendered, Path::new("plan.json"), &parsed)
+            .expect("render plan text");
+        assert!(
+            String::from_utf8(rendered)
+                .expect("utf8")
+                .contains("phase=future_phase")
+        );
+
+        // Entries still reject unknown phases.
+        let mut bad_entry = parsed.clone();
+        bad_entry.entries[0].expected_state = "future_phase".to_owned();
+        let entry_err = validate_force_end_plan_file(&bad_entry)
+            .expect_err("unknown entry expected_state must fail");
+        assert!(
+            entry_err.contains("invalid expected_state"),
+            "err={entry_err}"
+        );
+
+        // ReviewedEndInfo inside an entry still rejects unknown fields.
+        let bad_reviewed = plan_json.replace(
+            r#""reviewed": { "end": 0, "losses": [{ "first": 1 }] }"#,
+            r#""reviewed": { "end": 0, "losses": [{ "first": 1 }], "extra": 1 }"#,
+        );
+        let rev_err = parse_force_end_plan_file(bad_reviewed.as_bytes())
+            .expect_err("unknown field in reviewed must fail");
+        assert!(rev_err.contains("unknown field"), "err={rev_err}");
     }
 }

@@ -2928,6 +2928,10 @@ impl ShardAbandonEpochRequest {
 
 /// Reviewed end offset and accepted loss ranges reviewed by an operator before
 /// applying `$AB.API.SHARD.FORCE_END` on a fenced epoch.
+///
+/// Unknown fields are rejected on purpose: this is what an operator reviews and
+/// confirms to give up records, so an older client must show it whole or refuse
+/// it rather than silently dropping a field it cannot display.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewedEndInfo {
@@ -3499,7 +3503,6 @@ pub struct ForceEndPlanEntry {
 
 /// One in-scope epoch excluded from a destroyed-node plan and why.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ForceEndPlanExcluded {
     /// Recovery generation owning the epoch.
     pub generation: String,
@@ -4914,6 +4917,9 @@ pub fn format_holder_no_answer_envelope(
             "nodes {ids} are up and did not say whether they hold {range}; nothing was given up, ask again later"
         )
     };
+    // Non-retryable despite 503: each try asks holders to read their disks for
+    // up to 30s and a force-end plan can have many entries, so a client must
+    // not loop automatically; the operator decides when to ask again.
     let mut body = crate::envelope::ErrorBody::new(
         503,
         crate::envelope::ERR_CODE_TEMPORARY_UNAVAILABLE,
@@ -15267,6 +15273,46 @@ mod tests {
                 .contains("node 2 is up and did not say")
         );
         assert!(env3.error.description.contains("ask again later"));
+    }
+
+    #[test]
+    fn force_end_plan_excluded_ignores_unknown_fields_while_reviewed_end_refuses_them() {
+        let excluded_json = r#"{
+            "generation": "11111111111111111111111111111111",
+            "shard": 0,
+            "epoch": 1,
+            "phase": "future_phase",
+            "reason": "future_reason",
+            "detail": "left out by newer server",
+            "future_field": { "nested": 42 }
+        }"#;
+        let excluded: ForceEndPlanExcluded =
+            serde_json::from_str(excluded_json).expect("excluded must ignore unknown fields");
+        assert_eq!(excluded.phase, "future_phase");
+        assert_eq!(excluded.reason, "future_reason");
+
+        let plan_json = format!(
+            r#"{{
+                "dry_run": true,
+                "cluster_id": "22222222222222222222222222222222",
+                "applied_slot": 10,
+                "destroyed_node": "11111111111111111111111111111111:3:1",
+                "entries": [],
+                "excluded": [{excluded_json}]
+            }}"#
+        );
+        let plan: ShardForceEndPlanResponse =
+            serde_json::from_str(&plan_json).expect("plan response must ignore unknown fields");
+        assert_eq!(plan.excluded, vec![excluded]);
+
+        let reviewed_err = serde_json::from_str::<ReviewedEndInfo>(
+            r#"{"end": 5, "losses": [], "extra_field": true}"#,
+        )
+        .expect_err("ReviewedEndInfo must reject unknown fields");
+        assert!(
+            reviewed_err.to_string().contains("unknown field"),
+            "err={reviewed_err}"
+        );
     }
 
     #[test]
