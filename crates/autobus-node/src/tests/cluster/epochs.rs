@@ -8,6 +8,7 @@ use autobus_core::registry::{
     CommitReport, DurableReport, EpochView, ExpectedState, NodeChange, Rejected, ReviewedEnd,
     StopEvidence,
 };
+use autobus_core::store::StoreOp;
 
 use crate::Answer;
 
@@ -1347,17 +1348,26 @@ fn a_repaired_copy_outside_the_members_outlives_the_loss_of_all_of_theirs() {
     }
     assert_eq!(
         (on_disk(&cluster, 1), on_disk(&cluster, 2)),
-        (vec![], spare)
+        (vec![], spare.clone())
     );
-    for node in cluster.nodes() {
+    // The one with the copy comes back once two of the members have said what
+    // they lack.
+    let late = [slow, spare[0]];
+    for node in cluster.nodes().filter(|node| !late.contains(node)) {
         cluster.start(node);
     }
+    cluster.seconds(10);
+    assert_eq!(cluster.shown(2).phase, Phase::Decided);
+    cluster.start(spare[0]);
     cluster.seconds(5);
     // The second record is found there and copied back. Nobody has the
     // first, and nobody but an operator may say that it is lost.
     let epoch = cluster.shown(2);
     assert_eq!(epoch.phase, Phase::Recovered);
-    assert_eq!(on_disk(&cluster, 2).len(), 3);
+    let copies = BTreeSet::from_iter(on_disk(&cluster, 2));
+    assert_eq!(copies, BTreeSet::from([old, away, spare[0]]));
+    cluster.start(slow);
+    cluster.seconds(1);
     cluster.core(2).read(1, orders_from(ReadStart::Oldest, 0));
     cluster.settle();
     let reads = cluster.core(2).take_reads();
@@ -1365,8 +1375,8 @@ fn a_repaired_copy_outside_the_members_outlives_the_loss_of_all_of_theirs() {
     cluster.observe();
     let first = Offset::new(1).expect("an offset");
     let range = OffsetRange::new(first, first).expect("a range");
-    // Two of them have said that they lost it. The third was not heard any
-    // more once the second record was found, and has to be given up.
+    // Two of them have said that they lost it. The third came back after the
+    // second record was found, was not heard any more and has to be given up.
     let epoch = cluster.shown(2);
     let two = declare_lost(&epoch, range, cluster.boots(&[old, away]));
     let missing = vec![NodeId(slow)];
@@ -2340,14 +2350,22 @@ fn readers_wait_one_turn_for_a_sequencer_that_cannot_reach_a_member() {
 // waited for it long enough, or if there is nothing to store, once the
 // voters take it down. Returns how long the members that are left take
 // from there to an end, whether the member was still up then, and the
-// answers of each proposal that was accepted, with whether each has a tail.
-fn without_one_that_died(busy: bool) -> (u64, bool, Vec<(&'static str, Vec<bool>)>) {
+// answers of each proposal that was accepted until there, with whether each
+// has a tail.
+// With `slow_ms` their disks take that long to say what the epoch has.
+fn without_one_that_died(busy: bool, slow_ms: u64) -> (u64, bool, Vec<(&'static str, Vec<bool>)>) {
     let mut cluster = Cluster::strict(4);
-    let [old, _, silent] = cluster.copies("orders");
+    let [old, other, silent] = cluster.copies("orders");
     cluster.publish(old, "orders", None).expect("acknowledged");
     cluster.pass(1_000);
     let key = cluster.epochs("orders")[0].key;
     cluster.crash(silent);
+    if slow_ms > 0 {
+        for node in [old, other] {
+            let store = cluster.core(node).store_mut();
+            store.keep_back = Some(|op| matches!(op, StoreOp::Seal { .. }));
+        }
+    }
     if busy {
         cluster.submit(old, "orders", None);
     }
@@ -2359,6 +2377,11 @@ fn without_one_that_died(busy: bool) -> (u64, bool, Vec<(&'static str, Vec<bool>
             continue;
         }
         let closed = *closed.get_or_insert(step);
+        if (step - closed) * 50 == slow_ms {
+            for node in [old, other] {
+                cluster.core(node).store_mut().keep_back = None;
+            }
+        }
         if epochs[0].decision.is_none() {
             continue;
         }
@@ -2375,7 +2398,10 @@ fn without_one_that_died(busy: bool) -> (u64, bool, Vec<(&'static str, Vec<bool>
             let tails = answers.iter().map(|answer| answer.tail.is_some());
             (*of == key).then(|| (name, tails.collect()))
         });
-        return ((step - closed) * 50, up, proposed.collect());
+        let mut proposed: Vec<_> = proposed.collect();
+        let end = proposed.iter().position(|(name, _)| *name != "Fenced");
+        proposed.truncate(end.expect("an end") + 1);
+        return ((step - closed) * 50, up, proposed);
     }
     panic!("the epoch never ends");
 }
@@ -2385,14 +2411,23 @@ fn a_handoff_waits_for_a_silent_member_only_until_the_voters_take_it_down() {
     let settings = Settings::default();
     // It may only be slow, so it gets its time to answer clean, and the
     // two others are heard meanwhile.
-    let (waited, up, proposed) = without_one_that_died(true);
+    let (waited, up, proposed) = without_one_that_died(true, 0);
     assert_eq!((waited, up), (settings.seal_clean_wait_ms, true));
     assert_eq!(proposed, [("Decided", vec![true, true])]);
-    // It was taken down. The first fence goes on record by itself, before
-    // the member that sent it has read its tail, and that tail is the end.
-    let (waited, up, proposed) = without_one_that_died(false);
+    // It was taken down. The first tail that is read is the end. Whether the
+    // fence before it goes on record by itself depends on how close they come.
+    let (waited, up, proposed) = without_one_that_died(false, 0);
     assert_eq!((waited, up), (0, false));
-    assert_eq!(proposed, [("Fenced", vec![false]), ("Decided", vec![true])]);
+    let (end, before) = proposed.split_last().expect("an end");
+    assert_eq!(*end, ("Decided", vec![true]));
+    assert!(before.iter().all(|fence| *fence == ("Fenced", vec![false])));
+    // Where the disks take long, the fences go on record as they come, and
+    // only the first tail is waited for.
+    let (waited, up, proposed) = without_one_that_died(false, 200);
+    assert_eq!((waited, up), (250, false));
+    let fences = [vec![false], vec![false, false]].map(|tails| ("Fenced", tails));
+    assert_eq!(proposed[..2], fences);
+    assert_eq!(proposed[2..], [("Decided", vec![true, false])]);
 }
 
 #[test]
@@ -2511,6 +2546,27 @@ impl Cluster {
         }
         told.retain(|_, commands| !commands.is_empty());
         told
+    }
+
+    // The epochs of which `node` was a member and that were recovered while it
+    // was down, without all that it may have being on record.
+    fn recovered_without(&self, node: u64) -> BTreeSet<EpochKey> {
+        let log = self.log.borrow();
+        let mut recovered = BTreeSet::new();
+        let mut missed = BTreeSet::new();
+        for view in log.registry.steps().iter().map(|step| &step.view) {
+            let is_down = !view.nodes[&NodeId(node)].up;
+            let epochs = view.shards.iter().flat_map(|shard| &shard.epochs);
+            for epoch in epochs.filter(|epoch| epoch.phase == Phase::Recovered) {
+                let is_new = recovered.insert(epoch.key);
+                let end = epoch.decision.as_ref().expect("an end").end.get();
+                let is_listed = (1..=end).all(|at| listed(epoch, at).contains(&node));
+                if is_new && is_down && !is_listed && epoch.replica(NodeId(node)).is_some() {
+                    missed.insert(epoch.key);
+                }
+            }
+        }
+        missed
     }
 }
 
@@ -2797,7 +2853,7 @@ fn many_epochs_are_told_of_once_each_and_not_again_after_a_restart() {
         queues.entry(shard.0).or_insert(name);
     }
     assert_eq!(queues.len(), SHARDS as usize);
-    for round in 0..16 {
+    for round in 0..24 {
         for name in queues.values() {
             let sequencer = cluster.sequencer(name).expect("an epoch");
             let acked = cluster.publish(sequencer, name, None);
@@ -2812,7 +2868,11 @@ fn many_epochs_are_told_of_once_each_and_not_again_after_a_restart() {
     }
     let told: Vec<_> = cluster.nodes().map(|node| cluster.told_by(node)).collect();
     for (told, node) in told.iter().zip(1..) {
-        assert!(told.len() > 10, "{node} told of {} epochs", told.len());
+        // What it had when it went down was copied by another node, so it
+        // has a copy that nobody knows of.
+        let missed = cluster.recovered_without(node);
+        assert!(missed.len() > 10, "{node} missed {} epochs", missed.len());
+        assert!(missed.iter().all(|key| told.contains_key(key)), "{node}");
         let once = told.values().all(|commands| commands.len() == 1);
         assert!(once, "{node}: {told:?}");
     }
