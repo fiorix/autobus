@@ -6427,6 +6427,9 @@ fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 #[cfg(test)]
+mod json_words;
+
+#[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;

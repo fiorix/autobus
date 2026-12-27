@@ -92,6 +92,9 @@ pub use retry::{
 pub use server::{HealthCheck, IngressHandle, Server, ServerConfig};
 
 #[cfg(test)]
+mod json_names;
+
+#[cfg(test)]
 pub(crate) mod test_views {
     use std::collections::BTreeMap;
     use std::sync::Arc;
