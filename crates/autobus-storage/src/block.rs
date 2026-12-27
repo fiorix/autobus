@@ -60,6 +60,8 @@ pub(crate) const MAX_HEAD: usize = 4 << 20;
 
 /// How many epochs a block can have, so that its head is never longer.
 pub(crate) const MAX_EPOCHS: usize = if cfg!(test) { 400 } else { 1 << 16 };
+// The key, three offsets of 40 bits, two lengths and a CRC, all as long as they
+// get.
 const _: () = assert!(ENVELOPE + MAX_EPOCHS * (24 + 3 * 6 + 2 * 5 + 4) <= MAX_HEAD);
 
 // About how much of an epoch is in one run, and of a queue in one chunk. Who
@@ -217,7 +219,7 @@ impl Decode for Own {
             list: take_u32(reader)?,
             crc: u32::decode(reader)?,
         };
-        // If the list is damaged, all of these offsets are named one by one.
+        // If the list is damaged, all of these offsets are said to be gone.
         let most = own.len.checked_sub(own.list).map(|len| len / SMALLEST);
         match most.is_some_and(|most| own.span.len() <= most.into()) {
             true => Ok(own),
