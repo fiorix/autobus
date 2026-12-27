@@ -88,12 +88,9 @@ impl Bundle {
         if new.cluster_id != old.cluster_id || !follows {
             return Err("the registry in it does not follow the one that it names".to_owned());
         }
-        let is_out = |node: &NodeId| {
-            let node = view.nodes.get(node);
-            node.is_none_or(|node| !node.state.is_member())
-        };
-        if !self.destroyed.iter().all(is_out) {
-            return Err("a node that is destroyed takes part in it".to_owned());
+        let mut destroyed = self.destroyed.iter();
+        if !destroyed.all(|node| new.destroyed.contains(node)) {
+            return Err("the registry in it does not have the destroyed nodes as such".to_owned());
         }
         Ok((source, view))
     }
@@ -644,9 +641,11 @@ impl Stopped {
             digests: &[],
             view,
         };
+        // There are digests only from the first one on that it kept itself.
+        let is_same = file.genesis().as_ref() == Some(&made.genesis);
         match begun.differs(registry.digests.iter().copied()) {
-            None => Ok(()),
-            Some(_) => Err("it is in a generation of this name that began otherwise".to_owned()),
+            None if is_same => Ok(()),
+            _ => Err("it is in a generation of this name that began otherwise".to_owned()),
         }
     }
 
@@ -918,6 +917,55 @@ mod tests {
         };
         only_its_own(&|| prepare(&options).map(drop));
         only_its_own(&|| install(&data, &bundle, false).map(drop));
+    }
+
+    #[test]
+    fn a_node_takes_in_one_bundle_whose_parts_belong_together() {
+        let place = Scratch::with_a_node("recover-parts");
+        let data = place.data();
+        let [snapshot, bundle, other] = ["snapshot", "bundle", "other"].map(|n| place.0.join(n));
+        export(&data, &snapshot, false).expect("exported");
+        let options = Preparation {
+            data: data.clone(),
+            snapshot,
+            out: bundle.clone(),
+            voters: vec![NodeId(1)],
+            destroyed: Vec::new(),
+            force: false,
+        };
+        prepare(&options).expect("prepared");
+        let made = Bundle::from_file(&fs::read(&bundle).expect("a file")).expect("a bundle");
+        let refused = |change: &dyn Fn(&mut Bundle), why: &str| {
+            let mut changed = made.clone();
+            change(&mut changed);
+            fs::write(&other, changed.to_file()).expect("written");
+            let error = install(&data, &other, false).expect_err(why).to_string();
+            assert!(error.contains(why), "{error}");
+        };
+        let why = "does not have the destroyed nodes";
+        refused(&|made| made.destroyed.push(NodeId(2)), why);
+        assert!(!install(&data, &bundle, false).expect("installed").is_repeat);
+        assert!(install(&data, &bundle, false).expect("the same").is_repeat);
+        // The registry has kept no digest yet that would tell the two apart.
+        let why = "began otherwise";
+        refused(&|made| made.genesis.max_entry_bytes -= 1, why);
+    }
+
+    #[test]
+    fn a_registry_that_is_a_generation_further_is_not_that_of_the_node() {
+        let place = Scratch::with_a_node("recover-further");
+        let stopped = Stopped::open(&place.data(), "look at").expect("no node runs");
+        let mut file = stopped.itself.file.as_ref().expect("a node").clone();
+        let mut view = Arc::unwrap_or_clone(view());
+        file.cluster_id = view.cluster.cluster_id.to_string();
+        file.generation = GENERATION.to_string();
+        assert!(file.is_of(&view));
+        Arc::make_mut(&mut view.cluster)
+            .generations
+            .push(GenerationId([9; 16]));
+        assert!(!file.is_of(&view));
+        file.generation = GenerationId([9; 16]).to_string();
+        assert!(file.is_of(&view));
     }
 
     #[test]

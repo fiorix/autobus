@@ -72,6 +72,9 @@ pub struct Rebound {
 struct RebindFile {
     format: u32,
     operation: String,
+    // Whose operation it is. Member IDs alone do not tell: with that of
+    // another node, this one would look as if it was through.
+    store_id: String,
     generation: String,
     previous: u32,
     // The last boot of the node, if that is one its store does not know of.
@@ -109,6 +112,10 @@ impl Claim {
             from_json(&bytes, FORMAT).map_err(|why| failed("read", &path, why))?;
         let operation = unhex(&file.operation);
         let operation = operation.ok_or_else(|| failed("read", &path, "it names no operation"))?;
+        if file.store_id != node.store_id {
+            let why = "it is of another node. Nothing of this one is lost if it is deleted";
+            return Err(failed("read", &path, why));
+        }
         let claim = Self {
             meta: meta.to_path_buf(),
             file,
@@ -127,6 +134,7 @@ impl Claim {
         let file = RebindFile {
             format: FORMAT,
             operation: hex(&operation),
+            store_id: node.store_id.clone(),
             generation: node.generation.clone(),
             previous: node.replica,
             late_boot: None,
@@ -419,6 +427,7 @@ mod tests {
         let text = r#"{
   "format": 1,
   "operation": "01010101010101010101010101010101",
+  "store_id": "04040404040404040404040404040404",
   "generation": "02020202020202020202020202020202",
   "previous": 3,
   "late_boot": {
@@ -584,5 +593,29 @@ mod tests {
         };
         let refused = rebind_with(&place.data(), ask).await;
         refused.expect_err("there is no answer");
+    }
+
+    #[tokio::test]
+    async fn an_operation_of_another_node_is_neither_carried_on_nor_ended() {
+        let place = Scratch::with_a_node("rebind-foreign");
+        let node = place.node();
+        let other = NodeFile {
+            store_id: hex(&[4; 16]),
+            replica: node.replica + 1,
+            ..node.clone()
+        };
+        Claim::begin(&place.data(), &other).expect("written");
+        let claim = place.claim();
+        let ask = async |_: &NodeSigner, _: RebindRequest| panic!("nothing is to be asked");
+        let errors = [
+            settle(&place.data(), &node).expect_err("not its own"),
+            rebind_with(&place.data(), ask)
+                .await
+                .expect_err("not its own"),
+        ];
+        for error in errors.map(|error| error.to_string()) {
+            assert!(error.contains("of another node"), "{error}");
+        }
+        assert_eq!(place.claim(), claim);
     }
 }

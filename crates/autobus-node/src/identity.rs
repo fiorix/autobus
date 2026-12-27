@@ -104,10 +104,9 @@ impl NodeFile {
     /// registry sits beside the store and can be swapped for another one, in
     /// which the same node ID exists too.
     pub(crate) fn is_of(&self, view: &RegistryView) -> bool {
-        let cluster = &view.cluster;
-        let mut generations = cluster.generations.iter();
-        cluster.cluster_id.to_string() == self.cluster_id
-            && generations.any(|generation| generation.to_string() == self.generation)
+        let generation = view.active_generation();
+        view.cluster.cluster_id.to_string() == self.cluster_id
+            && generation.is_some_and(|generation| generation.to_string() == self.generation)
     }
 }
 

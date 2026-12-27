@@ -42,7 +42,7 @@ pub(crate) fn read(meta: &Path) -> Result<Vec<Start>, Error> {
     let path = meta.join(FILE);
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(failed("read", &path, error)),
     };
     let mut lines = text.lines();
@@ -51,11 +51,11 @@ pub(crate) fn read(meta: &Path) -> Result<Vec<Start>, Error> {
     if let Some(other) = format.filter(|format| *format != FORMAT) {
         return Err(failed("read", &path, another(other, FORMAT)));
     }
-    let has_head = format.is_some() || text.is_empty();
     let known = lines.map(parse).collect::<Option<_>>();
-    known.filter(|_| has_head).ok_or_else(|| {
-        let why = "it has a line that is no start. This file lists the starts of the node that were \
-                   cut off before its store knew of them, and no record is lost if it is deleted. \
+    known.filter(|_| format.is_some()).ok_or_else(|| {
+        let why = "it has no head, or a line that is no start. This file lists the starts of the \
+                   node that were cut off before its store knew of them, and no record is lost if \
+                   it is deleted. \
                    The node then goes on, unless its last start was one of those: the cluster \
                    takes it for a copy of itself in that case, and a new node has to join in its \
                    place";
@@ -243,6 +243,7 @@ mod tests {
         let nonce = hex(&[7; 16]);
         let head = format!("{HEAD}{FORMAT}");
         for bad in [
+            String::new(),
             format!("{head}\n9 0102"),
             format!("{head}\n{nonce}"),
             format!("{head}\nx {nonce}"),
@@ -250,7 +251,7 @@ mod tests {
             format!("9 {nonce}"),
             format!("{HEAD}\n9 {nonce}"),
         ] {
-            fs::write(dir.join(FILE), format!("{bad}\n")).expect("a file");
+            fs::write(dir.join(FILE), &bad).expect("a file");
             let error = super::read(&dir).expect_err("refused").to_string();
             assert!(error.contains("no start"), "{bad}: {error}");
             // Whoever reads that has to find the file and know what to do.
@@ -330,7 +331,8 @@ mod tests {
             let closing = scope.spawn(|| record.close());
             thread::sleep(Duration::from_millis(50));
             let is_early = closing.is_finished() || writing.is_finished();
-            fs::write(&file, "").expect("somebody reads it");
+            let nothing = format!("{HEAD}{FORMAT}\n");
+            fs::write(&file, nothing).expect("somebody reads it");
             assert!(writing.join().expect("no panic"));
             assert!(!is_early);
         });

@@ -570,7 +570,7 @@ fn a_node_whose_disk_hangs_while_it_notes_its_start_ends_by_itself() {
     // The first read has its answer, and the next one waits for ever. If the
     // node ends before it reads at all, nothing waits for this thread.
     let answered = file.clone();
-    thread::spawn(move || std::fs::write(answered, ""));
+    thread::spawn(move || std::fs::write(answered, "autobus-starts 1\n"));
     let exit = loop {
         let exit = child.try_wait().expect("the node can be waited for");
         if exit.is_some() || started.elapsed() > Duration::from_secs(90) {
