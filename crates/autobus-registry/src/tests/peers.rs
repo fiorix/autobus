@@ -19,8 +19,9 @@ use super::moves::set_config;
 use super::network::{Sent, direct, engines, link_from};
 use super::*;
 use crate::Weather;
-use crate::engine::Engine;
+use crate::engine::{Engine, Seat};
 use crate::testing::disk::{Memory, aftermaths};
+use crate::testing::network::Group;
 use crate::transfer::Snapshot;
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -231,6 +232,31 @@ fn a_voter_refuses_an_old_binary_and_others_refuse_everything() {
     let answer = Desk::relay(&mut desk.other, &desk.sent, peer, boot.id, boot.to_bytes());
     assert_eq!(answer, Some(Err(RelayRefusal::NotVoter)));
     assert_eq!(desk.voter.registry().applied(), Some(Slot(0)));
+}
+
+/// Its sender can have read of an update that the voter has yet to apply.
+/// Before that slot the entry would stop every voter with the older binary.
+#[test]
+fn a_proposal_of_a_later_version_than_the_cluster_has_waits() {
+    let sent = Sent::default();
+    let (group, _) = Group::found(bootstrap(1, 1), Vec::new(), vec![plain_node()]).expect("valid");
+    let outbox = Box::new(sent.clone());
+    let mut seat = Seat::new(group.genesis.clone(), ReplicaId(1), [1; 32], outbox);
+    seat.latest = SCHEMA_VERSION + 1;
+    let mut voter = group.join(Memory::default(), seat).expect("joined");
+    let peer = PeerId {
+        node: NodeId(2),
+        boot: None,
+    };
+    let now = proposal(1, None, vec![first_boot(2)]);
+    let later = Proposal {
+        version: SCHEMA_VERSION + 1,
+        ..now.clone()
+    };
+    let mut relay =
+        |sent: &Proposal, to: &Sent| Desk::relay(&mut voter, to, peer, sent.id, sent.to_bytes());
+    assert_eq!(relay(&later, &sent), Some(Err(RelayRefusal::Busy)));
+    assert_eq!(relay(&now, &sent), Some(Ok(Slot(1))));
 }
 
 #[test]

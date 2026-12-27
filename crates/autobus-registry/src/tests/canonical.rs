@@ -1,6 +1,5 @@
 //! Canonical bytes, digests, order independence and view sharing.
 
-use std::any::type_name;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -8,8 +7,8 @@ use autobus_core::codec::{Decode, DecodeError};
 use autobus_core::id::{Epoch, Paths, Permissions, ShardId, TokenId};
 use autobus_core::position::{Cursor, LogPoint};
 use autobus_core::registry::{
-    Applied, Changed, Command, Concern, ExpectedState, KeyAuthor, MAX_TOKEN_LIFE_MS, NodeChange,
-    Phase, Rebind, SettingsChange, StopEvidence,
+    Applied, Changed, Command, Concern, ExpectedState, KeyAuthor, MAX_PAYLOAD, MAX_TOKEN_LIFE_MS,
+    NodeChange, Phase, Rebind, SettingsChange, StopEvidence,
 };
 
 use sha2::{Digest, Sha256};
@@ -645,6 +644,7 @@ struct Kept {
     commands: Vec<u8>,
     outcomes: Vec<u8>,
     states: Vec<u8>,
+    /// By the name of the enum.
     variants: BTreeMap<&'static str, Variants>,
 }
 
@@ -664,6 +664,9 @@ impl Kept {
             kept.command(command);
         });
         kept.state(&rig);
+        // This one is looked at as a whole, so that nothing has to be listed
+        // for an enum to be found.
+        kept.variants_in(rig.registry.state().expect("a cluster"));
         for outcome in outcomes.iter().chain(&other_outcomes()) {
             kept.outcome(outcome);
         }
@@ -675,42 +678,29 @@ impl Kept {
     }
 
     fn command(&mut self, command: &Command) {
-        self.see(command);
-        command.encode(&mut self.commands);
+        let bytes = self.variants_in(command);
+        self.commands.extend(bytes);
     }
 
     fn outcome(&mut self, outcome: &Outcome) {
-        match outcome {
-            Ok(applied) => {
-                self.see(applied);
-                applied.encode(&mut self.outcomes);
-            }
-            Err(rejected) => {
-                self.see(rejected);
-                if let Rejected::Unsafe { concerns } = rejected {
-                    concerns.iter().for_each(|concern| self.see(concern));
-                }
-                rejected.encode(&mut self.outcomes);
-            }
-        }
+        let bytes = match outcome {
+            Ok(applied) => self.variants_in(applied),
+            Err(rejected) => self.variants_in(rejected),
+        };
+        self.outcomes.extend(bytes);
     }
 
+    /// Notes `rig` on the way, with what does not stay in a state for long.
     fn state(&mut self, rig: &Rig) {
         let state = rig.registry.state().expect("a cluster");
         for node in state.nodes.values() {
-            self.see(&node.state);
+            self.variants_in(&node.state);
         }
-        for author in state.keys.values().filter_map(|key| key.by.as_ref()) {
-            self.see(author);
+        for key in state.keys.values() {
+            self.variants_in(&key.by);
         }
-        for shard in &state.shards {
-            for cursor in shard.trim.iter().chain(&shard.earlier_trims) {
-                self.see(cursor);
-            }
-            for epoch in &shard.epochs {
-                self.see(&epoch.phase);
-                epoch.stop.iter().for_each(|stop| self.see(stop));
-            }
+        for epoch in state.shards.iter().flat_map(|shard| &shard.epochs) {
+            self.variants_in(&epoch.phase);
         }
         self.states.extend(rig.registry.snapshot());
     }
@@ -721,8 +711,8 @@ impl Kept {
             generation: GenerationId([0x22; 16]),
             was_open: true,
         };
-        self.see(&stop);
-        stop.encode(&mut self.states);
+        let bytes = self.variants_in(&stop);
+        self.states.extend(bytes);
         let (generation, epoch) = (GENERATION, Epoch::new(3).expect("an epoch"));
         for cursor in [
             Cursor::GenerationStart(generation),
@@ -733,24 +723,43 @@ impl Kept {
             },
             Cursor::EpochEnd { generation, epoch },
         ] {
-            self.see(&cursor);
-            cursor.encode(&mut self.states);
+            let bytes = self.variants_in(&cursor);
+            self.states.extend(bytes);
         }
     }
 
-    fn see<T: Encode + Decode>(&mut self, value: &T) {
-        let tag = value.to_bytes()[0];
-        // A tag that is known is one that something is missing behind.
-        let is_known = |tag: &u8| {
-            let read = T::from_slice(&[*tag]);
-            !matches!(read, Err(DecodeError::InvalidTag { .. }))
-        };
-        let variants = self.variants.entry(type_name::<T>());
-        let variants = variants.or_insert_with(|| Variants {
-            known: (0..=u8::MAX).filter(is_known).collect(),
-            seen: BTreeSet::new(),
-        });
-        variants.seen.insert(tag);
+    /// Notes which variants there are in `value`, and returns its bytes. Where
+    /// one begins, the decoder names the enum as soon as there is a tag that it
+    /// does not know.
+    fn variants_in<T: Encode + Decode>(&mut self, value: &T) -> Vec<u8> {
+        let mut bytes = value.to_bytes();
+        for at in 0..bytes.len() {
+            let was = bytes[at];
+            let mut unknown = |tag: u8| {
+                bytes[at] = tag;
+                match T::from_slice(&bytes) {
+                    Err(DecodeError::InvalidTag {
+                        type_name,
+                        tag: found,
+                    }) if found == tag => Some(type_name),
+                    _ => None,
+                }
+            };
+            // Elsewhere one of these can lead to such a tag, and hardly both.
+            if let Some(name) = unknown(u8::MAX)
+                && unknown(u8::MAX - 1) == Some(name)
+            {
+                let variants = self.variants.entry(name).or_insert_with(|| Variants {
+                    known: (0..=u8::MAX)
+                        .filter(|tag| unknown(*tag).is_none())
+                        .collect(),
+                    seen: BTreeSet::new(),
+                });
+                variants.seen.insert(was);
+            }
+            bytes[at] = was;
+        }
+        bytes
     }
 }
 
@@ -858,6 +867,8 @@ fn a_change_of_what_is_kept_needs_a_new_version() {
     // A log or a state of this version is read as long as there are clusters
     // that have one. Whatever is encoded in another way comes with a version
     // of its own, and what these are made of stays.
+    // A new field in the state shows here as well. If the trace never has
+    // anything in it, nobody looks at what that is made of.
     let digests = [kept.commands, kept.outcomes, kept.states];
     assert_eq!(digests.map(|bytes| hex(&Sha256::digest(bytes))), KEPT);
 }
@@ -1197,16 +1208,34 @@ fn restore(applied: Slot, state: crate::state::State) -> Result<Registry, Snapsh
     Registry::from_snapshot(&snapshot)
 }
 
+fn stranger_in(named: &mut Incarnation) {
+    named.node = NodeId(1_000);
+}
+
 #[test]
 fn impossible_states_are_refused() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [Edit; 89] = [
+    let edits: [Edit; 95] = [
         |s| s.cluster.shard_count += 1,
+        // Nobody can found a cluster like these.
+        |s| {
+            (s.cluster.shard_count, s.in_place) = (0, 0);
+            (s.cluster.rebalance, s.cold_since_ms) = (None, None);
+            s.shards = std::iter::empty().collect();
+        },
+        |s| s.cluster.max_payload = 0,
+        |s| s.cluster.max_payload = MAX_PAYLOAD + 1,
         |s| s.cluster.settings.liveness_interval_ms = s.cluster.settings.node_timeout_ms,
         |s| s.cluster.generations.clear(),
         |s| s.shards.swap(0, 1),
         |s| s.shards[0].epochs.reverse(),
         |s| s.shards[0].high_water = None,
+        // Somebody whom nobody admitted.
+        |s| stranger_in(&mut Arc::make_mut(&mut s.shards[0].epochs[0]).sequencer),
+        |s| {
+            let members = &mut Arc::make_mut(&mut s.shards[0].epochs[0]).members;
+            stranger_in(&mut members.last_mut().expect("one").replica);
+        },
         |s| Arc::make_mut(&mut s.shards[0].epochs[0]).stop = None,
         |s| Arc::make_mut(&mut s.shards[0].epochs[0]).decision = None,
         // Slots that a snapshot through an earlier one cannot know of.
@@ -1257,6 +1286,7 @@ fn impossible_states_are_refused() {
         |s| token_of(s).expires_ms = s.clock.time_ms,
         |s| token_of(s).expires_ms = s.clock.time_ms + MAX_TOKEN_LIFE_MS + 1,
         |s| s.cluster.voters.clear(),
+        |s| s.cluster.voters.reverse(),
         |s| s.cluster.voters.push(ReplicaId(1)),
         |s| s.cluster.voters.push(ReplicaId(9)),
         |s| change_of(s).voters.push(ReplicaId(9)),

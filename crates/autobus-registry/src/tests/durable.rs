@@ -9,6 +9,7 @@ use autobus_core::registry::{HaltReason, RegistryEvent, RequestId};
 use autobus_core::time::MonoTime;
 
 use super::inspect::open_as_seen;
+use super::log::PREAMBLE;
 use super::network::proposal_of;
 use super::*;
 use crate::OpenError;
@@ -477,7 +478,7 @@ fn a_write_of_several_records_can_stop_after_each() {
 /// How long the records in `log` are.
 fn frames(log: &[u8]) -> Vec<usize> {
     let mut lengths = Vec::new();
-    let mut rest = log;
+    let mut rest = &log[PREAMBLE..];
     while let Some((len, _)) = rest.split_first_chunk::<4>() {
         let len = u32::from_le_bytes(*len) as usize;
         lengths.push(len);

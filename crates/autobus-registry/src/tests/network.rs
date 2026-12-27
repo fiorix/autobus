@@ -20,7 +20,7 @@ use super::moves::set_config;
 use super::*;
 use crate::consensus::max_payload;
 use crate::engine::{Engine, Pace, Request, Seat};
-use crate::testing::disk::{Memory, aftermaths};
+use crate::testing::disk::{Memory, Unsynced, aftermaths};
 use crate::testing::network::Group;
 use crate::testing::{Random, Trail};
 use crate::transfer::{Offer, Wanted};
@@ -683,6 +683,63 @@ fn a_voter_comes_back_from_any_failed_operation() {
         // Six slots of at least one write each, and a replaced log.
         assert!(failed > 6 * 4 + 12, "{node}: {failed} operations");
     }
+}
+
+/// Fails one disk operation of `node` after the other while the cluster
+/// works. What it shows after a restart can be more than was ever synced, and
+/// somebody can act on it at once, so it has to outlast a power cut.
+fn assert_shown_is_kept(node: NodeId) {
+    let mut unsynced = 0;
+    for operation in 0.. {
+        let mut network = cluster(3, 1, 1, 5);
+        network.boot_all();
+        {
+            let disk = network.disk(node);
+            let mut disk = disk.disk();
+            disk.fail_at = Some(disk.operations + operation);
+        }
+        six_ticks(&mut network, node);
+        network.wait(LONG, |network| {
+            let all = |network: &Cluster| network.state(NODES[0]).applied();
+            !network.is_up(node) || network.state(node).applied() == all(network)
+        });
+        if network.is_up(node) {
+            assert!(unsynced > 0, "{node} never read more than was synced");
+            return;
+        }
+        let replica = network.view(NODES[2]).nodes[&node].replica;
+        let left = network.disk(node).disk().after_restart();
+        let open = |memory: &Memory| {
+            let others = vec![plain_node(), plain_node()];
+            let group = Group::found(bootstrap(3, 1), others, vec![plain_node()]);
+            let (group, _) = group.expect("valid");
+            let seat = Seat::new(group.genesis, replica, [9; 32], Box::new(()));
+            let engine = open_as_seen(memory, seat).expect("opens");
+            engine.registry().applied()
+        };
+        let synced = left.after_power_cut(Unsynced::Lost, false);
+        let synced = open(&Memory::new(synced));
+        let memory = Memory::new(left);
+        let shown = open(&memory);
+        unsynced += usize::from(shown > synced);
+        for (what, disk) in aftermaths(&memory.disk()) {
+            let applied = open(&Memory::new(disk));
+            assert!(
+                applied >= shown,
+                "{node}, operation {operation}, {what}: {applied:?} after {shown:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn what_a_voter_shows_after_a_start_outlasts_a_power_cut() {
+    assert_shown_is_kept(NODES[1]);
+}
+
+#[test]
+fn what_a_node_without_a_vote_shows_after_a_start_outlasts_a_power_cut() {
+    assert_shown_is_kept(NodeId(4));
 }
 
 /// What every node must agree on, collected over a whole run.
@@ -1557,13 +1614,26 @@ fn a_voter_answers_for_what_a_snapshot_hides_with_the_first_slot_or_not_at_all()
 #[test]
 fn a_voter_goes_on_only_from_a_state_of_its_own_cluster() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [(&str, Option<Edit>, bool); 5] = [
+    let edits: [(&str, Option<Edit>, bool); 7] = [
         ("its own", Some(|_| {}), true),
         ("no state", None, false),
+        (
+            "other voters all along",
+            Some(|s| s.cluster.voters.truncate(2)),
+            false,
+        ),
         // Only what consensus makes of the other part tells this one.
         (
-            "other voters",
-            Some(|s| s.cluster.voters.truncate(2)),
+            "other voters since then",
+            Some(|s| {
+                s.cluster.voters.truncate(2);
+                s.cluster.elected = Slot(1);
+            }),
+            false,
+        ),
+        (
+            "another past of a node",
+            Some(|s| s.nodes.get_mut(&NODES[0]).expect("node").weight += 1),
             false,
         ),
         (
@@ -1596,14 +1666,11 @@ fn a_voter_goes_on_only_from_a_state_of_its_own_cluster() {
         }
         snapshot.state = registry.snapshot().into();
         let (mut both, mut reads) = ([leader, voter], 0);
-        let mut halted = None;
-        'time: for tenth in 1..40 {
+        for tenth in 1..40 {
             let now = MonoTime::ZERO + tenth * SECOND / 10;
             for at in [1, 0] {
-                if let Err(reason) = both[at].run(now, &mut Vec::new()) {
-                    halted = Some((at, reason));
-                    break 'time;
-                }
+                let went_on = both[at].run(now, &mut Vec::new());
+                went_on.unwrap_or_else(|reason| panic!("{what}: {at} halts: {reason:?}"));
                 let messages = std::mem::take(&mut *sent.0.lock().expect("sent"));
                 for (to, message) in messages {
                     // This stands in for what the leader would answer.
@@ -1637,12 +1704,6 @@ fn a_voter_goes_on_only_from_a_state_of_its_own_cluster() {
         }
         let [_, voter] = both;
         assert!(reads > 0, "{what}: it never asked");
-        let slot = Slot(snapshot.through.0 + 1);
-        let corrupt = (what == "other voters").then_some((1, HaltReason::Corrupt { slot }));
-        assert_eq!(halted, corrupt, "{what}");
-        if halted.is_some() {
-            continue;
-        }
         let went_on = voter.registry().applied() >= Some(snapshot.through);
         assert_eq!(went_on, fits, "{what}");
     }

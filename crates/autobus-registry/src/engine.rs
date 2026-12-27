@@ -259,6 +259,7 @@ pub(crate) struct Engine<F> {
     outbox: Box<dyn Outbox>,
     log: Log<F>,
     registry: Registry,
+    genesis: Genesis,
     max_payload: u32,
     /// What the replica asked for and nobody carried out yet, in its order.
     actions: VecDeque<Action>,
@@ -533,8 +534,10 @@ impl<F: Files> Engine<F> {
 
         let mut engine = Self::new(seat, replica, registry, log);
         engine.written.bytes = records.iter().map(|record| record.len() as u64).sum();
-        // The replica's first write takes this along, so what was read is
-        // durable before anybody acts on it.
+        // Every replica that starts, with a vote or without, first asks for a
+        // write of its new incarnation and sends nothing before. That write
+        // takes this along, so what was read is durable before anybody acts
+        // on it.
         engine.writes.replace = Some(Snapshot {
             through,
             state: checkpoint.state,
@@ -602,6 +605,7 @@ impl<F: Files> Engine<F> {
             log,
             registry,
             max_payload: max_payload(&seat.genesis),
+            genesis: seat.genesis,
             actions: actions.into(),
             writes: Writes::default(),
             snapshot: None,

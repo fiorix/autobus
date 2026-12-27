@@ -427,9 +427,10 @@ fn more_than_half_of_the_voters_have_to_hold_all_that_came_before_them() {
     // What each of the first nodes has applied, as far as anybody knows.
     let all = Some(first - 1);
     let less = Some(first - 2);
-    let cases: [(&Rig, &[Option<u64>], bool); 11] = [
+    let cases: [(&Rig, &[Option<u64>], bool); 12] = [
         (&four, &[all, all, all], true),
         (&four, &[Some(first), Some(first + 9), all, None], true),
+        (&four, &[Some(u64::MAX), all, all, None], true),
         (&four, &[all, all, less], false),
         (&four, &[all, all, less, less], false),
         (&four, &[all, all], false),

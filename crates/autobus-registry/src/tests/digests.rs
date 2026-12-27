@@ -102,6 +102,16 @@ fn a_node_stops_only_against_more_than_half_of_the_voters() {
     }
 }
 
+/// It can only be damaged, and it is still one voter.
+#[test]
+fn a_voter_that_names_several_states_of_one_slot_counts_once() {
+    let mut seen = Seen::new(&[1, 2, 3, 4, 5]);
+    let several = [1, 2, 3, 4].map(|state| digest(1_023, state));
+    seen.report(2, &several);
+    let (told, stops) = seen.compare(&[digest(1_023, 0)]);
+    assert_eq!((told, stops), (vec![(2, 1_023); 4], false));
+}
+
 #[test]
 fn a_node_without_a_vote_stops_nobody() {
     let own = [digest(1_023, 0)];

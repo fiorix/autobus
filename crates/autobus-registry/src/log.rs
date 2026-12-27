@@ -12,16 +12,20 @@
 //! - `boundary` says how far the log is synced. A record is reported only
 //!   after the boundary covers it.
 //!
+//! Each of them begins with a preamble: what file it is, and the number of its
+//! layout. That comes before any frame and never changes, so that a binary can
+//! name the layout of files that it cannot read.
+//!
 //! The boundary is what tells damage from an interrupted write. Everything
 //! it covers was synced once, so what does not verify there is damage, and
 //! the registry refuses to open. Beyond it there is at most one record that
 //! nobody was told about, and an incomplete one is discarded.
 //!
-//! The boundary file holds the two newest marks in separate blocks. Each
-//! write replaces the older one, so an interrupted write leaves the other.
-//! Marks are numbered across logs, the number decides the block, and both
-//! have to be marks that this log leads to. So a mark in another place or
-//! from another time does not count.
+//! The boundary file holds the two newest marks in separate pages, behind one
+//! for the preamble. Each write replaces the older mark, so an interrupted
+//! write leaves the other. Marks are numbered across logs, the number decides
+//! the page, and both have to be marks that this log leads to. So a mark in
+//! another place or from another time does not count.
 //!
 //! A mark is written only after the record it covers is synced. A mark that
 //! does not verify is therefore an interrupted write only if a complete
@@ -29,7 +33,7 @@
 //!
 //! What cannot be told apart is damage that leaves exactly what a crash at
 //! an earlier append could have left. It takes two faults at least: a mark
-//! that went back to one its block held before, and a log that is cut or
+//! that went back to one its page held before, and a log that is cut or
 //! damaged right after that append.
 
 use std::ops::RangeInclusive;
@@ -62,16 +66,26 @@ const BOUNDARY_TMP: &str = "boundary.tmp";
 /// Once there is another layout, a node must not write it before the cluster is
 /// in a version that comes with it. Until then the binary from before may have
 /// to go on with the files.
-pub const FORMAT: u32 = 37;
+pub const FORMAT: u32 = 38;
 /// Every layout that can be read.
 const READABLE: RangeInclusive<u32> = FORMAT..=FORMAT;
+/// The first layout with a preamble. Before, the number began the first frame.
+const FIRST_WITH_PREAMBLE: u32 = 38;
+
+const LOG_MAGIC: &[u8; 8] = b"ABREGLOG";
+const SNAPSHOT_MAGIC: &[u8; 8] = b"ABREGSNP";
+const BOUNDARY_MAGIC: &[u8; 8] = b"ABREGBND";
+/// The length of the magic, the number of the layout, and that number again
+/// with every bit inverted.
+const PREAMBLE: usize = 16;
 const FRAME_HEADER: usize = 12;
 /// Largest record the log takes. More bytes than one such frame after the
 /// boundary cannot come from a single interrupted append.
 pub(crate) const MAX_RECORD: usize = 4 << 20;
-/// Distance of the two marks. Disks write whole blocks, and none of the
-/// usual sizes makes one mark share a block with the other.
-const MARK_BLOCK: usize = 4_096;
+/// The boundary keeps the preamble and each mark in one of its own. The pages
+/// of a system and the blocks of a disk are seldom larger, so a write that goes
+/// wrong takes nothing along but the mark that it was for.
+const PAGE: usize = 64 << 10;
 
 /// The number of the first log of a registry.
 const FIRST_LOG: u64 = 1;
@@ -178,11 +192,15 @@ impl Refusal {
         }
     }
 
-    /// Refuses `file` unless its `header` begins with a layout that can be
-    /// read. Nothing behind that number can be relied on before.
-    fn unless_readable(header: &[u8], file: &'static str) -> Result<(), Self> {
-        let found = u32::decode(&mut Reader::new(header));
-        let found = found.map_err(|_| Self::corrupt("a header without a format", file, 0))?;
+    /// Refuses `file`, which holds `bytes`, unless its preamble names a layout
+    /// that can be read. Nothing behind that can be relied on before.
+    fn unless_readable(
+        bytes: &[u8],
+        magic: &[u8; 8],
+        file: &'static str,
+        what: &'static str,
+    ) -> Result<(), Self> {
+        let found = format_of(bytes, magic).ok_or(Self::corrupt(what, file, 0))?;
         if READABLE.contains(&found) {
             return Ok(());
         }
@@ -218,8 +236,6 @@ pub struct Torn {
 /// Names one log and where it starts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Header {
-    /// Comes first in both files, so that it can be read whatever follows it.
-    format: u32,
     /// Counts the logs of this registry.
     log: u64,
     /// The checksum of the snapshot. It seeds the first record here.
@@ -236,7 +252,6 @@ struct Header {
 }
 
 codec_struct!(Header {
-    format,
     log,
     chain,
     covered,
@@ -245,9 +260,10 @@ codec_struct!(Header {
 });
 
 impl Header {
-    /// The frame that starts the log, and the mark behind it.
+    /// What the log starts with, and the mark behind it.
     fn start(&self) -> io::Result<(Vec<u8>, Mark)> {
-        let (bytes, _) = frame(&self.to_bytes(), 0)?;
+        let (header, _) = frame(&self.to_bytes(), 0)?;
+        let bytes = [&preamble(LOG_MAGIC)[..], &header].concat();
         let mark = Mark {
             number: self.previous.number.wrapping_add(1),
             log: self.log,
@@ -258,8 +274,8 @@ impl Header {
     }
 }
 
-/// Precedes the content of the snapshot file. That has no other limit on its
-/// size than this length.
+/// Follows the preamble of the snapshot file and precedes its content. That has
+/// no other limit on its size than this length.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct SnapshotHeader {
     /// The header of the log that continues the snapshot. It holds the
@@ -308,9 +324,14 @@ impl Mark {
         }
     }
 
-    /// Which block of the boundary holds it.
-    fn block(&self) -> usize {
+    /// Whether it is the first or the second in the boundary.
+    fn index(&self) -> usize {
         usize::from(self.number % 2 == 1)
+    }
+
+    /// Where in the boundary the one at `index` begins.
+    fn offset(index: usize) -> usize {
+        (index + 1) * PAGE
     }
 }
 
@@ -404,9 +425,9 @@ impl<F: Files> Log<F> {
         self.files.sync(LOG)?;
         self.tip.mark = self.tip.mark.next(bytes.len(), chain);
         self.tip.chain = chain;
-        let at = (self.tip.mark.block() * MARK_BLOCK) as u64;
-        self.files
-            .write_at(BOUNDARY, at, &mark_block(self.tip.mark)?)?;
+        let at = Mark::offset(self.tip.mark.index()) as u64;
+        let (mark, _) = frame(&self.tip.mark.to_bytes(), 0)?;
+        self.files.write_at(BOUNDARY, at, &mark)?;
         self.files.sync(BOUNDARY)
     }
 
@@ -416,7 +437,6 @@ impl<F: Files> Log<F> {
     pub fn replace(&mut self, snapshot: &[u8]) -> io::Result<()> {
         let log = self.tip.mark.log.checked_add(1);
         let header = Header {
-            format: FORMAT,
             log: log.ok_or_else(|| io::Error::other("no log number is left"))?,
             chain: xxh64(snapshot, self.tip.chain),
             covered: self.tip.chain,
@@ -428,7 +448,8 @@ impl<F: Files> Log<F> {
             len: snapshot.len() as u64,
         };
         let (covering, _) = frame(&covering.to_bytes(), 0)?;
-        self.put(SNAPSHOT_TMP, SNAPSHOT, &[&covering, snapshot])?;
+        let preamble = preamble(SNAPSHOT_MAGIC);
+        self.put(SNAPSHOT_TMP, SNAPSHOT, &[&preamble, &covering, snapshot])?;
 
         let (bytes, mark) = header.start()?;
         // Until the log is replaced, the old one needs its mark.
@@ -449,9 +470,13 @@ impl<F: Files> Log<F> {
 
     /// Starts a boundary with two marks, of which `b` follows `a`.
     fn replace_boundary(&mut self, a: Mark, b: Mark) -> io::Result<()> {
-        let [first, second] = if a.block() == 0 { [a, b] } else { [b, a] };
-        let blocks = [mark_block(first)?, mark_block(second)?];
-        self.put(BOUNDARY_TMP, BOUNDARY, &[&blocks[0], &blocks[1]])
+        let marks = if a.index() == 0 { [a, b] } else { [b, a] };
+        let mut boundary = preamble(BOUNDARY_MAGIC).to_vec();
+        for (index, mark) in marks.iter().enumerate() {
+            boundary.resize(Mark::offset(index), 0);
+            boundary.extend(frame(&mark.to_bytes(), 0)?.0);
+        }
+        self.put(BOUNDARY_TMP, BOUNDARY, &[&boundary])
     }
 
     /// Puts a file with `parts` in place of `name`.
@@ -474,7 +499,7 @@ impl Found {
             self.contents = Some(Contents { snapshot, records });
             Ok(of)
         });
-        let boundary = files.read(BOUNDARY).map(|file| whole(BOUNDARY, file));
+        let boundary = files.read(BOUNDARY).map(read_boundary);
         let Some(log) = files.read(LOG) else {
             let of = match snapshot.transpose() {
                 Err(refusal)
@@ -504,15 +529,14 @@ impl Found {
         let header = walk.header;
 
         let of = snapshot.ok_or(Refusal::corrupt("the snapshot is missing", SNAPSHOT, 0))?;
-        let boundary =
+        let marks =
             boundary.ok_or(Refusal::corrupt("the log boundary is missing", BOUNDARY, 0))??;
-        let marks = [0, 1].map(|block| read_mark(&boundary, block));
-        let misplaced = |block: &usize| marks[*block].is_some_and(|mark| mark.block() != *block);
-        if let Some(block) = [0, 1].iter().find(|block| misplaced(block)) {
+        let misplaced = |index: &usize| marks[*index].is_some_and(|mark| mark.index() != *index);
+        if let Some(index) = [0, 1].into_iter().find(misplaced) {
             return Err(Refusal::corrupt(
                 "a boundary mark is out of its place",
                 BOUNDARY,
-                (block * MARK_BLOCK) as u64,
+                Mark::offset(index) as u64,
             ));
         }
         let (older, newest) = match marks {
@@ -527,7 +551,7 @@ impl Found {
                 ));
             }
         };
-        let at = |mark: Mark| (mark.block() * MARK_BLOCK) as u64;
+        let at = |mark: Mark| Mark::offset(mark.index()) as u64;
 
         // A new boundary is written before the log it names. In between, the
         // mark of the log in place is the older one.
@@ -572,7 +596,7 @@ impl Found {
                 // A mark that does not verify could tell of a record more.
                 let lost = marks.iter().position(Option::is_none);
                 return Err(match lost {
-                    Some(block) => Refusal::corrupt(what, BOUNDARY, (block * MARK_BLOCK) as u64),
+                    Some(index) => Refusal::corrupt(what, BOUNDARY, Mark::offset(index) as u64),
                     None => Refusal::corrupt(what, LOG, mark.end),
                 });
             }
@@ -617,11 +641,11 @@ impl Found {
 
     /// Follows the log from its header for as long as the records verify.
     fn walk(&mut self, log: &[u8]) -> Result<Walk, Refusal> {
-        let corrupt = |what| Refusal::corrupt(what, LOG, 0);
-        let (header, _, mut body) =
-            first_frame(log, 0).ok_or(corrupt("the log header does not verify"))?;
-        self.format = u32::decode(&mut Reader::new(header)).ok();
-        Refusal::unless_readable(header, LOG)?;
+        let what = "the log header does not verify";
+        self.format = format_of(log, LOG_MAGIC);
+        Refusal::unless_readable(log, LOG_MAGIC, LOG, what)?;
+        let corrupt = |what| Refusal::corrupt(what, LOG, PREAMBLE as u64);
+        let (header, _, mut body) = first_frame(&log[PREAMBLE..], 0).ok_or(corrupt(what))?;
         let header =
             Header::from_slice(header).map_err(|_| corrupt("the log header does not decode"))?;
         let (_, mut at) = header.start()?;
@@ -677,9 +701,8 @@ fn whole(name: &'static str, file: Content) -> Result<Vec<u8>, Refusal> {
 /// there now. Creation puts it in place last, behind the snapshot that it
 /// continues and a boundary at its start. A mark any further was written for
 /// a record, and that was in a log.
-fn never_completed(snapshot: Option<Header>, boundary: Option<Vec<u8>>) -> bool {
-    let starts = |boundary: Vec<u8>| {
-        let marks = [0, 1].map(|block| read_mark(&boundary, block));
+fn never_completed(snapshot: Option<Header>, boundary: Option<[Option<Mark>; 2]>) -> bool {
+    let starts = |marks: [Option<Mark>; 2]| {
         let at_start = |mark: &Option<Mark>| mark.is_some_and(|mark| mark.number <= FIRST_MARK);
         marks.iter().all(at_start)
     };
@@ -715,31 +738,51 @@ fn first_frame(bytes: &[u8], seed: u64) -> Option<(&[u8], u64, &[u8])> {
     (!record.is_empty() && xxh64(record, seed) == sum).then_some((record, sum, rest))
 }
 
-fn mark_block(mark: Mark) -> io::Result<Vec<u8>> {
-    let (mut block, _) = frame(&mark.to_bytes(), 0)?;
-    block.resize(MARK_BLOCK, 0);
-    Ok(block)
+/// What a file begins with that is laid out as this binary does it.
+fn preamble(magic: &[u8; 8]) -> [u8; PREAMBLE] {
+    let mut preamble = [0; PREAMBLE];
+    preamble[..8].copy_from_slice(magic);
+    preamble[8..12].copy_from_slice(&FORMAT.to_le_bytes());
+    preamble[12..].copy_from_slice(&(!FORMAT).to_le_bytes());
+    preamble
 }
 
-/// The mark in `block`, if it verifies.
-fn read_mark(boundary: &[u8], block: usize) -> Option<Mark> {
-    let bytes = boundary.get(block * MARK_BLOCK..)?;
-    let (mark, _, _) = first_frame(bytes, 0)?;
-    Mark::from_slice(mark).ok()
+/// The number of the layout that a file names, if it is one with this `magic`.
+fn format_of(file: &[u8], magic: &[u8; 8]) -> Option<u32> {
+    let number = |bytes: &[u8]| u32::decode(&mut Reader::new(bytes)).ok();
+    let Some(named) = file.strip_prefix(magic) else {
+        let (header, _, _) = first_frame(file, 0)?;
+        return number(header).filter(|format| *format < FIRST_WITH_PREAMBLE);
+    };
+    // Damage to the number must not pass for another layout.
+    let (format, inverted) = (number(named)?, number(named.get(4..)?)?);
+    (format == !inverted).then_some(format)
+}
+
+/// Both marks of the boundary, as far as they verify.
+fn read_boundary(file: Content) -> Result<[Option<Mark>; 2], Refusal> {
+    let boundary = whole(BOUNDARY, file)?;
+    let what = "the log boundary does not verify";
+    Refusal::unless_readable(&boundary, BOUNDARY_MAGIC, BOUNDARY, what)?;
+    Ok([0, 1].map(|index| {
+        let (mark, _, _) = first_frame(boundary.get(Mark::offset(index)..)?, 0)?;
+        Mark::from_slice(mark).ok()
+    }))
 }
 
 /// The content of a snapshot file and the header of the log that continues it.
 fn read_snapshot(file: Content) -> Result<(Header, Bytes), Refusal> {
     let file = whole(SNAPSHOT, file)?;
-    let corrupt = |offset| Refusal::corrupt("the snapshot does not verify", SNAPSHOT, offset);
-    let (covering, _, content) = first_frame(&file, 0).ok_or(corrupt(0))?;
-    Refusal::unless_readable(covering, SNAPSHOT)?;
-    let covering = SnapshotHeader::from_slice(covering).map_err(|_| corrupt(0))?;
+    let what = "the snapshot does not verify";
+    Refusal::unless_readable(&file, SNAPSHOT_MAGIC, SNAPSHOT, what)?;
+    let corrupt = |offset: usize| Refusal::corrupt(what, SNAPSHOT, offset as u64);
+    let (covering, _, content) = first_frame(&file[PREAMBLE..], 0).ok_or(corrupt(PREAMBLE))?;
+    let covering = SnapshotHeader::from_slice(covering).map_err(|_| corrupt(PREAMBLE))?;
     let start = file.len() - content.len();
     let verifies = content.len() as u64 == covering.len
         && xxh64(content, covering.log.covered) == covering.log.chain;
     if !verifies {
-        return Err(corrupt(start as u64));
+        return Err(corrupt(start));
     }
     Ok((covering.log, Bytes::from(file).slice(start..)))
 }
@@ -755,7 +798,6 @@ mod tests {
 
         let state = vec![7; MAX_RECORD + 1];
         let header = Header {
-            format: FORMAT,
             log: 2,
             chain: xxh64(&state, 3),
             covered: 3,
@@ -764,9 +806,8 @@ mod tests {
         };
         let file = |len: u64, state: &[u8]| {
             let covering = SnapshotHeader { log: header, len };
-            let (mut file, _) = frame(&covering.to_bytes(), 0).expect("small");
-            file.extend_from_slice(state);
-            file
+            let (covering, _) = frame(&covering.to_bytes(), 0).expect("small");
+            [&preamble(SNAPSHOT_MAGIC)[..], &covering, state].concat()
         };
         let read = |bytes| read_snapshot(Content { bytes, error: None }).ok();
         let whole = read(file(state.len() as u64, &state));

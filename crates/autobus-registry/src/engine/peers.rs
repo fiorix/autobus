@@ -16,7 +16,9 @@ use bytes::Bytes;
 use super::{Engine, Failure, Open, Submission, refused};
 use crate::consensus::{member, mono_time};
 use crate::files::Files;
-use crate::machine::{Registry, SnapshotError, read_proposal};
+use crate::inspect::receive;
+use crate::log::OpenError;
+use crate::machine::{Registry, read_proposal};
 use crate::record::{Fate, Settled};
 use crate::relay::{Known, Name, Verdict, check_sender};
 use crate::transfer::{Snapshot, SnapshotPull, Wanted};
@@ -66,7 +68,9 @@ impl<F: Files> Engine<F> {
                         offset,
                         max_bytes,
                     };
-                    let latest = || latest(&self.registry, &self.replica);
+                    // To make one costs a pass over everything.
+                    let is_far_enough = self.registry.applied() >= Some(at_least);
+                    let latest = || is_far_enough.then(|| latest(&self.registry, &self.replica))?;
                     let part = self.offer.answer(self.now, &wanted, latest);
                     self.outbox.reply(origin, part);
                 }
@@ -105,6 +109,11 @@ impl<F: Files> Engine<F> {
         };
         // What this node knows of a proposal is for its sender alone.
         check_sender(origin.peer, id, &proposal, &view)?;
+        // The sender has read of an update that this voter has yet to apply.
+        // Before that the entry would stop whoever runs the binary from before.
+        if proposal.version > view.cluster.cluster_version {
+            return Err(RelayRefusal::Busy);
+        }
         // If this voter has not read of the boot yet, it knows nothing of
         // what that process proposed either.
         let boot = view.nodes.get(&origin.peer.node).and_then(|n| n.boot);
@@ -371,11 +380,14 @@ impl<F: Files> Engine<F> {
         if self.registry.applied() >= Some(snapshot.through) {
             return Ok(());
         }
-        // The version comes first. With a later one the consensus state can be
-        // of a kind that this binary does not read, and it is not damaged then.
-        let registry = match Registry::read(&snapshot.state, self.registry.latest()) {
-            Ok(registry) if self.can_follow(&registry, snapshot.through) => registry,
-            Err(SnapshotError::Unsupported { needed }) => {
+        // It is tried out before anything changes here. The version comes first
+        // in that: with a later one the consensus state can be of a kind that
+        // this binary does not read, and it is not damaged then.
+        let replica = ReplicaId(self.replica.id().0);
+        let latest = self.registry.latest();
+        let registry = match receive(snapshot.clone(), &self.genesis, replica, latest) {
+            Ok(registry) if self.can_follow(&registry) => registry,
+            Err(OpenError::Unsupported { needed }) => {
                 return Err(HaltReason::UnsupportedVersion { needed }.into());
             }
             // The other node is damaged, or of another cluster.
@@ -421,15 +433,10 @@ impl<F: Files> Engine<F> {
         }
     }
 
-    /// Whether `other`, which is to end at `through`, is a later state of
-    /// this registry.
-    fn can_follow(&self, other: &Registry, through: Slot) -> bool {
-        let (Some(own), Some(view)) = (self.registry.view(), other.view()) else {
-            return false;
-        };
-        other.applied() == Some(through)
-            && view.cluster.cluster_id == own.cluster.cluster_id
-            && view.active_generation() == own.active_generation()
+    /// Whether `other` is a later state of this registry, in its generation.
+    fn can_follow(&self, other: &Registry) -> bool {
+        let generation = |registry: &Registry| registry.view()?.active_generation();
+        other.comes_from(&self.registry).is_ok() && generation(other) == generation(&self.registry)
     }
 
     /// A proposal that may be decided in one of the next slots.

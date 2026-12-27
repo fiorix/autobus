@@ -16,17 +16,63 @@ pub(crate) enum Unsynced {
     Kept,
 }
 
+/// The bytes of a file. Blocks of zeros are left out: there are many in a
+/// boundary, and some tests keep thousands of disks at once.
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+struct Sparse {
+    len: usize,
+    blocks: BTreeMap<usize, Vec<u8>>,
+}
+
+impl Sparse {
+    const BLOCK: usize = 512;
+
+    fn write(&mut self, mut at: usize, mut bytes: &[u8]) {
+        self.len = self.len.max(at + bytes.len());
+        while !bytes.is_empty() {
+            let (index, from) = (at / Self::BLOCK, at % Self::BLOCK);
+            let (part, rest) = bytes.split_at(bytes.len().min(Self::BLOCK - from));
+            let zeros = || vec![0; Self::BLOCK];
+            let block = self.blocks.entry(index).or_insert_with(zeros);
+            block[from..][..part.len()].copy_from_slice(part);
+            if block.iter().all(|byte| *byte == 0) {
+                self.blocks.remove(&index);
+            }
+            (at, bytes) = (at + part.len(), rest);
+        }
+    }
+
+    fn to_vec(&self) -> Vec<u8> {
+        let mut bytes = vec![0; self.len];
+        for (index, block) in &self.blocks {
+            let rest = &mut bytes[index * Self::BLOCK..];
+            let len = rest.len().min(Self::BLOCK);
+            rest[..len].copy_from_slice(&block[..len]);
+        }
+        bytes
+    }
+}
+
+impl From<&[u8]> for Sparse {
+    fn from(bytes: &[u8]) -> Self {
+        let mut sparse = Self::default();
+        sparse.write(0, bytes);
+        sparse
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Inode {
-    live: Vec<u8>,
-    durable: Vec<u8>,
+    live: Sparse,
+    durable: Sparse,
     /// A sync failed. Later ones claim success without writing the pages
     /// that failed, as Linux does.
     poisoned: bool,
 }
 
 impl Inode {
-    pub fn synced(content: Vec<u8>) -> Self {
+    pub fn synced(content: impl AsRef<[u8]>) -> Self {
+        let content = Sparse::from(content.as_ref());
         Self {
             live: content.clone(),
             durable: content,
@@ -76,19 +122,19 @@ impl Disk {
     pub fn after_power_cut(&self, unsynced: Unsynced, names_survive: bool) -> Self {
         let disk = self.clone().without_orphans();
         let inodes = disk.inodes.iter().map(|inode| {
-            let (old, new) = (&inode.durable, &inode.live);
-            if old == new {
+            if inode.durable == inode.live {
                 return Inode {
                     poisoned: false,
                     ..inode.clone()
                 };
             }
+            let (old, new) = (inode.durable.to_vec(), inode.live.to_vec());
             // Nothing here makes a file shorter.
-            let (changed, added) = (differences(old, new), &new[old.len()..]);
+            let (changed, added) = (differences(&old, &new), &new[old.len()..]);
             let mut content = old.clone();
             match unsynced {
                 Unsynced::Lost => {}
-                Unsynced::Kept => content.clone_from(new),
+                Unsynced::Kept => content.clone_from(&new),
                 Unsynced::Zeroed => {
                     for at in changed {
                         content[at] = 0;
@@ -158,16 +204,15 @@ impl Disk {
         .without_orphans()
     }
 
-    pub fn file(&self, name: &str) -> &[u8] {
-        &self.inodes[self.names[name]].live
+    pub fn file(&self, name: &str) -> Vec<u8> {
+        self.inodes[self.names[name]].live.to_vec()
     }
 
     /// `self`, all of it synced, with other content in one file.
-    pub fn with_file(&self, name: &str, content: &[u8]) -> Self {
+    pub fn with_file(&self, name: &str, content: impl AsRef<[u8]>) -> Self {
         let mut disk = self.after_power_cut(Unsynced::Kept, true);
         let index = disk.names[name];
-        disk.inodes[index].live = content.to_vec();
-        disk.inodes[index].durable = content.to_vec();
+        disk.inodes[index] = Inode::synced(content);
         disk
     }
 }
@@ -225,7 +270,7 @@ impl Memory {
 #[cfg(test)]
 impl Memory {
     pub fn content(&self, name: &str) -> Vec<u8> {
-        self.disk().file(name).to_vec()
+        self.disk().file(name)
     }
 
     pub fn pause(&self, paused: bool) {
@@ -263,7 +308,7 @@ impl Reads for Memory {
         let mut disk = self.disk();
         let inode = disk.inode(name).ok()?;
         Some(Content {
-            bytes: inode.live.clone(),
+            bytes: inode.live.to_vec(),
             error: None,
         })
     }
@@ -276,7 +321,7 @@ impl Files for Memory {
         let fails = disk.fails();
         let written = if fails { bytes.len() / 2 } else { bytes.len() };
         disk.inodes.push(Inode {
-            live: bytes[..written].to_vec(),
+            live: bytes[..written].into(),
             ..Inode::default()
         });
         let index = disk.inodes.len() - 1;
@@ -288,7 +333,8 @@ impl Files for Memory {
         let mut disk = self.disk();
         let fails = disk.fails();
         let written = if fails { bytes.len() / 2 } else { bytes.len() };
-        disk.inode(name)?.live.extend_from_slice(&bytes[..written]);
+        let live = &mut disk.inode(name)?.live;
+        live.write(live.len, &bytes[..written]);
         if fails { Err(failure()) } else { Ok(()) }
     }
 
@@ -297,7 +343,8 @@ impl Files for Memory {
         let fails = disk.fails();
         let written = if fails { bytes.len() / 2 } else { bytes.len() };
         let live = &mut disk.inode(name)?.live;
-        live[at as usize..][..written].copy_from_slice(&bytes[..written]);
+        assert!(at as usize + bytes.len() <= live.len, "behind the end");
+        live.write(at as usize, &bytes[..written]);
         if fails { Err(failure()) } else { Ok(()) }
     }
 

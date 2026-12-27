@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 
 use super::client::{Scratch, create_in, open_in};
 use super::durable::{continue_run, create, proposals, seat, snapshots, submit};
+use super::log::places_in_boundary;
 use super::voters::lone_voter;
 use super::*;
 use crate::consensus::Checkpoint;
@@ -138,9 +139,8 @@ fn damage_anywhere_ends_the_look_and_not_the_answer() {
     let mut found = BTreeMap::<&str, BTreeSet<u64>>::new();
     for name in ["log", "snapshot", "boundary"] {
         let whole = disk.file(name).to_vec();
-        let marks = (0..44).chain(4_096..4_140);
         let places: Vec<usize> = match name {
-            "boundary" => marks.collect(),
+            "boundary" => places_in_boundary().collect(),
             _ => (0..whole.len()).collect(),
         };
         for index in places {
