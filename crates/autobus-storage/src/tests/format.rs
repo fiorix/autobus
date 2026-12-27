@@ -139,6 +139,7 @@ fn samples() -> (State, Vec<Entry>) {
             tails: vec![(member(1), off(2), off(1))],
             copies: copies(),
             ends: vec![(3, 4)],
+            torn: vec![(9, vec![(10, 11)])],
         },
         Entry::Installed {
             receipt: receipt(1),
@@ -184,6 +185,7 @@ fn samples() -> (State, Vec<Entry>) {
             .collect(),
         copies: copies().into_iter().collect(),
         confirmed: [(53, 54)].into(),
+        torn: [(57, vec![(58, 59)])].into(),
         floors,
         dropped: [55].into(),
         last: 56,
@@ -207,7 +209,7 @@ fn a_change_of_the_format_has_a_new_number() {
         0x8997_0222,
         0x4a23_8536,
         0xce46_9402,
-        0x1668_85c3,
+        0x7ca2_a660,
         0x0844_1a6f,
         0x5d62_3876,
         0x3c64_1d0f,
@@ -215,7 +217,7 @@ fn a_change_of_the_format_has_a_new_number() {
     ];
     let sums: Vec<_> = entries.iter().map(|e| crc32c(&e.to_bytes())).collect();
     assert_eq!(MAGIC, *b"ABMETA05");
-    assert_eq!(crc32c(&state.to_bytes()), 0x412e_4adf);
+    assert_eq!(crc32c(&state.to_bytes()), 0xcfa8_c426);
     assert_eq!(sums, expected);
     // One of each kind, in the order of their numbers.
     let numbers = entries.iter().map(|entry| entry.to_bytes()[0]);

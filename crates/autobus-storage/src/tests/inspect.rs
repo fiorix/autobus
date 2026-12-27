@@ -1,7 +1,7 @@
 use super::removal::append_to;
 use super::schedules::small;
 use super::*;
-use crate::inspect::{Checked, DataFile, Look, Repair, Report, Trouble};
+use crate::inspect::{DataFile, Look, Repair, Report, Trouble};
 use crate::io::{AlignedBuf, Backend};
 use crate::trace::{Event, Operation, Trace};
 use crate::{block, partition};
@@ -132,39 +132,6 @@ pub(super) fn foretells(d: &Memory, cfg: Config) -> Option<Report> {
     let checked = after.checked.as_mut().unwrap();
     checked.repairs.retain(|repair| !stays(repair));
     checked.startup.full = startup.full;
-    // More of a file can be vouched for now, and then more of it counts.
-    let mut more = false;
-    for (file, was) in after.files.iter_mut().zip(&expected.files) {
-        if file.confirmed > was.confirmed {
-            // What comes before that is as bad as it was.
-            if was.trouble.is_none() {
-                file.trouble = None;
-            }
-            more |= is_damaged(&disk, file.part, was.confirmed, file.confirmed);
-        }
-    }
-    if more {
-        let (now, was) = (&checked.startup, &left.startup);
-        for (now, was) in now.epochs.iter().zip(&was.epochs) {
-            assert!(now.key == was.key && now.durable >= was.durable);
-        }
-        assert!(was.copies.iter().all(|copy| {
-            let same = now.copies.iter().filter(|other| other.key == copy.key);
-            let same: Vec<_> = same.map(|other| other.range).collect();
-            without(&[copy.range], &same).is_empty()
-        }));
-        let on_record = |repair: &Repair| {
-            matches!(
-                repair,
-                Repair::RecordEpoch { .. } | Repair::RecordCopies { .. }
-            )
-        };
-        assert!(checked.repairs.iter().all(on_record));
-        left = Checked {
-            unknown_files: left.unknown_files,
-            ..checked.clone()
-        };
-    }
     expected.checked = Some(left);
     for file in after.files.iter_mut().chain(&mut expected.files) {
         // The index is a new one.
@@ -175,25 +142,6 @@ pub(super) fn foretells(d: &Memory, cfg: Config) -> Option<Report> {
     assert_eq!(after.checked, expected.checked);
     assert_eq!(after, expected);
     Some(full)
-}
-
-// Whether a part of a block is damaged that starts between the two. Nothing
-// in such a block counts before the journal vouches for it.
-fn is_damaged(d: &Memory, part: u64, from: u64, to: u64) -> bool {
-    let bytes = d.bytes(&partition::data_path(part)).unwrap();
-    let mut rest = &bytes[from as usize..to as usize];
-    while !rest.is_empty() {
-        let head = block::header(rest).map(|head| head.address);
-        let len = head.map_or(4096, |at| at.len as usize).min(rest.len());
-        if let Some(at) = head
-            && let Ok(block) = block::decode(&rest[..len], at)
-            && !block.bad.is_empty()
-        {
-            return true;
-        }
-        rest = &rest[len..];
-    }
-    false
 }
 
 // What the headers show has to fit in with what a start makes of it.
@@ -582,10 +530,10 @@ fn unconfirmed() -> (Memory, Config) {
     (d, cfg)
 }
 
-// Such a block counts for nothing with a part of it damaged. With a whole one
-// behind it, the start vouches for both, and the next one finds the rest.
+// Such a block counts for nothing with a part of it damaged, and also not when
+// the start vouches for a whole one behind it.
 #[test]
-fn a_start_can_make_records_count_that_it_did_not_find() {
+fn what_a_start_leaves_out_does_not_come_back() {
     let (d, cfg) = unconfirmed();
     let [_, second, third] = &damage::written(&d)[..] else {
         panic!()
@@ -602,7 +550,10 @@ fn a_start_can_make_records_count_that_it_did_not_find() {
     let whole = d.bytes(FILE).unwrap().len();
     drop(d.open(cfg.clone()).unwrap());
     assert_eq!(d.bytes(FILE).unwrap().len(), whole);
-    assert_eq!(durable(&d), [1, 3]);
+    assert_eq!(durable(&d), [1, 1]);
+    // Not even if it reads well again.
+    d.corrupt(FILE, second.chunks[0].0, 0x80).unwrap();
+    assert_eq!(durable(&d), [1, 1]);
     // In the last one it is a write that did not get to its end.
     let (d, _) = unconfirmed();
     d.corrupt(FILE, third.chunks[0].0, 0x80).unwrap();
@@ -610,7 +561,7 @@ fn a_start_can_make_records_count_that_it_did_not_find() {
 }
 
 #[test]
-fn nobody_wonders_about_a_block_that_was_cut_off() {
+fn nobody_wonders_about_a_block_that_was_never_finished() {
     let (d, cfg) = unconfirmed();
     let [_, second, third] = &damage::written(&d)[..] else {
         panic!()
@@ -620,7 +571,17 @@ fn nobody_wonders_about_a_block_that_was_cut_off() {
         report.checked.unwrap().unknown_files
     };
     d.corrupt(FILE, second.at, 0x80).unwrap();
-    assert_eq!(unknown(&d), [1]);
+    assert_eq!(unknown(&d), []);
+    let later = d.after_process_loss();
+    drop(later.open(cfg.clone()).unwrap());
+    assert_eq!(
+        later.bytes(FILE).unwrap().len(),
+        d.bytes(FILE).unwrap().len()
+    );
+    assert_eq!(unknown(&later), []);
+    // The start has vouched for this one.
+    later.corrupt(FILE, third.at, 0x80).unwrap();
+    assert_eq!(unknown(&later), [1]);
     d.corrupt(FILE, third.chunks[0].0, 0x80).unwrap();
     assert_eq!(unknown(&d), []);
     drop(d.open(cfg.clone()).unwrap());

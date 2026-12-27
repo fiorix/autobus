@@ -7,6 +7,7 @@ use crate::trace::Trace;
 use autobus_core::hash::shard_of;
 use removal::parts;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 
 pub(super) const SHARDS: u32 = 3;
 const WHOLE: u64 = Offset::MAX.get();
@@ -182,18 +183,31 @@ fn in_files(d: &Memory) -> BTreeMap<(EpochKey, u64), BTreeSet<u64>> {
     left
 }
 
-// The first file that a start reads at this place, and how long it is.
-fn read_first(d: &Memory, at: usize) -> Option<(String, usize)> {
+// The first file that a start reads at this place, and how long it can be once
+// that has failed. It is cut off behind what was confirmed, or is whole, and
+// stays as it is if this is the last place that can have anything.
+fn read_first(d: &Memory, at: usize) -> Option<(String, RangeInclusive<usize>)> {
     let copy = d.after_process_loss();
     copy.make_room();
-    let dropped = unreadable::on_record(&copy).dropped;
-    let parts = parts(d).into_iter().filter(|part| !dropped.contains(part));
-    let mut files = parts.map(|part| {
+    let state = unreadable::on_record(&copy);
+    let blocks = damage::written(d);
+    let mut parts = parts(d).into_iter();
+    parts.find_map(|part| {
+        let mut torn = state.torn.get(&part).into_iter().flatten();
+        let is_left_out = torn.any(|(from, to)| (*from..*to).contains(&(at as u64)));
         let path = partition::data_path(part);
         let len = d.bytes(&path).unwrap().len();
-        (path, len)
-    });
-    files.find(|(_, len)| *len >= at + 4096)
+        if state.dropped.contains(&part) || is_left_out || len < at + 4096 {
+            return None;
+        }
+        let confirmed = state.confirmed.get(&part).map_or(0, |end| *end as usize);
+        let mut behind = blocks.iter().filter(|of| of.path == path && of.at > at);
+        let least = match at < confirmed || behind.next().is_some() {
+            true => confirmed.max(at).min(len),
+            false => len,
+        };
+        Some((path, least..=len))
+    })
 }
 
 // Where only another file has a record any more, that is the one to ask for it
@@ -1149,13 +1163,13 @@ impl Rig {
         let unread = unread.and_then(|block| read_first(&self.d, block.at));
         self.s = start(&self.d, &mut self.dice, &mut self.seen);
         if let Some(Written { path, .. }) = block {
-            if let Some((path, len)) = unread
+            if let Some((path, lens)) = unread
                 && !self.d.is_armed()
             {
                 self.note("a block did not read");
                 // It can read again the next time.
                 let left = self.d.bytes(&path).map(|bytes| bytes.len());
-                assert_eq!(left, Some(len), "{path}");
+                assert!(left.is_some_and(|left| lens.contains(&left)), "{path}");
             }
             self.d.disarm();
             self.run_without_it();

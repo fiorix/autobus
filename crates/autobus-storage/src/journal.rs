@@ -82,6 +82,10 @@ pub(crate) struct State {
     // which copies it did not find.
     pub copies: BTreeMap<EpochKey, Vec<OffsetRange>>,
     pub confirmed: BTreeMap<u64, u64>,
+    // Stretches of files with blocks that were not written to their end, from
+    // where to where. A start found them in front of a whole one, and nobody
+    // had been told of them. For all who look later there is nothing.
+    pub torn: BTreeMap<u64, Vec<(u64, u64)>>,
     // Of those shards of which files went.
     pub floors: Floors,
     // Files that are given up and can still be there, or come back with a
@@ -100,6 +104,7 @@ codec_struct!(State {
     epochs,
     copies,
     confirmed,
+    torn,
     floors,
     dropped,
     last
@@ -131,6 +136,8 @@ pub(crate) enum Entry {
         tails: Vec<(Member, Offset, Offset)>,
         copies: Vec<(EpochKey, Vec<OffsetRange>)>,
         ends: Vec<(u64, u64)>,
+        // What is left out in front of these ends.
+        torn: Vec<(u64, Vec<(u64, u64)>)>,
     },
     // Synced before any of the files goes, with all that a start would miss
     // in them otherwise.
@@ -148,7 +155,7 @@ codec_enum!(Entry {
     0=>Boot(boot), 1=>Open(member,slot), 2=>Progress {tails,ends,estimate},
     3=>Quiesced(member,commit),4=>Fence(member,receipt),5=>Sealed(member,report),
     6=>Verified(receipt),7=>Clean(boot,commits),
-    8=>Rescanned {tails,copies,ends},
+    8=>Rescanned {tails,copies,ends,torn},
     9=>Installed {receipt,required_slot,ends},10=>CopyScan(slot),
     11=>Dropped {applied,floors,parts,retired},12=>Removed(parts),
 });
@@ -218,6 +225,7 @@ impl State {
                 tails,
                 copies,
                 ends,
+                torn,
             } => {
                 for (member, through, committed) in tails {
                     let e = self.epoch(member)?;
@@ -231,6 +239,9 @@ impl State {
                     self.copied(key, ranges);
                 }
                 self.confirmed.extend(ends);
+                for (part, stretches) in torn {
+                    self.torn.entry(part).or_default().extend(stretches);
+                }
             }
             Entry::Quiesced(member, commit) => {
                 let e = self.epoch(member)?;
@@ -287,6 +298,7 @@ impl State {
                 });
                 for part in parts {
                     self.confirmed.remove(&part);
+                    self.torn.remove(&part);
                     self.last = self.last.max(part);
                     self.dropped.insert(part);
                 }

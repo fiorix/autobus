@@ -656,6 +656,8 @@ pub(crate) struct Scan {
     pub damaged: Vec<(u64, u64)>,
     // Through where files are in use that the journal does not know of.
     ends: Vec<(u64, u64)>,
+    // What is left out in front of those.
+    torn: Vec<(u64, Vec<(u64, u64)>)>,
     estimate: u64,
     // The highest number of a file that there ever was.
     last: u64,
@@ -747,12 +749,14 @@ pub(crate) struct Heads {
     /// file is confirmed, and what is there if that is not all.
     pub whole: u64,
     pub trouble: Option<Trouble>,
-    blocks: Vec<Address>,
-    // What they say is in them.
+    // With what those say is in them that nobody had confirmed yet.
+    blocks: Vec<(Address, Vec<(EpochKey, Offset)>)>,
+    // What the others say is in them.
     file: File,
-    // Where the first block is that nobody can make out.
-    unknown: Option<u64>,
-    unreadable: bool,
+    // Where the stretches begin that nobody can make out.
+    unknown: Vec<u64>,
+    // The last place that the disk does not give back.
+    unreadable: Option<u64>,
 }
 
 // The head of the block that begins here, with so much of the file `left`. The
@@ -804,7 +808,8 @@ pub(crate) fn heads(d: &dyn Reads, state: &State) -> io::Result<BTreeMap<u64, He
     let parts = parts.filter(|part| !state.dropped.contains(part));
     let of = |part| {
         let confirmed = state.confirmed.get(&part).copied().unwrap_or(0);
-        Ok((part, follow(d, part, confirmed)?))
+        let torn = state.torn.get(&part).map_or(&[][..], Vec::as_slice);
+        Ok((part, follow(d, part, confirmed, torn)?))
     };
     parts.map(of).collect()
 }
@@ -822,7 +827,7 @@ fn whole(d: &dyn Reads, addr: Address) -> io::Result<Option<io::Result<Decoded>>
     }
 }
 
-fn follow(d: &dyn Reads, part: u64, confirmed: u64) -> io::Result<Heads> {
+fn follow(d: &dyn Reads, part: u64, confirmed: u64, torn: &[(u64, u64)]) -> io::Result<Heads> {
     let path = data_path(part);
     let mut heads = Heads {
         len: d.len(&path)?,
@@ -831,22 +836,29 @@ fn follow(d: &dyn Reads, part: u64, confirmed: u64) -> io::Result<Heads> {
     };
     let mut offset = 0;
     let mut seq = 0;
-    // Where the search for the next block began, if there was none where one
-    // should be.
-    let mut lost = None;
-    while heads.len - offset >= d.alignment() as u64 {
+    // Where the last one ended, and whether there was none in the place where
+    // the next one should be.
+    let mut end = 0;
+    let mut is_lost = false;
+    let mut torn = torn.iter().peekable();
+    while heads.len.saturating_sub(offset) >= d.alignment() as u64 {
+        if let Some((_, to)) = torn.next_if(|(from, _)| *from <= offset) {
+            offset = offset.max(*to);
+            is_lost = false;
+            continue;
+        }
         let left = heads.len - offset;
         let look = || head(d, part, offset, left, heads.len < confirmed);
         let found = match look()? {
             // Between two heads there is none at most places.
-            Err(Trouble::NoHeader) if lost.is_some() => Err(Trouble::NoHeader),
+            Err(Trouble::NoHeader) if is_lost => Err(Trouble::NoHeader),
             Err(_) => look()?,
             found => found,
         };
         let found = found.and_then(|head| {
             let a = head.address;
             // Each of those in between took a page at least.
-            let most = lost.map_or(0, |from| (offset - from) / d.alignment() as u64);
+            let most = (offset - end) / d.alignment() as u64;
             if a.seq.checked_sub(seq).is_none_or(|more| more > most) {
                 Err(Trouble::Gap {
                     expected: seq,
@@ -861,25 +873,31 @@ fn follow(d: &dyn Reads, part: u64, confirmed: u64) -> io::Result<Heads> {
         let counts = heads.trouble.is_none() && offset < confirmed;
         match found {
             Ok(head) => {
-                let ranges = head.epochs.iter();
-                let ranges = ranges.map(|(key, of)| (*key, of.span.last()));
-                heads.file.holds(ranges);
-                heads.blocks.push(head.address);
                 offset += u64::from(head.address.len);
+                end = offset;
+                let ranges = head.epochs.iter();
+                let mut ranges: Vec<_> = ranges.map(|(key, of)| (*key, of.span.last())).collect();
+                if offset <= confirmed {
+                    heads.file.holds(std::mem::take(&mut ranges));
+                }
+                heads.blocks.push((head.address, ranges));
                 seq = head
                     .address
                     .seq
                     .checked_add(1)
                     .ok_or_else(|| invalid(format!("block sequence overflow in {path}")))?;
-                lost = None;
+                is_lost = false;
                 if counts {
                     heads.whole = offset;
                 }
             }
             Err(trouble) => {
-                lost.get_or_insert(offset);
-                heads.unreadable |= trouble == Trouble::Unreadable;
-                heads.unknown.get_or_insert(offset);
+                if !std::mem::replace(&mut is_lost, true) {
+                    heads.unknown.push(offset);
+                }
+                if trouble == Trouble::Unreadable {
+                    heads.unreadable = Some(offset);
+                }
                 if counts {
                     heads.trouble = Some(trouble);
                 }
@@ -917,6 +935,7 @@ pub(crate) fn scan(
 ) -> io::Result<Scan> {
     let is_over = |key: &EpochKey| state.floors.whole(*key);
     let mut ends = Vec::new();
+    let mut left_out = Vec::new();
     let mut estimate = state.estimate;
     let mut copies = Vec::new();
     let mut high = state.high;
@@ -951,22 +970,41 @@ pub(crate) fn scan(
             ..
         } = heads;
         let path = data_path(part);
-        let mut valid_end = 0;
-        for addr in heads.blocks {
+        // Of a block that nobody had confirmed counts all of it or nothing.
+        // This is through where that is decided: what lies in front of a whole
+        // one and is none is left out, and is no damage.
+        let mut settled = confirmed;
+        let mut torn = Vec::new();
+        // What those say is in them that the disk does not give back, behind
+        // the last whole one.
+        let mut held_back = Vec::new();
+        for (addr, holds) in heads.blocks {
             let next = addr.offset + u64::from(addr.len);
+            let is_confirmed = next <= confirmed;
             let Some(decoded) = whole(d, addr)? else {
-                unreadable = true;
-                damaged.push((part, addr.offset, None));
+                unreadable = unreadable.max(Some(addr.offset));
+                match is_confirmed {
+                    true => damaged.push((part, addr.offset, None)),
+                    false => held_back.extend(holds),
+                }
                 continue;
             };
-            let is_whole = decoded.as_ref().is_ok_and(|of| of.bad.is_empty());
-            if !is_whole && next <= confirmed {
+            if is_confirmed && !decoded.as_ref().is_ok_and(|of| of.bad.is_empty()) {
                 let bad = decoded.as_ref().ok().map(|of| of.bad.clone());
                 damaged.push((part, addr.offset, bad));
             }
-            let Some(decoded) = decoded.ok().filter(|_| is_whole || next <= confirmed) else {
+            let is_whole = |of: &Decoded| of.bad.is_empty() && !of.rebuilt;
+            let Some(decoded) = decoded.ok().filter(|of| is_confirmed || is_whole(of)) else {
                 continue;
             };
+            if !is_confirmed {
+                if settled < addr.offset {
+                    torn.push((settled, addr.offset));
+                }
+                settled = next;
+                held_back.clear();
+                file.holds(holds);
+            }
             let head = &decoded.header;
             if decoded.rebuilt {
                 eprintln!("reconstructed message IDs in {path} at {}", addr.offset);
@@ -977,7 +1015,6 @@ pub(crate) fn scan(
             if let Some(stamp) = decoded.stamp {
                 let (&key, _) = head.epochs.first_key_value().expect("decoded one copy key");
                 if is_over(&key) {
-                    valid_end = next;
                     continue;
                 }
                 if decisions
@@ -1030,13 +1067,13 @@ pub(crate) fn scan(
                     blocks.add(key, range, &entry);
                 }
             }
-            valid_end = next;
         }
         // A read failure is not proof of a torn last write.
-        let end = if unreadable {
+        let end = if unreadable.is_some_and(|at| at >= settled) {
+            file.holds(held_back);
             len
         } else {
-            len.min(valid_end.max(confirmed))
+            len.min(settled)
         };
         let found = Found {
             part,
@@ -1049,13 +1086,18 @@ pub(crate) fn scan(
         };
         way.end(&path, &found)?;
         files.push(found);
-        if valid_end > confirmed {
-            ends.push((part, valid_end));
+        if settled > confirmed {
+            ends.push((part, settled));
         }
-        // What is cut off was nothing that anybody was told of.
-        let unknown = unknown.filter(|at| *at < end);
+        if !torn.is_empty() {
+            left_out.push((part, torn));
+        }
+        // What is cut off or left out was nothing that anybody was told of.
+        let mut unknown = unknown.into_iter();
+        let unknown = unknown.find(|at| *at < confirmed || (settled..end).contains(at));
         file.unknown = unknown.is_some();
         // How many blocks there were from there on, nobody knows.
+        let unknown = unknown.filter(|at| *at < confirmed);
         damaged.extend(unknown.map(|at| (part, at, None)));
         finish(file.measure(d, part));
         allocations.insert(part, file);
@@ -1148,6 +1190,7 @@ pub(crate) fn scan(
         retired,
         damaged,
         ends,
+        torn: left_out,
         estimate,
         last,
     })
@@ -1209,6 +1252,7 @@ pub(crate) fn recover(
             tails: found.tails,
             copies: found.news.into_iter().collect(),
             ends: found.ends,
+            torn: found.torn,
         });
         if high > state.high {
             changes.push(Entry::CopyScan(high));
