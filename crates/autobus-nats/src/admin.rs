@@ -15265,4 +15265,879 @@ mod tests {
         );
         assert!(env3.error.description.contains("ask again later"));
     }
+
+    #[test]
+    fn admin_json_answers_match_pinned_v1_schema() {
+        use autobus_core::id::{NodeKey, TokenId};
+        use autobus_core::position::{LogPoint, Position};
+        use autobus_core::queue::QueueName;
+        use autobus_core::registry::{
+            Abandoned, BinaryVersion, Decision, EpochEvidence, FenceReceipt, ForcedLoss, IdHold,
+            Lacking, Location, Mark, MemberEvidence, Rebalance, Rebind, RepairReceipt,
+            StopEvidence, Suspicion, TailReport, TokenView, VoterChange, WriteCap,
+        };
+        use serde_json::Value;
+
+        fn check_json_superset(actual: &Value, expected: &Value, path: &str) -> Result<(), String> {
+            match (actual, expected) {
+                (Value::Object(act), Value::Object(exp)) => {
+                    for (key, exp_val) in exp {
+                        let child_path = format!("{path}.{key}");
+                        let Some(act_val) = act.get(key) else {
+                            return Err(format!(
+                                "missing or renamed JSON field {child_path}: keep v1 field names or bump version"
+                            ));
+                        };
+                        check_json_superset(act_val, exp_val, &child_path)?;
+                    }
+                    Ok(())
+                }
+                (Value::Array(act), Value::Array(exp)) => {
+                    if act.len() != exp.len() {
+                        return Err(format!(
+                            "JSON array length changed at {path}: got {}, pinned {}",
+                            act.len(),
+                            exp.len()
+                        ));
+                    }
+                    for (idx, (a, e)) in act.iter().zip(exp.iter()).enumerate() {
+                        check_json_superset(a, e, &format!("{path}[{idx}]"))?;
+                    }
+                    Ok(())
+                }
+                (a, e) if a == e => Ok(()),
+                (a, e) => Err(format!("JSON value changed at {path}: got {a}, pinned {e}")),
+            }
+        }
+
+        // Self-check: a new optional field is allowed, while a renamed or missing
+        // field fails immediately.
+        let sample_pinned: Value = serde_json::from_str(r#"{"a":1,"nested":{"b":"ok"}}"#).unwrap();
+        let with_extra: Value =
+            serde_json::from_str(r#"{"a":1,"extra":true,"nested":{"b":"ok","c":2}}"#).unwrap();
+        let with_renamed: Value =
+            serde_json::from_str(r#"{"a":1,"nested":{"b_renamed":"ok"}}"#).unwrap();
+        check_json_superset(&with_extra, &sample_pinned, "self")
+            .expect("new optional fields must be allowed");
+        assert!(
+            check_json_superset(&with_renamed, &sample_pinned, "self")
+                .expect_err("renamed field must fail")
+                .contains("self.nested.b")
+        );
+
+        let cluster = ClusterId([0xaa; 16]);
+        let gen1 = GenerationId([0x11; 16]);
+        let gen2 = GenerationId([0x22; 16]);
+        let admin_key = ClientKey([0x77; 32]);
+        let off = |v: u64| Offset::new(v).expect("offset");
+        let range = |a: u64, b: u64| OffsetRange::new(off(a), off(b)).expect("range");
+        let inc = |g: GenerationId, node: u64, slot: u64| Incarnation {
+            generation: g,
+            node: NodeId(node),
+            boot_slot: Slot(slot),
+        };
+
+        let mut nodes = BTreeMap::new();
+        let mut suspected_by = BTreeMap::new();
+        suspected_by.insert(
+            NodeId(2),
+            Suspicion {
+                reporter: inc(gen2, 2, 16),
+                seq: 7,
+                failed: Paths::HEARTBEAT.union(Paths::FRESH_DIAL),
+            },
+        );
+        nodes.insert(
+            NodeId(1),
+            NodeView {
+                replica: ReplicaId(11),
+                rebind: Some(Rebind {
+                    operation: [0x44; 16],
+                    previous: ReplicaId(1),
+                }),
+                key: NodeKey([0x01; 32]),
+                url: "wss://n1.example.com:7422".into(),
+                zone: Some("zone-a".into()),
+                roles: Roles::ALL,
+                weight: 2,
+                state: NodeState::Draining,
+                changed: Slot(40),
+                full: true,
+                up: true,
+                boot: Some(Slot(15)),
+                stopped: true,
+                compared: true,
+                binary: Some(BinaryVersion {
+                    name: "0.1.0".into(),
+                    max_cluster: 2,
+                }),
+                suspected_by,
+                banned: vec![inc(gen1, 1, 5)],
+            },
+        );
+        nodes.insert(
+            NodeId(2),
+            NodeView {
+                replica: ReplicaId(2),
+                key: NodeKey([0x02; 32]),
+                url: "wss://n2.example.com:7422".into(),
+                zone: Some("zone-b".into()),
+                roles: Roles::ALL,
+                weight: 1,
+                state: NodeState::Active,
+                changed: Slot(12),
+                up: false,
+                boot: Some(Slot(16)),
+                stopped: false,
+                compared: false,
+                binary: Some(BinaryVersion {
+                    name: "0.1.0".into(),
+                    max_cluster: 1,
+                }),
+                ..plain_node(2)
+            },
+        );
+
+        let k_s0_e1 = EpochKey {
+            generation: gen2,
+            shard: ShardId(0),
+            epoch: Epoch::FIRST,
+        };
+        let k_s0_e2 = EpochKey {
+            generation: gen2,
+            shard: ShardId(0),
+            epoch: Epoch::new(2).expect("e2"),
+        };
+        let k_s0_e3 = EpochKey {
+            generation: gen2,
+            shard: ShardId(0),
+            epoch: Epoch::new(3).expect("e3"),
+        };
+        let k_s0_e4 = EpochKey {
+            generation: gen2,
+            shard: ShardId(0),
+            epoch: Epoch::new(4).expect("e4"),
+        };
+        let k_s1_e1 = EpochKey {
+            generation: gen2,
+            shard: ShardId(1),
+            epoch: Epoch::FIRST,
+        };
+
+        let ep1_locs = vec![
+            Location {
+                node: NodeId(1),
+                range: range(1, 50),
+            },
+            Location {
+                node: NodeId(2),
+                range: range(1, 50),
+            },
+        ];
+        let ep1 = Arc::new(EpochView {
+            created: Slot(10),
+            superseded: Some(Slot(20)),
+            phase: Phase::Recovered,
+            last_transition_ms: 100_000,
+            fenced: vec![NodeId(1), NodeId(2)],
+            committed_prefix: off(50),
+            durable: vec![off(50), off(40)],
+            decision: Some(Decision {
+                decided_at: Slot(25),
+                version: 1,
+                end: off(50),
+                losses: vec![LossRange::bounded(range(20, 22))],
+                sources: ep1_locs.clone(),
+                retained_bytes: Some(4096),
+            }),
+            stopped: true,
+            recovered: Some(Slot(30)),
+            locations: ep1_locs,
+            lacking: vec![Lacking {
+                node: NodeId(1),
+                ranges: vec![range(30, 32)],
+                at: Slot(35),
+            }],
+            floor: off(5),
+            evidence: Arc::new(EpochEvidence {
+                members: vec![
+                    MemberEvidence {
+                        fence: Some(FenceReceipt {
+                            key: k_s0_e1,
+                            member: inc(gen2, 1, 15),
+                            answered_by: inc(gen2, 1, 15),
+                            applied: Slot(21),
+                        }),
+                        tail: Some(TailReport {
+                            clean: false,
+                            floor: off(5),
+                            tail: off(40),
+                            beyond: vec![range(45, 50)],
+                            unavailable: vec![range(41, 44)],
+                            committed: off(50),
+                            retained_bytes: 3000,
+                            newest_ms: 99_000,
+                        }),
+                        reported_by: Some(Slot(15)),
+                    },
+                    MemberEvidence::default(),
+                ],
+                reported_bytes: Some(4500),
+                stop: Some(StopEvidence::Operator {
+                    key: admin_key,
+                    reason: "fenced off".into(),
+                }),
+                final_commit: Some(off(50)),
+                receipts: vec![RepairReceipt {
+                    key: k_s0_e1,
+                    decided_at: Slot(25),
+                    holder: inc(gen2, 1, 15),
+                    ranges: vec![range(41, 50)],
+                }],
+                forced: vec![ForcedLoss {
+                    slot: Slot(28),
+                    by: admin_key,
+                    range: Some(range(20, 22)),
+                    gone: vec![inc(gen2, 2, 16)],
+                    reason: "disk bad".into(),
+                }],
+                abandoned: None,
+            }),
+            ..plain_epoch(
+                k_s0_e1,
+                inc(gen2, 1, 15),
+                vec![inc(gen2, 1, 15), inc(gen2, 2, 16)],
+            )
+        });
+
+        let ep2 = Arc::new(EpochView {
+            created: Slot(31),
+            superseded: Some(Slot(35)),
+            phase: Phase::Decided,
+            last_transition_ms: 190_000,
+            fenced: vec![NodeId(1), NodeId(2)],
+            committed_prefix: off(10),
+            durable: vec![off(4), off(4)],
+            decision: Some(Decision {
+                decided_at: Slot(36),
+                version: 0,
+                end: off(10),
+                losses: Vec::new(),
+                sources: vec![Location {
+                    node: NodeId(1),
+                    range: range(1, 10),
+                }],
+                retained_bytes: None,
+            }),
+            stopped: true,
+            evidence: Arc::new(EpochEvidence {
+                members: vec![
+                    MemberEvidence {
+                        fence: None,
+                        tail: Some(TailReport {
+                            clean: false,
+                            floor: Offset::ZERO,
+                            tail: off(4),
+                            beyond: vec![range(7, 10)],
+                            unavailable: vec![range(5, 6)],
+                            committed: off(4),
+                            retained_bytes: 500,
+                            newest_ms: 0,
+                        }),
+                        reported_by: Some(Slot(15)),
+                    },
+                    MemberEvidence::default(),
+                ],
+                reported_bytes: None,
+                stop: Some(StopEvidence::Stopped {
+                    key: k_s0_e2,
+                    sequencer: inc(gen2, 1, 15),
+                    committed: off(10),
+                }),
+                final_commit: Some(off(10)),
+                receipts: Vec::new(),
+                forced: Vec::new(),
+                abandoned: None,
+            }),
+            ..plain_epoch(
+                k_s0_e2,
+                inc(gen2, 1, 15),
+                vec![inc(gen2, 1, 15), inc(gen2, 2, 16)],
+            )
+        });
+
+        let ep3 = Arc::new(EpochView {
+            created: Slot(37),
+            superseded: Some(Slot(38)),
+            phase: Phase::Recovered,
+            last_transition_ms: 160_000,
+            committed_prefix: Offset::ZERO,
+            durable: vec![Offset::ZERO, Offset::ZERO],
+            decision: Some(Decision {
+                decided_at: Slot(39),
+                version: 0,
+                end: Offset::ZERO,
+                losses: vec![LossRange::unknown_tail(off(1)).expect("tail")],
+                sources: Vec::new(),
+                retained_bytes: Some(0),
+            }),
+            stopped: true,
+            recovered: Some(Slot(39)),
+            evidence: Arc::new(EpochEvidence {
+                members: vec![MemberEvidence::default(); 2],
+                reported_bytes: None,
+                stop: Some(StopEvidence::ProcessExited {
+                    attested_by: inc(gen2, 1, 15),
+                }),
+                final_commit: None,
+                receipts: Vec::new(),
+                forced: Vec::new(),
+                abandoned: Some(Abandoned {
+                    slot: Slot(39),
+                    by: admin_key,
+                    banned: vec![inc(gen2, 2, 16)],
+                    reason: "lost box".into(),
+                }),
+            }),
+            ..plain_epoch(
+                k_s0_e3,
+                inc(gen2, 1, 15),
+                vec![inc(gen2, 1, 15), inc(gen2, 2, 16)],
+            )
+        });
+
+        let ep4 = Arc::new(EpochView {
+            created: Slot(40),
+            phase: Phase::Open,
+            last_transition_ms: 180_000,
+            committed_prefix: off(3),
+            durable: vec![off(3), off(3)],
+            ..plain_epoch(
+                k_s0_e4,
+                inc(gen2, 1, 15),
+                vec![inc(gen2, 1, 15), inc(gen2, 2, 16)],
+            )
+        });
+
+        let s0 = Arc::new(ShardView {
+            shard: ShardId(0),
+            current: Some(k_s0_e4),
+            epochs: vec![ep1, ep2, ep3, ep4],
+            high_water: Some(Epoch::new(4).expect("e4")),
+            trim: Some(Cursor::At {
+                generation: gen2,
+                epoch: Epoch::FIRST,
+                offset: off(5),
+            }),
+            earlier_trims: vec![Cursor::EpochEnd {
+                generation: gen1,
+                epoch: Epoch::FIRST,
+            }],
+            trim_ms: 90_000,
+            marks: vec![Mark {
+                through: LogPoint {
+                    generation: gen2,
+                    epoch: Epoch::new(4).expect("e4"),
+                    offset: off(3),
+                },
+                newest_ms: 169_000,
+                since_ms: Some(170_000),
+            }],
+            store_gate: Some(Slot(40)),
+            write_cap: Some(WriteCap {
+                since_ms: 150_000,
+                used_bytes: Some(1024),
+            }),
+            id_hold: Some(IdHold {
+                since: Slot(39),
+                base_ms: Some(165_000),
+                window_ms: 120_000,
+            }),
+        });
+
+        let s1 = Arc::new(ShardView {
+            shard: ShardId(1),
+            current: Some(k_s1_e1),
+            epochs: vec![Arc::new(plain_epoch(
+                k_s1_e1,
+                inc(gen2, 1, 15),
+                vec![inc(gen2, 1, 15)],
+            ))],
+            high_water: Some(Epoch::FIRST),
+            trim: None,
+            earlier_trims: Vec::new(),
+            trim_ms: 0,
+            marks: Vec::new(),
+            store_gate: Some(Slot(10)),
+            write_cap: None,
+            id_hold: None,
+        });
+
+        let mut tokens = BTreeMap::new();
+        tokens.insert(
+            TokenId([0x99; 16]),
+            TokenView {
+                secret_sha256: [0x88; 32],
+                roles: Roles::STORAGE,
+                expires_ms: 999_000,
+                uses_left: 1,
+                by: admin_key,
+            },
+        );
+
+        let settings = Settings {
+            retention_ms: 60_000,
+            ..Settings::default()
+        };
+        let view = RegistryView {
+            applied: Slot(50),
+            time_ms: 200_000,
+            tick_seq: 9,
+            cluster: Arc::new(ClusterView {
+                cluster_id: cluster,
+                cluster_version: 1,
+                generations: vec![gen1, gen2],
+                begins: vec![Slot(0), Slot(10)],
+                destroyed: BTreeSet::new(),
+                admins_only: true,
+                shard_count: 2,
+                max_payload: 1_048_576,
+                max_dedup_window_ms: 120_000,
+                settings,
+                configured: Slot(8),
+                voters: vec![ReplicaId(11), ReplicaId(2)],
+                elected: Slot(12),
+                change: Some(VoterChange {
+                    requested: Slot(45),
+                    voters: vec![ReplicaId(11)],
+                    effective: Some(Slot(48)),
+                    cancelled: false,
+                }),
+                rebalance: Some(Rebalance {
+                    by: admin_key,
+                    expected: Slot(0),
+                    started: Slot(46),
+                    next: Some(ShardId(1)),
+                }),
+            }),
+            nodes: Arc::new(nodes),
+            keys: Arc::default(),
+            tokens: Arc::new(tokens),
+            shards: vec![s0, s1],
+        };
+
+        // 1. INFO ($AB.API.INFO)
+        let info_val = serde_json::to_value(build_cluster_info(&view)).expect("info json");
+        let pinned_info: Value = serde_json::from_str(
+            r#"{
+                "cluster_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "cluster_version": 1,
+                "active_generation": "22222222222222222222222222222222",
+                "generations": [
+                    "11111111111111111111111111111111",
+                    "22222222222222222222222222222222"
+                ],
+                "applied_slot": 50,
+                "registry_time_ms": 200000,
+                "tick_seq": 9,
+                "shard_count": 2,
+                "max_payload": 1048576,
+                "max_dedup_window_ms": 120000,
+                "configured_slot": 8,
+                "elected_slot": 12,
+                "voters": [11, 2],
+                "voter_nodes": [1, 2],
+                "voter_change": {
+                    "requested_slot": 45,
+                    "voters": [11],
+                    "effective_slot": 48,
+                    "cancelled": false
+                },
+                "settings": {
+                    "replication": 3,
+                    "retention_ms": 60000,
+                    "dedup_window_ms": 120000,
+                    "liveness_interval_ms": 1000,
+                    "tick_interval_ms": 1000,
+                    "node_timeout_ms": 5000,
+                    "store_timeout_ms": 3000,
+                    "reseat_cooldown_ms": 30000,
+                    "follow_interval_ms": 200,
+                    "max_tick_delta_ms": 60000,
+                    "placement_holddown_ms": 30000,
+                    "trickle_rebalance_rate": 1,
+                    "recovery_takeover_timeout_ms": 15000,
+                    "fresh_dial_interval_ms": 60000,
+                    "lag_reply_budget_ms": 10000,
+                    "seal_clean_wait_ms": 500,
+                    "max_planned_moves": 8,
+                    "max_stalled_moves": 8,
+                    "unrecovered_write_cap_bytes": 67108864,
+                    "unrecovered_write_cap_age_ms": 600000
+                },
+                "moves": {
+                    "waiting": 1,
+                    "running": 1,
+                    "stalled": 0,
+                    "unresolved": 1,
+                    "blocked": 0,
+                    "may_start": 7,
+                    "has_place": false
+                },
+                "rebalance": {
+                    "running": true,
+                    "started_slot": 46,
+                    "next_shard": 1,
+                    "checked_shards": 1,
+                    "total_shards": 2
+                },
+                "node_count": 2,
+                "active_tokens": 1,
+                "admins_only": true
+            }"#,
+        )
+        .expect("pinned info json");
+        check_json_superset(&info_val, &pinned_info, "INFO").expect("INFO schema mismatch");
+
+        // 2. NODE.LIST ($AB.API.NODE.LIST)
+        let nl_val = serde_json::to_value(
+            build_node_list(
+                &view,
+                &NodeListRequest {
+                    after: None,
+                    limit: Some(1),
+                },
+                1 << 20,
+            )
+            .expect("node list"),
+        )
+        .expect("node list json");
+        let pinned_nl: Value = serde_json::from_str(
+            r#"{
+                "applied_slot": 50,
+                "nodes": [
+                    {
+                        "node_id": 1,
+                        "replica_id": 11,
+                        "previous_replica": 1,
+                        "key": "0101010101010101010101010101010101010101010101010101010101010101",
+                        "url": "wss://n1.example.com:7422",
+                        "zone": "zone-a",
+                        "roles": ["storage", "sequencer"],
+                        "weight": 2,
+                        "state": "draining",
+                        "changed_slot": 40,
+                        "full": true,
+                        "draining": true,
+                        "shards_to_give_up": 2,
+                        "up": true,
+                        "boot_slot": 15,
+                        "binary_version": "0.1.0",
+                        "max_cluster_version": 2,
+                        "stopped": true,
+                        "compared": true,
+                        "lacking_epochs": 1,
+                        "voter": true,
+                        "suspected_by": [
+                            {
+                                "reporter_node_id": 2,
+                                "reporter": "22222222222222222222222222222222:2:16",
+                                "seq": 7,
+                                "failed_paths": ["heartbeat", "fresh_dial"]
+                            }
+                        ],
+                        "banned": ["11111111111111111111111111111111:1:5"],
+                        "destroyed": false
+                    }
+                ],
+                "next_cursor": "1"
+            }"#,
+        )
+        .expect("pinned node list json");
+        check_json_superset(&nl_val, &pinned_nl, "NODE.LIST").expect("NODE.LIST schema mismatch");
+
+        // 3. SHARD.LIST ($AB.API.SHARD.LIST)
+        let sl_val = serde_json::to_value(
+            build_shard_list(
+                &view,
+                &ShardListRequest {
+                    after: None,
+                    limit: Some(1),
+                    stalled: false,
+                },
+                1 << 20,
+            )
+            .expect("shard list"),
+        )
+        .expect("shard list json");
+        let pinned_sl: Value = serde_json::from_str(
+            r#"{
+                "applied_slot": 50,
+                "registry_time_ms": 200000,
+                "shards": [
+                    {
+                        "shard": 0,
+                        "current_generation": "22222222222222222222222222222222",
+                        "current_epoch": 4,
+                        "phase": "open",
+                        "sequencer": "22222222222222222222222222222222:1:15",
+                        "replicas": [
+                            "22222222222222222222222222222222:1:15",
+                            "22222222222222222222222222222222:2:16"
+                        ],
+                        "retained_epochs": 4,
+                        "unresolved_count": 1,
+                        "high_water": 4,
+                        "trim": "22222222222222222222222222222222:1:5",
+                        "store_gate": 40,
+                        "write_cap": {
+                            "since_ms": 150000,
+                            "used_bytes": 1024
+                        },
+                        "id_hold": {
+                            "since_slot": 39,
+                            "base_ms": 165000,
+                            "window_ms": 120000
+                        },
+                        "id_ready": false,
+                        "stalled": true,
+                        "has_to_move": true,
+                        "move_waiting_for": "node",
+                        "oldest_unresolved_age_ms": 10000,
+                        "blocked_on": ["write_cap", "id_hold", "epoch-2:repair:5:10"],
+                        "loss_ranges_count": 2,
+                        "forced_loss_count": 1,
+                        "abandoned_epochs": 1,
+                        "receipt_count": 1,
+                        "retained_bytes": 4096,
+                        "retained_bytes_lower_bound": true,
+                        "reported_bytes": 4500,
+                        "oldest_unresolved_stop_kind": "stopped",
+                        "oldest_unresolved_final_commit": 10,
+                        "oldest_unresolved_tails_reported": 1
+                    }
+                ],
+                "next_cursor": "0"
+            }"#,
+        )
+        .expect("pinned shard list json");
+        check_json_superset(&sl_val, &pinned_sl, "SHARD.LIST").expect("SHARD.LIST schema mismatch");
+
+        // 4. SHARD.INFO ($AB.API.SHARD.INFO)
+        let admin_nkey = encode_user_public_key(admin_key);
+        let si_val =
+            serde_json::to_value(build_shard_info(&view, ShardId(0), true).expect("shard info"))
+                .expect("shard info json");
+        let pinned_si_text = format!(
+            r#"{{
+                "applied_slot": 50,
+                "registry_time_ms": 200000,
+                "shard": 0,
+                "current_generation": "22222222222222222222222222222222",
+                "current_epoch": 4,
+                "high_water": 4,
+                "trim": "22222222222222222222222222222222:1:5",
+                "earlier_trims": ["11111111111111111111111111111111:1:end"],
+                "trim_ms": 90000,
+                "trim_hold": {{
+                    "reason": "unrecovered_epoch",
+                    "retention_ms": 60000,
+                    "trim_after_ms": 121875,
+                    "oldest_mark": {{
+                        "through": "22222222222222222222222222222222:4:3",
+                        "since_ms": 170000,
+                        "age_ms": 30000,
+                        "eligible_at_ms": 291875
+                    }},
+                    "blocking_epoch": {{
+                        "generation": "22222222222222222222222222222222",
+                        "epoch": 2,
+                        "phase": "decided"
+                    }}
+                }},
+                "store_gate": 40,
+                "write_cap": {{
+                    "since_ms": 150000,
+                    "used_bytes": 1024
+                }},
+                "id_hold": {{
+                    "since_slot": 39,
+                    "base_ms": 165000,
+                    "window_ms": 120000
+                }},
+                "id_ready": false,
+                "stalled": true,
+                "has_to_move": true,
+                "move_waiting_for": "node",
+                "epochs": [
+                    {{
+                        "generation": "22222222222222222222222222222222",
+                        "shard": 0,
+                        "epoch": 1,
+                        "phase": "recovered",
+                        "sequencer": "22222222222222222222222222222222:1:15",
+                        "replicas": [
+                            "22222222222222222222222222222222:1:15",
+                            "22222222222222222222222222222222:2:16"
+                        ],
+                        "dedup_window_ms": 120000,
+                        "created_slot": 10,
+                        "floor": 5,
+                        "superseded_slot": 20,
+                        "last_transition_ms": 100000,
+                        "fenced": [1, 2],
+                        "committed_prefix": 50,
+                        "durable": [
+                            {{
+                                "node_id": 1,
+                                "incarnation": "22222222222222222222222222222222:1:15",
+                                "offset": 50
+                            }},
+                            {{
+                                "node_id": 2,
+                                "incarnation": "22222222222222222222222222222222:2:16",
+                                "offset": 40
+                            }}
+                        ],
+                        "durable_prefix": 40,
+                        "repair_from": 40,
+                        "repair_ranges": [],
+                        "stopped": true,
+                        "recovered_slot": 30,
+                        "decision": {{
+                            "decided_at_slot": 25,
+                            "version": 1,
+                            "end": 50,
+                            "losses": [{{"first": 20, "last": 22}}],
+                            "sources": [
+                                {{"node_id": 1, "first": 1, "last": 50}},
+                                {{"node_id": 2, "first": 1, "last": 50}}
+                            ],
+                            "retained_bytes": 4096
+                        }},
+                        "locations": [
+                            {{"node_id": 1, "first": 1, "last": 50}},
+                            {{"node_id": 2, "first": 1, "last": 50}}
+                        ],
+                        "lacking": [
+                            {{
+                                "node_id": 1,
+                                "ranges": [{{"first": 30, "last": 32}}],
+                                "at_slot": 35
+                            }}
+                        ],
+                        "blocked_on": [],
+                        "member_evidence": [
+                            {{
+                                "node_id": 1,
+                                "incarnation": "22222222222222222222222222222222:1:15",
+                                "fence": {{
+                                    "member": "22222222222222222222222222222222:1:15",
+                                    "fenced_by": "22222222222222222222222222222222:1:15",
+                                    "applied_slot": 21
+                                }},
+                                "tail": {{
+                                    "clean": false,
+                                    "floor": 5,
+                                    "tail": 40,
+                                    "beyond": [{{"first": 45, "last": 50}}],
+                                    "unavailable": [{{"first": 41, "last": 44}}],
+                                    "committed": 50,
+                                    "retained_bytes": 3000
+                                }},
+                                "reported_by": 15
+                            }}
+                        ],
+                        "reported_bytes": 4500,
+                        "stop_evidence": {{
+                            "kind": "operator",
+                            "operator_key": "{admin_nkey}",
+                            "reason": "fenced off"
+                        }},
+                        "final_commit": 50,
+                        "receipts": [
+                            {{
+                                "decided_at_slot": 25,
+                                "holder": "22222222222222222222222222222222:1:15",
+                                "ranges": [{{"first": 41, "last": 50}}]
+                            }}
+                        ],
+                        "forced_losses": [
+                            {{
+                                "slot": 28,
+                                "range": {{"first": 20, "last": 22}},
+                                "gone": ["22222222222222222222222222222222:2:16"],
+                                "operator_key": "{admin_nkey}",
+                                "reason": "disk bad"
+                            }}
+                        ]
+                    }},
+                    {{
+                        "generation": "22222222222222222222222222222222",
+                        "shard": 0,
+                        "epoch": 2,
+                        "phase": "decided",
+                        "repair_ranges": [{{"first": 5, "last": 10}}],
+                        "unheld_repair_ranges": [{{"first": 5, "last": 6}}],
+                        "unheld_search_remaining_s": 5,
+                        "unheld_down_nodes": [2],
+                        "stop_evidence": {{
+                            "kind": "stopped",
+                            "sequencer": "22222222222222222222222222222222:1:15",
+                            "committed": 10
+                        }}
+                    }},
+                    {{
+                        "generation": "22222222222222222222222222222222",
+                        "shard": 0,
+                        "epoch": 3,
+                        "phase": "recovered",
+                        "stop_evidence": {{
+                            "kind": "process_exited",
+                            "attested_by": "22222222222222222222222222222222:1:15"
+                        }},
+                        "abandoned": {{
+                            "slot": 39,
+                            "banned": ["22222222222222222222222222222222:2:16"],
+                            "operator_key": "{admin_nkey}",
+                            "reason": "lost box"
+                        }}
+                    }},
+                    {{
+                        "generation": "22222222222222222222222222222222",
+                        "shard": 0,
+                        "epoch": 4,
+                        "phase": "open"
+                    }}
+                ]
+            }}"#
+        );
+        let pinned_si: Value = serde_json::from_str(&pinned_si_text).expect("pinned shard info");
+        check_json_superset(&si_val, &pinned_si, "SHARD.INFO").expect("SHARD.INFO schema mismatch");
+
+        // 5. QUEUE.INFO ($AB.API.QUEUE.INFO.<queue>)
+        let qi_val = serde_json::to_value(QueueInfoResponse::from_queue_info(
+            &QueueName::new("orders").expect("q"),
+            QueueInfo {
+                first: Some(Position::new(gen2, Epoch::FIRST, off(10)).expect("p1")),
+                last: Some(Position::new(gen2, Epoch::FIRST, off(50)).expect("p2")),
+                records: 41,
+                uncounted: 2,
+            },
+            Some(format!("{gen2}:1:9")),
+        ))
+        .expect("queue info json");
+        let pinned_qi: Value = serde_json::from_str(
+            r#"{
+                "queue": "orders",
+                "first": "22222222222222222222222222222222:1:10",
+                "last": "22222222222222222222222222222222:1:50",
+                "records": 41,
+                "uncounted": 2,
+                "after": "22222222222222222222222222222222:1:9"
+            }"#,
+        )
+        .expect("pinned queue info");
+        check_json_superset(&qi_val, &pinned_qi, "QUEUE.INFO").expect("QUEUE.INFO schema mismatch");
+    }
 }

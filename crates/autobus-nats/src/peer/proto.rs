@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use autobus_core::codec::{Decode, DecodeError, Encode};
+use autobus_core::codec::{Decode, DecodeError, Encode, Reader};
 use autobus_core::id::{ClusterId, GenerationId, NodeId, NodeKey, Slot};
 use autobus_core::peer::{
     ENVELOPE_RESERVE, FRAME_BYTES, LinkClass, MAX_CHUNKED, MAX_UNCHUNKED, PeerId, PeerMessage,
@@ -71,6 +71,24 @@ codec_enum!(ConnectHello {
     1 => Probe(probe),
     2 => Join(join),
 });
+
+impl ConnectHello {
+    /// Decodes the opening `/_autobus/peer` message.
+    ///
+    /// `ClientHello` and `JoinHello` carry version ranges so a newer peer may
+    /// append fields after the ones version 1 knows; trailing bytes on those
+    /// two variants are left alone so version negotiation still runs and
+    /// either agrees on a shared version or returns `IncompatibleVersion`.
+    /// `ProbeHello` has no version and continues to reject trailing bytes.
+    pub fn decode_hello(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut reader = Reader::new(bytes);
+        let hello = Self::decode(&mut reader)?;
+        if matches!(hello, Self::Probe(_)) {
+            reader.finish()?;
+        }
+        Ok(hello)
+    }
+}
 
 /// Join handshake step 1 (Joiner -> Seed): introduces an unadmitted node key.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1618,5 +1636,582 @@ mod tests {
                 "mutating RebindRequest.{field} must change transcript"
             );
         }
+    }
+
+    #[test]
+    fn connect_hello_ignores_trailing_bytes_on_link_and_join_but_rejects_on_probe() {
+        let link = ClientHello {
+            min_version: WIRE_VERSION_MIN,
+            max_version: WIRE_VERSION_MAX + 1,
+            capabilities: LOCAL_CAPABILITIES,
+            cluster_id: ClusterId([0x11; 16]),
+            recovery_generation: GenerationId([0x22; 16]),
+            node: NodeId(3),
+            boot_slot: Some(Slot(9)),
+            nonce: [0x33; 32],
+            dialed_url: "wss://n1.example.com:7422/_autobus/peer".into(),
+            class: LinkClass::Control,
+            registry_slot: Slot(42),
+        };
+        let mut link_bytes = ConnectHello::Link(link.clone()).to_bytes();
+        link_bytes.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(
+            ConnectHello::from_slice(&link_bytes),
+            Err(DecodeError::TrailingBytes(4))
+        );
+        assert_eq!(
+            ConnectHello::decode_hello(&link_bytes),
+            Ok(ConnectHello::Link(link))
+        );
+
+        let join = JoinHello {
+            min_version: WIRE_VERSION_MIN,
+            max_version: WIRE_VERSION_MAX + 1,
+            key: NodeKey([0x44; 32]),
+            nonce: [0x55; 32],
+            dialed_url: "wss://seed.example.com:7422/_autobus/peer".into(),
+        };
+        let mut join_bytes = ConnectHello::Join(join.clone()).to_bytes();
+        join_bytes.extend_from_slice(&[0x01, 0x02, 0x03]);
+        assert_eq!(
+            ConnectHello::from_slice(&join_bytes),
+            Err(DecodeError::TrailingBytes(3))
+        );
+        assert_eq!(
+            ConnectHello::decode_hello(&join_bytes),
+            Ok(ConnectHello::Join(join))
+        );
+
+        let probe = ProbeHello {
+            nonce: [0x66; 32],
+            dialed_url: "wss://n2.example.com:7422/_autobus/peer".into(),
+        };
+        let mut probe_bytes = ConnectHello::Probe(probe.clone()).to_bytes();
+        assert_eq!(
+            ConnectHello::decode_hello(&probe_bytes),
+            Ok(ConnectHello::Probe(probe))
+        );
+        probe_bytes.push(0x99);
+        assert_eq!(
+            ConnectHello::decode_hello(&probe_bytes),
+            Err(DecodeError::TrailingBytes(1))
+        );
+    }
+
+    #[test]
+    fn wire_bytes_and_transcripts_are_pinned_for_v1() {
+        use autobus_core::id::{ReplicaId, Roles, TokenId};
+        use autobus_core::wire::{JoinRequest, RebindRequest};
+        use sha2::{Digest, Sha256};
+
+        fn hash_samples(samples: &[Vec<u8>]) -> String {
+            let mut hasher = Sha256::new();
+            for bytes in samples {
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(bytes);
+            }
+            let digest = hasher.finalize();
+            let mut hex = String::with_capacity(64);
+            for b in digest {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            hex
+        }
+
+        let mut mismatches = Vec::new();
+        let mut check_pin = |group: &str, samples: &[Vec<u8>], pinned: &str| {
+            let actual = hash_samples(samples);
+            if actual != pinned {
+                mismatches.push(format!("{group}: got {actual}, pinned {pinned}"));
+            }
+        };
+
+        fn round_trip<T: Encode + Decode + PartialEq + std::fmt::Debug>(val: &T) -> Vec<u8> {
+            let bytes = val.to_bytes();
+            let decoded = T::from_slice(&bytes).expect("round-trip decode");
+            assert_eq!(&decoded, val);
+            bytes
+        }
+
+        // Exhaustive match witnesses ensure any new enum variant fails compilation
+        // until added to the pinned samples below.
+        fn cover_connect_hello(v: &ConnectHello) -> u8 {
+            match v {
+                ConnectHello::Link(_) => 0,
+                ConnectHello::Probe(_) => 1,
+                ConnectHello::Join(_) => 2,
+            }
+        }
+        fn cover_handshake_reject(v: &HandshakeReject) -> u8 {
+            match v {
+                HandshakeReject::ClusterMismatch => 0,
+                HandshakeReject::GenerationMismatch { .. } => 1,
+                HandshakeReject::IncompatibleVersion { .. } => 2,
+                HandshakeReject::UnknownNode => 3,
+                HandshakeReject::NodeBlocked => 4,
+                HandshakeReject::StaleBoot { .. } => 5,
+                HandshakeReject::ClassNotAllowedBeforeBoot => 6,
+                HandshakeReject::BadSignature => 7,
+                HandshakeReject::Protocol(_) => 8,
+                HandshakeReject::NodeRemoved { .. } => 9,
+                HandshakeReject::BootBanned => 10,
+            }
+        }
+        fn cover_server_handshake(v: &ServerHandshakeMsg) -> u8 {
+            match v {
+                ServerHandshakeMsg::Hello(_) => 0,
+                ServerHandshakeMsg::Reject(_) => 1,
+            }
+        }
+        fn cover_server_auth_ack(v: &ServerAuthAck) -> u8 {
+            match v {
+                ServerAuthAck::Ok => 0,
+                ServerAuthAck::Reject(_) => 1,
+            }
+        }
+        fn cover_join_server_hello(v: &JoinServerHello) -> u8 {
+            match v {
+                JoinServerHello::Challenge { .. } => 0,
+                JoinServerHello::Reject(_) => 1,
+            }
+        }
+        fn cover_seed_request(v: &SeedRequest) -> u8 {
+            match v {
+                SeedRequest::Join(_) => 0,
+                SeedRequest::Rebind(_) => 1,
+            }
+        }
+        fn cover_peer_frame(v: &PeerFrame) -> u8 {
+            match v {
+                PeerFrame::Single(_) => 0,
+                PeerFrame::ChunkStart { .. } => 1,
+                PeerFrame::ChunkData { .. } => 2,
+                PeerFrame::Ping { .. } => 3,
+                PeerFrame::Pong { .. } => 4,
+            }
+        }
+        fn cover_role(v: HandshakeRole) -> u8 {
+            match v {
+                HandshakeRole::Dialer => 0,
+                HandshakeRole::Acceptor => 1,
+            }
+        }
+        fn cover_class(v: LinkClass) -> u8 {
+            match v {
+                LinkClass::Control => 0,
+                LinkClass::Data => 1,
+                LinkClass::Bulk => 2,
+            }
+        }
+
+        let cluster = ClusterId([0x10; 16]);
+        let gen1 = GenerationId([0x20; 16]);
+        let gen2 = GenerationId([0x21; 16]);
+        let key1 = NodeKey([0x31; 32]);
+        let key2 = NodeKey([0x32; 32]);
+        let nonce1 = [0x41u8; 32];
+        let nonce2 = [0x42u8; 32];
+        let sig1 = [0x51u8; 64];
+        let sig2 = [0x52u8; 64];
+        let url = "wss://peer.example.com:7422/_autobus/peer";
+
+        // 1. Hello messages (ClientHello, ServerHello, ServerHandshakeMsg,
+        //    all 11 HandshakeReject variants, ClientAuth, ServerAuthAck).
+        let client_hellos = [
+            ClientHello {
+                min_version: 10,
+                max_version: 10,
+                capabilities: 0,
+                cluster_id: cluster,
+                recovery_generation: gen1,
+                node: NodeId(1),
+                boot_slot: None,
+                nonce: nonce1,
+                dialed_url: url.into(),
+                class: LinkClass::Control,
+                registry_slot: Slot(0),
+            },
+            ClientHello {
+                min_version: 10,
+                max_version: 11,
+                capabilities: 7,
+                cluster_id: cluster,
+                recovery_generation: gen1,
+                node: NodeId(2),
+                boot_slot: Some(Slot(15)),
+                nonce: nonce2,
+                dialed_url: url.into(),
+                class: LinkClass::Data,
+                registry_slot: Slot(99),
+            },
+            ClientHello {
+                min_version: 10,
+                max_version: 10,
+                capabilities: 0,
+                cluster_id: cluster,
+                recovery_generation: gen2,
+                node: NodeId(3),
+                boot_slot: Some(Slot(22)),
+                nonce: nonce1,
+                dialed_url: url.into(),
+                class: LinkClass::Bulk,
+                registry_slot: Slot(120),
+            },
+        ];
+        let server_hellos = [
+            ServerHello {
+                version: 10,
+                capabilities: 0,
+                recovery_generation: gen1,
+                node: NodeId(2),
+                boot_slot: None,
+                nonce: nonce2,
+                registry_slot: Slot(10),
+                signature: sig1,
+            },
+            ServerHello {
+                version: 10,
+                capabilities: 3,
+                recovery_generation: gen1,
+                node: NodeId(2),
+                boot_slot: Some(Slot(16)),
+                nonce: nonce2,
+                registry_slot: Slot(105),
+                signature: sig2,
+            },
+        ];
+        let all_rejects = [
+            HandshakeReject::ClusterMismatch,
+            HandshakeReject::GenerationMismatch {
+                local: gen1,
+                remote: gen2,
+            },
+            HandshakeReject::IncompatibleVersion {
+                local_min: 10,
+                local_max: 10,
+            },
+            HandshakeReject::UnknownNode,
+            HandshakeReject::NodeBlocked,
+            HandshakeReject::StaleBoot { current: Slot(77) },
+            HandshakeReject::ClassNotAllowedBeforeBoot,
+            HandshakeReject::BadSignature,
+            HandshakeReject::Protocol("bad frame".into()),
+            HandshakeReject::NodeRemoved {
+                slot: Slot(88),
+                signature: sig1,
+            },
+            HandshakeReject::BootBanned,
+        ];
+        let mut reject_tags: Vec<u8> = all_rejects.iter().map(cover_handshake_reject).collect();
+        reject_tags.sort_unstable();
+        assert_eq!(reject_tags, (0..=10).collect::<Vec<u8>>());
+
+        let mut hello_samples = Vec::new();
+        let mut connect_tags = Vec::new();
+        let mut class_tags = Vec::new();
+        for ch in &client_hellos {
+            class_tags.push(cover_class(ch.class));
+            let wrapped = ConnectHello::Link(ch.clone());
+            connect_tags.push(cover_connect_hello(&wrapped));
+            hello_samples.push(round_trip(&wrapped));
+        }
+        class_tags.sort_unstable();
+        assert_eq!(class_tags, vec![0, 1, 2]);
+
+        let mut sh_tags = Vec::new();
+        for sh in &server_hellos {
+            let msg = ServerHandshakeMsg::Hello(Box::new(sh.clone()));
+            sh_tags.push(cover_server_handshake(&msg));
+            hello_samples.push(round_trip(&msg));
+        }
+        for r in &all_rejects {
+            let msg = ServerHandshakeMsg::Reject(r.clone());
+            sh_tags.push(cover_server_handshake(&msg));
+            hello_samples.push(round_trip(&msg));
+        }
+        sh_tags.sort_unstable();
+        sh_tags.dedup();
+        assert_eq!(sh_tags, vec![0, 1]);
+
+        hello_samples.push(round_trip(&ClientAuth { signature: sig1 }));
+        let ack_msgs = [
+            ServerAuthAck::Ok,
+            ServerAuthAck::Reject(HandshakeReject::BadSignature),
+        ];
+        let mut ack_tags = Vec::new();
+        for ack in &ack_msgs {
+            ack_tags.push(cover_server_auth_ack(ack));
+            hello_samples.push(round_trip(ack));
+        }
+        assert_eq!(ack_tags, vec![0, 1]);
+
+        // 2. Join messages (ConnectHello::Join, JoinServerHello, JoinSubmit).
+        let join_hello = JoinHello {
+            min_version: 10,
+            max_version: 10,
+            key: key1,
+            nonce: nonce1,
+            dialed_url: url.into(),
+        };
+        let join_wrapped = ConnectHello::Join(join_hello);
+        connect_tags.push(cover_connect_hello(&join_wrapped));
+        let join_server_msgs = [
+            JoinServerHello::Challenge {
+                version: 10,
+                cluster_id: cluster,
+                seed_key: key2,
+                nonce: nonce2,
+                signature: sig1,
+            },
+            JoinServerHello::Reject(HandshakeReject::IncompatibleVersion {
+                local_min: 10,
+                local_max: 10,
+            }),
+        ];
+        let mut jsh_tags = Vec::new();
+        let mut join_samples = vec![round_trip(&join_wrapped)];
+        for msg in &join_server_msgs {
+            jsh_tags.push(cover_join_server_hello(msg));
+            join_samples.push(round_trip(msg));
+        }
+        assert_eq!(jsh_tags, vec![0, 1]);
+
+        let join_req_zone = SeedRequest::Join(JoinRequest {
+            cluster,
+            token: TokenId([0x61; 16]),
+            secret: [0x62; 32],
+            url: "wss://n4.example.com:7422".into(),
+            zone: Some("us-east-1a".into()),
+            roles: Roles::ALL,
+        });
+        let join_req_no_zone = SeedRequest::Join(JoinRequest {
+            cluster,
+            token: TokenId([0x63; 16]),
+            secret: [0x64; 32],
+            url: "wss://n5.example.com:7422".into(),
+            zone: None,
+            roles: Roles::STORAGE,
+        });
+        let rebind_req_boot = SeedRequest::Rebind(RebindRequest {
+            cluster,
+            generation: gen1,
+            node: NodeId(4),
+            previous: ReplicaId(4),
+            operation: [0x65; 16],
+            last_boot: Some(Incarnation {
+                generation: gen1,
+                node: NodeId(4),
+                boot_slot: Slot(12),
+            }),
+        });
+        let rebind_req_no_boot = SeedRequest::Rebind(RebindRequest {
+            cluster,
+            generation: gen1,
+            node: NodeId(5),
+            previous: ReplicaId(5),
+            operation: [0x66; 16],
+            last_boot: None,
+        });
+        let mut seed_req_tags = Vec::new();
+        for req in [
+            &join_req_zone,
+            &join_req_no_zone,
+            &rebind_req_boot,
+            &rebind_req_no_boot,
+        ] {
+            seed_req_tags.push(cover_seed_request(req));
+            join_samples.push(round_trip(&JoinSubmit {
+                request: req.clone(),
+                signature: sig2,
+            }));
+        }
+        seed_req_tags.sort_unstable();
+        seed_req_tags.dedup();
+        assert_eq!(seed_req_tags, vec![0, 1]);
+
+        // 3. Probe messages (ConnectHello::Probe, ProbeReply).
+        let probe_wrapped = ConnectHello::Probe(ProbeHello {
+            nonce: nonce1,
+            dialed_url: url.into(),
+        });
+        connect_tags.push(cover_connect_hello(&probe_wrapped));
+        connect_tags.sort_unstable();
+        connect_tags.dedup();
+        assert_eq!(connect_tags, vec![0, 1, 2]);
+        let probe_samples = vec![
+            round_trip(&probe_wrapped),
+            round_trip(&ProbeReply {
+                key: key2,
+                peer: None,
+                signature: sig1,
+            }),
+            round_trip(&ProbeReply {
+                key: key2,
+                peer: Some(PeerId {
+                    node: NodeId(2),
+                    boot: Some(Slot(16)),
+                }),
+                signature: sig2,
+            }),
+        ];
+
+        // 4. PeerFrame (all 5 variants including ChunkData is_last false/true).
+        let frames = [
+            PeerFrame::Single(Bytes::from_static(b"hello-frame")),
+            PeerFrame::ChunkStart {
+                stream_id: 7,
+                total_len: 1_500_000,
+                data: Bytes::from_static(b"chunk-0"),
+            },
+            PeerFrame::ChunkData {
+                stream_id: 7,
+                seq: 1,
+                is_last: false,
+                data: Bytes::from_static(b"chunk-1"),
+            },
+            PeerFrame::ChunkData {
+                stream_id: 7,
+                seq: 2,
+                is_last: true,
+                data: Bytes::from_static(b"chunk-2"),
+            },
+            PeerFrame::Ping { seq: 42 },
+            PeerFrame::Pong { seq: 42 },
+        ];
+        let mut frame_tags: Vec<u8> = frames.iter().map(cover_peer_frame).collect();
+        frame_tags.sort_unstable();
+        frame_tags.dedup();
+        assert_eq!(frame_tags, vec![0, 1, 2, 3, 4]);
+        let frame_samples: Vec<Vec<u8>> = frames.iter().map(round_trip).collect();
+
+        // 5-8. The four signed transcripts.
+        let mut role_tags = Vec::new();
+        let mut link_transcript_samples = Vec::new();
+        for (role, class, d_boot, a_boot) in [
+            (HandshakeRole::Dialer, LinkClass::Control, None, None),
+            (
+                HandshakeRole::Acceptor,
+                LinkClass::Data,
+                Some(Slot(5)),
+                Some(Slot(6)),
+            ),
+            (HandshakeRole::Dialer, LinkClass::Bulk, Some(Slot(7)), None),
+        ] {
+            role_tags.push(cover_role(role));
+            link_transcript_samples.push(build_link_transcript(&TranscriptInput {
+                cluster_id: cluster,
+                recovery_generation: gen1,
+                version: 10,
+                capabilities: 0,
+                dialer_node: NodeId(1),
+                acceptor_node: NodeId(2),
+                dialer_boot: d_boot,
+                acceptor_boot: a_boot,
+                dialer_nonce: &nonce1,
+                acceptor_nonce: &nonce2,
+                dialed_url: url,
+                class,
+                dialer_slot: Slot(10),
+                acceptor_slot: Slot(11),
+                role,
+            }));
+        }
+        role_tags.sort_unstable();
+        role_tags.dedup();
+        assert_eq!(role_tags, vec![0, 1]);
+
+        let probe_transcript_samples = vec![
+            build_probe_transcript(&nonce1, url, key2, None),
+            build_probe_transcript(
+                &nonce1,
+                url,
+                key2,
+                Some(PeerId {
+                    node: NodeId(2),
+                    boot: Some(Slot(16)),
+                }),
+            ),
+        ];
+
+        let join_transcript_samples = vec![
+            build_join_challenge_transcript(cluster, 10, key1, key2, &nonce1, &nonce2, url),
+            build_join_submit_transcript(
+                cluster,
+                10,
+                key1,
+                key2,
+                &nonce1,
+                &nonce2,
+                url,
+                &join_req_zone,
+            ),
+            build_join_submit_transcript(
+                cluster,
+                10,
+                key1,
+                key2,
+                &nonce1,
+                &nonce2,
+                url,
+                &rebind_req_boot,
+            ),
+        ];
+
+        let node_removed_transcript_samples =
+            vec![build_node_removed_transcript(&NodeRemovedTranscriptInput {
+                cluster_id: cluster,
+                recovery_generation: gen1,
+                dialer_node: NodeId(4),
+                acceptor_node: NodeId(1),
+                dialer_nonce: &nonce1,
+                removed_slot: Slot(412),
+            })];
+
+        check_pin(
+            "hello",
+            &hello_samples,
+            "06f46b3c12fb14ccaf70f420cbd12a0218e5bccbe51e749c4a5358ed6df79480",
+        );
+        check_pin(
+            "join",
+            &join_samples,
+            "0c0edc363ee71aebf80c04908d7f37fa49647577e74d0db5c6505657616291a8",
+        );
+        check_pin(
+            "probe",
+            &probe_samples,
+            "a897de0de2062f37f991c2e808c381c055fe7d066d5ad594dc549681779477d5",
+        );
+        check_pin(
+            "frames",
+            &frame_samples,
+            "07bfc250fa593b389e4c24aff172c7e739128853747bf2c647634ce2c1cf77b8",
+        );
+        check_pin(
+            "link_transcript",
+            &link_transcript_samples,
+            "d400b143cd404be937b96bf7067a172dd4a931b51b96522058d82024e6d75aaf",
+        );
+        check_pin(
+            "probe_transcript",
+            &probe_transcript_samples,
+            "22c7163c95b6c2f3f2396be4010a656b39947c02488ae6734b589cbd306e4248",
+        );
+        check_pin(
+            "join_transcript",
+            &join_transcript_samples,
+            "fe5ae7a5e685e425c8b3545b3abeef59c424bf91c899933f05366ad8b682b813",
+        );
+        check_pin(
+            "node_removed_transcript",
+            &node_removed_transcript_samples,
+            "74421270ae17016d911ed4193d539b3a13267dcafcff29141ff7cd2b05fb1714",
+        );
+        assert!(
+            mismatches.is_empty(),
+            "wire bytes changed ({}): count WIRE_VERSION_MAX up (or add a new tag for probe / new domain for transcripts) or take the change back",
+            mismatches.join("; ")
+        );
     }
 }

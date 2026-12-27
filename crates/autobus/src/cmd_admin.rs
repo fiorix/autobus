@@ -2313,6 +2313,22 @@ fn write_shard_confirm_stop_text(
 
 const FORCE_END_PLAN_VERSION: u32 = 1;
 
+#[derive(Deserialize)]
+struct ForceEndPlanVersion {
+    plan_version: u32,
+}
+
+fn parse_force_end_plan_file(raw: &[u8]) -> Result<ForceEndPlanFile, String> {
+    let header: ForceEndPlanVersion = serde_json::from_slice(raw).map_err(|err| err.to_string())?;
+    if header.plan_version != FORCE_END_PLAN_VERSION {
+        return Err(format!(
+            "unsupported plan_version {} (expected {FORCE_END_PLAN_VERSION})",
+            header.plan_version
+        ));
+    }
+    serde_json::from_slice(raw).map_err(|err| err.to_string())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ForceEndPlanFile {
@@ -3451,7 +3467,7 @@ async fn run_shard_force_end_plan_apply(global: &GlobalOpts, args: ShardForceEnd
             return EXIT_INVALID_ARG;
         }
     };
-    let plan: ForceEndPlanFile = match serde_json::from_slice(&raw) {
+    let plan = match parse_force_end_plan_file(&raw) {
         Ok(plan) => plan,
         Err(err) => {
             eprintln!(
@@ -10162,5 +10178,32 @@ mod tests {
             t3.contains("holds the only copy") && t3.contains("autobus shard force-end"),
             "t3={t3}"
         );
+    }
+
+    #[test]
+    fn force_end_plan_names_unsupported_version_before_parsing_rest() {
+        // Future version with unknown fields and missing v1 fields must name
+        // plan_version 2 instead of failing on deny_unknown_fields or missing fields.
+        let v2 = br#"{"plan_version":2,"future_field":true}"#;
+        let err2 = parse_force_end_plan_file(v2).expect_err("v2 plan must fail");
+        assert!(
+            err2.contains("unsupported plan_version 2 (expected 1)"),
+            "err={err2}"
+        );
+        assert!(!err2.contains("unknown field"), "err={err2}");
+        assert!(!err2.contains("missing field"), "err={err2}");
+
+        // Future version with changed field types still names plan_version 4.
+        let v4 = br#"{"plan_version":4,"cluster_id":99,"entries":"changed"}"#;
+        let err4 = parse_force_end_plan_file(v4).expect_err("v4 plan must fail");
+        assert!(
+            err4.contains("unsupported plan_version 4 (expected 1)"),
+            "err={err4}"
+        );
+
+        // Version 1 still rejects unknown fields via deny_unknown_fields.
+        let bad_v1 = br#"{"plan_version":1,"extra_field":true}"#;
+        let err1 = parse_force_end_plan_file(bad_v1).expect_err("v1 unknown field must fail");
+        assert!(err1.contains("unknown field"), "err={err1}");
     }
 }
