@@ -643,9 +643,9 @@ mod ext4 {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    struct Scratch(PathBuf);
+    pub(super) struct Scratch(pub(super) PathBuf);
     impl Scratch {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../target")
@@ -704,13 +704,16 @@ mod ext4 {
             self.0.unpark();
         }
     }
-    fn waker() -> Waker {
+    pub(super) fn waker() -> Waker {
         Waker::from(Arc::new(Signal(thread::current())))
     }
 
     fn wait(s: &mut Store, op: StoreOp) -> StoreReply {
-        let pending = match s.submit(op, NOW).unwrap() {
-            Started::Ready(r) => return r,
+        ask(s, op).unwrap()
+    }
+    pub(super) fn ask(s: &mut Store, op: StoreOp) -> Result<StoreReply, StoreError> {
+        let pending = match s.submit(op, NOW)? {
+            Started::Ready(r) => return Ok(r),
             Started::Pending(t) => t,
         };
         let until = Instant::now() + Duration::from_secs(10);
@@ -719,7 +722,7 @@ mod ext4 {
                 match event {
                     StoreEvent::Complete { ticket, result } => {
                         assert_eq!(ticket, pending);
-                        return result.unwrap();
+                        return result;
                     }
                     StoreEvent::Fault { error, .. } => panic!("storage fault: {error:?}"),
                     _ => {}
@@ -3116,6 +3119,7 @@ mod surplus;
 mod torn;
 mod truth;
 mod unreadable;
+mod versions;
 
 // Five boots of one store under random operations, faults, damage and
 // floors. Returns how many reports they gave, how many boots reported other
