@@ -21,7 +21,10 @@ const MAX_PULLS: usize = 4;
 // Waiting requests own no page credit. Keep at most this many per
 // active repair, including while the disk is fencing or installing.
 const MAX_ALTERNATES: usize = 2;
-const PAGE_ITEMS: u32 = 1024;
+// The bytes of a page are bounded as well, and larger records reach that first.
+// With few small ones in a page, the source reads the same part of a block
+// again for each of the next ones.
+const PAGE_ITEMS: u32 = 16_384;
 
 #[derive(Debug)]
 pub(crate) struct Pull {
