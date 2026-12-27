@@ -17,7 +17,10 @@ autobus-core = { path = "../autobus-core" }
 bytes = "1.12"
 # A fresh seed for the consensus replica at every start.
 getrandom = "0.4"
-# The next prerelease may change what it writes to disk.
+# Pinned, because the next prerelease may change what it writes to disk and
+# what it sends to other voters, and there are clusters that run with this one.
+# Before the number changes, `tests::version_1` and `tests::frames` have to pass
+# with the new release, with everything in `src/tests/version-1` as it is.
 quepaxa = "=1.0.0-rc.3"
 # SHA-256 of the canonical snapshot, which nodes compare to detect a fork.
 sha2 = { version = "0.11", default-features = false }

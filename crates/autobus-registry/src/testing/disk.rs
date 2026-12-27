@@ -208,6 +208,18 @@ impl Disk {
         self.inodes[self.names[name]].live.to_vec()
     }
 
+    /// A disk with these files, all of them synced.
+    pub fn of(files: &[(&'static str, &[u8])]) -> Self {
+        let names = files.iter().enumerate().map(|(at, (name, _))| (*name, at));
+        let names: BTreeMap<_, _> = names.collect();
+        Self {
+            inodes: files.iter().map(|(_, file)| Inode::synced(file)).collect(),
+            durable_names: names.clone(),
+            names,
+            ..Self::default()
+        }
+    }
+
     /// `self`, all of it synced, with other content in one file.
     pub fn with_file(&self, name: &str, content: impl AsRef<[u8]>) -> Self {
         let mut disk = self.after_power_cut(Unsynced::Kept, true);

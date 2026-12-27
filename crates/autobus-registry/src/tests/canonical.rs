@@ -55,7 +55,7 @@ impl Random {
 /// Runs a trace that applies every command at least once and rejects some.
 /// `arrange` sees the registry before each command, and may reorder the lists
 /// of the command before it is encoded.
-fn trace(mut arrange: impl FnMut(&Rig, &mut Command)) -> (Rig, Vec<Outcome>) {
+pub(super) fn trace(mut arrange: impl FnMut(&Rig, &mut Command)) -> (Rig, Vec<Outcome>) {
     let mut rig = Rig::new(3, 2, 4);
     let mut outcomes = Vec::new();
     let mut run = |rig: &mut Rig, node: u64, mut command: Command| {
