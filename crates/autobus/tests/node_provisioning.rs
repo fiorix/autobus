@@ -386,7 +386,8 @@ fn a_look_into_a_node_changes_nothing_and_tells_what_it_cannot_read() {
     assert_eq!(code, Some(0), "{text}");
     let json: serde_json::Value = serde_json::from_str(&text).expect("one object");
     assert_eq!(json["node"], 1);
-    assert_eq!(json["store"]["checked"]["disk_full"], false);
+    // True as well where the disk that the tests run on is almost full.
+    assert!(json["store"]["checked"]["disk_full"].is_boolean(), "{json}");
     let registry = &json["registry"];
     assert_eq!(registry["refused"], serde_json::Value::Null);
     assert_eq!(registry["voters"], serde_json::json!(["1"]));

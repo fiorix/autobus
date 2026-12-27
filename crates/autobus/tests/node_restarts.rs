@@ -1105,6 +1105,16 @@ fn a_node_that_lost_its_registry_goes_on_as_the_same_node() {
     let rebound: serde_json::Value = serde_json::from_slice(&rebound.stdout).expect("one object");
     assert_eq!(rebound["node"], 2);
     assert_eq!(rebound["previous_replica"], known["replica_id"]);
+    // The new one has a directory of its own, named after its replica too.
+    let registry = Path::new(rebound["registry"].as_str().expect("a path"));
+    let name = registry.file_name().and_then(|name| name.to_str());
+    let end = format!("-{}", rebound["replica"]);
+    assert!(name.is_some_and(|name| name.ends_with(&end)), "{rebound}");
+    assert!(
+        registry.starts_with(&second) && registry.is_dir(),
+        "{rebound}"
+    );
+    assert_eq!(rebound["unused"], serde_json::json!([]));
     let two = Node::start(&second);
     let now = look(&|node| node["up"] == true);
     assert_eq!(now["replica_id"], rebound["replica"]);
