@@ -615,7 +615,7 @@ fn a_node_whose_role_was_taken_answers_for_the_copy_it_has() {
         kept.query(Request::Verify(given.call)),
         Ok(RangeDone::Verified(receipt)) if receipt.ranges == [span(1, 3)]
     ));
-    // It is given no copy, not even of what it has.
+    // That copy is not on record, so it is given nothing for it.
     start(&mut kept, given);
     assert_eq!(
         kept.receive(origin(LinkClass::Control, 77), given.call),
@@ -629,6 +629,88 @@ fn a_node_whose_role_was_taken_answers_for_the_copy_it_has() {
         deliver(&mut member, link(kept.replica.boot, true), reply);
     }
     done(&mut member, repair);
+}
+
+// What makes a node one that is given nothing new.
+const RETIRED: [fn(&mut NodeView); 2] = [
+    |node| node.state = NodeState::Draining,
+    |node| node.roles = Roles::default(),
+];
+
+// The epoch is recovered with `on_record` as the copy of the target, which is
+// no member, and the target is `retired` since.
+fn retire(
+    source: &mut Host,
+    target: &mut Host,
+    on_record: Option<OffsetRange>,
+    retired: fn(&mut NodeView),
+) {
+    let node = target.replica.boot.node;
+    let mut epoch = recovered();
+    let copy = on_record.map(|range| Location { node, range });
+    epoch.locations.extend(copy);
+    let mut view = [&*source, &*target]
+        .into_iter()
+        .fold(view(epoch, 21), |view, host| {
+            with_boot(view, host.replica.boot)
+        });
+    let nodes = Arc::make_mut(&mut Arc::make_mut(&mut view).nodes);
+    retired(nodes.get_mut(&node).unwrap());
+    for host in [source, target] {
+        host.replica.on_view(view.clone());
+    }
+}
+
+#[test]
+fn a_copy_on_record_is_made_good_whatever_the_role_of_its_node_is_now() {
+    for retired in RETIRED {
+        let disk = Memory::default();
+        let (mut source, mut target) = pair(&Memory::default(), &disk);
+        let repair = request(&source, &target);
+        let copy = |source: &mut Host, target: &mut Host| {
+            start(target, repair);
+            while matches!(target.out.last(), Some(Output::Ask { .. })) {
+                let fetch = take_fetch(target);
+                let reply = serve(source, target, fetch);
+                deliver(target, link(source.replica.boot, true), reply);
+            }
+            done(target, repair);
+        };
+        copy(&mut source, &mut target);
+        let path = "log/p-00000001.data";
+        let block = disk.bytes(path).unwrap().split_off(4096);
+        let payload = block.windows(64).position(|of| of == [1; 64]);
+        disk.corrupt(path, 4096 + payload.unwrap(), 1).unwrap();
+
+        retire(&mut source, &mut target, Some(span(1, 3)), retired);
+        let check = Request::Verify(repair.call);
+        let found = target.query(check.clone());
+        assert!(matches!(found, Err(RangeError::Corrupt(_))), "{found:?}");
+        copy(&mut source, &mut target);
+        let found = target.query(check);
+        assert!(matches!(found, Ok(RangeDone::Verified(_))), "{found:?}");
+    }
+}
+
+#[test]
+fn a_node_that_is_given_nothing_new_is_not_given_what_is_only_partly_on_record() {
+    for retired in RETIRED {
+        for on_record in [None, Some(span(1, 2)), Some(span(2, 3))] {
+            let (mut source, mut target) = pair(&Memory::default(), &Memory::default());
+            let mut repair = request(&source, &target);
+            retire(&mut source, &mut target, on_record, retired);
+            start(&mut target, repair);
+            assert_eq!(
+                target.receive(origin(LinkClass::Control, 77), repair.call),
+                Err(RangeError::Unavailable(span(1, 3)))
+            );
+            if let Some(range) = on_record {
+                repair.call.range = range;
+                start(&mut target, repair);
+                assert_eq!(take_fetch(&mut target).call.range, range);
+            }
+        }
+    }
 }
 
 #[test]

@@ -10,7 +10,7 @@ use std::time::Duration;
 use autobus_core::hash::shard_of;
 use autobus_core::id::{Incarnation, Member, NodeId, Offset, Roles};
 use autobus_core::peer::{LinkClass, MAX_CHUNKED, MAX_RECORD_BYTES, Origin, PAGE_ENVELOPE};
-use autobus_core::range::{LossRange, OffsetRange};
+use autobus_core::range::{LossRange, OffsetRange, without};
 use autobus_core::registry::{
     Decision, EpochView, Location, NodeState, Phase, RegistryView, RepairReceipt, ShardView,
     Trimmed,
@@ -357,17 +357,20 @@ impl Replica {
             }
             if let Some(source) = work.source {
                 // Only a node that stores is given a copy it was not
-                // assigned. What a node has it is asked for and copied from
-                // whatever its role is now: the role can have been taken
-                // since, and the copy can be the last one.
-                let spare = epoch.replica(self.boot.node).is_none();
-                if spare
-                    && !self.view.nodes.get(&self.boot.node).is_some_and(|node| {
-                        node.roles.contains(Roles::STORAGE)
-                            && node.up
-                            && node.state == NodeState::Active
-                    })
-                {
+                // assigned. What a node has it is asked for, copied from and
+                // has made good again whatever its role is now: the role can
+                // have been taken since, and the copy can be the last one.
+                let me = self.boot.node;
+                let is_storing = self.view.nodes.get(&me).is_some_and(|node| {
+                    node.roles.contains(Roles::STORAGE)
+                        && node.up
+                        && node.state == NodeState::Active
+                });
+                let has = || {
+                    epoch.replica(me).is_some()
+                        || without(&[call.range], &epoch.on_record(me)).is_empty()
+                };
+                if !is_storing && !has() {
                     return Err(RangeError::Unavailable(call.range));
                 }
                 if source.node == self.boot.node {
