@@ -364,8 +364,9 @@ impl Layout<'_> {
                 put_chunk(out, of.seed, *len, queue, records);
             }
         }
-        // What fills the block up says nothing, so there is no CRC of it.
-        out.resize(end, 0);
+        // What fills the block up says nothing, so there is no CRC of it. If
+        // there is more than was announced, whoever gets it has to see that.
+        out.resize(end.max(out.len()), 0);
     }
 }
 

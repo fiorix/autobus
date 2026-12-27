@@ -3143,6 +3143,12 @@ fn memory_that_was_written_is_taken_for_the_next_block_if_it_fits() {
         assert!(buf.refill(4096, 4096, more).is_err());
         assert!(buf.is_empty());
     }
+    // Without the bytes in front, and with memory that nobody has.
+    assert!(buf.refill(4096, 4096, Vec::clear).is_err());
+    assert!(buf.is_empty());
+    buf.refill(4096, 4096, some).unwrap();
+    assert!(buf.refill(1 << 63, 4096, some).is_err());
+    assert!(buf.is_empty());
     let much = |out: &mut Vec<u8>| out.resize(out.len() + (4 << 20), 5);
     buf.refill(4 << 20, 4096, much).unwrap();
     assert!(buf.as_ptr().addr().is_multiple_of(4096));
