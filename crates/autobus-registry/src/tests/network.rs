@@ -20,7 +20,7 @@ use super::moves::set_config;
 use super::*;
 use crate::consensus::max_payload;
 use crate::engine::{Engine, Pace, Request, Seat};
-use crate::testing::disk::{Memory, aftermaths};
+use crate::testing::disk::{Memory, Unsynced, aftermaths};
 use crate::testing::network::Group;
 use crate::testing::{Random, Trail};
 use crate::transfer::{Offer, Wanted};
@@ -683,6 +683,63 @@ fn a_voter_comes_back_from_any_failed_operation() {
         // Six slots of at least one write each, and a replaced log.
         assert!(failed > 6 * 4 + 12, "{node}: {failed} operations");
     }
+}
+
+/// Fails one disk operation of `node` after the other while the cluster
+/// works. What it shows after a restart can be more than was ever synced, and
+/// somebody can act on it at once, so it has to outlast a power cut.
+fn assert_shown_is_kept(node: NodeId) {
+    let mut unsynced = 0;
+    for operation in 0.. {
+        let mut network = cluster(3, 1, 1, 5);
+        network.boot_all();
+        {
+            let disk = network.disk(node);
+            let mut disk = disk.disk();
+            disk.fail_at = Some(disk.operations + operation);
+        }
+        six_ticks(&mut network, node);
+        network.wait(LONG, |network| {
+            let all = |network: &Cluster| network.state(NODES[0]).applied();
+            !network.is_up(node) || network.state(node).applied() == all(network)
+        });
+        if network.is_up(node) {
+            assert!(unsynced > 0, "{node} never read more than was synced");
+            return;
+        }
+        let replica = network.view(NODES[2]).nodes[&node].replica;
+        let left = network.disk(node).disk().after_restart();
+        let open = |memory: &Memory| {
+            let others = vec![plain_node(), plain_node()];
+            let group = Group::found(bootstrap(3, 1), others, vec![plain_node()]);
+            let (group, _) = group.expect("valid");
+            let seat = Seat::new(group.genesis, replica, [9; 32], Box::new(()));
+            let engine = open_as_seen(memory, seat).expect("opens");
+            engine.registry().applied()
+        };
+        let synced = left.after_power_cut(Unsynced::Lost, false);
+        let synced = open(&Memory::new(synced));
+        let memory = Memory::new(left);
+        let shown = open(&memory);
+        unsynced += usize::from(shown > synced);
+        for (what, disk) in aftermaths(&memory.disk()) {
+            let applied = open(&Memory::new(disk));
+            assert!(
+                applied >= shown,
+                "{node}, operation {operation}, {what}: {applied:?} after {shown:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn what_a_voter_shows_after_a_start_outlasts_a_power_cut() {
+    assert_shown_is_kept(NODES[1]);
+}
+
+#[test]
+fn what_a_node_without_a_vote_shows_after_a_start_outlasts_a_power_cut() {
+    assert_shown_is_kept(NodeId(4));
 }
 
 /// What every node must agree on, collected over a whole run.

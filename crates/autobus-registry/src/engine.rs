@@ -533,8 +533,10 @@ impl<F: Files> Engine<F> {
 
         let mut engine = Self::new(seat, replica, registry, log);
         engine.written.bytes = records.iter().map(|record| record.len() as u64).sum();
-        // The replica's first write takes this along, so what was read is
-        // durable before anybody acts on it.
+        // Every replica that starts, with a vote or without, first asks for a
+        // write of its new incarnation and sends nothing before. That write
+        // takes this along, so what was read is durable before anybody acts
+        // on it.
         engine.writes.replace = Some(Snapshot {
             through,
             state: checkpoint.state,
