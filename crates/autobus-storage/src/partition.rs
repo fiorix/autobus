@@ -867,8 +867,9 @@ fn follow(d: &dyn Reads, part: u64, confirmed: u64, torn: &[(u64, u64)]) -> io::
         let left = heads.len - offset;
         let look = || head(d, part, offset, left, heads.len < confirmed);
         let found = match look()? {
-            // Between two heads there is none at most places.
-            Err(Trouble::NoHeader) if is_lost => Err(Trouble::NoHeader),
+            // Between two heads there is none at most places, and what looks
+            // like one can be long.
+            Err(trouble) if is_lost && trouble != Trouble::Unreadable => Err(trouble),
             Err(_) => look()?,
             found => found,
         };

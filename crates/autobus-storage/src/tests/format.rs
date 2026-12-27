@@ -5,6 +5,7 @@ use super::*;
 use crate::inspect::Look;
 use crate::io::Backend;
 use crate::journal::{Entry, MAGIC, State, Status};
+use crate::trace::{Operation, Trace};
 use crate::trim::Floors;
 use autobus_core::codec::{Decode, DecodeError, Encode};
 use autobus_core::registry::RepairReceipt;
@@ -583,6 +584,81 @@ fn a_payload_that_looks_like_a_block_is_none() {
         assert_eq!(epoch.unavailable, [range(1, 1)]);
         assert_eq!(epoch.beyond.is_empty(), !passes);
     }
+}
+
+// A payload can have the begin of a head in each page, with the right place and
+// a length as large as any. A search that comes by reads each of them once, and
+// no further than a head can be long. Where the place is wrong it reads on
+// nowhere.
+#[test]
+fn what_looks_like_a_head_costs_a_search_little() {
+    const PAGES: usize = 40;
+    let cfg = Config {
+        max_payload: 1 << 20,
+        buffer_bytes: 4 << 20,
+        segment_bytes: 4 << 20,
+        partition_bytes: 16 << 20,
+        index_bytes: 16 << 20,
+        ..config()
+    };
+    let write = |payload: &[u8]| {
+        let d = Memory::default();
+        let mut s = d.open(cfg.clone()).unwrap();
+        call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+        let old = record(1);
+        let large = Record::new(RecordFields {
+            position: old.position(),
+            queue: old.queue().clone(),
+            timestamp_ms: 0,
+            headers: Bytes::new(),
+            payload: Bytes::copy_from_slice(payload),
+            msg_id: None,
+        });
+        let append = Append {
+            member: member(),
+            required_slot: Slot(12),
+            committed: off(0),
+            records: vec![large],
+        };
+        call(&mut s, StoreOp::Append(append)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+        d
+    };
+    let mut payload = vec![9; (PAGES + 1) * 4_096];
+    let bytes = write(&payload).bytes(FILE).unwrap();
+    let start = bytes.windows(8).position(|bytes| bytes == [9; 8]).unwrap();
+    // What a start reads of the file, with so long a head in each page.
+    let mut read = |len: u32, part: u64| {
+        for page in 1..PAGES {
+            let at = page * 4_096;
+            let head = &mut payload[at - start..][..40];
+            head[..8].copy_from_slice(b"ABDATA03");
+            head[8..12].copy_from_slice(&len.to_le_bytes());
+            head[16..24].copy_from_slice(&part.to_le_bytes());
+            head[32..40].copy_from_slice(&(at as u64).to_le_bytes());
+        }
+        let d = write(&payload);
+        d.corrupt(FILE, 20, 1).unwrap();
+        let trace = Trace::default();
+        let s = d.open_traced(cfg.clone(), &trace).unwrap();
+        assert_eq!(s.startup().epochs[0].unavailable, [range(1, 1)]);
+        let events = trace.take().into_iter();
+        let events = events.filter(|event| event.io.path == FILE);
+        let reads = events.filter(|event| matches!(event.io.operation, Operation::Read(_)));
+        reads
+            .map(|event| event.result.unwrap() / 4_096)
+            .sum::<usize>()
+    };
+    let all = bytes.len() / 4_096;
+    let none = read(0, 2);
+    assert!(none <= all + 2, "{none}");
+    // Of another file.
+    assert_eq!(read(100_000, 2), none);
+    // Those of 25 pages that end before the file does, once each.
+    let some = read(100_000, 1);
+    assert!(some > none + 14 * 25 && some <= none + 18 * 25, "{some}");
+    // Longer than any.
+    assert_eq!(read(u32::MAX, 1), none);
 }
 
 // Whoever looks for a record in a file from outside finds it by this.
