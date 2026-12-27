@@ -6887,7 +6887,10 @@ async fn read_discards_failed_batches_keeps_cursor_file_untouched_and_replays_fr
 
     use autobus_core::ingress::ReadStart;
     use autobus_nats::headers::{encode_eob_headers, parse_wire_headers};
-    use autobus_nats::proto::{ServerOp, ServerParser, encode_hmsg};
+    use autobus_nats::proto::{
+        ServerOp, ServerParser, encode_err, encode_hmsg, encode_info, encode_msg, encode_ok,
+        encode_ping, encode_pong,
+    };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -7107,80 +7110,130 @@ async fn read_discards_failed_batches_keeps_cursor_file_untouched_and_replays_fr
                 }
 
                 let mut active_fault: Option<BatchFault> = None;
-                while let Some((b0, payload)) = read_ws_frame(&mut server_rx, &mut buf).await {
+                let mut parser = ServerParser::new(64 * 1024, 1 << 20);
+                'frames: while let Some((b0, payload)) =
+                    read_ws_frame(&mut server_rx, &mut buf).await
+                {
                     let opcode = b0 & 0x0f;
-                    if opcode == 0x2 && payload.starts_with(b"HMSG ") {
-                        if active_fault.is_none() {
-                            let mut mode = faults_conn.lock().expect("faults lock");
-                            active_fault = match *mode {
-                                FaultMode::None => None,
-                                FaultMode::Always(f) => Some(f),
-                                FaultMode::Once(f) => {
-                                    *mode = FaultMode::None;
-                                    Some(f)
-                                }
-                            };
+                    if opcode != 0x2 {
+                        if write_unmasked_ws_frame(&mut client_tx, b0, &payload)
+                            .await
+                            .is_err()
+                        {
+                            break;
                         }
-                        let is_eob = payload
-                            .windows(b"NATS/1.0 204 EOB".len())
-                            .any(|w| w == b"NATS/1.0 204 EOB");
-                        match active_fault {
-                            Some(BatchFault::DropRecordOffset(off)) => {
-                                let needle = format!("Autobus-Cursor: {gen_conn}:1:{off}\r\n");
-                                if payload
-                                    .windows(needle.len())
-                                    .any(|w| w == needle.as_bytes())
-                                {
-                                    continue;
+                        continue;
+                    }
+
+                    parser.feed(&payload);
+                    let mut out = Vec::new();
+                    let mut close_after_flush = false;
+                    while let Ok(Some(op)) = parser.next_op() {
+                        match op {
+                            ServerOp::Info(info) => out.extend_from_slice(&encode_info(&info)),
+                            ServerOp::Ping => out.extend_from_slice(&encode_ping()),
+                            ServerOp::Pong => out.extend_from_slice(&encode_pong()),
+                            ServerOp::Ok => out.extend_from_slice(&encode_ok()),
+                            ServerOp::Err(msg) => out.extend_from_slice(&encode_err(&msg)),
+                            ServerOp::Msg {
+                                subject,
+                                sid,
+                                reply,
+                                payload,
+                            } => out.extend_from_slice(&encode_msg(
+                                &subject,
+                                &sid,
+                                reply.as_deref(),
+                                &payload,
+                            )),
+                            ServerOp::Hmsg {
+                                subject,
+                                sid,
+                                reply,
+                                headers,
+                                payload,
+                            } => {
+                                if active_fault.is_none() {
+                                    let mut mode = faults_conn.lock().expect("faults lock");
+                                    active_fault = match *mode {
+                                        FaultMode::None => None,
+                                        FaultMode::Always(f) => Some(f),
+                                        FaultMode::Once(f) => {
+                                            *mode = FaultMode::None;
+                                            Some(f)
+                                        }
+                                    };
                                 }
-                            }
-                            Some(BatchFault::DropGap)
-                                if payload
-                                    .windows(b"Autobus-Gap:".len())
-                                    .any(|w| w == b"Autobus-Gap:") =>
-                            {
-                                continue;
-                            }
-                            Some(BatchFault::DropEobAndClose) if is_eob => {
-                                let _ = client_tx.shutdown().await;
-                                break;
-                            }
-                            Some(BatchFault::BadEobCount(wrong_count)) if is_eob => {
-                                let mut parser = ServerParser::new(64 * 1024, 1 << 20);
-                                parser.feed(&payload);
-                                if let Ok(Some(ServerOp::Hmsg {
-                                    subject,
-                                    sid,
-                                    headers,
-                                    ..
-                                })) = parser.next_op()
-                                {
-                                    let parsed = parse_wire_headers(&headers).expect("eob hdrs");
-                                    let next_after: Cursor = parsed
-                                        .get("Autobus-Next-After")
-                                        .expect("next_after")
-                                        .parse()
-                                        .expect("cursor");
-                                    let bad_hdrs = encode_eob_headers(next_after, wrong_count);
-                                    let rewritten =
-                                        encode_hmsg(&subject, &sid, None, &bad_hdrs, b"");
-                                    let _ = write_unmasked_ws_frame(&mut client_tx, b0, &rewritten)
-                                        .await;
+                                let is_eob = headers
+                                    .windows(b"NATS/1.0 204 EOB".len())
+                                    .any(|w| w == b"NATS/1.0 204 EOB");
+                                match active_fault {
+                                    Some(BatchFault::DropRecordOffset(off)) => {
+                                        let needle =
+                                            format!("Autobus-Cursor: {gen_conn}:1:{off}\r\n");
+                                        if headers
+                                            .windows(needle.len())
+                                            .any(|w| w == needle.as_bytes())
+                                        {
+                                            continue;
+                                        }
+                                    }
+                                    Some(BatchFault::DropGap)
+                                        if headers
+                                            .windows(b"Autobus-Gap:".len())
+                                            .any(|w| w == b"Autobus-Gap:") =>
+                                    {
+                                        continue;
+                                    }
+                                    Some(BatchFault::DropEobAndClose) if is_eob => {
+                                        close_after_flush = true;
+                                        active_fault = None;
+                                        break;
+                                    }
+                                    Some(BatchFault::BadEobCount(wrong_count)) if is_eob => {
+                                        let parsed =
+                                            parse_wire_headers(&headers).expect("eob hdrs");
+                                        let next_after: Cursor = parsed
+                                            .get("Autobus-Next-After")
+                                            .expect("next_after")
+                                            .parse()
+                                            .expect("cursor");
+                                        let bad_hdrs = encode_eob_headers(next_after, wrong_count);
+                                        out.extend_from_slice(&encode_hmsg(
+                                            &subject,
+                                            &sid,
+                                            reply.as_deref(),
+                                            &bad_hdrs,
+                                            b"",
+                                        ));
+                                        active_fault = None;
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
+                                out.extend_from_slice(&encode_hmsg(
+                                    &subject,
+                                    &sid,
+                                    reply.as_deref(),
+                                    &headers,
+                                    &payload,
+                                ));
+                                if is_eob {
                                     active_fault = None;
-                                    continue;
                                 }
                             }
-                            _ => {}
-                        }
-                        if is_eob {
-                            active_fault = None;
                         }
                     }
-                    if write_unmasked_ws_frame(&mut client_tx, b0, &payload)
-                        .await
-                        .is_err()
+                    if !out.is_empty()
+                        && write_unmasked_ws_frame(&mut client_tx, 0x82, &out)
+                            .await
+                            .is_err()
                     {
-                        break;
+                        break 'frames;
+                    }
+                    if close_after_flush {
+                        let _ = client_tx.shutdown().await;
+                        break 'frames;
                     }
                 }
                 c2s.abort();
