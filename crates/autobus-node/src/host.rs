@@ -52,6 +52,14 @@ use crate::grants::{Fate, Grant};
 /// interval, run on calls from the loop.
 const IDLE_TICK: Duration = Duration::from_millis(50);
 
+/// How often the loop looks at what is due while it is busy. That goes through
+/// every shard, and nothing that is due by the time is this urgent.
+const LOOK: Duration = Duration::from_millis(1);
+
+/// With many shards a look takes longer than that. The loop then does other
+/// things for so many times as long.
+const LOOK_REST: u32 = 4;
+
 /// How often the loop looks for reads that nobody waits for any more.
 const READ_CALLERS: Duration = Duration::from_millis(100);
 
@@ -59,6 +67,10 @@ const READ_CALLERS: Duration = Duration::from_millis(100);
 /// everything else that waits. Control goes first, and never alone for
 /// long: a flood of it must not keep clients, data and timers waiting.
 const CONTROL_BURST: usize = 32;
+
+/// How often the loop takes one event from each queue before it carries what
+/// they led to, so this is also how long the first of them can be held up.
+const TOGETHER: usize = 64;
 
 /// How the handle opens a connection to another node of its own accord.
 pub(crate) trait Dial: Send + Sync {
@@ -104,6 +116,26 @@ type HoldingsReply = oneshot::Sender<Option<Vec<Holding>>>;
 enum Asker {
     View(ViewReply),
     Outcome(OutcomeReply),
+}
+
+// Who waits for what the core will say, by the number it was asked under.
+#[derive(Default)]
+struct Waiting {
+    next_id: u64,
+    publishes: HashMap<u64, PublishReply>,
+    reads: HashMap<u64, ReadReply>,
+    counts: HashMap<u64, CountReply>,
+    asks: HashMap<u64, Asker>,
+    looks: HashMap<u64, HoldingsReply>,
+    // How long the publishes waited until the loop got to them.
+    waits: Histogram,
+}
+
+impl Waiting {
+    fn next(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
 }
 
 // What the edge reads without asking the loop.
@@ -862,27 +894,29 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
     /// still waiting for an answer then gets none: a publish is reported
     /// to its caller as an unknown outcome, a read as unavailable.
     pub async fn run(mut self) -> Core<S, R, SystemClock> {
-        let mut publishes: HashMap<u64, PublishReply> = HashMap::new();
-        let mut reads: HashMap<u64, ReadReply> = HashMap::new();
-        let mut counts: HashMap<u64, CountReply> = HashMap::new();
-        let mut asks: HashMap<u64, Asker> = HashMap::new();
-        let mut looks: HashMap<u64, HoldingsReply> = HashMap::new();
-        let mut next_id = 0_u64;
+        let mut waiting = Waiting::default();
         let mut calls_open = true;
         let mut stop_passed_on = false;
         let mut look_at_reads = self.clock.now();
-        // How long the publishes waited until the loop got to them.
-        let mut waits = Histogram::default();
+        let mut look_at = self.clock.now();
         loop {
             if !stop_passed_on && self.shared.stopping.load(Ordering::Acquire) {
                 stop_passed_on = true;
                 self.core.stop();
             }
-            self.core.poll();
+            let began = self.clock.now();
+            let looks = began >= look_at;
+            if looks {
+                self.core.poll();
+                let ended = self.clock.now();
+                look_at = ended + LOOK.max(ended.saturating_since(began) * LOOK_REST);
+            } else {
+                self.core.turn();
+            }
             self.record();
             self.carry();
             for (token, result) in self.core.take_acks() {
-                if let Some(reply) = publishes.remove(&token) {
+                if let Some(reply) = waiting.publishes.remove(&token) {
                     // The publisher may have gone away. The record stays.
                     let _ = reply.send(result);
                 }
@@ -891,32 +925,27 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
             // view that says so, and drops what it holds for that key.
             self.publish_state();
             for (id, result) in self.core.take_reads() {
-                if let Some(reply) = reads.remove(&id) {
+                if let Some(reply) = waiting.reads.remove(&id) {
                     let _ = reply.send(result);
                 }
             }
             for (id, result) in self.core.take_counts() {
-                if let Some(reply) = counts.remove(&id) {
+                if let Some(reply) = waiting.counts.remove(&id) {
                     let _ = reply.send(result);
                 }
             }
             for (id, said) in self.core.take_looks() {
-                if let Some(reply) = looks.remove(&id) {
+                if let Some(reply) = waiting.looks.remove(&id) {
                     let _ = reply.send(said);
                 }
             }
-            // A count is work for every disk, and ends with its caller.
-            counts.retain(|id, reply| {
-                if reply.is_closed() {
-                    self.core.drop_count(*id);
-                }
-                !reply.is_closed()
-            });
-            // So does a read. One that looks for its starting time can have
-            // a long way to go, and there can be many that only wait.
+            self.end_counts(&mut waiting);
+            // A read ends with its caller too. One that looks for its
+            // starting time can have a long way to go, and there can be many
+            // that only wait.
             if self.clock.now() >= look_at_reads {
                 look_at_reads = self.clock.now() + READ_CALLERS;
-                reads.retain(|id, reply| {
+                waiting.reads.retain(|id, reply| {
                     if reply.is_closed() {
                         self.core.drop_read(*id);
                     }
@@ -924,7 +953,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 });
             }
             for (id, answer) in self.core.take_answers() {
-                match (asks.remove(&id), answer) {
+                match (waiting.asks.remove(&id), answer) {
                     (Some(Asker::View(reply)), Answer::View(view)) => {
                         let _ = reply.send(view);
                     }
@@ -948,36 +977,17 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 return self.core;
             }
             let now = self.clock.now();
-            let sleep = self
-                .core
-                .next_deadline()
-                .map_or(IDLE_TICK, |at| at.saturating_since(now).min(IDLE_TICK));
-            // What keeps the cluster together goes first: a burst of the
-            // control events that are already there.
-            let mut burst = 0;
-            while burst < CONTROL_BURST {
-                let Some(queue) = &mut self.control else {
-                    break;
-                };
-                match queue.try_recv() {
-                    Ok(event) => self.on_link(LinkClass::Control, Some(event)),
-                    Err(mpsc::error::TryRecvError::Empty) => break,
-                    Err(mpsc::error::TryRecvError::Disconnected) => {
-                        self.on_link(LinkClass::Control, None);
-                    }
-                }
-                burst += 1;
-            }
-            if burst > 0 {
-                // What those events led to is carried before the loop
-                // waits, and the rest gets its turn below.
-                self.core.poll();
-                self.carry();
-            }
-            // Then whatever is ready, with no order among them: each of
-            // these gets its turn however busy the others are.
+            // Without a look nobody knows what is due, so there is one soon.
+            let next = if looks {
+                self.core.next_deadline()
+            } else {
+                Some(look_at)
+            };
+            let sleep = next.map_or(IDLE_TICK, |at| at.saturating_since(now).min(IDLE_TICK));
+            // Whatever is ready first, with no order among them: each of these
+            // gets its turn however busy the others are.
             tokio::select! {
-                event = next_event(&mut self.control), if burst == 0 => {
+                event = next_event(&mut self.control) => {
                     self.on_link(LinkClass::Control, event);
                 }
                 () = self.wakeup.0.notified() => {}
@@ -987,125 +997,175 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 }
                 event = next_event(&mut self.data) => self.on_link(LinkClass::Data, event),
                 event = next_event(&mut self.bulk) => self.on_link(LinkClass::Bulk, event),
-                () = tokio::time::sleep(sleep), if burst == 0 => {}
-                // After a burst the loop does not wait at all: more
-                // control events may be queued, and a timer would hold
-                // them back for a tick. It gives way once, so that every
-                // branch above is looked at first.
-                () = tokio::task::yield_now(), if burst > 0 => {}
-                call = self.calls.recv(), if calls_open => {
-                    // A stop may have been asked for while this call was on
-                    // its way out of the queue. It is honoured first: the
-                    // call is refused, not served by a node that was told
-                    // to stop.
-                    let stopping = self.shared.stopping.load(Ordering::Acquire);
-                    match call {
-                        Some(Call::Publish(_, _, reply)) if stopping => {
-                            self.core.turned_away_publish();
-                            let _ = reply.send(Err(PublishError::ShardUnavailable));
-                        }
-                        Some(Call::Read(_, reply)) if stopping => {
-                            self.core.turned_away_read();
-                            let _ = reply.send(Err(ReadError::Unavailable));
-                        }
-                        Some(Call::PublishInfo(_, reply)) if stopping => {
-                            let _ = reply.send(Err(PublishError::ShardUnavailable));
-                        }
-                        Some(Call::Fresh(reply)) if stopping => {
-                            let _ = reply.send(Err(NotReady));
-                        }
-                        Some(
-                            Call::Propose(_, _, reply)
-                            | Call::Rehearse(_, _, reply)
-                            | Call::Grant(_, reply),
-                        ) if stopping => {
-                            let _ = reply.send(Err(AdminError::NotReady));
-                        }
-                        Some(Call::Publish(publish, arrived, reply)) => {
-                            // A publish that waited longer than the budget
-                            // it was told is refused before a position is
-                            // assigned. Once assigned it runs to its end.
-                            let waited = self.clock.now().saturating_since(arrived);
-                            waits.observe(waited);
-                            let budget = self.core.admission_budget();
-                            // What the queue did not use up is what the
-                            // publish has left, here or at the node it
-                            // is handed to, in whole milliseconds. With
-                            // none left it is refused, on either path.
-                            let left = budget.saturating_sub(waited);
-                            let left_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
-                            if left_ms == 0 {
-                                self.shared.late.fetch_add(1, Ordering::Relaxed);
-                                let _ = reply.send(Err(PublishError::CapacityExhausted));
-                            } else {
-                                next_id += 1;
-                                publishes.insert(next_id, reply);
-                                self.core.publish_within(next_id, publish, left_ms);
-                            }
-                        }
-                        Some(Call::Read(request, reply)) => {
-                            next_id += 1;
-                            reads.insert(next_id, reply);
-                            self.core.read(next_id, request);
-                        }
-                        Some(Call::Count(about, reply)) => {
-                            next_id += 1;
-                            counts.insert(next_id, reply);
-                            self.core.count(next_id, about);
-                        }
-                        Some(Call::PublishInfo(queue, reply)) => {
-                            let _ = reply.send(self.core.publish_info(&queue));
-                        }
-                        Some(Call::Fresh(reply)) => {
-                            next_id += 1;
-                            asks.insert(next_id, Asker::View(reply));
-                            self.core.fresh_view(next_id);
-                        }
-                        Some(Call::Propose(caller, command, reply)) => {
-                            next_id += 1;
-                            asks.insert(next_id, Asker::Outcome(reply));
-                            match caller {
-                                Some(caller) => self.core.admin(next_id, caller, command),
-                                None => self.core.propose(next_id, command),
-                            }
-                        }
-                        Some(Call::Rehearse(caller, command, reply)) => {
-                            next_id += 1;
-                            asks.insert(next_id, Asker::Outcome(reply));
-                            self.core.rehearse(next_id, caller, command);
-                        }
-                        Some(Call::Grant(grant, reply)) => {
-                            if let Some(from) = self.core.boot() {
-                                next_id += 1;
-                                asks.insert(next_id, Asker::Outcome(reply));
-                                let command = Command::NodeGrant {
-                                    from,
-                                    grant: grant.id,
-                                    key: grant.key,
-                                    seen: grant.seen,
-                                };
-                                self.core.propose(next_id, command);
-                            } else {
-                                let _ = reply.send(Err(AdminError::NotReady));
-                            }
-                        }
-                        Some(Call::WhoHas(key, range, reply)) => {
-                            next_id += 1;
-                            looks.insert(next_id, reply);
-                            self.core.who_has(next_id, key, range);
-                        }
-                        Some(Call::Metrics(reply)) => {
-                            let _ = reply.send(self.metrics(&waits));
-                        }
-                        // Every handle is gone: nobody is left to serve.
-                        // A closed channel stays readable, so it is not
-                        // asked again.
-                        None => {
-                            calls_open = false;
-                            self.shared.stopping.store(true, Ordering::Release);
-                        }
+                () = tokio::time::sleep(sleep) => {}
+                call = self.calls.recv(), if calls_open => match call {
+                    Some(call) => self.on_call(call, &mut waiting),
+                    // Every handle is gone: nobody is left to serve. A
+                    // closed channel stays readable, so it is not asked
+                    // again.
+                    None => {
+                        calls_open = false;
+                        self.shared.stopping.store(true, Ordering::Release);
                     }
+                },
+            }
+            self.take_in(&mut waiting);
+        }
+    }
+
+    // A count is work for every disk, and ends with its caller.
+    fn end_counts(&mut self, waiting: &mut Waiting) {
+        waiting.counts.retain(|id, reply| {
+            if reply.is_closed() {
+                self.core.drop_count(*id);
+            }
+            !reply.is_closed()
+        });
+    }
+
+    // Takes in what else has arrived by now, so that all of it shares one
+    // round of the loop.
+    fn take_in(&mut self, waiting: &mut Waiting) {
+        for _ in 0..TOGETHER {
+            // What keeps the cluster together goes first.
+            let mut took = false;
+            for _ in 0..CONTROL_BURST {
+                if !self.take_event(LinkClass::Control) {
+                    break;
                 }
+                took = true;
+            }
+            took |= self.take_event(LinkClass::Data);
+            took |= self.take_event(LinkClass::Bulk);
+            // The loop finds out itself that nobody can call any more.
+            if let Ok(call) = self.calls.try_recv() {
+                self.on_call(call, waiting);
+                took = true;
+            }
+            if !took {
+                return;
+            }
+        }
+    }
+
+    // Takes one event of this class, if there is any.
+    fn take_event(&mut self, class: LinkClass) -> bool {
+        let queue = match class {
+            LinkClass::Control => &mut self.control,
+            LinkClass::Data => &mut self.data,
+            LinkClass::Bulk => &mut self.bulk,
+        };
+        let event = match queue.as_mut().map(mpsc::Receiver::try_recv) {
+            Some(Ok(event)) => Some(event),
+            Some(Err(mpsc::error::TryRecvError::Disconnected)) => None,
+            Some(Err(mpsc::error::TryRecvError::Empty)) | None => return false,
+        };
+        self.on_link(class, event);
+        true
+    }
+
+    fn on_call(&mut self, call: Call, waiting: &mut Waiting) {
+        // A stop may have been asked for while this call was on its way out
+        // of the queue. It is honoured first: the call is refused, not served
+        // by a node that was told to stop.
+        let stopping = self.shared.stopping.load(Ordering::Acquire);
+        match call {
+            Call::Publish(_, _, reply) if stopping => {
+                self.core.turned_away_publish();
+                let _ = reply.send(Err(PublishError::ShardUnavailable));
+            }
+            Call::Read(_, reply) if stopping => {
+                self.core.turned_away_read();
+                let _ = reply.send(Err(ReadError::Unavailable));
+            }
+            Call::PublishInfo(_, reply) if stopping => {
+                let _ = reply.send(Err(PublishError::ShardUnavailable));
+            }
+            Call::Fresh(reply) if stopping => {
+                let _ = reply.send(Err(NotReady));
+            }
+            Call::Propose(_, _, reply) | Call::Rehearse(_, _, reply) | Call::Grant(_, reply)
+                if stopping =>
+            {
+                let _ = reply.send(Err(AdminError::NotReady));
+            }
+            Call::Publish(publish, arrived, reply) => {
+                // A publish that waited longer than the budget it was told is
+                // refused before a position is assigned. Once assigned it runs
+                // to its end.
+                let waited = self.clock.now().saturating_since(arrived);
+                waiting.waits.observe(waited);
+                let budget = self.core.admission_budget();
+                // What the queue did not use up is what the publish has left,
+                // here or at the node it is handed to, in whole milliseconds.
+                // With none left it is refused, on either path.
+                let left = budget.saturating_sub(waited);
+                let left_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
+                if left_ms == 0 {
+                    self.shared.late.fetch_add(1, Ordering::Relaxed);
+                    let _ = reply.send(Err(PublishError::CapacityExhausted));
+                } else {
+                    let id = waiting.next();
+                    waiting.publishes.insert(id, reply);
+                    self.core.publish_within(id, publish, left_ms);
+                }
+            }
+            Call::Read(request, reply) => {
+                let id = waiting.next();
+                waiting.reads.insert(id, reply);
+                self.core.read(id, request);
+            }
+            Call::Count(about, reply) => {
+                // There is room for few, and one that nobody waits for any
+                // more must not have the place of this one.
+                self.end_counts(waiting);
+                let id = waiting.next();
+                waiting.counts.insert(id, reply);
+                self.core.count(id, about);
+            }
+            Call::PublishInfo(queue, reply) => {
+                let _ = reply.send(self.core.publish_info(&queue));
+            }
+            Call::Fresh(reply) => {
+                let id = waiting.next();
+                waiting.asks.insert(id, Asker::View(reply));
+                self.core.fresh_view(id);
+            }
+            Call::Propose(caller, command, reply) => {
+                let id = waiting.next();
+                waiting.asks.insert(id, Asker::Outcome(reply));
+                match caller {
+                    Some(caller) => self.core.admin(id, caller, command),
+                    None => self.core.propose(id, command),
+                }
+            }
+            Call::Rehearse(caller, command, reply) => {
+                let id = waiting.next();
+                waiting.asks.insert(id, Asker::Outcome(reply));
+                self.core.rehearse(id, caller, command);
+            }
+            Call::Grant(grant, reply) => {
+                if let Some(from) = self.core.boot() {
+                    let id = waiting.next();
+                    waiting.asks.insert(id, Asker::Outcome(reply));
+                    let command = Command::NodeGrant {
+                        from,
+                        grant: grant.id,
+                        key: grant.key,
+                        seen: grant.seen,
+                    };
+                    self.core.propose(id, command);
+                } else {
+                    let _ = reply.send(Err(AdminError::NotReady));
+                }
+            }
+            Call::WhoHas(key, range, reply) => {
+                let id = waiting.next();
+                waiting.looks.insert(id, reply);
+                self.core.who_has(id, key, range);
+            }
+            Call::Metrics(reply) => {
+                let _ = reply.send(self.metrics(&waiting.waits));
             }
         }
     }
@@ -1249,6 +1309,13 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
             if gained(before, until, earliest, latest) {
                 *gains += 1;
             }
+        }
+        // All that follows is about the view, and most rounds find the same.
+        if before
+            .as_ref()
+            .is_some_and(|before| Arc::ptr_eq(before, &view))
+        {
+            return;
         }
         let urls = (self.advertise)(&view);
         let moved = urls != self.info.connect_urls;

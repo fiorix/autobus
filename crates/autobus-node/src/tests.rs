@@ -350,6 +350,9 @@ struct Stepped {
     kept_back: (Vec<Ticket>, Vec<StoreEvent>),
     // What the disks have done.
     disks: StoreWork,
+    // How often it was told the time, which is once for each look at what is
+    // due.
+    looks: Rc<Cell<u64>>,
 }
 
 impl Stepped {
@@ -373,6 +376,7 @@ impl Stepped {
             keep_back: None,
             kept_back: Default::default(),
             disks: Default::default(),
+            looks: Default::default(),
         }
     }
 }
@@ -488,6 +492,7 @@ impl LocalStore for Stepped {
     }
 
     fn advance(&mut self, now: MonoTime, registry_ms: u64) {
+        self.looks.set(self.looks.get() + 1);
         self.store.advance(now, registry_ms);
     }
 

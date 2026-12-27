@@ -1039,6 +1039,14 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         }
     }
 
+    /// Moves everything the registry and the store have reported, as
+    /// [`poll`](Self::poll) does, and leaves what is due by the time to that.
+    /// It does not go through the shards.
+    pub fn turn(&mut self) {
+        self.tick();
+        self.settle();
+    }
+
     // A disk that hangs gives no error to act on. The node would count as a
     // member that is up, be asked again and again and be chosen as the
     // next sequencer. It ends instead, so that the others go on without it.

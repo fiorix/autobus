@@ -6711,6 +6711,65 @@ mod hosts {
         let _ = flood.join();
     }
 
+    // Publishes until the node takes it, which it does once it has booted.
+    async fn first_publish(handle: &Handle) {
+        while let Err(error) = handle.publish(message("first")).await {
+            assert!(error.is_retryable(), "{error:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn what_waits_together_shares_one_look_at_the_shards() {
+        let local = tokio::task::LocalSet::new();
+        let done = local.run_until(async {
+            let (mut host, handle) = solo(|_| Vec::new());
+            let looks = Rc::clone(&host.core().store_mut().looks);
+            tokio::task::spawn_local(host.run());
+            first_publish(&handle).await;
+            let before = looks.get();
+            // All of them are in the queue before the loop gets its turn.
+            let all: Vec<_> = (0..50)
+                .map(|_| handle.enqueue(message("one of many")).expect("room"))
+                .collect();
+            for outcome in all {
+                outcome.await.expect("an answer").expect("it is stored");
+            }
+            let took = looks.get() - before;
+            assert!(took < 10, "{took} looks for 50 publishes");
+            handle.stop();
+        });
+        tokio::time::timeout(Duration::from_secs(20), done)
+            .await
+            .expect("the publishes are served");
+        local.await;
+    }
+
+    #[tokio::test]
+    async fn a_busy_loop_looks_at_the_shards_no_more_than_once_in_a_millisecond() {
+        let local = tokio::task::LocalSet::new();
+        let done = local.run_until(async {
+            let (mut host, handle) = solo(|_| Vec::new());
+            let looks = Rc::clone(&host.core().store_mut().looks);
+            tokio::task::spawn_local(host.run());
+            first_publish(&handle).await;
+            let (before, began) = (looks.get(), std::time::Instant::now());
+            for _ in 0..500 {
+                let stored = handle.publish(message("one after the other")).await;
+                stored.expect("it is stored");
+            }
+            // One look can tell the store the time twice.
+            let most = 2 * (began.elapsed().as_millis() as u64 + 2);
+            let took = looks.get() - before;
+            assert!(took <= most, "{took} times where {most} are allowed");
+            handle.stop();
+        });
+        tokio::time::timeout(Duration::from_secs(20), done)
+            .await
+            .expect("the publishes are served");
+        local.await;
+    }
+
     #[tokio::test]
     async fn a_call_taken_from_the_queue_after_a_stop_is_refused() {
         use std::sync::OnceLock;
