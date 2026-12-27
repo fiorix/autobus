@@ -1,6 +1,6 @@
 //! Whether other nodes got to the same state as this one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use autobus_core::id::{Incarnation, NodeId, Slot};
 use autobus_core::registry::RegistryView;
@@ -119,7 +119,7 @@ impl Digests {
         });
 
         let mut news = Vec::new();
-        let mut against: BTreeMap<_, usize> = BTreeMap::new();
+        let mut against: BTreeMap<_, BTreeSet<NodeId>> = BTreeMap::new();
         let voters = &view.cluster.voters;
         for (id, report) in &self.reports {
             let Some(node) = view.nodes.get(id).filter(|n| n.boot == Some(report.boot)) else {
@@ -141,13 +141,14 @@ impl Digests {
                     news.push((*id, (*ours, theirs.digest)));
                 }
                 if theirs.held && votes {
-                    *against.entry(key(ours)).or_default() += 1;
+                    against.entry(key(ours)).or_default().insert(*id);
                 }
             }
         }
         // One or two voters have no majority against a single node, so there
         // any difference counts.
-        let is_enough = |against| 2 * against > voters.len() || voters.len() <= 2;
+        let is_enough =
+            |against: BTreeSet<_>| 2 * against.len() > voters.len() || voters.len() <= 2;
         Some(Comparison {
             news,
             is_outvoted: against.into_values().any(is_enough),

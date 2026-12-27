@@ -39,7 +39,7 @@ pub(crate) fn most_hold_all(view: &RegistryView, applied: impl Fn(NodeId) -> Opt
     let holders = view.nodes.iter().filter(|(id, node)| {
         // The next one is the first that they decide, or a later one.
         let first = view.cluster.elected.0;
-        let holds_all = applied(**id).is_some_and(|applied| applied.0 + 1 >= first);
+        let holds_all = applied(**id).is_some_and(|applied| applied.0.saturating_add(1) >= first);
         // Nobody can ask one that is shut out for anything.
         voters.contains(&node.replica) && node.state.is_member() && holds_all
     });
