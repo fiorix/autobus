@@ -60,17 +60,23 @@ const LOOK: Duration = Duration::from_millis(1);
 /// things for so many times as long.
 const LOOK_REST: u32 = 4;
 
+/// But never longer than this. A look can take a second because the machine was
+/// busy with something else, and what is due by the time, such as the next proof
+/// that this node still reaches a majority, must not wait for a multiple of it.
+const LOOK_REST_MAX: Duration = Duration::from_millis(50);
+
 /// How often the loop looks for reads that nobody waits for any more.
 const READ_CALLERS: Duration = Duration::from_millis(100);
 
-/// The most control events the loop takes in a row before it looks at
-/// everything else that waits. Control goes first, and never alone for
-/// long: a flood of it must not keep clients, data and timers waiting.
-const CONTROL_BURST: usize = 32;
-
-/// How often the loop takes one event from each queue before it carries what
-/// they led to, so this is also how long the first of them can be held up.
+/// How often the loop takes something from each queue before it carries what
+/// that led to. This is also how long the first of them can be held up.
 const TOGETHER: usize = 64;
+
+/// How many control events, and then how many of data, the loop takes for each
+/// call and each bulk message. What keeps the cluster together goes first. A
+/// publish leads to several messages between the nodes, and those before it have
+/// to be finished to make room for the next.
+const PEERS_FIRST: usize = 4;
 
 /// How the handle opens a connection to another node of its own accord.
 pub(crate) trait Dial: Send + Sync {
@@ -116,6 +122,11 @@ type HoldingsReply = oneshot::Sender<Option<Vec<Holding>>>;
 enum Asker {
     View(ViewReply),
     Outcome(OutcomeReply),
+}
+
+// How long the loop does other things after a look that took `took`.
+fn rest_after(took: Duration) -> Duration {
+    (took * LOOK_REST).clamp(LOOK, LOOK_REST_MAX)
 }
 
 // Who waits for what the core will say, by the number it was asked under.
@@ -909,7 +920,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
             if looks {
                 self.core.poll();
                 let ended = self.clock.now();
-                look_at = ended + LOOK.max(ended.saturating_since(began) * LOOK_REST);
+                look_at = ended + rest_after(ended.saturating_since(began));
             } else {
                 self.core.turn();
             }
@@ -977,10 +988,13 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 return self.core;
             }
             let now = self.clock.now();
-            // Without a look nobody knows what is due, so there is one soon.
-            let next = if looks {
-                self.core.next_deadline()
+            let next = if self.core.is_behind() {
+                Some(now)
+            } else if looks {
+                self.core.next_deadline().map(|at| at.max(look_at))
             } else {
+                // Without a look nobody knows what is due, so there is one
+                // soon.
                 Some(look_at)
             };
             let sleep = next.map_or(IDLE_TICK, |at| at.saturating_since(now).min(IDLE_TICK));
@@ -1009,7 +1023,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                     }
                 },
             }
-            self.take_in(&mut waiting);
+            self.take_in(&mut waiting, stop_passed_on);
         }
     }
 
@@ -1025,17 +1039,23 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
 
     // Takes in what else has arrived by now, so that all of it shares one
     // round of the loop.
-    fn take_in(&mut self, waiting: &mut Waiting) {
+    fn take_in(&mut self, waiting: &mut Waiting, stop_passed_on: bool) {
         for _ in 0..TOGETHER {
-            // What keeps the cluster together goes first.
-            let mut took = false;
-            for _ in 0..CONTROL_BURST {
-                if !self.take_event(LinkClass::Control) {
-                    break;
-                }
-                took = true;
+            // A node that was told to stop, or has just ended, acts on that
+            // before it takes on anything more.
+            let told_to_stop = !stop_passed_on && self.shared.stopping.load(Ordering::Acquire);
+            if told_to_stop || self.core.status().is_over() {
+                return;
             }
-            took |= self.take_event(LinkClass::Data);
+            let mut took = false;
+            for class in [LinkClass::Control, LinkClass::Data] {
+                for _ in 0..PEERS_FIRST {
+                    if !self.take_event(class) {
+                        break;
+                    }
+                    took = true;
+                }
+            }
             took |= self.take_event(LinkClass::Bulk);
             // The loop finds out itself that nobody can call any more.
             if let Ok(call) = self.calls.try_recv() {

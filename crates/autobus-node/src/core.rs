@@ -196,6 +196,11 @@ const SLOW_FOR: Duration = Duration::from_secs(30);
 /// answer came, and while a read waits for more to be committed.
 const ASK_COMMIT_AGAIN: Duration = Duration::from_millis(100);
 
+/// How often in one turn the node goes on from what the store finished in the
+/// meantime. With disks that finish something all the time there would be no end
+/// to that, and nothing would be sent or answered until then.
+const FOLLOW_UPS: usize = 4;
+
 /// Marks the token of a publish that another node handed over. The host
 /// counts its own tokens up from one and never reaches it.
 const TAKEN: Token = 1 << 63;
@@ -1062,7 +1067,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     // reads that wait. Returns whether the store had anything to report.
     fn follow_up(&mut self) -> bool {
         let mut stored = self.settle();
-        while !self.is_over() && (self.recovery_due || self.reads_due) {
+        for _ in 0..FOLLOW_UPS {
+            if !self.is_behind() {
+                break;
+            }
             if std::mem::take(&mut self.recovery_due) {
                 self.recover();
             } else {
@@ -1072,6 +1080,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             stored |= self.settle();
         }
         stored
+    }
+
+    /// Whether something that this node was told waits for the next
+    /// [`turn`](Self::turn) or [`poll`](Self::poll), so that the host does not
+    /// sleep on it.
+    pub fn is_behind(&self) -> bool {
+        !self.is_over() && (self.recovery_due || self.reads_due || !self.work.is_empty())
     }
 
     // Has the coordinator do what follows from all that it was told. It goes
@@ -1119,6 +1134,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     pub fn next_deadline(&self) -> Option<MonoTime> {
         if self.is_over() {
             return None;
+        }
+        if self.is_behind() {
+            return Some(self.now);
         }
         let tick = (self.status == Status::Running).then(|| self.ticks.deadline(self.leads));
         let machines = self.process.iter().flat_map(|process| {
@@ -1204,7 +1222,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     }
 
     /// Admits one publish. Its outcome is collected with
-    /// [`take_acks`](Self::take_acks).
+    /// [`take_acks`](Self::take_acks). What it leads to for anything else
+    /// waits for the next [`turn`](Self::turn) or [`poll`](Self::poll).
     pub fn publish(&mut self, token: Token, publish: Publish) {
         let budget = self.config.admission_budget_ms;
         self.publish_within(token, publish, budget);
@@ -1330,7 +1349,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     /// Takes one message from another node. `origin` is the link it
     /// arrived on, which the transport has authenticated. Messages
     /// between registry handles are not for the core and are ignored
-    /// here.
+    /// here. What it leads to for the recoveries and for the reads that wait
+    /// is left to the next [`turn`](Self::turn) or [`poll`](Self::poll), so
+    /// that many messages share it.
     pub fn peer(&mut self, origin: Origin, message: PeerMessage) {
         self.peer_after(origin, message, Duration::ZERO);
     }

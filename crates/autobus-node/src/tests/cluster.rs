@@ -5914,6 +5914,22 @@ fn a_node_that_stops_does_not_go_through_all_shards_for_each_of_them() {
     assert!((1..=4).contains(&times), "{times} times");
 }
 
+/// The store can finish something while the node goes on from what it finished
+/// before, again and again. What that led to is sent in between.
+#[test]
+fn a_store_that_never_rests_does_not_keep_a_node_from_its_messages() {
+    let mut cluster = Cluster::new();
+    let core = cluster.core(1);
+    core.store_mut().restless = 1_000;
+    core.turn();
+    let taken = 1_000 - core.store_mut().restless;
+    assert!((1..10).contains(&taken), "{taken} in one turn");
+    // The rest does not wait for anything else to happen.
+    assert!(core.is_behind());
+    let now = MonoTime::from_millis(cluster.clock.0.0.get());
+    assert_eq!(cluster.core(1).next_deadline(), Some(now));
+}
+
 mod hosts {
     use std::collections::BTreeMap;
     use std::pin::{Pin, pin};
@@ -6766,6 +6782,33 @@ mod hosts {
         tokio::time::timeout(Duration::from_secs(20), done)
             .await
             .expect("the publishes are served");
+        local.await;
+    }
+
+    #[tokio::test]
+    async fn one_slow_look_does_not_put_off_the_next_for_long() {
+        let local = tokio::task::LocalSet::new();
+        let done = local.run_until(async {
+            let (mut host, handle) = solo(|_| Vec::new());
+            let store = host.core().store_mut();
+            let (looks, slow) = (Rc::clone(&store.looks), Rc::clone(&store.slow_look));
+            tokio::task::spawn_local(host.run());
+            first_publish(&handle).await;
+            slow.set(Duration::from_millis(400));
+            while !slow.get().is_zero() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let (before, ended) = (looks.get(), std::time::Instant::now());
+            while looks.get() == before {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let took = ended.elapsed();
+            assert!(took < Duration::from_millis(400), "{took:?} until the next");
+            handle.stop();
+        });
+        tokio::time::timeout(Duration::from_secs(20), done)
+            .await
+            .expect("the node looks again");
         local.await;
     }
 
