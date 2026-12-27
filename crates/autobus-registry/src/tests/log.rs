@@ -425,7 +425,7 @@ fn damage_to_any_acknowledged_record_is_refused() {
         ("a repeated record", vec![header, first, second, second]),
         ("swapped records", vec![header, second, first]),
     ] {
-        refused(disk.with_file("log", &frames.concat()), what);
+        refused(disk.with_file("log", frames.concat()), what);
     }
     let mut longer = log;
     longer.push(0);
@@ -494,7 +494,7 @@ fn a_mark_counts_only_in_its_own_page() {
     let marks = marks(&disk);
     let [first, second] = [&marks[0][..], &marks[1]];
     for marks in [[first, first], [second, second], [second, first]] {
-        let disk = disk.with_file("boundary", &boundary_with(marks));
+        let disk = disk.with_file("boundary", boundary_with(marks));
         refused(disk.with_file("log", &log[..last]), "a missing record");
         refused(disk.with_file("log", &log[..last + 5]), "a cut record");
         refused(disk.with_file("log", &damaged), "a damaged record");
@@ -845,5 +845,5 @@ fn a_log_of_another_format_is_refused_as_such() {
     let (log, snapshot) = (disk.file("log"), disk.file("snapshot"));
     refused(disk.with_file("log", snapshot), "a snapshot as the log");
     refused(disk.with_file("snapshot", log), "the log as a snapshot");
-    refused(disk.with_file("log", &frame(&[7, 0])), "no format");
+    refused(disk.with_file("log", frame(&[7, 0])), "no format");
 }
