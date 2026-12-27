@@ -29,7 +29,7 @@ use std::time::Duration;
 use autobus_storage::Config;
 
 use load::Load;
-use run::{Bench, Beside, COPY_ITEMS, COPY_TIME, Copied, Old, Outcome, point};
+use run::{Bench, Beside, COPY_BLOCKS, COPY_TIME, Copied, Old, Outcome, point};
 
 /// As many as a cluster has if nobody says otherwise.
 const SHARDS: u32 = 256;
@@ -545,21 +545,21 @@ fn summary(shape: Shape, rate: u64, beside: Beside, runs: &[Outcome]) -> String 
     text
 }
 
-// The longest page of each shard that was copied, and how few records a block
-// can have for a page to be there in time.
+// The longest page of each shard that was copied, and what that makes of one
+// with as many blocks as a page can have.
 fn copies(when: &str, pages: &[Copied]) -> String {
     let mut text = String::new();
     let mut longest = std::collections::BTreeMap::new();
     for page in pages {
-        let known = longest.entry(page.blocks).or_insert(*page);
+        let known = longest.entry(page.each).or_insert(*page);
         if page.seconds > known.seconds {
             *known = *page;
         }
     }
-    for (blocks, page) in longest.iter().rev() {
-        let count = pages.iter().filter(|page| page.blocks == *blocks).count();
-        let of = |value: f64| value / *blocks as f64;
-        let each = COPY_ITEMS / blocks;
+    for (each, page) in &longest {
+        let count = pages.iter().filter(|page| page.each == *each).count();
+        let blocks = page.blocks;
+        let of = |value: f64| value / blocks as f64;
         let _ = write!(
             text,
             "\n    copy {when}, {each} in a block, {blocks} blocks: "
@@ -570,12 +570,13 @@ fn copies(when: &str, pages: &[Copied]) -> String {
         }
         let _ = write!(
             text,
-            "a page {:.2} s, the longest of {count}, {:.2} ms, {:.1} requests and {:.1} KiB for a block, in time from {:.2} records in a block on",
+            "a page {:.2} s, the longest of {count}, {:.2} ms, {:.1} requests and {:.1} KiB for a block, so up to {:.1} s of the {} that it has",
             page.seconds,
             of(page.seconds) * 1e3,
             of(page.asked.requests),
             of(page.asked.bytes) / 1024.0,
-            of(page.seconds) * COPY_ITEMS as f64 / COPY_TIME.as_secs_f64(),
+            of(page.seconds) * COPY_BLOCKS as f64,
+            COPY_TIME.as_secs(),
         );
     }
     text

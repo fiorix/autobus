@@ -171,8 +171,16 @@ impl Hot {
     }
 }
 
+// Each block of a copy is a read of its own, one after the other, and whoever
+// waits for the page has nothing of it if that takes too long. So it ends
+// after this many, and the caller goes on. A page of a queue may have found
+// nothing by then, and its callers bound it by the offsets.
+pub(crate) const COPY_BLOCKS: usize = if cfg!(test) { 12 } else { 4096 };
+
 pub(crate) struct Collector {
     pub next: u64,
+    // How many blocks the page went through.
+    blocks: usize,
     used: u64,
     page: Option<ReadPage>,
     // The offsets in a row that are not here, once the first of them was
@@ -193,6 +201,7 @@ impl Collector {
         };
         Self {
             next: scan.range.first().get(),
+            blocks: 0,
             used: 0,
             page,
             lacking: None,
@@ -624,7 +633,10 @@ impl Scan {
         let begun = self.begun.take();
         let mut out = begun.unwrap_or_else(|| Collector::new(&self));
         let first = self.range.first();
-        let result = match self.walk(d, slot, &mut out).await {
+        let walked = self.walk(d, slot, &mut out).await;
+        out.blocks += self.blocks.len();
+        let result = match walked {
+            Ok(true) if self.more && self.is_enough(&out) => Ok(()),
             Ok(true) if self.more => {
                 let Purpose::Page(op) = self.purpose else {
                     unreachable!("only a page is made in several scans");
@@ -640,6 +652,12 @@ impl Scan {
             Err(error) => Err(error),
         };
         out.end(first, result)
+    }
+
+    // Whether the page ends here, though it has room and there are more blocks.
+    fn is_enough(&self, out: &Collector) -> bool {
+        let is_copy = matches!(&self.purpose, Purpose::Page(op) if op.select == Select::Copy);
+        is_copy && out.blocks >= COPY_BLOCKS && out.used > 0
     }
 
     // Goes through the blocks. Returns whether it got past the last one.
