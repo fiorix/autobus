@@ -15,7 +15,7 @@ use autobus_core::id::{
 };
 use autobus_core::position::LogPoint;
 use autobus_core::registry::{
-    ClusterView, KeyView, Phase, RegistryView, Rejected, ReviewedEnd, Settings,
+    Applied, ClusterView, KeyView, Phase, RegistryView, Rejected, ReviewedEnd, Settings,
 };
 use autobus_nats::{NKeySeed, Server, ServerConfig};
 use serde_json::{Value, json};
@@ -63,45 +63,53 @@ fn state(admin: ClientKey) -> RegistryView {
 }
 
 #[tokio::test]
-async fn an_entry_that_is_out_of_date_is_skipped() {
-    let refusals = [
-        (Rejected::UnknownEpoch, "skipped"),
+async fn what_became_of_each_entry_of_a_plan() {
+    let answers = [
         (
-            Rejected::WrongState {
+            Ok(Applied::ForceEnd {
+                version: 1,
+                losses: Vec::new(),
+            }),
+            "applied",
+        ),
+        (Err(Rejected::UnknownEpoch), "skipped"),
+        (
+            Err(Rejected::WrongState {
                 phase: Phase::Decided,
                 version: Some(1),
-            },
+            }),
             "skipped",
         ),
         (
-            Rejected::ReviewChanged {
+            Err(Rejected::ReviewChanged {
                 now: ReviewedEnd {
                     end: Offset::ZERO,
                     losses: Vec::new(),
                 },
-            },
+            }),
             "skipped",
         ),
         (
-            Rejected::Trimmed {
+            Err(Rejected::Trimmed {
                 floor: LogPoint {
                     generation: GENERATION,
                     epoch: Epoch::FIRST,
                     offset: Offset::ZERO,
                 },
-            },
+            }),
             "skipped",
         ),
-        (Rejected::Exhausted, "failed"),
-        (Rejected::NotPermitted, "failed"),
+        (Err(Rejected::Exhausted), "failed"),
+        // Nothing after this one is tried.
+        (Err(Rejected::NotPermitted), "failed"),
     ];
     let backend = StubBackend::new(CLUSTER, GENERATION);
     let admin = NKeySeed::generate_user();
     backend.grant_key(admin.client_key(), Permissions::ALL);
     backend.set_registry_view(Some(Arc::new(state(admin.client_key()))));
     let mut entries = Vec::new();
-    for (shard, (refusal, _)) in refusals.iter().enumerate() {
-        backend.script_admin(Ok(Err(refusal.clone())));
+    for (shard, (answer, _)) in answers.iter().enumerate() {
+        backend.script_admin(Ok(answer.clone()));
         entries.push(json!({
             "request_id": format!("{shard:032x}"),
             "generation": GENERATION.to_string(),
@@ -151,8 +159,8 @@ async fn an_entry_that_is_out_of_date_is_skipped() {
     let report: Value = serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|error| panic!("{error}: {output:?}"));
     let outcomes = report["outcomes"].as_array().expect("outcomes");
-    assert_eq!(outcomes.len(), refusals.len(), "{report}");
-    for (outcome, (refusal, known)) in outcomes.iter().zip(&refusals) {
-        assert_eq!(outcome["status"], *known, "{refusal:?}: {outcome}");
+    assert_eq!(outcomes.len(), answers.len(), "{report}");
+    for (outcome, (answer, known)) in outcomes.iter().zip(&answers) {
+        assert_eq!(outcome["status"], *known, "{answer:?}: {outcome}");
     }
 }
