@@ -693,12 +693,12 @@ impl Index {
         };
         let part = first.addr.part;
         let blocks = self.extent();
-        let rows = std::mem::take(&mut self.rows);
-        let all = rows.iter().map(|(of, row)| (of, row.count, &row.bytes[..]));
-        let segment = directory(SEG, blocks, all, d.alignment());
-        self.size = 0;
-        self.whole.add(rows);
+        let rows = self.rows.iter();
+        let rows = rows.map(|(of, row)| (of, row.count, &row.bytes[..]));
+        let segment = directory(SEG, blocks, rows, d.alignment());
         let pointer = self.write(d, part, segment).await?;
+        self.whole.add(std::mem::take(&mut self.rows));
+        self.size = 0;
         for block in self.open.drain(..) {
             let _ = block.index.set(pointer);
         }
