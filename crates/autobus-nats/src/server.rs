@@ -21,7 +21,7 @@ use autobus_core::range::OffsetRange;
 use autobus_core::registry::{
     Applied, Command, Concern, NodeChange, Outcome, Phase, RegistryView, Rejected, StopEvidence,
 };
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use hyper::body::{Body, Frame, Incoming};
 use hyper::header::{
@@ -86,8 +86,9 @@ use crate::peer::proto::MAX_HANDSHAKE_FRAME_BYTES;
 use crate::proto::{
     ClientOp, ClientParser, ERR_AUTHORIZATION, ERR_AUTHORIZATION_TIMEOUT, ERR_INVALID_SUBJECT,
     ERR_MAX_CONTROL_LINE, ERR_PARSER, ERR_SLOW_CONSUMER, ERR_STALE_CONNECTION, EdgeLimits,
-    WireServerInfo, encode_err, encode_hmsg, encode_info, encode_msg, encode_ok, encode_ping,
-    encode_pong, err_permissions_publish, err_permissions_subscription,
+    WireServerInfo, encode_err, encode_hmsg, encode_hmsg_into, encode_info, encode_msg,
+    encode_msg_into, encode_ok, encode_ping, encode_pong, err_permissions_publish,
+    err_permissions_subscription,
 };
 
 const API_PUB_INFO_PREFIX: &str = "$AB.API.PUB.INFO.";
@@ -132,6 +133,12 @@ const WRITER_FLUSH_GRACE: Duration = Duration::from_millis(250);
 /// so valid coalesced frames fit while preventing 64 MiB unauthenticated
 /// message buffering.
 const WS_MESSAGE_HEADROOM: usize = 64 * 1024;
+
+/// Target upper bound when coalescing consecutive outbound NATS wire messages
+/// into one binary WebSocket frame so batches do not leave as hundreds of small
+/// writes. Single messages larger than this bound still leave intact as one
+/// frame.
+const WRITE_COALESCE_BYTES: usize = 64 * 1024;
 
 /// Optional callback answering `/_autobus/health`.
 pub type HealthCheck = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -1060,18 +1067,47 @@ async fn run_ws_connection<B: Backend>(
     let write_timeout = shared.limits.write_timeout;
 
     let writer_handle = tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
+        let mut pending: Option<OutboundFrame> = None;
+        while let Some(frame) = next_outbound_frame(&mut pending, &mut out_rx).await {
             match frame {
-                OutboundFrame::Wire(bytes) => {
-                    let len = bytes.len();
-                    writer_queued.fetch_sub(len, Ordering::AcqRel);
+                OutboundFrame::Wire(first) => {
+                    let mut total_len = first.len();
+                    let payload = if total_len < WRITE_COALESCE_BYTES {
+                        let mut coalesced: Option<BytesMut> = None;
+                        while let Ok(next) = out_rx.try_recv() {
+                            match next {
+                                OutboundFrame::Wire(more)
+                                    if total_len.saturating_add(more.len())
+                                        <= WRITE_COALESCE_BYTES =>
+                                {
+                                    let buf = coalesced.get_or_insert_with(|| {
+                                        let mut b = BytesMut::with_capacity(
+                                            (total_len + more.len()).min(WRITE_COALESCE_BYTES),
+                                        );
+                                        b.extend_from_slice(&first);
+                                        b
+                                    });
+                                    buf.extend_from_slice(&more);
+                                    total_len += more.len();
+                                }
+                                other => {
+                                    pending = Some(other);
+                                    break;
+                                }
+                            }
+                        }
+                        coalesced.map_or(first, BytesMut::freeze)
+                    } else {
+                        first
+                    };
+                    writer_queued.fetch_sub(total_len, Ordering::AcqRel);
                     let res =
-                        tokio::time::timeout(write_timeout, ws_tx.send(Message::Binary(bytes)))
+                        tokio::time::timeout(write_timeout, ws_tx.send(Message::Binary(payload)))
                             .await;
                     if !matches!(res, Ok(Ok(()))) {
                         break;
                     }
-                    writer_metrics.bytes_out(len);
+                    writer_metrics.bytes_out(total_len);
                 }
                 OutboundFrame::WsPong { data, charge } => {
                     writer_queued.fetch_sub(charge, Ordering::AcqRel);
@@ -4557,28 +4593,75 @@ fn deliver_error(
     true
 }
 
+async fn next_outbound_frame(
+    pending: &mut Option<OutboundFrame>,
+    rx: &mut mpsc::UnboundedReceiver<OutboundFrame>,
+) -> Option<OutboundFrame> {
+    if let Some(frame) = pending.take() {
+        return Some(frame);
+    }
+    rx.recv().await
+}
+
 fn deliver_replies(
     inboxes: &mut InboxTable,
     reply_subject: &str,
     messages: Vec<ReplyPayload>,
     out: &OutboundQueue,
 ) -> bool {
+    if messages.len() <= 1 {
+        for msg in messages {
+            let sids = inboxes.take_matches(reply_subject);
+            for sid in sids {
+                let frame = match &msg {
+                    ReplyPayload::Msg(payload) => encode_msg(reply_subject, &sid, None, payload),
+                    ReplyPayload::Hmsg { headers, payload } => {
+                        encode_hmsg(reply_subject, &sid, None, headers, payload)
+                    }
+                };
+                if !out.send_wire(frame) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    let chunk_limit = WRITE_COALESCE_BYTES.min(out.max_bytes.max(1));
+    let mut buf = BytesMut::new();
     for msg in messages {
         let sids = inboxes.take_matches(reply_subject);
         if sids.is_empty() {
             continue;
         }
         for sid in sids {
-            let frame = match &msg {
-                ReplyPayload::Msg(payload) => encode_msg(reply_subject, &sid, None, payload),
+            let est = match &msg {
+                ReplyPayload::Msg(payload) => 32 + reply_subject.len() + sid.len() + payload.len(),
                 ReplyPayload::Hmsg { headers, payload } => {
-                    encode_hmsg(reply_subject, &sid, None, headers, payload)
+                    48 + reply_subject.len() + sid.len() + headers.len() + payload.len()
                 }
             };
-            if !out.send_wire(frame) {
+            if !buf.is_empty()
+                && buf.len().saturating_add(est) > chunk_limit
+                && !out.send_wire(buf.split().freeze())
+            {
+                return false;
+            }
+            match &msg {
+                ReplyPayload::Msg(payload) => {
+                    encode_msg_into(&mut buf, reply_subject, &sid, None, payload);
+                }
+                ReplyPayload::Hmsg { headers, payload } => {
+                    encode_hmsg_into(&mut buf, reply_subject, &sid, None, headers, payload);
+                }
+            }
+            if buf.len() >= chunk_limit && !out.send_wire(buf.split().freeze()) {
                 return false;
             }
         }
+    }
+    if !buf.is_empty() && !out.send_wire(buf.freeze()) {
+        return false;
     }
     true
 }

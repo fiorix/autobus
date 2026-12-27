@@ -15,11 +15,15 @@ use std::time::Duration;
 use autobus_core::id::{GenerationId, ShardId};
 use autobus_core::position::Cursor;
 use autobus_core::queue::QueueName;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use rustls::RootCertStore;
+#[cfg(test)]
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
+#[cfg(test)]
+use tokio_tungstenite::MaybeTlsStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, connect_async_tls_with_config};
@@ -54,6 +58,7 @@ const DEFAULT_CONTROL_LINE_LIMIT: usize = 64 * 1024;
 const EXTRA_READ_FRAME_HEADROOM: usize = 256 * 1024;
 const MAX_KNOWN_SERVERS: usize = 64;
 const CLIENT_MAX_WS_BYTES: usize = 64 * 1024 * 1024;
+const CLIENT_WRITE_COALESCE_BYTES: usize = 64 * 1024;
 
 /// Configuration for [`Client`].
 #[derive(Clone, Debug)]
@@ -143,6 +148,8 @@ struct ActiveConnection {
     mux_prefix: String,
     cluster_id: String,
     max_payload: u32,
+    #[cfg(test)]
+    tcp_nodelay: bool,
     next_id: AtomicU64,
     shutdown_tx: watch::Sender<bool>,
     io_task: tokio::task::JoinHandle<()>,
@@ -1178,7 +1185,11 @@ async fn dial_and_auth(
         connect_async_tls_with_config(
             url,
             Some(ws_cfg),
-            false,
+            // Disable Nagle's algorithm (TCP_NODELAY) so small back-to-back
+            // frames (such as UNSUB followed by the next SUB+PUB, or pipelined
+            // publishes) do not stall waiting for delayed ACKs (up to 40 ms on
+            // Linux).
+            true,
             Some(Connector::Rustls(tls_config)),
         ),
     )
@@ -1205,6 +1216,9 @@ async fn dial_and_auth(
         }
         other => ClientError::Disconnected(other.to_string()),
     })?;
+
+    #[cfg(test)]
+    let tcp_nodelay = stream_nodelay(ws.get_ref()).unwrap_or(false);
 
     let (mut ws_tx, mut ws_rx) = ws.split();
     let mut parser = ServerParser::new(DEFAULT_CONTROL_LINE_LIMIT, 8 * 1024 * 1024);
@@ -1345,8 +1359,10 @@ async fn dial_and_auth(
     let scheme_owned = scheme.to_owned();
     let verbose = config.verbose;
 
+    let max_coalesce = (info.max_payload as usize).clamp(1, CLIENT_WRITE_COALESCE_BYTES);
     let io_task = tokio::spawn(async move {
         let mut fatal_err: Option<String> = None;
+        let mut pending_out: Option<Bytes> = None;
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => {
@@ -1356,7 +1372,8 @@ async fn dial_and_auth(
                         break;
                     }
                 }
-                Some(wire) = out_rx.recv() => {
+                Some(first) = next_outbound(&mut pending_out, &mut out_rx) => {
+                    let wire = coalesce_outbound(first, &mut pending_out, &mut out_rx, max_coalesce);
                     if ws_tx.send(Message::Binary(wire)).await.is_err() {
                         break;
                     }
@@ -1457,10 +1474,68 @@ async fn dial_and_auth(
         mux_prefix,
         cluster_id: info.cluster.unwrap_or_default(),
         max_payload: info.max_payload,
+        #[cfg(test)]
+        tcp_nodelay,
         next_id: AtomicU64::new(1),
         shutdown_tx,
         io_task,
     })
+}
+
+async fn next_outbound(
+    pending: &mut Option<Bytes>,
+    rx: &mut mpsc::UnboundedReceiver<Bytes>,
+) -> Option<Bytes> {
+    if let Some(bytes) = pending.take() {
+        return Some(bytes);
+    }
+    rx.recv().await
+}
+
+fn coalesce_outbound(
+    first: Bytes,
+    pending: &mut Option<Bytes>,
+    rx: &mut mpsc::UnboundedReceiver<Bytes>,
+    max_bytes: usize,
+) -> Bytes {
+    if first.len() >= max_bytes {
+        return first;
+    }
+    let mut total = first.len();
+    let mut buf: Option<BytesMut> = None;
+    while let Ok(next) = rx.try_recv() {
+        if total.saturating_add(next.len()) > max_bytes {
+            *pending = Some(next);
+            break;
+        }
+        let b = buf.get_or_insert_with(|| {
+            let mut b = BytesMut::with_capacity((total + next.len()).min(max_bytes));
+            b.extend_from_slice(&first);
+            b
+        });
+        b.extend_from_slice(&next);
+        total += next.len();
+    }
+    buf.map_or(first, BytesMut::freeze)
+}
+
+#[cfg(test)]
+fn stream_nodelay(stream: &MaybeTlsStream<TcpStream>) -> std::io::Result<bool> {
+    match stream {
+        MaybeTlsStream::Plain(tcp) => tcp.nodelay(),
+        MaybeTlsStream::Rustls(tls) => tls.get_ref().0.nodelay(),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unsupported WebSocket transport variant",
+        )),
+    }
+}
+
+#[cfg(test)]
+impl Client {
+    pub(crate) fn tcp_nodelay(&self) -> Option<bool> {
+        self.conn.as_ref().map(|c| c.tcp_nodelay)
+    }
 }
 
 /// Validates a `connect_urls` entry as bare `host:port` (or `[ipv6]:port`)
@@ -1545,5 +1620,82 @@ mod tests {
         let flood: Vec<String> = (1..200).map(|i| format!("10.0.0.1:{}", 1000 + i)).collect();
         merge_connect_urls(&known, "wss", &flood);
         assert_eq!(known.lock().expect("lock").len(), MAX_KNOWN_SERVERS);
+    }
+
+    #[tokio::test]
+    async fn client_connect_disables_nagle_on_socket() {
+        use crate::proto::{ClientOp, ClientParser, WireServerInfo, encode_info};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(tcp)
+                .await
+                .expect("ws accept");
+            let info = WireServerInfo {
+                server_id: "nodelay-test".into(),
+                server_name: "nodelay-test".into(),
+                version: "0.1.0".into(),
+                proto: 1,
+                max_payload: 1024 * 1024,
+                headers: true,
+                auth_required: true,
+                nonce: Some("nonce123".into()),
+                connect_urls: Vec::new(),
+                cluster: Some("00".repeat(16)),
+            };
+            ws.send(Message::Binary(encode_info(&info)))
+                .await
+                .expect("send info");
+            let mut parser = ClientParser::new(64 * 1024, 1024 * 1024);
+            while let Some(Ok(frame)) = ws.next().await {
+                if let Message::Binary(data) = frame {
+                    parser.feed(&data);
+                    while let Some(op) = parser.next_op().expect("parse") {
+                        if matches!(op, ClientOp::Ping) {
+                            let _ = ws.send(Message::Binary(encode_pong())).await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let seed = NKeySeed::generate_user();
+        let client = Client::connect(ClientConfig {
+            servers: vec![format!("ws://{addr}")],
+            seed,
+            ca_pem: None,
+            request_timeout: Duration::from_secs(5),
+            verbose: false,
+        })
+        .await
+        .expect("client connect");
+
+        assert_eq!(
+            client.tcp_nodelay(),
+            Some(true),
+            "client TCP socket must enable TCP_NODELAY"
+        );
+        client.close().await;
+        let _ = server_task.await;
+    }
+
+    #[test]
+    fn coalesce_outbound_merges_ready_frames_up_to_limit() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(Bytes::from_static(b"UNSUB r1\r\n")).expect("send");
+        tx.send(Bytes::from_static(b"SUB _INBOX.a r2\r\n"))
+            .expect("send");
+        tx.send(Bytes::from_static(b"PUB q _INBOX.a 2\r\nhi\r\n"))
+            .expect("send");
+
+        let mut pending = None;
+        let first = rx.try_recv().expect("first");
+        let combined = coalesce_outbound(first, &mut pending, &mut rx, 32);
+        assert_eq!(&combined[..], b"UNSUB r1\r\nSUB _INBOX.a r2\r\n");
+        assert_eq!(pending.as_deref(), Some(&b"PUB q _INBOX.a 2\r\nhi\r\n"[..]));
     }
 }

@@ -324,6 +324,10 @@ struct Stepped {
     pins: Vec<(Vec<EpochKey>, Vec<EpochKey>)>,
     // An event the store reports next.
     inject: Option<StoreEvent>,
+    // How many more times it has news just when it was thought to have none,
+    // and whether it had some when it was asked last.
+    restless: u32,
+    had_news: bool,
     // While set, no IO completes.
     hold: bool,
     // The shutdown ends in an error instead of a clean close.
@@ -353,6 +357,8 @@ struct Stepped {
     // How often it was told the time, which is once for each look at what is
     // due.
     looks: Rc<Cell<u64>>,
+    // The next look takes this long.
+    slow_look: Rc<Cell<std::time::Duration>>,
 }
 
 impl Stepped {
@@ -362,6 +368,8 @@ impl Stepped {
             appended: Vec::new(),
             pins: Vec::new(),
             inject: None,
+            restless: 0,
+            had_news: false,
             hold: false,
             fail_shutdown: false,
             hold_at_shutdown: false,
@@ -377,6 +385,7 @@ impl Stepped {
             kept_back: Default::default(),
             disks: Default::default(),
             looks: Default::default(),
+            slow_look: Default::default(),
         }
     }
 }
@@ -452,6 +461,13 @@ impl LocalStore for Stepped {
         if let Some(event) = self.inject.take() {
             return Some(event);
         }
+        if self.restless > 0 {
+            self.had_news = !self.had_news;
+            self.restless -= u32::from(self.had_news);
+            return self
+                .had_news
+                .then_some(StoreEvent::Capacity { full: false });
+        }
         if self.keep_back.is_none()
             && let Some(event) = self.kept_back.1.pop()
         {
@@ -493,6 +509,7 @@ impl LocalStore for Stepped {
 
     fn advance(&mut self, now: MonoTime, registry_ms: u64) {
         self.looks.set(self.looks.get() + 1);
+        std::thread::sleep(self.slow_look.take());
         self.store.advance(now, registry_ms);
     }
 

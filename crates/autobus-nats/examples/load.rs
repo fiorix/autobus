@@ -4,7 +4,8 @@
 //! waiting for prior acknowledgements, measuring latency from each record's
 //! scheduled due time. Optionally runs per-queue followers and continuous
 //! from-start replay readers in the same run, verifying that every record is
-//! delivered once and in order (exiting with code 3 on any integrity failure).
+//! delivered once and in order (exiting with code 3 on any integrity failure,
+//! or code 4 if the catchup deadline expires before all queues finish reading).
 //!
 //! Run with `--help` for usage.
 
@@ -40,6 +41,7 @@ const EXIT_OK: u8 = 0;
 const EXIT_ERR: u8 = 1;
 const EXIT_INVALID_ARG: u8 = 2;
 const EXIT_INTEGRITY: u8 = 3;
+const EXIT_UNFINISHED: u8 = 4;
 
 const PAYLOAD_MAGIC: [u8; 4] = *b"ABLD";
 const PAYLOAD_HEADER_LEN: usize = 32;
@@ -209,6 +211,12 @@ impl SeqSet {
         (self.base / 64) + (self.words.len() as u64)
     }
 
+    /// Counts sequences present in `self`.
+    fn len(&self) -> u64 {
+        let tail: u64 = self.words.iter().map(|w| u64::from(w.count_ones())).sum();
+        self.base.saturating_add(tail)
+    }
+
     /// Counts sequences set in `expected` that are NOT set in `self`.
     fn count_missing_from(&self, expected: &Self) -> u64 {
         let total_words = expected.word_len();
@@ -261,6 +269,23 @@ struct Report {
     integrity_errors: Vec<String>,
 }
 
+impl Report {
+    fn has_unfinished(&self) -> bool {
+        self.follow.as_ref().is_some_and(|f| f.unfinished.is_some())
+            || self.replay.as_ref().is_some_and(|r| r.unfinished.is_some())
+    }
+
+    fn exit_code(&self) -> u8 {
+        if !self.integrity_ok {
+            EXIT_INTEGRITY
+        } else if self.has_unfinished() {
+            EXIT_UNFINISHED
+        } else {
+            EXIT_OK
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct SettingsReport {
     servers: Vec<String>,
@@ -276,6 +301,7 @@ struct SettingsReport {
     replay: usize,
     max_inflight_per_conn: usize,
     timeout_s: f64,
+    catchup_s: f64,
     stub: bool,
 }
 
@@ -300,6 +326,14 @@ struct LatencySummary {
     max_bucket_width_pct: f64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+struct UnfinishedReport {
+    queues: usize,
+    last_queue: String,
+    last_read: u64,
+    last_expected: u64,
+}
+
 #[derive(Debug, Serialize)]
 struct FollowReport {
     records: u64,
@@ -308,6 +342,8 @@ struct FollowReport {
     order_errors: u64,
     gaps: u64,
     trimmed_gaps: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unfinished: Option<UnfinishedReport>,
     latency_ms: LatencySummary,
 }
 
@@ -323,6 +359,8 @@ struct ReplayReport {
     order_errors: u64,
     gaps: u64,
     trimmed_gaps: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unfinished: Option<UnfinishedReport>,
 }
 
 #[derive(Debug, Serialize)]
@@ -429,6 +467,7 @@ Options:
   --replay N              Run N replay readers reading from start again and again (default: 0)
   --max-inflight N        Max concurrent in-flight publishes per connection (default: auto <= 256)
   --timeout SECS          Per-publish timeout in seconds (default: 10)
+  --catchup SECS          Catchup deadline in seconds for followers and replay final pass (default: 15)
   --stub                  Run against an in-process stub server to measure client ceiling
   -h, --help              Show this help text
 
@@ -436,7 +475,8 @@ Exit codes:
   0  Success (no integrity errors)
   1  Runtime or connection error
   2  Invalid arguments
-  3  Reader integrity error (missing, duplicate, out-of-order, or corrupt record)"
+  3  Reader integrity error (missing, duplicate, out-of-order, or corrupt record)
+  4  Catchup deadline reached before all queues finished reading"
     );
 }
 
@@ -480,6 +520,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Config>,
     let mut replay: usize = 0;
     let mut max_inflight_override: Option<usize> = None;
     let mut timeout_s: f64 = 10.0;
+    let mut catchup_s: f64 = 15.0;
     let mut stub = false;
 
     let mut iter = args.into_iter();
@@ -585,6 +626,12 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Config>,
                     .ok_or_else(|| "missing value for --timeout".to_owned())?;
                 timeout_s = v.parse().map_err(|_| format!("invalid --timeout: {v:?}"))?;
             }
+            "--catchup" => {
+                let v = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --catchup".to_owned())?;
+                catchup_s = v.parse().map_err(|_| format!("invalid --catchup: {v:?}"))?;
+            }
             "--stub" => stub = true,
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -635,6 +682,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Config>,
     }
     if !timeout_s.is_finite() || timeout_s <= 0.0 {
         return Err("--timeout must be > 0".into());
+    }
+    if !catchup_s.is_finite() || catchup_s <= 0.0 {
+        return Err("--catchup must be > 0".into());
     }
     if (follow || replay > 0) && size_bytes < PAYLOAD_HEADER_LEN {
         return Err(format!(
@@ -692,7 +742,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Config>,
         replay,
         max_inflight_per_conn,
         timeout_s,
-        catchup_s: 15.0,
+        catchup_s,
         stub,
     }))
 }
@@ -1354,6 +1404,18 @@ impl QueueVerifier {
             .map(|(seen, exp)| seen.count_missing_from(exp))
             .sum()
     }
+
+    fn acked_seen_against(&self, expected_per_conn: &[SeqSet]) -> u64 {
+        self.seen_bits
+            .iter()
+            .zip(expected_per_conn)
+            .map(|(seen, exp)| exp.len().saturating_sub(seen.count_missing_from(exp)))
+            .sum()
+    }
+}
+
+fn total_expected(expected_per_conn: &[SeqSet]) -> u64 {
+    expected_per_conn.iter().map(SeqSet::len).sum()
 }
 
 #[derive(Clone, Debug)]
@@ -1366,9 +1428,18 @@ struct PassCheckpoint {
 /// Writers hand this to readers once all publishers have finished and drained.
 #[derive(Clone)]
 struct WritersDone {
+    finished_at: Instant,
     /// `acked_by_queue[q][c]` holds every acknowledged `q_seq` sent by conn `c`
     /// to queue `q`.
     acked_by_queue: Arc<Vec<Vec<SeqSet>>>,
+}
+
+#[derive(Clone, Debug)]
+struct UnfinishedQueue {
+    queue_idx: usize,
+    queue_name: String,
+    read: u64,
+    expected: u64,
 }
 
 struct FollowerOutcome {
@@ -1378,8 +1449,40 @@ struct FollowerOutcome {
     order_errors: u64,
     gaps: u64,
     trimmed_gaps: u64,
+    unfinished: Option<UnfinishedQueue>,
     latency: Histogram,
     errors: Vec<String>,
+}
+
+async fn wait_catchup_deadline(
+    writers_done_rx: &mut watch::Receiver<Option<WritersDone>>,
+    catchup_timeout: Duration,
+) {
+    let finished_at = loop {
+        if let Some(done) = writers_done_rx.borrow().as_ref() {
+            break done.finished_at;
+        }
+        if writers_done_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    let deadline = finished_at + catchup_timeout;
+    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+}
+
+async fn sleep_until_or_deadline(dur: Duration, stop_at: Option<Instant>) -> bool {
+    if let Some(deadline) = stop_at {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let wake = (now + dur).min(deadline);
+        tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;
+        Instant::now() < deadline
+    } else {
+        tokio::time::sleep(dur).await;
+        true
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1403,24 +1506,36 @@ async fn run_follower(
     let mut latency = Histogram::new();
     let mut measured_records = 0u64;
     let mut reconnect_attempt = 0usize;
-    let mut catchup_deadline: Option<Instant> = None;
-    let mut empty_polls_after_caught_up = 0u32;
+    let mut saw_empty_after_done = false;
+    let mut aborted_on_error = false;
+
+    let mut deadline_rx = writers_done_rx.clone();
+    let deadline_fut = wait_catchup_deadline(&mut deadline_rx, catchup_timeout);
+    tokio::pin!(deadline_fut);
 
     loop {
         let done_snapshot = writers_done_rx.borrow().clone();
-        if let Some(ref done) = done_snapshot {
-            let deadline =
-                *catchup_deadline.get_or_insert_with(|| Instant::now() + catchup_timeout);
+        let wait_ms = if let Some(ref done) = done_snapshot {
+            let deadline = done.finished_at + catchup_timeout;
             let missing_now = verifier.missing_against(&done.acked_by_queue[queue_idx]);
-            if missing_now == 0 && empty_polls_after_caught_up >= 1 {
+            if missing_now == 0 && saw_empty_after_done {
                 break;
             }
             if Instant::now() >= deadline {
                 break;
             }
-        }
+            if missing_now == 0 {
+                0
+            } else {
+                let rem_ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64;
+                rem_ms.saturating_sub(20).min(50)
+            }
+        } else {
+            ((catchup_timeout.as_millis() as u64) / 4).clamp(10, 500)
+        };
 
-        let wait_ms = if done_snapshot.is_some() { 100 } else { 500 };
         let req = ReadRequestPayload {
             after: Some(cursor.to_string()),
             start_time: None,
@@ -1429,23 +1544,34 @@ async fn run_follower(
             max_bytes: None,
             wait_ms: Some(wait_ms),
         };
-        match client
-            .read_batch(&queue, &req, Some(cursor), 1_000, max_read_bytes)
-            .await
-        {
+        let batch_res = tokio::select! {
+            biased;
+            () = &mut deadline_fut => break,
+            res = client.read_batch(&queue, &req, Some(cursor), 1_000, max_read_bytes) => res,
+        };
+        match batch_res {
             Ok(batch) => {
                 let recv_now = Instant::now();
                 reconnect_attempt = 0;
                 cursor = batch.next_after;
                 if batch.items.is_empty() {
-                    if let Some(ref done) = done_snapshot
-                        && verifier.missing_against(&done.acked_by_queue[queue_idx]) == 0
-                    {
-                        empty_polls_after_caught_up += 1;
+                    if let Some(ref done) = done_snapshot {
+                        saw_empty_after_done = true;
+                        let missing_now = verifier.missing_against(&done.acked_by_queue[queue_idx]);
+                        if missing_now == 0 {
+                            break;
+                        }
+                        if wait_ms == 0 {
+                            tokio::select! {
+                                biased;
+                                () = &mut deadline_fut => break,
+                                () = tokio::time::sleep(Duration::from_millis(25)) => {}
+                            }
+                        }
                     }
                     continue;
                 }
-                empty_polls_after_caught_up = 0;
+                saw_empty_after_done = false;
                 for item in batch.items {
                     match item {
                         VerifiedItem::Gap(gap) => {
@@ -1469,8 +1595,14 @@ async fn run_follower(
             Err(ClientError::BatchVerify(err)) => {
                 if matches!(err, autobus_nats::BatchVerifyError::MissingEob) {
                     reconnect_attempt += 1;
-                    client.reconnect(reconnect_attempt).await;
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tokio::select! {
+                        biased;
+                        () = &mut deadline_fut => break,
+                        () = async {
+                            client.reconnect(reconnect_attempt).await;
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        } => {}
+                    }
                 } else {
                     verifier.order_errors += 1;
                     push_capped_error(
@@ -1480,7 +1612,11 @@ async fn run_follower(
                 }
             }
             Err(ClientError::Server(env)) if env.error.retryable => {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::select! {
+                    biased;
+                    () = &mut deadline_fut => break,
+                    () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
             }
             Err(ClientError::Server(env)) => {
                 verifier.order_errors += 1;
@@ -1491,28 +1627,45 @@ async fn run_follower(
                         env.error.code, env.error.reason, env.error.description
                     ),
                 );
+                aborted_on_error = true;
                 break;
             }
             Err(_) => {
                 reconnect_attempt += 1;
-                client.reconnect(reconnect_attempt).await;
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::select! {
+                    biased;
+                    () = &mut deadline_fut => break,
+                    () = async {
+                        client.reconnect(reconnect_attempt).await;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    } => {}
+                }
             }
         }
     }
 
-    let missing = if let Some(done) = writers_done_rx.borrow().as_ref() {
-        let m = verifier.missing_against(&done.acked_by_queue[queue_idx]);
-        if m > 0 {
-            push_capped_error(
-                &mut verifier.errors,
-                format!("follower {queue} missing {m} acknowledged record(s)"),
-            );
+    let mut missing = 0u64;
+    let mut unfinished = None;
+    if !aborted_on_error && let Some(done) = writers_done_rx.borrow().as_ref() {
+        let expected_sets = &done.acked_by_queue[queue_idx];
+        let missing_now = verifier.missing_against(expected_sets);
+        if saw_empty_after_done {
+            if missing_now > 0 {
+                missing = missing_now;
+                push_capped_error(
+                    &mut verifier.errors,
+                    format!("follower {queue} missing {missing} acknowledged record(s)"),
+                );
+            }
+        } else {
+            unfinished = Some(UnfinishedQueue {
+                queue_idx,
+                queue_name: queue.to_string(),
+                read: verifier.acked_seen_against(expected_sets),
+                expected: total_expected(expected_sets),
+            });
         }
-        m
-    } else {
-        0
-    };
+    }
 
     FollowerOutcome {
         measured_records,
@@ -1521,6 +1674,7 @@ async fn run_follower(
         order_errors: verifier.order_errors,
         gaps: verifier.gaps,
         trimmed_gaps: verifier.trimmed_gaps,
+        unfinished,
         latency,
         errors: verifier.errors,
     }
@@ -1535,7 +1689,16 @@ struct ReplayOutcome {
     order_errors: u64,
     gaps: u64,
     trimmed_gaps: u64,
+    unfinished: Vec<UnfinishedQueue>,
     errors: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PassExit {
+    Completed,
+    ReachedEndIncomplete,
+    DeadlineExpired,
+    AbortedOnError,
 }
 
 struct ReplayPassCtx<'a> {
@@ -1567,7 +1730,7 @@ async fn run_one_replay_pass(
     reconnect_attempt: &mut usize,
     stop_at: Option<Instant>,
     mode: ReplayPassMode<'_>,
-) -> (bool, QueueVerifier) {
+) -> (PassExit, QueueVerifier) {
     let queue = &ctx.queues[queue_idx];
     let prev_cps = &checkpoints[queue_idx];
     let mut cursor: Option<Cursor> = None;
@@ -1578,7 +1741,7 @@ async fn run_one_replay_pass(
         ctx.connections,
     );
     let mut cp_idx = 0usize;
-    let mut completed_pass = false;
+    let mut saw_empty = false;
 
     let mut pass_end: Option<Cursor> = None;
     let expected_acked = match mode {
@@ -1586,6 +1749,11 @@ async fn run_one_replay_pass(
         ReplayPassMode::Final(acked) => Some(acked),
     };
     if matches!(mode, ReplayPassMode::Active) {
+        if let Some(deadline) = stop_at
+            && Instant::now() >= deadline
+        {
+            return (PassExit::DeadlineExpired, verifier);
+        }
         let tail_req = ReadRequestPayload {
             after: None,
             start_time: None,
@@ -1594,11 +1762,21 @@ async fn run_one_replay_pass(
             max_bytes: None,
             wait_ms: Some(0),
         };
-        match ctx
+        let tail_fut = ctx
             .client
-            .read_batch(queue, &tail_req, None, 1, ctx.max_read_bytes)
-            .await
-        {
+            .read_batch(queue, &tail_req, None, 1, ctx.max_read_bytes);
+        let tail_res = match stop_at {
+            Some(deadline) => {
+                match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), tail_fut)
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(_) => return (PassExit::DeadlineExpired, verifier),
+                }
+            }
+            None => tail_fut.await,
+        };
+        match tail_res {
             Ok(batch) => {
                 *reconnect_attempt = 0;
                 // A freshly rebooted node or an unrecovered superseded epoch can
@@ -1606,36 +1784,52 @@ async fn run_one_replay_pass(
                 // earlier pass's watermark until commit/recovery catches up.
                 if matches!(batch.next_after, Cursor::GenerationStart(_)) {
                     let wait = if prev_cps.is_empty() { 5 } else { 50 };
-                    tokio::time::sleep(Duration::from_millis(wait)).await;
-                    return (false, verifier);
+                    let _ = sleep_until_or_deadline(Duration::from_millis(wait), stop_at).await;
+                    return (PassExit::DeadlineExpired, verifier);
                 }
                 if prev_cps
                     .last()
                     .is_some_and(|cp| !cursor_at_or_past(batch.next_after, cursor_at(cp.last_pos)))
                 {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    return (false, verifier);
+                    let _ = sleep_until_or_deadline(Duration::from_millis(50), stop_at).await;
+                    return (PassExit::DeadlineExpired, verifier);
                 }
                 pass_end = Some(batch.next_after);
             }
             Err(ClientError::Server(env)) if env.error.retryable => {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                return (false, verifier);
+                let _ = sleep_until_or_deadline(Duration::from_millis(50), stop_at).await;
+                return (PassExit::DeadlineExpired, verifier);
             }
             Err(_) => {
                 *reconnect_attempt += 1;
-                ctx.client.reconnect(*reconnect_attempt).await;
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                return (false, verifier);
+                if let Some(deadline) = stop_at {
+                    let _ = tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(deadline),
+                        ctx.client.reconnect(*reconnect_attempt),
+                    )
+                    .await;
+                } else {
+                    ctx.client.reconnect(*reconnect_attempt).await;
+                }
+                let _ = sleep_until_or_deadline(Duration::from_millis(50), stop_at).await;
+                return (PassExit::DeadlineExpired, verifier);
             }
         }
     }
 
-    loop {
+    let deadline_exit = |at_end: bool| {
+        if at_end {
+            PassExit::ReachedEndIncomplete
+        } else {
+            PassExit::DeadlineExpired
+        }
+    };
+
+    let exit = loop {
         if let Some(deadline) = stop_at
             && Instant::now() >= deadline
         {
-            break;
+            break deadline_exit(saw_empty);
         }
         let req = ReadRequestPayload {
             after: cursor.map(|c| c.to_string()),
@@ -1645,17 +1839,28 @@ async fn run_one_replay_pass(
             max_bytes: Some(ctx.max_read_bytes),
             wait_ms: None,
         };
-        match ctx
+        let read_fut = ctx
             .client
-            .read_batch(queue, &req, cursor, 1_000, ctx.max_read_bytes)
-            .await
-        {
+            .read_batch(queue, &req, cursor, 1_000, ctx.max_read_bytes);
+        let read_res = match stop_at {
+            Some(deadline) => {
+                match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), read_fut)
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(_) => break deadline_exit(saw_empty),
+                }
+            }
+            None => read_fut.await,
+        };
+        match read_res {
             Ok(batch) => {
                 *reconnect_attempt = 0;
                 let now = Instant::now();
                 let next_after = batch.next_after;
                 cursor = Some(next_after);
                 if batch.items.is_empty() {
+                    saw_empty = true;
                     let behind_target =
                         pass_end.is_some_and(|end| !cursor_at_or_past(next_after, end));
                     let behind_prev = verifier.trimmed_gaps == 0
@@ -1665,12 +1870,14 @@ async fn run_one_replay_pass(
                     let waiting_for_acked =
                         expected_acked.is_some_and(|exp| verifier.missing_against(exp) > 0);
                     if behind_target || behind_prev || waiting_for_acked {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        if !sleep_until_or_deadline(Duration::from_millis(50), stop_at).await {
+                            break PassExit::ReachedEndIncomplete;
+                        }
                         continue;
                     }
-                    completed_pass = true;
-                    break;
+                    break PassExit::Completed;
                 }
+                saw_empty = false;
                 for item in batch.items {
                     match item {
                         VerifiedItem::Gap(gap) => {
@@ -1706,15 +1913,28 @@ async fn run_one_replay_pass(
                     }
                 }
                 if pass_end.is_some_and(|end| cursor_at_or_past(next_after, end)) {
-                    completed_pass = true;
-                    break;
+                    break PassExit::Completed;
                 }
             }
             Err(ClientError::BatchVerify(err)) => {
                 if matches!(err, autobus_nats::BatchVerifyError::MissingEob) {
                     *reconnect_attempt += 1;
-                    ctx.client.reconnect(*reconnect_attempt).await;
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    if let Some(deadline) = stop_at {
+                        if tokio::time::timeout_at(
+                            tokio::time::Instant::from_std(deadline),
+                            ctx.client.reconnect(*reconnect_attempt),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break deadline_exit(saw_empty);
+                        }
+                    } else {
+                        ctx.client.reconnect(*reconnect_attempt).await;
+                    }
+                    if !sleep_until_or_deadline(Duration::from_millis(50), stop_at).await {
+                        break deadline_exit(saw_empty);
+                    }
                 } else {
                     verifier.order_errors += 1;
                     push_capped_error(
@@ -1724,11 +1944,13 @@ async fn run_one_replay_pass(
                             ctx.reader_idx
                         ),
                     );
-                    break;
+                    break PassExit::AbortedOnError;
                 }
             }
             Err(ClientError::Server(env)) if env.error.retryable => {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                if !sleep_until_or_deadline(Duration::from_millis(50), stop_at).await {
+                    break deadline_exit(saw_empty);
+                }
             }
             Err(ClientError::Server(env)) => {
                 verifier.order_errors += 1;
@@ -1739,17 +1961,31 @@ async fn run_one_replay_pass(
                         ctx.reader_idx, env.error.code, env.error.reason, env.error.description
                     ),
                 );
-                break;
+                break PassExit::AbortedOnError;
             }
             Err(_) => {
                 *reconnect_attempt += 1;
-                ctx.client.reconnect(*reconnect_attempt).await;
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                if let Some(deadline) = stop_at {
+                    if tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(deadline),
+                        ctx.client.reconnect(*reconnect_attempt),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break deadline_exit(saw_empty);
+                    }
+                } else {
+                    ctx.client.reconnect(*reconnect_attempt).await;
+                }
+                if !sleep_until_or_deadline(Duration::from_millis(50), stop_at).await {
+                    break deadline_exit(saw_empty);
+                }
             }
         }
-    }
+    };
 
-    if completed_pass {
+    if exit == PassExit::Completed {
         if verifier.trimmed_gaps == 0
             && let Some(last_cp) = prev_cps.last()
             && verifier.records_total < last_cp.count
@@ -1785,7 +2021,7 @@ async fn run_one_replay_pass(
     for err in std::mem::take(&mut verifier.errors) {
         push_capped_error(&mut outcome.errors, err);
     }
-    (completed_pass, verifier)
+    (exit, verifier)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1814,6 +2050,7 @@ async fn run_replay_reader(
         order_errors: 0,
         gaps: 0,
         trimmed_gaps: 0,
+        unfinished: Vec::new(),
         errors: Vec::new(),
     };
     let mut reconnect_attempt = 0usize;
@@ -1834,7 +2071,7 @@ async fn run_replay_reader(
     while Instant::now() < measure_end {
         let q = (reader_idx + step) % q_count;
         step += 1;
-        let (completed, _verifier) = run_one_replay_pass(
+        let (exit, _verifier) = run_one_replay_pass(
             &ctx,
             q,
             &mut checkpoints,
@@ -1844,7 +2081,7 @@ async fn run_replay_reader(
             ReplayPassMode::Active,
         )
         .await;
-        if completed {
+        if exit == PassExit::Completed {
             outcome.passes += 1;
         }
     }
@@ -1861,31 +2098,81 @@ async fn run_replay_reader(
         return outcome;
     };
 
-    let final_deadline = Instant::now() + catchup_timeout;
+    let final_deadline = done.finished_at + catchup_timeout;
     for q in 0..q_count {
         if reader_idx != q % total_readers {
             continue;
         }
-        let (_, verifier) = run_one_replay_pass(
+        let expected_sets = &done.acked_by_queue[q];
+        let expected = total_expected(expected_sets);
+        if Instant::now() >= final_deadline {
+            outcome.unfinished.push(UnfinishedQueue {
+                queue_idx: q,
+                queue_name: queues[q].to_string(),
+                read: 0,
+                expected,
+            });
+            continue;
+        }
+        let (exit, verifier) = run_one_replay_pass(
             &ctx,
             q,
             &mut checkpoints,
             &mut outcome,
             &mut reconnect_attempt,
             Some(final_deadline),
-            ReplayPassMode::Final(&done.acked_by_queue[q]),
+            ReplayPassMode::Final(expected_sets),
         )
         .await;
-        let missing = verifier.missing_against(&done.acked_by_queue[q]);
-        if missing > 0 {
-            outcome.missing += missing;
-            push_capped_error(
-                &mut outcome.errors,
-                format!(
-                    "replay reader {reader_idx} queue {} final pass missing {missing} acknowledged record(s)",
-                    queues[q]
-                ),
-            );
+        match exit {
+            PassExit::Completed => {
+                let missing = verifier.missing_against(expected_sets);
+                if missing > 0 {
+                    outcome.missing += missing;
+                    push_capped_error(
+                        &mut outcome.errors,
+                        format!(
+                            "replay reader {reader_idx} queue {} final pass missing {missing} acknowledged record(s)",
+                            queues[q]
+                        ),
+                    );
+                }
+            }
+            PassExit::ReachedEndIncomplete => {
+                let missing = verifier.missing_against(expected_sets);
+                if missing > 0 {
+                    outcome.missing += missing;
+                    push_capped_error(
+                        &mut outcome.errors,
+                        format!(
+                            "replay reader {reader_idx} queue {} final pass missing {missing} acknowledged record(s)",
+                            queues[q]
+                        ),
+                    );
+                } else if verifier.trimmed_gaps == 0
+                    && let Some(last_cp) = checkpoints[q].last()
+                    && verifier.records_total < last_cp.count
+                {
+                    let delta = last_cp.count - verifier.records_total;
+                    outcome.missing += delta;
+                    push_capped_error(
+                        &mut outcome.errors,
+                        format!(
+                            "replay reader {reader_idx} queue {} final pass shrank from {} to {} records",
+                            queues[q], last_cp.count, verifier.records_total
+                        ),
+                    );
+                }
+            }
+            PassExit::DeadlineExpired => {
+                outcome.unfinished.push(UnfinishedQueue {
+                    queue_idx: q,
+                    queue_name: queues[q].to_string(),
+                    read: verifier.acked_seen_against(expected_sets),
+                    expected,
+                });
+            }
+            PassExit::AbortedOnError => {}
         }
     }
 
@@ -2352,6 +2639,7 @@ async fn run_load(mut cfg: Config) -> Result<Report, String> {
     }
 
     let _ = writers_done_tx.send(Some(WritersDone {
+        finished_at: Instant::now(),
         acked_by_queue: Arc::new(acked_by_queue),
     }));
 
@@ -2370,6 +2658,7 @@ async fn run_load(mut cfg: Config) -> Result<Report, String> {
         let mut order_errors = 0u64;
         let mut gaps = 0u64;
         let mut trimmed_gaps = 0u64;
+        let mut unfinished_queues: Vec<UnfinishedQueue> = Vec::new();
         let mut hist = Histogram::new();
         while let Some(res) = follower_tasks.join_next().await {
             let fo = res.map_err(|e| format!("follower task panicked: {e}"))?;
@@ -2379,11 +2668,29 @@ async fn run_load(mut cfg: Config) -> Result<Report, String> {
             order_errors += fo.order_errors;
             gaps += fo.gaps;
             trimmed_gaps += fo.trimmed_gaps;
+            if let Some(u) = fo.unfinished {
+                unfinished_queues.push(u);
+            }
             hist.merge(&fo.latency);
             for err in fo.errors {
                 push_capped_error(&mut integrity_errors, err);
             }
         }
+        let unfinished = unfinished_queues
+            .iter()
+            .max_by(|a, b| {
+                a.expected
+                    .saturating_sub(a.read)
+                    .cmp(&b.expected.saturating_sub(b.read))
+                    .then_with(|| b.read.cmp(&a.read))
+                    .then_with(|| b.queue_idx.cmp(&a.queue_idx))
+            })
+            .map(|last| UnfinishedReport {
+                queues: unfinished_queues.len(),
+                last_queue: last.queue_name.clone(),
+                last_read: last.read,
+                last_expected: last.expected,
+            });
         Some(FollowReport {
             records,
             missing,
@@ -2391,6 +2698,7 @@ async fn run_load(mut cfg: Config) -> Result<Report, String> {
             order_errors,
             gaps,
             trimmed_gaps,
+            unfinished,
             latency_ms: hist.summary(),
         })
     } else {
@@ -2406,6 +2714,7 @@ async fn run_load(mut cfg: Config) -> Result<Report, String> {
         let mut order_errors = 0u64;
         let mut gaps = 0u64;
         let mut trimmed_gaps = 0u64;
+        let mut unfinished_queues: Vec<UnfinishedQueue> = Vec::new();
         while let Some(res) = replay_tasks.join_next().await {
             let ro = res.map_err(|e| format!("replay task panicked: {e}"))?;
             passes += ro.passes;
@@ -2416,10 +2725,20 @@ async fn run_load(mut cfg: Config) -> Result<Report, String> {
             order_errors += ro.order_errors;
             gaps += ro.gaps;
             trimmed_gaps += ro.trimmed_gaps;
+            unfinished_queues.extend(ro.unfinished);
             for err in ro.errors {
                 push_capped_error(&mut integrity_errors, err);
             }
         }
+        let unfinished = unfinished_queues
+            .iter()
+            .min_by_key(|u| u.queue_idx)
+            .map(|last| UnfinishedReport {
+                queues: unfinished_queues.len(),
+                last_queue: last.queue_name.clone(),
+                last_read: last.read,
+                last_expected: last.expected,
+            });
         Some(ReplayReport {
             readers: cfg.replay,
             passes,
@@ -2431,6 +2750,7 @@ async fn run_load(mut cfg: Config) -> Result<Report, String> {
             order_errors,
             gaps,
             trimmed_gaps,
+            unfinished,
         })
     } else {
         None
@@ -2472,6 +2792,7 @@ async fn run_load(mut cfg: Config) -> Result<Report, String> {
             replay: cfg.replay,
             max_inflight_per_conn: cfg.max_inflight_per_conn,
             timeout_s: cfg.timeout_s,
+            catchup_s: cfg.catchup_s,
             stub: cfg.stub,
         },
         records: RecordsReport {
@@ -2511,14 +2832,30 @@ async fn main() -> ExitCode {
         Ok(report) => {
             let line = serde_json::to_string(&report).expect("Report JSON serialization");
             println!("{line}");
-            if report.integrity_ok {
-                ExitCode::from(EXIT_OK)
-            } else {
+            let code = report.exit_code();
+            if code == EXIT_INTEGRITY {
                 for err in &report.integrity_errors {
                     eprintln!("integrity error: {err}");
                 }
-                ExitCode::from(EXIT_INTEGRITY)
+            } else if code == EXIT_UNFINISHED {
+                if let Some(ref f) = report.follow
+                    && let Some(ref u) = f.unfinished
+                {
+                    eprintln!(
+                        "follower unfinished before catchup deadline: {} queue(s), last {} ({}/{})",
+                        u.queues, u.last_queue, u.last_read, u.last_expected
+                    );
+                }
+                if let Some(ref r) = report.replay
+                    && let Some(ref u) = r.unfinished
+                {
+                    eprintln!(
+                        "replay unfinished before catchup deadline: {} queue(s), last {} ({}/{})",
+                        u.queues, u.last_queue, u.last_read, u.last_expected
+                    );
+                }
             }
+            ExitCode::from(code)
         }
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -2682,6 +3019,7 @@ mod tests {
             stub: true,
         };
         let report = run_load(cfg).await.expect("stub run");
+        assert_eq!(report.exit_code(), EXIT_OK);
         assert!(report.integrity_ok, "errors={:?}", report.integrity_errors);
         assert_eq!(report.records.due, 200);
         assert!(
@@ -2697,11 +3035,13 @@ mod tests {
         assert_eq!(f.missing, 0);
         assert_eq!(f.duplicates, 0);
         assert_eq!(f.order_errors, 0);
+        assert!(f.unfinished.is_none());
         let r = report.replay.expect("replay");
         assert!(r.passes >= 1);
         assert_eq!(r.missing, 0);
         assert_eq!(r.duplicates, 0);
         assert_eq!(r.order_errors, 0);
+        assert!(r.unfinished.is_none());
         assert!(r.bytes_per_sec > 0.0);
     }
 
@@ -2797,14 +3137,17 @@ mod tests {
             stub: false,
         };
         let report = run_load(cfg).await.expect("run");
+        assert_eq!(report.exit_code(), EXIT_INTEGRITY);
         assert!(!report.integrity_ok, "must fail integrity");
         assert!(!report.integrity_errors.is_empty());
         let f = report.follow.expect("follow");
         assert!(f.missing >= 1, "follower must detect missing: {f:?}");
         assert!(f.duplicates >= 1, "follower must detect duplicate: {f:?}");
+        assert!(f.unfinished.is_none());
         let r = report.replay.expect("replay");
         assert!(r.missing >= 1, "replay must detect missing: {r:?}");
         assert!(r.duplicates >= 1, "replay must detect duplicate: {r:?}");
+        assert!(r.unfinished.is_none());
 
         handle.shutdown();
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
@@ -2934,5 +3277,306 @@ mod tests {
         );
         assert_eq!(client, None);
         assert_eq!(stats.unanswered, 3);
+    }
+
+    #[test]
+    fn parse_args_parses_and_validates_catchup() {
+        let def = parse_args(["load".into(), "--stub".into()])
+            .expect("default args")
+            .expect("config");
+        assert_eq!(def.catchup_s, 15.0);
+
+        let custom = parse_args([
+            "load".into(),
+            "--stub".into(),
+            "--catchup".into(),
+            "2.5".into(),
+        ])
+        .expect("custom catchup")
+        .expect("config");
+        assert_eq!(custom.catchup_s, 2.5);
+
+        for bad in ["0", "-1", "NaN", "inf", "abc"] {
+            assert!(
+                parse_args([
+                    "load".into(),
+                    "--stub".into(),
+                    "--catchup".into(),
+                    bad.into(),
+                ])
+                .is_err(),
+                "--catchup {bad} must be rejected"
+            );
+        }
+        assert!(parse_args(["load".into(), "--stub".into(), "--catchup".into()]).is_err());
+    }
+
+    /// Stub backend that slows down non-tail reads and caps each batch size so
+    /// followers and replay readers hit `--catchup` before reaching queue end.
+    struct SlowStubBackend {
+        inner: BenchStubBackend,
+        read_delay: Duration,
+        max_items_per_read: u32,
+        duplicate_offset: Option<u64>,
+    }
+
+    impl Backend for SlowStubBackend {
+        fn server_info(&self) -> ServerInfo {
+            self.inner.server_info()
+        }
+        fn is_ready(&self) -> bool {
+            self.inner.is_ready()
+        }
+        async fn authorize(&self, key: ClientKey) -> Result<Permissions, NotReady> {
+            self.inner.authorize(key).await
+        }
+        async fn publish(&self, publish: Publish) -> Result<PublishAck, PublishError> {
+            let ack = self.inner.publish(publish.clone()).await?;
+            if self.duplicate_offset == Some(ack.position.offset().get())
+                && let Some(ref store) = self.inner.store
+            {
+                let mut guard = store.lock().expect("lock");
+                if let Some(list) = guard.get_mut(&publish.queue)
+                    && let Some(orig) = list.last()
+                {
+                    let dup_off = self.inner.next_offset.fetch_add(1, Ordering::Relaxed);
+                    let dup_pos = Position::new(
+                        self.inner.generation,
+                        Epoch::FIRST,
+                        Offset::new(dup_off).expect("dup off"),
+                    )
+                    .expect("dup pos");
+                    let dup = StoredRecord {
+                        position: dup_pos,
+                        timestamp_ms: orig.timestamp_ms,
+                        msg_id: orig.msg_id.clone(),
+                        headers: orig.headers.clone(),
+                        payload: orig.payload.clone(),
+                    };
+                    list.push(dup);
+                }
+            }
+            Ok(ack)
+        }
+        async fn publish_info(&self, queue: QueueName) -> Result<PublishInfo, PublishError> {
+            self.inner.publish_info(queue).await
+        }
+        async fn read(&self, mut request: ReadRequest) -> Result<ReadBatch, ReadError> {
+            if !matches!(request.start, ReadStart::Tail) {
+                tokio::time::sleep(self.read_delay).await;
+                request.max_items = request.max_items.min(self.max_items_per_read);
+            }
+            self.inner.read(request).await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_stub_returns_unfinished_exit_4_with_zero_missing() {
+        let seed = NKeySeed::generate_user();
+        let backend = Arc::new(SlowStubBackend {
+            inner: BenchStubBackend::new(seed.client_key(), true),
+            read_delay: Duration::from_millis(80),
+            max_items_per_read: 2,
+            duplicate_offset: None,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let (server, handle) =
+            Server::from_listener(listener, backend, ServerConfig::default()).expect("server");
+        let addr = handle.local_addr();
+        let server_task = tokio::spawn(async move {
+            let _ = server.run().await;
+        });
+
+        let cfg = Config {
+            servers: vec![format!("ws://{addr}")],
+            seed: Some(seed),
+            ca_pem: None,
+            connections: 1,
+            queues: 2,
+            queue_prefix: "slow".into(),
+            size_bytes: 100,
+            rate_per_sec: 400.0,
+            warmup_s: 0.0,
+            duration_s: 0.25,
+            with_ids: false,
+            follow: true,
+            replay: 1,
+            max_inflight_per_conn: 32,
+            timeout_s: 2.0,
+            catchup_s: 0.25,
+            stub: false,
+        };
+        let report = run_load(cfg).await.expect("slow run");
+        assert_eq!(report.exit_code(), EXIT_UNFINISHED);
+        assert!(report.integrity_ok, "errors={:?}", report.integrity_errors);
+        assert!(report.integrity_errors.is_empty());
+        assert_eq!(report.settings.catchup_s, 0.25);
+
+        let f = report.follow.as_ref().expect("follow");
+        assert_eq!(f.missing, 0);
+        assert_eq!(f.duplicates, 0);
+        assert_eq!(f.order_errors, 0);
+        let fu = f.unfinished.as_ref().expect("follow unfinished");
+        assert!((1..=2).contains(&fu.queues), "follow unfinished={fu:?}");
+        assert!(fu.last_read < fu.last_expected, "follow unfinished={fu:?}");
+
+        let r = report.replay.as_ref().expect("replay");
+        assert_eq!(r.missing, 0);
+        assert_eq!(r.duplicates, 0);
+        assert_eq!(r.order_errors, 0);
+        let ru = r.unfinished.as_ref().expect("replay unfinished");
+        assert!((1..=2).contains(&ru.queues), "replay unfinished={ru:?}");
+        assert_eq!(ru.last_queue, "slow.0");
+        assert!(ru.last_read < ru.last_expected, "replay unfinished={ru:?}");
+
+        let json = serde_json::to_string(&report).expect("json");
+        assert!(json.contains("\"unfinished\""));
+        assert!(json.contains("\"catchup_s\":0.25"));
+
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_stub_still_checks_records_read_before_deadline_and_returns_exit_3() {
+        let seed = NKeySeed::generate_user();
+        let backend = Arc::new(SlowStubBackend {
+            inner: BenchStubBackend::new(seed.client_key(), true),
+            read_delay: Duration::from_millis(80),
+            max_items_per_read: 4,
+            duplicate_offset: Some(1),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let (server, handle) =
+            Server::from_listener(listener, backend, ServerConfig::default()).expect("server");
+        let addr = handle.local_addr();
+        let server_task = tokio::spawn(async move {
+            let _ = server.run().await;
+        });
+
+        let cfg = Config {
+            servers: vec![format!("ws://{addr}")],
+            seed: Some(seed),
+            ca_pem: None,
+            connections: 1,
+            queues: 2,
+            queue_prefix: "slowdup".into(),
+            size_bytes: 100,
+            rate_per_sec: 400.0,
+            warmup_s: 0.0,
+            duration_s: 0.25,
+            with_ids: false,
+            follow: false,
+            replay: 1,
+            max_inflight_per_conn: 32,
+            timeout_s: 2.0,
+            catchup_s: 0.35,
+            stub: false,
+        };
+        let report = run_load(cfg).await.expect("slow dup run");
+        assert_eq!(report.exit_code(), EXIT_INTEGRITY);
+        assert!(!report.integrity_ok);
+        let r = report.replay.expect("replay");
+        assert!(
+            r.duplicates >= 1,
+            "must catch duplicate before deadline: {r:?}"
+        );
+        assert_eq!(r.missing, 0);
+        assert!(
+            r.unfinished.is_some(),
+            "must also report unfinished queues: {r:?}"
+        );
+
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    /// Stub backend that drops a single acknowledged record without introducing
+    /// any duplicate or corruption, verifying exit code 3 for missing records.
+    struct DropOneStubBackend {
+        inner: BenchStubBackend,
+        drop_offset: u64,
+    }
+
+    impl Backend for DropOneStubBackend {
+        fn server_info(&self) -> ServerInfo {
+            self.inner.server_info()
+        }
+        fn is_ready(&self) -> bool {
+            self.inner.is_ready()
+        }
+        async fn authorize(&self, key: ClientKey) -> Result<Permissions, NotReady> {
+            self.inner.authorize(key).await
+        }
+        async fn publish(&self, publish: Publish) -> Result<PublishAck, PublishError> {
+            let ack = self.inner.publish(publish.clone()).await?;
+            if ack.position.offset().get() == self.drop_offset
+                && let Some(ref store) = self.inner.store
+            {
+                let mut guard = store.lock().expect("lock");
+                if let Some(list) = guard.get_mut(&publish.queue) {
+                    list.pop();
+                }
+            }
+            Ok(ack)
+        }
+        async fn publish_info(&self, queue: QueueName) -> Result<PublishInfo, PublishError> {
+            self.inner.publish_info(queue).await
+        }
+        async fn read(&self, request: ReadRequest) -> Result<ReadBatch, ReadError> {
+            self.inner.read(request).await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn omitted_record_stub_returns_exit_3_and_counts_missing() {
+        let seed = NKeySeed::generate_user();
+        let backend = Arc::new(DropOneStubBackend {
+            inner: BenchStubBackend::new(seed.client_key(), true),
+            drop_offset: 3,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let (server, handle) =
+            Server::from_listener(listener, backend, ServerConfig::default()).expect("server");
+        let addr = handle.local_addr();
+        let server_task = tokio::spawn(async move {
+            let _ = server.run().await;
+        });
+
+        let cfg = Config {
+            servers: vec![format!("ws://{addr}")],
+            seed: Some(seed),
+            ca_pem: None,
+            connections: 1,
+            queues: 1,
+            queue_prefix: "omit".into(),
+            size_bytes: 100,
+            rate_per_sec: 100.0,
+            warmup_s: 0.0,
+            duration_s: 0.15,
+            with_ids: false,
+            follow: true,
+            replay: 1,
+            max_inflight_per_conn: 16,
+            timeout_s: 2.0,
+            catchup_s: 0.35,
+            stub: false,
+        };
+        let report = run_load(cfg).await.expect("omit run");
+        assert_eq!(report.exit_code(), EXIT_INTEGRITY);
+        assert!(!report.integrity_ok);
+        let f = report.follow.expect("follow");
+        assert_eq!(f.missing, 1);
+        assert_eq!(f.duplicates, 0);
+        assert_eq!(f.order_errors, 0);
+        assert!(f.unfinished.is_none());
+        let r = report.replay.expect("replay");
+        assert_eq!(r.missing, 1);
+        assert_eq!(r.duplicates, 0);
+        assert_eq!(r.order_errors, 0);
+        assert!(r.unfinished.is_none());
+
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
     }
 }

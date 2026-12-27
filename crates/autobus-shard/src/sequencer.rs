@@ -26,14 +26,14 @@ use autobus_core::wire::{Commit, Lag, Refusal, Reply, Request, Stop, Store, Stor
 use bytes::Bytes;
 
 /// How long the sequencer waits before it repeats a store that a member
-/// answered with a lag reply.
+/// answered with a lag reply, or what a link did not take.
 const LAG_RETRY: Duration = Duration::from_millis(50);
 /// How long the sequencer waits before it repeats a store that a member
 /// could not reserve space for. The shard is paused, not failing.
 const STALLED_RETRY: Duration = Duration::from_millis(500);
 /// How long after a commit advances it is sent on its own, unless a store
-/// carried it first.
-const COMMIT_IDLE: Duration = Duration::from_millis(20);
+/// carried it first. Readers at the other members wait that long for a record.
+const COMMIT_IDLE: Duration = Duration::from_millis(5);
 /// Retries of one message ID that may wait on the append in flight.
 const MAX_JOINED: usize = 64;
 
@@ -1012,7 +1012,7 @@ impl Sequencer {
             progress.retry_at.get_or_insert(now + LAG_RETRY);
         }
         if self.committed > Offset::ZERO {
-            self.commit_due.get_or_insert(now + COMMIT_IDLE);
+            self.commit_due.get_or_insert(now + LAG_RETRY);
         }
     }
 
@@ -1157,7 +1157,10 @@ impl Sequencer {
         // Members learn the commit from the next store, or from a commit
         // of its own if no store follows soon.
         if self.committed > before {
-            self.commit_due.get_or_insert(now + COMMIT_IDLE);
+            // One that a link did not take is owed later than this, and does
+            // not hold up the members that can be reached.
+            let soon = now + COMMIT_IDLE;
+            self.commit_due = Some(self.commit_due.map_or(soon, |due| due.min(soon)));
         }
     }
 
@@ -2434,10 +2437,11 @@ mod tests {
             stored(&mut seq, at(1), node, 1, &mut out);
         }
         out.clear();
-        assert_eq!(seq.next_deadline(), Some(at(21)));
-        seq.on_timeout(at(20), &mut out);
+        let due = at(1) + COMMIT_IDLE;
+        assert_eq!(seq.next_deadline(), Some(due));
+        seq.on_timeout(at(due.as_millis() - 1), &mut out);
         assert!(out.is_empty());
-        seq.on_timeout(at(21), &mut out);
+        seq.on_timeout(due, &mut out);
         let commits: Vec<(u64, u64)> = out
             .iter()
             .filter_map(|output| match output {
@@ -2738,7 +2742,7 @@ mod tests {
         );
         assert!(out.is_empty());
         // Only the trailing commit is owed: no retry, no lag budget.
-        assert_eq!(seq.next_deadline(), Some(at(72)));
+        assert_eq!(seq.next_deadline(), Some(at(52) + COMMIT_IDLE));
         seq.on_timeout(at(60_000), &mut out);
         assert!(reseats(&out).is_empty());
         assert!(seq.is_active());
@@ -2805,8 +2809,9 @@ mod tests {
         // The second record is stored after that commit went out.
         out.clear();
         stored(&mut seq, at(31), 1, 2, &mut out);
-        assert_eq!(seq.next_deadline(), Some(at(51)));
-        seq.on_timeout(at(51), &mut out);
+        let due = at(31) + COMMIT_IDLE;
+        assert_eq!(seq.next_deadline(), Some(due));
+        seq.on_timeout(due, &mut out);
         assert_eq!(commits(&out), [2]);
         assert_eq!(seq.next_deadline(), None);
     }
@@ -2903,7 +2908,8 @@ mod tests {
         // The commit goes out on its own a moment after, and the link to
         // the third member does not take it.
         out.clear();
-        seq.on_timeout(at(21), &mut out);
+        let sent = at(1) + COMMIT_IDLE;
+        seq.on_timeout(sent, &mut out);
         let lost = out
             .iter()
             .find_map(|output| match output {
@@ -2914,24 +2920,35 @@ mod tests {
                 _ => None,
             })
             .expect("a commit for the third member");
-        seq.on_unsent(at(21), &lost);
+        seq.on_unsent(sent, &lost);
         // Nothing else is published. The commit is sent to that member
-        // again, and only to it.
+        // again, and only to it. A link that is down is not asked as often as
+        // a commit is sent.
         out.clear();
-        seq.on_timeout(at(40), &mut out);
+        let again = sent + LAG_RETRY;
+        assert_eq!(seq.next_deadline(), Some(again));
+        seq.on_timeout(at(again.as_millis() - 1), &mut out);
         assert!(out.is_empty());
-        seq.on_timeout(at(41), &mut out);
+        seq.on_timeout(again, &mut out);
         assert_eq!(
             out,
             [Output::Send {
                 to: NodeId(3),
-                request: lost
+                request: lost.clone()
             }]
         );
+        // What is committed meanwhile does not wait for that.
+        seq.publish(again, WALL, 9, message("orders", None), &mut out);
+        seq.on_unsent(again, &lost);
+        for node in 1..=3 {
+            stored(&mut seq, again, node, 2, &mut out);
+        }
+        assert_eq!(seq.next_deadline(), Some(again + COMMIT_IDLE));
+        seq.on_timeout(again + COMMIT_IDLE, &mut out);
         // A store that was not sent goes again after a pause, long before
         // the member would count as silent.
         out.clear();
-        seq.publish(at(50), WALL, 2, message("orders", None), &mut out);
+        seq.publish(at(70), WALL, 2, message("orders", None), &mut out);
         let unsent = out
             .iter()
             .find_map(|output| match output {
@@ -2942,10 +2959,10 @@ mod tests {
                 _ => None,
             })
             .expect("a store for the third member");
-        seq.on_unsent(at(50), &unsent);
+        seq.on_unsent(at(70), &unsent);
         out.clear();
-        seq.on_timeout(at(100), &mut out);
-        assert_eq!(stores(&out), [(3, vec![2], 1)]);
+        seq.on_timeout(at(70) + LAG_RETRY, &mut out);
+        assert_eq!(stores(&out), [(3, vec![3], 2)]);
     }
 
     #[test]

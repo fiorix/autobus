@@ -2434,3 +2434,81 @@ async fn default_read_max_bytes_reads_and_follows_max_payload_and_max_headers_re
     handle.shutdown();
     task.await.expect("stopped");
 }
+
+#[tokio::test]
+async fn read_batch_coalesces_small_records_into_fewer_ws_frames() {
+    let backend = StubBackend::new(ClusterId([0x66; 16]), GenerationId([0x77; 16]));
+    let seed = NKeySeed::generate_user();
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    let client = Client::connect(ClientConfig {
+        servers: vec![url.clone()],
+        seed: seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(5),
+        verbose: false,
+    })
+    .await
+    .expect("connect");
+    let queue = QueueName::new("coalesce").expect("queue");
+    for i in 0..50u32 {
+        client
+            .publish(&ClientPublish {
+                queue: queue.clone(),
+                msg_id: None,
+                expected_generation: None,
+                min_dedup_ms: None,
+                headers: Vec::new(),
+                payload: Bytes::from(format!("rec-{i:04}")),
+            })
+            .await
+            .expect("publish");
+    }
+
+    let (mut ws, mut parser) = raw_ws_connect_and_auth(&url, &seed).await;
+    let mut req_wire = Vec::new();
+    req_wire.extend_from_slice(&encode_sub("_INBOX.coal", "1"));
+    req_wire.extend_from_slice(&encode_pub(
+        "$AB.API.READ.coalesce",
+        Some("_INBOX.coal"),
+        br#"{"batch":100}"#,
+    ));
+    ws.send(Message::Binary(Bytes::from(req_wire)))
+        .await
+        .expect("send read");
+
+    let mut ws_frames = 0usize;
+    let mut records = 0usize;
+    let mut saw_eob = false;
+    while !saw_eob {
+        let frame = ws.next().await.expect("ws frame").expect("ok");
+        let Message::Binary(data) = frame else {
+            continue;
+        };
+        ws_frames += 1;
+        parser.feed(&data);
+        while let Some(op) = parser.next_op().expect("parse") {
+            match op {
+                ServerOp::Hmsg { headers, .. } if headers.starts_with(b"NATS/1.0 204 EOB") => {
+                    saw_eob = true;
+                }
+                ServerOp::Hmsg { .. } => {
+                    records += 1;
+                }
+                ServerOp::Ping => {}
+                other => panic!("unexpected op {other:?}"),
+            }
+        }
+    }
+    assert_eq!(records, 50);
+    assert_eq!(
+        ws_frames, 1,
+        "50 small records plus EOB should coalesce into 1 WebSocket frame, got {ws_frames}"
+    );
+
+    client.close().await;
+    handle.shutdown();
+    task.await.expect("stopped");
+}

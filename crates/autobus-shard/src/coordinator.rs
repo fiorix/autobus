@@ -447,9 +447,9 @@ impl Coordinator {
     }
 
     /// Takes in what such a reply says and does nothing about it. Returns
-    /// whether there may be something to do, which [`on_timeout`] then does.
-    /// That goes through every shard, so whoever has many replies takes all of
-    /// them in first.
+    /// whether there may be something to do now, which [`on_timeout`] then
+    /// does, as it does what is due later. That goes through every shard, so
+    /// whoever has many replies takes all of them in first.
     ///
     /// [`on_timeout`]: Self::on_timeout
     pub fn take(&mut self, now: MonoTime, reply: Reply) -> bool {
@@ -471,13 +471,14 @@ impl Coordinator {
                 if !self.is_member(&fence) {
                     return false;
                 }
-                if let Some(recovery) = self.recoveries.get_mut(&fence.key) {
-                    recovery.first_receipt_at.get_or_insert(now);
-                    recovery
-                        .answers
-                        .entry(fence.member.node)
-                        .or_insert(SealAnswer { fence, tail: None });
-                }
+                let Some(recovery) = self.recoveries.get_mut(&fence.key) else {
+                    return false;
+                };
+                recovery.first_receipt_at.get_or_insert(now);
+                recovery
+                    .answers
+                    .entry(fence.member.node)
+                    .or_insert(SealAnswer { fence, tail: None });
             }
             Reply::Sealed(answer) => {
                 if !self.is_member(&answer.fence) {
@@ -485,26 +486,26 @@ impl Coordinator {
                 }
                 let node = answer.fence.member.node;
                 let overruled = Self::overruled(&self.view, &answer);
-                if let Some(recovery) = self.recoveries.get_mut(&answer.fence.key) {
-                    // Answers can overtake each other. A later boot has seen
-                    // the store since, and one that reported dirty never
-                    // becomes clean, nor has more again.
-                    let boot = answer.fence.answered_by.boot_slot;
-                    let is_before = |known: &TailReport| {
-                        let said = answer.tail.as_ref();
-                        said.is_some_and(|said| {
-                            !known.clean && (said.clean || known.has_less(said))
-                        })
-                    };
-                    let earlier = recovery.answers.get(&node).is_some_and(|known| {
-                        let by = known.fence.answered_by.boot_slot;
-                        boot < by || (boot == by && known.tail.as_ref().is_some_and(is_before))
-                    });
-                    if !overruled && !earlier {
-                        recovery.first_receipt_at.get_or_insert(now);
-                        recovery.answers.insert(node, answer);
-                    }
+                let Some(recovery) = self.recoveries.get_mut(&answer.fence.key) else {
+                    return false;
+                };
+                // Answers can overtake each other. A later boot has seen the
+                // store since, and one that reported dirty never becomes
+                // clean, nor has more again.
+                let boot = answer.fence.answered_by.boot_slot;
+                let is_before = |known: &TailReport| {
+                    let said = answer.tail.as_ref();
+                    said.is_some_and(|said| !known.clean && (said.clean || known.has_less(said)))
+                };
+                let earlier = recovery.answers.get(&node).is_some_and(|known| {
+                    let by = known.fence.answered_by.boot_slot;
+                    boot < by || (boot == by && known.tail.as_ref().is_some_and(is_before))
+                });
+                if overruled || earlier {
+                    return false;
                 }
+                recovery.first_receipt_at.get_or_insert(now);
+                recovery.answers.insert(node, answer);
             }
             Reply::SealBehind { member, .. } => {
                 let ours = self.view.epoch(member.key).is_some_and(|epoch| {
@@ -515,6 +516,7 @@ impl Coordinator {
                         .behind
                         .insert(member.replica.node, now + BEHIND_AGAIN);
                 }
+                return false;
             }
             Reply::StopBehind { key, sequencer, .. } => {
                 let ours = self
@@ -524,6 +526,7 @@ impl Coordinator {
                 if let Some(recovery) = self.recoveries.get_mut(&key).filter(|_| ours) {
                     recovery.stop_behind = Some(now + BEHIND_AGAIN);
                 }
+                return false;
             }
             Reply::Stopped {
                 key,

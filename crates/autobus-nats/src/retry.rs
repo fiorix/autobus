@@ -13,6 +13,17 @@ use crate::envelope::{
 /// briefly warming up cluster-wide.
 pub const FAST_READY_MAX_BACKOFF_MS: u64 = 200;
 
+/// Window from the first attempt of a record during which retry backoff stays
+/// capped at [`EARLY_MAX_BACKOFF_MS`], so brief shard handoffs finish promptly.
+pub const EARLY_RETRY_WINDOW_MS: u64 = 5_000;
+
+/// Maximum backoff delay in milliseconds between retries during the first
+/// [`EARLY_RETRY_WINDOW_MS`] milliseconds of a record.
+pub const EARLY_MAX_BACKOFF_MS: u64 = 250;
+
+/// Default maximum backoff delay in milliseconds after [`EARLY_RETRY_WINDOW_MS`].
+pub const DEFAULT_MAX_BACKOFF_MS: u64 = 1_000;
+
 /// Returns whether `reason` indicates a brief cluster-wide shard transition to
 /// ready (`recovery_in_progress` or `id_not_ready`) that should stay on the
 /// current node with capped short backoff.
@@ -75,8 +86,9 @@ pub struct RetryPolicy {
 }
 
 impl RetryPolicy {
-    /// Default backoff settings (`base = 50 ms`, `max = 2_000 ms`) with a
-    /// transit margin up to 250 ms (capped at one quarter of `min_dedup_ms`).
+    /// Default backoff settings (`base = 50 ms`, `max = 250 ms` during the
+    /// first 5 s and `1_000 ms` after) with a transit margin up to 250 ms
+    /// (capped at one quarter of `min_dedup_ms`).
     pub fn new(
         retry_timeout_ms: u64,
         min_dedup_ms: Option<u64>,
@@ -90,7 +102,7 @@ impl RetryPolicy {
             has_msg_id,
             allow_dedup_refresh,
             base_backoff_ms: 50,
-            max_backoff_ms: 2_000,
+            max_backoff_ms: DEFAULT_MAX_BACKOFF_MS,
             transit_margin_ms,
         }
     }
@@ -255,7 +267,7 @@ impl PublishRetryState {
         if elapsed_ms >= self.policy.retry_timeout_ms {
             return RetryAction::ExhaustedTransient;
         }
-        let delay = self.compute_backoff(jitter_permille, max_backoff_ms);
+        let delay = self.compute_backoff(elapsed_ms, jitter_permille, max_backoff_ms);
         let remaining = self.policy.retry_timeout_ms.saturating_sub(elapsed_ms);
         let clamped = delay.min(remaining);
         if clamped == 0 && remaining == 0 {
@@ -284,20 +296,25 @@ impl PublishRetryState {
         if elapsed_ms >= safe_deadline {
             return RetryAction::Ambiguous;
         }
-        let delay = self.compute_backoff(jitter_permille, max_backoff_ms);
+        let delay = self.compute_backoff(elapsed_ms, jitter_permille, max_backoff_ms);
         if elapsed_ms.saturating_add(delay) >= safe_deadline {
             return RetryAction::Ambiguous;
         }
         RetryAction::RetryAfterMs(delay)
     }
 
-    fn compute_backoff(&self, jitter_permille: u64, max_backoff_ms: u64) -> u64 {
+    fn compute_backoff(&self, elapsed_ms: u64, jitter_permille: u64, max_backoff_ms: u64) -> u64 {
+        let effective_max = if elapsed_ms < EARLY_RETRY_WINDOW_MS {
+            max_backoff_ms.min(EARLY_MAX_BACKOFF_MS)
+        } else {
+            max_backoff_ms
+        };
         let shift = self.attempts.saturating_sub(1).min(10);
         let exp = self
             .policy
             .base_backoff_ms
             .saturating_mul(1u64 << shift)
-            .min(max_backoff_ms);
+            .min(effective_max);
         // Full jitter in [exp/2, exp].
         let half = exp / 2;
         let frac = jitter_permille.min(1000);
@@ -445,19 +462,50 @@ mod tests {
             RetryAction::ExhaustedTransient
         );
 
-        // Other retryable refusals and lost connections keep the full 2000 ms cap.
+        // Other retryable refusals and lost connections cap at 250 ms during
+        // the first 5 s and 1000 ms after that.
         let mut other =
             PublishRetryState::new(RetryPolicy::new(30_000, Some(120_000), true, false));
-        for _ in 0..6 {
-            let _ = other.on_failure(&unavail, 100, 1000);
+        let early_row = [50, 100, 200, 250, 250, 250];
+        for (i, want_max) in early_row.into_iter().enumerate() {
+            assert_eq!(
+                other.on_failure(&unavail, 100, 1000),
+                RetryAction::RetryAfterMs(want_max),
+                "early attempt {}",
+                i + 1
+            );
         }
         assert_eq!(
-            other.on_failure(&unavail, 100, 1000),
-            RetryAction::RetryAfterMs(2_000)
+            other.on_failure(&unavail, 4_999, 1000),
+            RetryAction::RetryAfterMs(250)
         );
         assert_eq!(
-            other.on_failure(&AttemptOutcome::TransportUncertain, 100, 1000),
-            RetryAction::RetryAfterMs(2_000)
+            other.on_failure(&unavail, 4_999, 0),
+            RetryAction::RetryAfterMs(125)
         );
+        assert_eq!(
+            other.on_failure(&unavail, 5_000, 1000),
+            RetryAction::RetryAfterMs(1_000)
+        );
+        assert_eq!(
+            other.on_failure(&AttemptOutcome::TransportUncertain, 5_000, 1000),
+            RetryAction::RetryAfterMs(1_000)
+        );
+        assert_eq!(
+            other.on_failure(&AttemptOutcome::TransportUncertain, 5_000, 0),
+            RetryAction::RetryAfterMs(500)
+        );
+
+        // A record whose retries all begin after 5 s still doubles 50..1000.
+        let mut late = PublishRetryState::new(RetryPolicy::new(30_000, Some(120_000), true, false));
+        let late_row = [50, 100, 200, 400, 800, 1_000, 1_000];
+        for (i, want_max) in late_row.into_iter().enumerate() {
+            assert_eq!(
+                late.on_failure(&unavail, 5_000, 1000),
+                RetryAction::RetryAfterMs(want_max),
+                "late attempt {}",
+                i + 1
+            );
+        }
     }
 }

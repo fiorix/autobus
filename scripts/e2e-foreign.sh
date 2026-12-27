@@ -543,9 +543,10 @@ run_part_1() {
     echo "   part 1 passed in ${p1_s}s (SIGTERM node 1, SIGKILL node $kill_node, all 3 nodes match autobus read)"
 }
 
-# One-shot RFC 6455 unmasked-frame TCP proxy that drops the first server->client
-# binary frame carrying `NATS/1.0 204 EOB` and closes the socket, then forwards
-# subsequent connections normally.
+# One-shot RFC 6455 unmasked-frame TCP proxy that forwards every NATS operation
+# preceding the first `NATS/1.0 204 EOB` (even when coalesced into the same
+# binary WebSocket frame), then drops that EOB and closes the socket. Subsequent
+# connections forward untouched.
 start_drop_eob_proxy() {
     proxy_port=$((BASE + 15))
     target_port=$((BASE + 1))
@@ -566,11 +567,50 @@ srv.listen(16)
 
 dropped_once = False
 
+def encode_ws_binary(payload):
+    n = len(payload)
+    if n <= 125:
+        hdr = bytes([0x82, n])
+    elif n <= 65535:
+        hdr = struct.pack("!BBH", 0x82, 126, n)
+    else:
+        hdr = struct.pack("!BBQ", 0x82, 127, n)
+    return hdr + payload
+
+def parse_nats_ops(buf):
+    ops = []
+    pos = 0
+    while True:
+        crlf = buf.find(b"\r\n", pos)
+        if crlf == -1:
+            break
+        line = buf[pos:crlf]
+        parts = line.split()
+        verb = parts[0].upper() if parts else b""
+        if verb in (b"MSG", b"HMSG"):
+            total_len = int(parts[-1])
+            end = crlf + 2 + total_len + 2
+            if end > len(buf):
+                break
+            is_eob = False
+            if verb == b"HMSG":
+                hdr_len = int(parts[-2])
+                hdrs = buf[crlf + 2 : crlf + 2 + hdr_len]
+                is_eob = b"NATS/1.0 204 EOB" in hdrs
+            ops.append((buf[pos:end], is_eob))
+            pos = end
+        else:
+            end = crlf + 2
+            ops.append((buf[pos:end], False))
+            pos = end
+    return ops, buf[pos:]
+
 def handle_conn(cli):
     global dropped_once
     up = socket.create_connection(("127.0.0.1", target_port), timeout=5)
     try:
         up_buf = b""
+        nats_buf = b""
         upgraded = False
         while True:
             rlist, _, _ = select.select([cli, up], [], [], 30)
@@ -600,6 +640,7 @@ def handle_conn(cli):
                 if upgraded and not dropped_once:
                     while len(up_buf) >= 2:
                         b0, b1 = up_buf[0], up_buf[1]
+                        opcode = b0 & 0x0F
                         masked = (b1 & 0x80) != 0
                         plen = b1 & 0x7F
                         off = 2
@@ -620,12 +661,23 @@ def handle_conn(cli):
                         frame = up_buf[:off + plen]
                         payload = up_buf[off:off + plen]
                         up_buf = up_buf[off + plen:]
-                        if b"NATS/1.0 204 EOB" in payload:
-                            dropped_once = True
-                            with open(log_path, "a", encoding="utf-8") as f:
-                                f.write("dropped_eob\n")
-                            return
-                        cli.sendall(frame)
+                        if opcode != 0x2:
+                            cli.sendall(frame)
+                            continue
+                        nats_buf += payload
+                        ops, nats_buf = parse_nats_ops(nats_buf)
+                        out = bytearray()
+                        for op_bytes, is_eob in ops:
+                            if is_eob:
+                                if out:
+                                    cli.sendall(encode_ws_binary(bytes(out)))
+                                dropped_once = True
+                                with open(log_path, "a", encoding="utf-8") as f:
+                                    f.write("dropped_eob\n")
+                                return
+                            out.extend(op_bytes)
+                        if out:
+                            cli.sendall(encode_ws_binary(bytes(out)))
                 elif upgraded and up_buf:
                     cli.sendall(up_buf)
                     up_buf = b""
