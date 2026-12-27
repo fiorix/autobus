@@ -83,7 +83,8 @@ impl Threaded {
             .spawn(move || {
                 for chunk in waste.into_iter().flatten() {
                     let bytes = chunk.bytes;
-                    drop(chunk);
+                    // It is gone after this, whatever its memory says to that.
+                    let _freed = catch_unwind(AssertUnwindSafe(|| drop(chunk)));
                     left.fetch_sub(bytes, Ordering::Relaxed);
                 }
             })?;
@@ -215,7 +216,11 @@ impl Driver for Threaded {
         }
         self.unfreed.fetch_add(bytes, Ordering::Relaxed);
         let freer = self.freer.as_ref().expect("owned until drop");
-        freer.send(chunks).expect("it runs until the sender closes");
+        if freer.send(chunks).is_err() {
+            // The thread is gone, and all that it was given went with it. These
+            // are free by now as well.
+            self.unfreed.store(0, Ordering::Relaxed);
+        }
     }
     fn unfreed(&self) -> usize {
         self.unfreed.load(Ordering::Relaxed)

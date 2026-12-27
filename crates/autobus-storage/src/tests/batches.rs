@@ -387,3 +387,107 @@ fn whoever_appends_frees_records_only_if_too_many_wait_for_it() {
     let rest: Vec<_> = names.try_iter().collect();
     assert_eq!(rest, [theirs.clone(), theirs]);
 }
+
+// Something that panics when it is freed. The last one does so once more, where
+// nobody is prepared for it.
+struct Broken {
+    is_last: bool,
+}
+
+struct Last;
+
+impl AsRef<[u8]> for Broken {
+    fn as_ref(&self) -> &[u8] {
+        b"broken"
+    }
+}
+
+impl Drop for Broken {
+    fn drop(&mut self) {
+        match self.is_last {
+            true => std::panic::panic_any(Last),
+            false => panic!("not freed"),
+        }
+    }
+}
+
+impl Drop for Last {
+    fn drop(&mut self) {
+        panic!("nobody frees after this");
+    }
+}
+
+#[test]
+fn a_store_goes_on_if_the_thread_that_frees_panics_or_is_gone() {
+    let d = Memory::default();
+    drop(d.open(config()).unwrap());
+    let (freed, names) = mpsc::channel();
+    let chunk = |payload| {
+        let fields = RecordFields {
+            position: record(1).position(),
+            queue: record(1).queue().clone(),
+            timestamp_ms: 1,
+            headers: Bytes::new(),
+            payload,
+            msg_id: None,
+        };
+        let records = vec![(member().key, Record::new(fields))];
+        Chunk { records, bytes: 9 }
+    };
+    // Tells who frees it.
+    let sound = || chunk(Bytes::from_owner(Stuck(mpsc::channel().1, freed.clone())));
+    let broken = |is_last| chunk(Bytes::from_owner(Broken { is_last }));
+    let next = || names.recv_timeout(Duration::from_secs(5)).unwrap();
+    let theirs = Some("autobus-free".to_owned());
+    let device = crate::io::Device(Arc::new(d));
+    let mut s = Store::open(device, config(), None, |writer| {
+        let waker = Waker::noop().clone();
+        let mut driver = crate::threaded::Threaded::new(writer, waker)?;
+        driver.free(vec![broken(false), sound()]);
+        assert_eq!(next(), theirs, "it goes on with the next one");
+        driver.free(vec![sound()]);
+        assert_eq!(next(), theirs);
+        let begun = std::time::Instant::now();
+        while driver.unfreed() > 0 {
+            assert!(begun.elapsed() < Duration::from_secs(5), "it still counts");
+        }
+
+        driver.free(vec![broken(true), sound()]);
+        assert_eq!(next(), theirs, "it goes with the thread");
+        loop {
+            driver.free(vec![sound()]);
+            if next() != theirs {
+                break;
+            }
+            let waited = begun.elapsed();
+            assert!(waited < Duration::from_secs(5), "it is still there");
+        }
+        assert_eq!(driver.unfreed(), 0);
+        Ok(Box::new(driver))
+    })
+    .unwrap();
+    let begun = std::time::Instant::now();
+    for op in [
+        StoreOp::BeginBoot(boot(1)),
+        append(1, 2),
+        StoreOp::Flush,
+        append(3, 4),
+        StoreOp::Flush,
+    ] {
+        let Started::Pending(ticket) = s.submit(op, NOW).unwrap() else {
+            continue;
+        };
+        let is_done = |event| match event {
+            StoreEvent::Complete { ticket: of, result } if of == ticket => {
+                result.unwrap();
+                true
+            }
+            _ => false,
+        };
+        while !std::iter::from_fn(|| s.poll()).any(is_done) {
+            assert!(begun.elapsed() < Duration::from_secs(5), "it never came");
+        }
+    }
+    let recent = numbers::shown(&s, "memory_bytes{pool=\"recent\"}");
+    assert_eq!(recent, 0.0);
+}

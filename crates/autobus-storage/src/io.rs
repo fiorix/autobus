@@ -55,18 +55,18 @@ impl AlignedBuf {
             return Err(invalid("invalid direct IO size or alignment"));
         }
         let size = Self::allocated(len, align);
-        self.len = 0;
+        (self.start, self.len) = (0, 0);
         self.bytes.clear();
         self.bytes.try_reserve_exact(size).map_err(Error::other)?;
         let at = self.bytes.as_ptr().addr();
-        self.start = at.wrapping_neg() & (align - 1);
-        self.bytes.resize(self.start, 0);
+        let start = at.wrapping_neg() & (align - 1);
+        self.bytes.resize(start, 0);
         write(&mut self.bytes);
         // With more than it has room for it would be somewhere else now.
-        if self.bytes.len() != self.start + len || self.bytes.as_ptr().addr() != at {
+        if self.bytes.len() != start + len || self.bytes.as_ptr().addr() != at {
             return Err(invalid("not as many bytes as were announced"));
         }
-        self.len = len;
+        (self.start, self.len) = (start, len);
         Ok(())
     }
 

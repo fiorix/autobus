@@ -423,6 +423,26 @@ fn encoded(address: Address, stamp: Option<Stamp>) -> block::Encoded {
     encode(home(), address, 0, &records, &commits, stamp, 4_096)
 }
 
+#[test]
+fn a_block_that_is_longer_than_it_says_is_not_cut_off() {
+    let records = (1..=END).map(|n| (member_of(1).key, record_of(1, n, 300)));
+    let records: Vec<_> = records.collect();
+    let commits = [(member_of(1).key, off(0))].into();
+    let mut block = block::lay_out(home(), address(), 0, &records, &commits, None, 4_096);
+    // There is room for all of it, so nothing has to move.
+    let mut buf = AlignedBuf::new(16 * 4_096, 4_096).unwrap();
+    let len = block.len();
+    assert!(len > 4_096);
+    let write = |buf: &mut AlignedBuf, block: &block::Layout<'_>| {
+        buf.refill(block.len(), 4_096, |out| block.write(out))
+    };
+    write(&mut buf, &block).unwrap();
+    assert_eq!(buf.len(), len);
+    block.header.address.len = 4_096;
+    assert!(write(&mut buf, &block).is_err());
+    assert!(buf.is_empty());
+}
+
 impl Laid {
     fn new(stamp: Option<Stamp>, change: impl FnOnce(&mut Listed)) -> Self {
         let d = Memory::default();
