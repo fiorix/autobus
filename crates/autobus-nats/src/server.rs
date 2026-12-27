@@ -4136,7 +4136,7 @@ async fn handle_api_node_promote<B: Backend>(
         Ok(Ok(Applied::Promote { voters })) => serde_json::to_vec(&NodePromoteResponse {
             dry_run,
             expect: expect.0,
-            voters: voters.into_iter().map(|r| r.0).collect(),
+            voter_replicas: voters.into_iter().map(|r| r.0).collect(),
         })
         .expect("NodePromoteResponse serialization cannot fail"),
         Ok(Ok(other)) => ErrorEnvelope::internal(format!(
@@ -4176,7 +4176,7 @@ async fn handle_api_node_demote<B: Backend>(
             dry_run,
             node: node.0,
             expect: expect.0,
-            voters: voters.into_iter().map(|r| r.0).collect(),
+            voter_replicas: voters.into_iter().map(|r| r.0).collect(),
         })
         .expect("NodeDemoteResponse serialization cannot fail"),
         Ok(Ok(other)) => {
@@ -4193,7 +4193,7 @@ async fn handle_api_cluster_cancel_voters<B: Backend>(
     backend: Arc<B>,
     req: ClusterCancelVotersRequest,
 ) -> Vec<u8> {
-    let requested = match req.requested {
+    let requested = match req.requested_slot {
         Some(slot) => Slot(slot),
         None => match fresh_authorized_view(
             &*backend,
@@ -4219,7 +4219,7 @@ async fn handle_api_cluster_cancel_voters<B: Backend>(
     match run_admin_command(&*backend, caller, cmd, dry_run).await {
         Ok(Ok(Applied::CancelVoters)) => serde_json::to_vec(&ClusterCancelVotersResponse {
             dry_run,
-            requested: requested.0,
+            requested_slot: requested.0,
         })
         .expect("ClusterCancelVotersResponse serialization cannot fail"),
         Ok(Ok(other)) => ErrorEnvelope::internal(format!(

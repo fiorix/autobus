@@ -31,14 +31,14 @@ ClusterSettingsInfo: replication retention_ms dedup_window_ms liveness_interval_
     recovery_takeover_timeout_ms fresh_dial_interval_ms lag_reply_budget_ms
     seal_clean_wait_ms max_planned_moves max_stalled_moves unrecovered_write_cap_bytes
     unrecovered_write_cap_age_ms
-ConcernInfo: kind forceable description left need now now_ms shards for_ms
+ConcernInfo: kind forceable description left need current current_ms shards for_ms
     uncompared_nodes lacking_nodes
 MovesInfo: waiting running stalled unresolved blocked may_start has_place
-VoterChangeInfo: requested_slot voters effective_slot cancelled
+VoterChangeInfo: requested_slot voter_replicas effective_slot cancelled
 RebalanceInfo: running started_slot next_shard checked_shards total_shards
 ClusterInfoResponse: cluster_id cluster_version active_generation generations
     applied_slot registry_time_ms tick_seq shard_count max_payload max_dedup_window_ms
-    configured_slot elected_slot voters voter_nodes voter_change settings moves
+    configured_slot elected_slot voter_replicas voter_nodes voter_change settings moves
     rebalance node_count active_tokens admins_only
 ConfigSetRequest: expect force dry_run replication retention_ms dedup_window_ms
     liveness_interval_ms tick_interval_ms node_timeout_ms store_timeout_ms
@@ -70,11 +70,11 @@ NodeUnblockResponse: dry_run node expect changed_slot
 NodeRemoveRequest: node expect force dry_run
 NodeRemoveResponse: dry_run node expect changed_slot
 NodePromoteRequest: nodes expect dry_run
-NodePromoteResponse: dry_run expect voters
+NodePromoteResponse: dry_run expect voter_replicas
 NodeDemoteRequest: node expect dry_run
-NodeDemoteResponse: dry_run node expect voters
-ClusterCancelVotersRequest: requested dry_run
-ClusterCancelVotersResponse: dry_run requested
+NodeDemoteResponse: dry_run node expect voter_replicas
+ClusterCancelVotersRequest: requested_slot dry_run
+ClusterCancelVotersResponse: dry_run requested_slot
 ClusterAdmitClientsRequest: generation dry_run
 ClusterAdmitClientsResponse: dry_run generation
 ClusterUpgradeFinalizeRequest: dry_run
@@ -97,7 +97,7 @@ ShardListRequest: after limit stalled
 WriteCapInfo: since_ms used_bytes
 IdHoldInfo: since_slot base_ms window_ms
 ShardSummary: shard current_generation current_epoch phase sequencer replicas
-    retained_epochs unresolved_count high_water trim store_gate write_cap id_hold
+    retained_epochs unresolved_count highest_epoch trim store_gate write_cap id_hold
     id_ready stalled has_to_move move_waiting_for oldest_unresolved_age_ms blocked_on
     loss_ranges_count forced_loss_count abandoned_epochs receipt_count retained_bytes
     retained_bytes_lower_bound reported_bytes oldest_unresolved_stop_kind
@@ -137,20 +137,20 @@ AbandonedInfo: slot banned operator_key reason
 EpochInfo: generation shard epoch phase sequencer replicas dedup_window_ms created_slot
     floor superseded_slot last_transition_ms fenced committed_prefix durable
     durable_prefix repair_from repair_ranges unheld_repair_ranges
-    unheld_search_remaining_s unheld_down_nodes stopped recovered_slot decision
+    unheld_search_remaining_ms unheld_down_nodes stopped recovered_slot decision
     locations lacking blocked_on member_evidence reported_bytes stop_evidence
     final_commit receipts forced_losses abandoned
 OldestMarkInfo: through since_ms age_ms eligible_at_ms
 TrimBlockingEpochInfo: generation epoch phase
 TrimHoldInfo: reason retention_ms trim_after_ms oldest_mark blocking_epoch
 ShardInfoResponse: applied_slot registry_time_ms shard current_generation current_epoch
-    high_water trim earlier_trims trim_ms trim_hold store_gate write_cap id_hold
+    highest_epoch trim earlier_trims trim_ms trim_hold store_gate write_cap id_hold
     id_ready stalled has_to_move move_waiting_for epochs
 QueueInfoRequest: after
 QueueInfoResponse: queue first last records uncounted after
 QueueListRequest: after limit
 QueueEntryInfo: queue first last records
-QueueListResponse: queues next_after uncounted
+QueueListResponse: queues next_cursor uncounted
 PublishReply: stream seq cursor duplicate
 OldNodeInfo: node_id max_cluster_version
 ErrorBody: code err_code description retryable reason required_bytes end losses

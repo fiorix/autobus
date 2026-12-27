@@ -815,52 +815,6 @@ struct NodeInfoJsonOutput {
     replica_shards: usize,
 }
 
-#[derive(Serialize)]
-struct UpgradeNodeJsonOutput {
-    node: u64,
-    state: String,
-    up: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    binary_version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_cluster_version: Option<u32>,
-    counts: bool,
-    blocking: bool,
-}
-
-#[derive(Serialize)]
-struct ClusterUpgradeFinalizeJsonOutput {
-    dry_run: bool,
-    current_version: u32,
-    target_version: u32,
-    changed: bool,
-    nodes: Vec<UpgradeNodeJsonOutput>,
-}
-
-impl From<&ClusterUpgradeFinalizeResponse> for ClusterUpgradeFinalizeJsonOutput {
-    fn from(resp: &ClusterUpgradeFinalizeResponse) -> Self {
-        Self {
-            dry_run: resp.dry_run,
-            current_version: resp.current_version,
-            target_version: resp.target_version,
-            changed: resp.changed,
-            nodes: resp
-                .nodes
-                .iter()
-                .map(|n| UpgradeNodeJsonOutput {
-                    node: n.node_id,
-                    state: n.state.clone(),
-                    up: n.up,
-                    binary_version: n.binary_version.clone(),
-                    max_cluster_version: n.max_cluster_version,
-                    counts: n.counts,
-                    blocking: n.blocking,
-                })
-                .collect(),
-        }
-    }
-}
-
 /// Runs `autobus info` and returns the process exit code.
 pub async fn run_info(global: &GlobalOpts, _args: InfoArgs) -> u8 {
     let (mut client, op_timeout) = match connect_admin_client(global, "info").await {
@@ -1127,8 +1081,7 @@ async fn run_cluster_upgrade_finalize(global: &GlobalOpts, args: ClusterUpgradeF
 
     let write_code = write_stdout("cluster upgrade-finalize", |out| {
         if global.json {
-            let payload = ClusterUpgradeFinalizeJsonOutput::from(&resp);
-            write_json_line(out, &payload)
+            write_json_line(out, &resp)
         } else {
             write_cluster_upgrade_finalize_text(out, &resp)
         }
@@ -1243,7 +1196,7 @@ async fn run_cluster_cancel_voters(global: &GlobalOpts, args: ClusterCancelVoter
         Err(code) => return code,
     };
 
-    // Read pending voter change slot once and pin it as `requested` across all retries.
+    // Read pending voter change slot once and pin it as `requested_slot` across all retries.
     // If no voter change is pending, report that directly without asking the registry.
     let info =
         match fetch_cluster_info(&mut client, global, "cluster cancel-voters", op_timeout).await {
@@ -1259,7 +1212,7 @@ async fn run_cluster_cancel_voters(global: &GlobalOpts, args: ClusterCancelVoter
         return EXIT_ERR;
     };
     let req = ClusterCancelVotersRequest {
-        requested: Some(change.requested_slot),
+        requested_slot: Some(change.requested_slot),
         dry_run: args.dry_run,
     };
 
@@ -2312,6 +2265,7 @@ fn write_shard_confirm_stop_text(
 }
 
 const FORCE_END_PLAN_VERSION: u32 = 1;
+const PLAN_STATUS_FAILED: &str = "failed";
 
 #[derive(Deserialize)]
 struct ForceEndPlanVersion {
@@ -2448,12 +2402,6 @@ fn validate_force_end_plan_file(plan: &ForceEndPlanFile) -> Result<ValidatedForc
             .map_err(|_| format!("excluded[{idx}]: invalid generation {:?}", ex.generation))?;
         if Epoch::new(ex.epoch).is_none() {
             return Err(format!("excluded[{idx}]: invalid epoch {}", ex.epoch));
-        }
-        if !matches!(
-            ex.phase.as_str(),
-            "closing" | "fenced" | "decided" | "recovered"
-        ) {
-            return Err(format!("excluded[{idx}]: invalid phase {:?}", ex.phase));
         }
         excluded_keys.insert((ex_gen, ex.shard, ex.epoch));
     }
@@ -3620,7 +3568,7 @@ async fn run_shard_force_end_plan_apply(global: &GlobalOpts, args: ShardForceEnd
                         epoch: entry.epoch,
                         expected_state: entry.expected_state.clone(),
                         decision_version: entry.decision_version,
-                        status: "failed".to_owned(),
+                        status: PLAN_STATUS_FAILED.to_owned(),
                         resulting_phase: None,
                         resulting_version: None,
                         detail: env.error.description,
@@ -3636,7 +3584,7 @@ async fn run_shard_force_end_plan_apply(global: &GlobalOpts, args: ShardForceEnd
                         epoch: entry.epoch,
                         expected_state: entry.expected_state.clone(),
                         decision_version: entry.decision_version,
-                        status: "failed".to_owned(),
+                        status: PLAN_STATUS_FAILED.to_owned(),
                         resulting_phase: None,
                         resulting_version: None,
                         detail: msg,
@@ -3669,7 +3617,7 @@ async fn run_shard_force_end_plan_apply(global: &GlobalOpts, args: ShardForceEnd
                         epoch: entry.epoch,
                         expected_state: entry.expected_state.clone(),
                         decision_version: entry.decision_version,
-                        status: "failed".to_owned(),
+                        status: PLAN_STATUS_FAILED.to_owned(),
                         resulting_phase: None,
                         resulting_version: None,
                         detail: env.error.description,
@@ -3685,7 +3633,7 @@ async fn run_shard_force_end_plan_apply(global: &GlobalOpts, args: ShardForceEnd
                         epoch: entry.epoch,
                         expected_state: entry.expected_state.clone(),
                         decision_version: entry.decision_version,
-                        status: "failed".to_owned(),
+                        status: PLAN_STATUS_FAILED.to_owned(),
                         resulting_phase: None,
                         resulting_version: None,
                         detail: env.error.description,
@@ -3714,7 +3662,7 @@ async fn run_shard_force_end_plan_apply(global: &GlobalOpts, args: ShardForceEnd
                         epoch: entry.epoch,
                         expected_state: entry.expected_state.clone(),
                         decision_version: entry.decision_version,
-                        status: "failed".to_owned(),
+                        status: PLAN_STATUS_FAILED.to_owned(),
                         resulting_phase: None,
                         resulting_version: None,
                         detail: err.to_string(),
@@ -3730,7 +3678,7 @@ async fn run_shard_force_end_plan_apply(global: &GlobalOpts, args: ShardForceEnd
                         epoch: entry.epoch,
                         expected_state: entry.expected_state.clone(),
                         decision_version: entry.decision_version,
-                        status: "failed".to_owned(),
+                        status: PLAN_STATUS_FAILED.to_owned(),
                         resulting_phase: None,
                         resulting_version: None,
                         detail: err.to_string(),
@@ -4284,7 +4232,7 @@ async fn run_queue_list(global: &GlobalOpts, _args: QueueListArgs) -> u8 {
 
         max_uncounted = max_uncounted.max(page.uncounted);
         all_queues.extend(page.queues);
-        let Some(next) = page.next_after else {
+        let Some(next) = page.next_cursor else {
             break;
         };
         if QueueName::new(&next).is_err()
@@ -4304,7 +4252,7 @@ async fn run_queue_list(global: &GlobalOpts, _args: QueueListArgs) -> u8 {
 
     let combined = QueueListResponse {
         queues: all_queues,
-        next_after: None,
+        next_cursor: None,
         uncounted: max_uncounted,
     };
     let code = write_stdout("queue list", |out| {
@@ -5816,12 +5764,12 @@ fn write_node_promote_text(out: &mut impl Write, resp: &NodePromoteResponse) -> 
         writeln!(out, "dry run: nothing was changed")?;
         writeln!(
             out,
-            "voters would become: {} (expect_slot={})",
-            join_u32(&resp.voters),
+            "voter_replicas would become: {} (expect_slot={})",
+            join_u32(&resp.voter_replicas),
             resp.expect
         )
     } else {
-        writeln!(out, "voters: {}", join_u32(&resp.voters))
+        writeln!(out, "voter_replicas: {}", join_u32(&resp.voter_replicas))
     }
 }
 
@@ -5830,17 +5778,17 @@ fn write_node_demote_text(out: &mut impl Write, resp: &NodeDemoteResponse) -> io
         writeln!(out, "dry run: nothing was changed")?;
         writeln!(
             out,
-            "node {} would be demoted; voters would become: {} (expect_slot={})",
+            "node {} would be demoted; voter_replicas would become: {} (expect_slot={})",
             resp.node,
-            join_u32(&resp.voters),
+            join_u32(&resp.voter_replicas),
             resp.expect
         )
     } else {
         writeln!(
             out,
-            "node {} demotion recorded; voters: {} (expect_slot={})",
+            "node {} demotion recorded; voter_replicas: {} (expect_slot={})",
             resp.node,
-            join_u32(&resp.voters),
+            join_u32(&resp.voter_replicas),
             resp.expect
         )
     }
@@ -5855,10 +5803,14 @@ fn write_cluster_cancel_voters_text(
         writeln!(
             out,
             "pending voter change at slot {} would be cancelled",
-            resp.requested
+            resp.requested_slot
         )
     } else {
-        writeln!(out, "voter change at slot {} cancelled", resp.requested)
+        writeln!(
+            out,
+            "voter change at slot {} cancelled",
+            resp.requested_slot
+        )
     }
 }
 
@@ -6058,19 +6010,19 @@ fn write_cluster_info_text(out: &mut impl Write, info: &ClusterInfoResponse) -> 
     writeln!(out, "max_dedup_window_ms: {}", info.max_dedup_window_ms)?;
     writeln!(out, "configured_slot: {}", info.configured_slot)?;
     writeln!(out, "elected_slot: {}", info.elected_slot)?;
-    writeln!(out, "voters: {}", join_u32(&info.voters))?;
+    writeln!(out, "voter_replicas: {}", join_u32(&info.voter_replicas))?;
     if !info.voter_nodes.is_empty() {
         writeln!(out, "voter_nodes: {}", join_u64(&info.voter_nodes))?;
     }
     if let Some(change) = &info.voter_change {
         write!(
             out,
-            "voter_change: requested={} effective={} target=[{}]",
+            "voter_change: requested_slot={} effective={} voter_replicas=[{}]",
             change.requested_slot,
             change
                 .effective_slot
                 .map_or_else(|| "-".to_owned(), |s| s.to_string()),
-            join_u32(&change.voters)
+            join_u32(&change.voter_replicas)
         )?;
         if change.cancelled {
             write!(out, " cancelled=true")?;
@@ -6415,8 +6367,8 @@ fn write_shard_info_text(out: &mut impl Write, info: &ShardInfoResponse) -> io::
     )?;
     writeln!(
         out,
-        "high_water: {}",
-        info.high_water
+        "highest_epoch: {}",
+        info.highest_epoch
             .map_or_else(|| "-".to_owned(), |e| e.to_string())
     )?;
     match (&info.trim, info.trim_ms) {
@@ -6611,12 +6563,12 @@ fn write_shard_info_text(out: &mut impl Write, info: &ShardInfoResponse) -> io::
                 .iter()
                 .map(|r| format!("{}:{}", r.first, r.last))
                 .collect();
-            if let Some(remaining_s) = ep.unheld_search_remaining_s {
+            if let Some(remaining_ms) = ep.unheld_search_remaining_ms {
                 writeln!(
                     out,
                     "  no_holder_on_record: {} (recovery is still looking for a copy, try again after {} s)",
                     ranges.join(","),
-                    remaining_s
+                    remaining_ms.div_ceil(1_000)
                 )?;
             } else {
                 writeln!(
@@ -7839,7 +7791,7 @@ mod tests {
             shard: 1,
             current_generation: None,
             current_epoch: None,
-            high_water: Some(2),
+            highest_epoch: Some(2),
             trim: None,
             earlier_trims: Vec::new(),
             trim_ms: None,
@@ -7870,7 +7822,7 @@ mod tests {
                 repair_from: 0,
                 repair_ranges: vec![OffsetRangeInfo { first: 1, last: 7 }],
                 unheld_repair_ranges: vec![OffsetRangeInfo { first: 5, last: 5 }],
-                unheld_search_remaining_s: Some(5),
+                unheld_search_remaining_ms: Some(5_000),
                 unheld_down_nodes: vec![3],
                 stopped: true,
                 recovered_slot: None,
@@ -7917,7 +7869,7 @@ mod tests {
         // Once the wait has elapsed, shard info prints the force-end command and
         // names any down member that may still come back with the record.
         let mut ready_info = info;
-        ready_info.epochs[0].unheld_search_remaining_s = None;
+        ready_info.epochs[0].unheld_search_remaining_ms = None;
         let mut info_buf = Vec::new();
         write_shard_info_text(&mut info_buf, &ready_info).expect("shard info text");
         let info_text = String::from_utf8(info_buf).expect("utf8");
@@ -7970,7 +7922,7 @@ mod tests {
                 replicas: Vec::new(),
                 retained_epochs: 2,
                 unresolved_count: 1,
-                high_water: Some(2),
+                highest_epoch: Some(2),
                 trim: None,
                 store_gate: None,
                 write_cap: None,
@@ -8016,7 +7968,7 @@ mod tests {
             shard: 0,
             current_generation: Some(gen_id.clone()),
             current_epoch: Some(1),
-            high_water: Some(1),
+            highest_epoch: Some(1),
             trim: Some(format!("{gen_id}:1:5")),
             earlier_trims: Vec::new(),
             trim_ms: Some(8_000),
@@ -8053,7 +8005,7 @@ mod tests {
                 repair_from: 40,
                 repair_ranges: Vec::new(),
                 unheld_repair_ranges: Vec::new(),
-                unheld_search_remaining_s: None,
+                unheld_search_remaining_ms: None,
                 unheld_down_nodes: Vec::new(),
                 stopped: false,
                 recovered_slot: None,
@@ -8393,11 +8345,11 @@ mod tests {
             max_dedup_window_ms: 120_000,
             configured_slot: 40,
             elected_slot: 30,
-            voters: vec![1, 2, 3],
+            voter_replicas: vec![1, 2, 3],
             voter_nodes: vec![1, 2, 3],
             voter_change: Some(VoterChangeInfo {
                 requested_slot: 48,
-                voters: vec![1, 2, 3, 4],
+                voter_replicas: vec![1, 2, 3, 4],
                 effective_slot: None,
                 cancelled: true,
             }),
@@ -8421,7 +8373,7 @@ mod tests {
         let info_text = String::from_utf8(buf).expect("utf8");
         assert!(
             info_text.contains(
-                "voter_change: requested=48 effective=- target=[1,2,3,4] cancelled=true\n"
+                "voter_change: requested_slot=48 effective=- voter_replicas=[1,2,3,4] cancelled=true\n"
             ),
             "text={info_text}"
         );
@@ -9223,7 +9175,7 @@ mod tests {
                     last: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1:9".into(),
                     records: 9,
                 }],
-                next_after: None,
+                next_cursor: None,
                 uncounted: 0,
             },
         )
@@ -9354,7 +9306,7 @@ mod tests {
             max_dedup_window_ms: 120_000,
             configured_slot: 0,
             elected_slot: 0,
-            voters: vec![1],
+            voter_replicas: vec![1],
             voter_nodes: vec![1],
             voter_change: None,
             settings: ClusterSettingsInfo::from(&Settings::default()),
@@ -9537,7 +9489,7 @@ mod tests {
             max_dedup_window_ms: 120_000,
             configured_slot: 1,
             elected_slot: 50,
-            voters: vec![3, 4, 5],
+            voter_replicas: vec![3, 4, 5],
             voter_nodes: vec![3, 4, 5],
             voter_change: None,
             settings: ClusterSettingsInfo::from(&Settings::default()),
@@ -9696,7 +9648,7 @@ mod tests {
             replicas: reps.iter().map(|n| format!("{gen_id}:{n}:10")).collect(),
             retained_epochs: usize::from(seq.is_some()),
             unresolved_count: 0,
-            high_water: seq.map(|_| 1),
+            highest_epoch: seq.map(|_| 1),
             trim: None,
             store_gate: None,
             write_cap: None,
@@ -9853,22 +9805,21 @@ mod tests {
             "text={text}"
         );
 
-        let json_val = serde_json::to_value(ClusterUpgradeFinalizeJsonOutput::from(&blocked_resp))
-            .expect("json");
+        let json_val = serde_json::to_value(&blocked_resp).expect("json");
         assert_eq!(json_val["dry_run"], true);
         assert_eq!(json_val["changed"], false);
         assert_eq!(json_val["current_version"], 1);
         assert_eq!(json_val["target_version"], 1);
         let nodes = json_val["nodes"].as_array().expect("nodes");
         assert_eq!(nodes.len(), 4);
-        assert_eq!(nodes[0]["node"], 1);
+        assert_eq!(nodes[0]["node_id"], 1);
         assert_eq!(nodes[0]["blocking"], false);
-        assert_eq!(nodes[1]["node"], 2);
+        assert_eq!(nodes[1]["node_id"], 2);
         assert_eq!(nodes[1]["blocking"], true);
-        assert_eq!(nodes[2]["node"], 3);
+        assert_eq!(nodes[2]["node_id"], 3);
         assert_eq!(nodes[2]["blocking"], true);
         assert!(nodes[2].get("binary_version").is_none());
-        assert_eq!(nodes[3]["node"], 4);
+        assert_eq!(nodes[3]["node_id"], 4);
         assert_eq!(nodes[3]["counts"], false);
         assert_eq!(nodes[3]["blocking"], false);
 
@@ -9943,7 +9894,7 @@ mod tests {
             shard: 0,
             current_generation: None,
             current_epoch: None,
-            high_water: Some(1),
+            highest_epoch: Some(1),
             trim: None,
             earlier_trims: Vec::new(),
             trim_ms: None,
@@ -9974,7 +9925,7 @@ mod tests {
                 repair_from: 50,
                 repair_ranges: Vec::new(),
                 unheld_repair_ranges: Vec::new(),
-                unheld_search_remaining_s: None,
+                unheld_search_remaining_ms: None,
                 unheld_down_nodes: Vec::new(),
                 stopped: true,
                 recovered_slot: Some(20),
@@ -10208,5 +10159,72 @@ mod tests {
         let bad_v1 = br#"{"plan_version":1,"extra_field":true}"#;
         let err1 = parse_force_end_plan_file(bad_v1).expect_err("v1 unknown field must fail");
         assert!(err1.contains("unknown field"), "err={err1}");
+    }
+
+    #[test]
+    fn force_end_plan_accepts_unknown_excluded_phase_and_fields_but_rejects_unknown_entry_phase() {
+        let gen_hex = "ab".repeat(16);
+        let cluster_hex = "cd".repeat(16);
+        let destroyed = format!("{gen_hex}:3:1");
+        let plan_json = format!(
+            r#"{{
+                "plan_version": 1,
+                "cluster_id": "{cluster_hex}",
+                "applied_slot": 12,
+                "destroyed_node": "{destroyed}",
+                "entries": [{{
+                    "request_id": "{}",
+                    "generation": "{gen_hex}",
+                    "shard": 1,
+                    "epoch": 1,
+                    "expected_state": "fenced",
+                    "reviewed": {{ "end": 0, "losses": [{{ "first": 1 }}] }},
+                    "surviving_ranges": [],
+                    "proposed_losses": [{{ "first": 1 }}],
+                    "gone": ["{destroyed}"]
+                }}],
+                "excluded": [{{
+                    "generation": "{gen_hex}",
+                    "shard": 0,
+                    "epoch": 1,
+                    "phase": "future_phase",
+                    "reason": "future_reason",
+                    "detail": "not touched by this plan",
+                    "future_extra": 99
+                }}]
+            }}"#,
+            "11".repeat(16)
+        );
+        let parsed =
+            parse_force_end_plan_file(plan_json.as_bytes()).expect("excluded extras must parse");
+        assert_eq!(parsed.excluded[0].phase, "future_phase");
+        validate_force_end_plan_file(&parsed).expect("unknown excluded phase must validate");
+        let mut rendered = Vec::new();
+        write_force_end_plan_text(&mut rendered, Path::new("plan.json"), &parsed)
+            .expect("render plan text");
+        assert!(
+            String::from_utf8(rendered)
+                .expect("utf8")
+                .contains("phase=future_phase")
+        );
+
+        // Entries still reject unknown phases.
+        let mut bad_entry = parsed.clone();
+        bad_entry.entries[0].expected_state = "future_phase".to_owned();
+        let entry_err = validate_force_end_plan_file(&bad_entry)
+            .expect_err("unknown entry expected_state must fail");
+        assert!(
+            entry_err.contains("invalid expected_state"),
+            "err={entry_err}"
+        );
+
+        // ReviewedEndInfo inside an entry still rejects unknown fields.
+        let bad_reviewed = plan_json.replace(
+            r#""reviewed": { "end": 0, "losses": [{ "first": 1 }] }"#,
+            r#""reviewed": { "end": 0, "losses": [{ "first": 1 }], "extra": 1 }"#,
+        );
+        let rev_err = parse_force_end_plan_file(bad_reviewed.as_bytes())
+            .expect_err("unknown field in reviewed must fail");
+        assert!(rev_err.contains("unknown field"), "err={rev_err}");
     }
 }

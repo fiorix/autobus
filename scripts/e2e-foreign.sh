@@ -291,7 +291,7 @@ shards_open() {
 wait_voters() {
     for _ in $(seq 1 600); do
         if "$BIN" --key "$DIR/admin.nk" --server "$(url "$1")" info 2>/dev/null \
-            | grep -Eq "^voters: +$2$"; then
+            | grep -Eq "^voter_replicas: +$2$"; then
             return 0
         fi
         sleep 0.1
@@ -903,7 +903,7 @@ tls_shards_open() {
 tls_wait_voters() {
     for _ in $(seq 1 600); do
         if "$BIN" --key "$DIR/tls/admin.nk" --ca "$DIR/tls/ca.pem" \
-            --server "$(tls_url "$1")" info 2>/dev/null | grep -Eq "^voters: +$2$"; then
+            --server "$(tls_url "$1")" info 2>/dev/null | grep -Eq "^voter_replicas: +$2$"; then
             return 0
         fi
         sleep 0.1

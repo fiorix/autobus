@@ -211,7 +211,7 @@ all_up() {
 }
 
 three_voters() {
-    "$BIN" --server "$(url 3)" info 2> /dev/null | grep -Eq '^voters: +1,2,3$'
+    "$BIN" --server "$(url 3)" info 2> /dev/null | grep -Eq '^voter_replicas: +1,2,3$'
 }
 
 all_open() {

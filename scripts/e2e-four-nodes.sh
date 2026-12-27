@@ -248,7 +248,7 @@ nodes_up 1 3
 OUT=$(client 1 node promote 2 3)
 VOTERS=""
 for _ in $(seq 1 300); do
-    VOTERS=$("$BIN" --server "$(url 3)" info 2> /dev/null | awk '$1 == "voters:" { print $2 }')
+    VOTERS=$("$BIN" --server "$(url 3)" info 2> /dev/null | awk '$1 == "voter_replicas:" { print $2 }')
     [ "$VOTERS" = "1,2,3" ] && break
     sleep 0.1
 done
@@ -262,7 +262,7 @@ nodes_up 1 4
 nodes_up 4 4
 
 # Voters stay 1,2,3.
-VOTERS=$("$BIN" --server "$(url 4)" info 2> /dev/null | awk '$1 == "voters:" { print $2 }')
+VOTERS=$("$BIN" --server "$(url 4)" info 2> /dev/null | awk '$1 == "voter_replicas:" { print $2 }')
 expect "$VOTERS" "1,2,3" "voters after node 4 joins"
 
 echo "== 1. publish through every node, read through node 4 with no local copy"

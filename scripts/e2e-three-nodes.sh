@@ -277,7 +277,7 @@ served invoices "bill-1 bill-2 bill-3 "
 echo "== the two become voters"
 OUT=$(client 1 node promote 2 3)
 for _ in $(seq 1 300); do
-    VOTERS=$("$BIN" --server "$(url 3)" info 2> /dev/null | awk '$1 == "voters:" { print $2 }')
+    VOTERS=$("$BIN" --server "$(url 3)" info 2> /dev/null | awk '$1 == "voter_replicas:" { print $2 }')
     [ "$VOTERS" = "1,2,3" ] && break
     sleep 0.1
 done

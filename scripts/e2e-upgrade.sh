@@ -151,7 +151,7 @@ finalize() {
     PLAN=$(printf '%s' "$PLAN" | tr -d ' \n')
     [ -n "$PLAN" ] || fail "upgrade-finalize $1 said nothing: $(cat "$DIR/client.err")"
     HELD=$(printf '%s' "$PLAN" | tr '{' '\n' | grep '"blocking":true' \
-        | sed 's/.*"node":\([0-9]*\).*/\1/' | tr '\n' ' ') || true
+        | sed 's/.*"node_id":\([0-9]*\).*/\1/' | tr '\n' ' ') || true
     [ -n "$HELD" ] && [ "$1" != --dry-run ] && failed=yes || failed=no
     [ "$code" = 0 ] && ended=no || ended=yes
     expect "$ended" "$failed" "whether upgrade-finalize $1 ends with an error, held by '$HELD'"
