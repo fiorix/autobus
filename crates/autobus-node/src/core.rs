@@ -37,7 +37,7 @@ use autobus_core::store::{
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{
     Commit, Count, DecisionRef, Digest, Fetch, RangeCall, RangeDone, RangeError, RangeReply,
-    Repair, Reply, Request,
+    Repair, Reply, Request, Stop,
 };
 use autobus_registry::TickTimer;
 use autobus_shard::coordinator::{self, Coordinator};
@@ -1319,11 +1319,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 let mut out = Vec::new();
                 match process.sequencers.get_mut(&stop.key) {
                     Some(sequencer) => sequencer.on_stop(origin.peer.node, stop, &mut out),
-                    // The sequencer ran in an earlier boot of this node.
-                    // This process holds the store that boot held until
-                    // it died.
                     None => {
-                        if let Some(reply) = coordinator::exited(process.boot, &stop) {
+                        if let Some(reply) = self.absent(&stop) {
                             self.outbound.push(Outbound::Reply {
                                 origin,
                                 message: PeerMessage::Reply(reply),
@@ -3071,6 +3068,18 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         }
     }
 
+    // The answer to a stop of a sequencer that this process does not have.
+    // Those that began are kept until their epoch is recovered, and the ones
+    // of earlier boots are gone: this process holds the store that they held.
+    fn absent(&mut self, stop: &Stop) -> Option<Reply> {
+        let boot = self.process.as_ref()?.boot;
+        let reply = coordinator::absent(boot, &self.view, stop)?;
+        if matches!(reply, Reply::StopBehind { .. }) {
+            self.catch_up(stop.required_slot);
+        }
+        Some(reply)
+    }
+
     // Delivers a request addressed to this node.
     fn request(&mut self, request: Request) {
         let now = self.now;
@@ -3082,10 +3091,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             let mut out = Vec::new();
             match process.sequencers.get_mut(&stop.key) {
                 Some(sequencer) => sequencer.on_stop(node, *stop, &mut out),
-                // The sequencer ran in an earlier boot of this node. This
-                // process holds the store that boot held until it died.
                 None => {
-                    if let Some(reply) = coordinator::exited(process.boot, stop) {
+                    if let Some(reply) = self.absent(stop) {
                         self.work.push_back(Work::ToCoordinator(reply));
                     }
                 }

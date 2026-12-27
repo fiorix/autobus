@@ -33,7 +33,9 @@ use autobus_core::registry::{
 };
 use autobus_core::store::{LocalStore as _, ReadItems, ReadPage, StoreEvent};
 use autobus_core::time::MonoTime;
-use autobus_core::wire::{RangeCall, RangeDone, RangeError, RangeReply, Reply, Request, Seal};
+use autobus_core::wire::{
+    RangeCall, RangeDone, RangeError, RangeReply, Reply, Request, Seal, Stop,
+};
 use autobus_registry::{ScriptedClient, ScriptedRegistry, TestNode};
 use autobus_shard::oracle::{Began, Oracle, hold};
 use autobus_shard::sequencer::Limits;
@@ -1933,6 +1935,69 @@ fn a_publish_that_used_up_its_time_in_this_nodes_queue_is_refused() {
             ..
         }
     )));
+}
+
+// A node that was behind sees an epoch of its own for the first time when that
+// is superseded already. Its sequencer never began there, and the recovery of
+// the epoch waits for word of it.
+#[test]
+fn a_node_answers_for_an_epoch_of_its_own_that_it_never_ran() {
+    let mut cluster = Cluster::new();
+    let (sequencer, member, _) = others(&cluster, "orders");
+    cluster
+        .publish(sequencer, "orders", None)
+        .expect("acknowledged");
+    let view = cluster.view();
+    let shard = shard_of(&queue("orders"), SHARDS);
+    let epoch = view.shard(shard).and_then(|shard| shard.current());
+    let epoch = epoch.expect("an epoch").clone();
+    let boot = epoch.replica(NodeId(member)).expect("a member");
+    let key = epoch.key;
+    cluster.core(member).edit_view(|view| {
+        let shard = Arc::make_mut(&mut view.shards[shard.0 as usize]);
+        let epoch = Arc::make_mut(&mut shard.epochs[0]);
+        epoch.sequencer = boot;
+        epoch.superseded = Some(view.applied);
+    });
+    let origin = Origin {
+        class: LinkClass::Control,
+        link: 9_000,
+        ..link_of(&cluster, member, sequencer, LinkClass::Data, false)
+    };
+    let _ = cluster.core(member).take_outbound();
+    let mut answer = |sequencer, required_slot| {
+        let stop = Stop {
+            key,
+            sequencer,
+            required_slot,
+        };
+        let core = cluster.core(member);
+        core.peer(origin, PeerMessage::Request(Request::Stop(stop)));
+        let said = core.take_outbound().into_iter();
+        let replies = said.filter_map(|outbound| match outbound {
+            Outbound::Reply {
+                message: PeerMessage::Reply(reply),
+                ..
+            } => Some(reply),
+            _ => None,
+        });
+        replies.collect::<Vec<_>>()
+    };
+    let stopped = Reply::Stopped {
+        key,
+        sequencer: boot,
+        committed: Offset::ZERO,
+    };
+    assert_eq!(answer(boot, view.applied), [stopped]);
+    let behind = Reply::StopBehind {
+        key,
+        sequencer: boot,
+        applied: view.applied,
+    };
+    assert_eq!(answer(boot, Slot(view.applied.0 + 1)), [behind]);
+    // It says nothing for another node.
+    let other = epoch.replica(NodeId(sequencer)).expect("a member");
+    assert_eq!(answer(other, view.applied), []);
 }
 
 #[test]

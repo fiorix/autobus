@@ -2120,6 +2120,36 @@ pub fn exited(me: Incarnation, stop: &Stop) -> Option<Reply> {
     })
 }
 
+/// What a node answers when asked to stop a sequencer that it does not have,
+/// where `view` is what it knows and `me` its boot.
+///
+/// That can be one of an earlier boot, see [`exited`], or one of this boot that
+/// never began. A node sees several changes of the registry at once if it was
+/// behind, and an epoch that began with one of them and was superseded with the
+/// next gets no sequencer. Nothing was committed there. A caller has to keep
+/// every sequencer that did begin until its epoch is recovered.
+pub fn absent(me: Incarnation, view: &RegistryView, stop: &Stop) -> Option<Reply> {
+    if stop.sequencer != me {
+        return exited(me, stop);
+    }
+    let (key, sequencer) = (stop.key, me);
+    if view.applied < stop.required_slot {
+        let applied = view.applied;
+        return Some(Reply::StopBehind {
+            key,
+            sequencer,
+            applied,
+        });
+    }
+    let epoch = view.epoch(key)?;
+    let is_over = epoch.superseded.is_some() && epoch.recovered.is_none();
+    is_over.then_some(Reply::Stopped {
+        key,
+        sequencer,
+        committed: Offset::ZERO,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use autobus_core::id::{GenerationId, Offset};
@@ -5110,6 +5140,47 @@ mod tests {
         );
         assert!(exited(me(), &stop(incarnation(1, 21))).is_none());
         assert!(exited(me(), &stop(incarnation(2, 5))).is_none());
+    }
+
+    #[test]
+    fn a_sequencer_that_never_began_has_committed_nothing() {
+        let stop = |sequencer| Stop {
+            key: key(0, 1),
+            sequencer,
+            required_slot: Slot(9),
+        };
+        let known = |applied, superseded: Option<u64>, recovered: Option<u64>| {
+            let mut epoch = epoch_view(1, me(), &old_replicas(3), 8, Phase::Open);
+            epoch.superseded = superseded.map(Slot);
+            epoch.recovered = recovered.map(Slot);
+            view(applied, vec![epoch])
+        };
+        let answer = |view: &RegistryView| absent(me(), view, &stop(me()));
+        let (key, sequencer) = (key(0, 1), me());
+        // The node may yet learn that it has the epoch.
+        let behind = Reply::StopBehind {
+            key,
+            sequencer,
+            applied: Slot(8),
+        };
+        assert_eq!(answer(&known(8, None, None)), Some(behind));
+        assert_eq!(answer(&known(9, None, None)), None);
+        let committed = Offset::ZERO;
+        let stopped = Reply::Stopped {
+            key,
+            sequencer,
+            committed,
+        };
+        assert_eq!(answer(&known(9, Some(9), None)), Some(stopped));
+        // One that did begin is gone with its epoch.
+        assert_eq!(answer(&known(12, Some(9), Some(11))), None);
+        assert_eq!(answer(&view(12, Vec::new())), None);
+        // For an earlier boot it says what it always did, and for others
+        // nothing.
+        let over = known(9, Some(9), None);
+        let earlier = stop(incarnation(1, 5));
+        assert_eq!(absent(me(), &over, &earlier), exited(me(), &earlier));
+        assert_eq!(absent(me(), &over, &stop(incarnation(2, 5))), None);
     }
 
     #[test]
