@@ -148,20 +148,39 @@ impl Load {
     }
 
     fn record(&self, n: u64, tick: u64, queue: &Queue) -> Record {
-        let lane = &self.lanes[queue.lane];
         let round = n / self.queues.len() as u64;
-        let at = offset(round * lane.each_round + queue.rank + 1);
-        let key = lane.member.key;
-        let from = (n.wrapping_mul(7_919) as usize) % (self.noise.len() - self.shape.bytes);
+        let at = round * self.lanes[queue.lane].each_round + queue.rank + 1;
+        self.make(queue, at, n, tick, self.shape.bytes)
+    }
+
+    fn make(&self, queue: &Queue, at: u64, n: u64, ms: u64, bytes: usize) -> Record {
+        let key = self.lanes[queue.lane].member.key;
+        let from = (n.wrapping_mul(7_919) as usize) % (self.noise.len() - bytes);
         Record::new(RecordFields {
-            position: Position::new(key.generation, key.epoch, at).expect("a position"),
+            position: Position::new(key.generation, key.epoch, offset(at)).expect("a position"),
             queue: queue.name.clone(),
-            timestamp_ms: START_MS + tick,
+            timestamp_ms: START_MS + ms,
             // As long as a UUID.
             msg_id: self.shape.ids.then(|| Bytes::from(format!("{n:036x}"))),
             headers: Bytes::new(),
-            payload: Bytes::copy_from_slice(&self.noise[from..][..self.shape.bytes]),
+            payload: Bytes::copy_from_slice(&self.noise[from..][..bytes]),
         })
+    }
+
+    /// What `lane` gets in second `at` if that is `each` records in every one,
+    /// all of one queue.
+    pub fn second(&self, lane: usize, at: u64, each: u64, bytes: usize) -> Append {
+        let queue = self.queues.iter().find(|queue| queue.lane == lane);
+        let queue = queue.expect("no lane is without a queue");
+        let before = at * each;
+        let record = |n| self.make(queue, n + 1, n, at * 1_000, bytes);
+        let member = self.lanes[lane].member;
+        Append {
+            member,
+            required_slot: member.replica.boot_slot,
+            committed: offset(before),
+            records: (before..before + each).map(record).collect(),
+        }
     }
 }
 

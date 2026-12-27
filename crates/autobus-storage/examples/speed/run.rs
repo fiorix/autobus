@@ -9,6 +9,7 @@ use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 use autobus_core::id::{EpochKey, GenerationId, Incarnation, NodeId, Slot};
+use autobus_core::peer::MAX_RECORD_BYTES;
 use autobus_core::record::Record;
 use autobus_core::registry::Trimmed;
 use autobus_core::store::{
@@ -19,7 +20,7 @@ use autobus_core::time::MonoTime;
 use autobus_storage::{Config, Store, StoreLock};
 
 use crate::load::{Load, Makers, TICKS, offset};
-use crate::watch::{Files, Numbers, System, forget_peak, peak};
+use crate::watch::{Asked, Files, Numbers, System, forget_peak, peak};
 
 /// By then a store looks at every file again.
 const CHECK_IS_DUE: Duration = Duration::from_secs(8 * 24 * 3600);
@@ -32,20 +33,74 @@ const LOOK: Duration = Duration::from_secs(1);
 const PAGE_ITEMS: u32 = 100;
 const PAGE_BYTES: u64 = 1 << 20;
 
+/// What one node asks another for that it copies records from. The copy is
+/// given up after so long, and a page that is not there by then is lost.
+const COPY_ITEMS: u64 = 16_384;
+pub const COPY_TIME: Duration = Duration::from_secs(60);
+
+/// After so many blocks the store ends a page of a copy.
+pub const COPY_BLOCKS: u64 = 4096;
+
+/// How many records the shards have in each block that are copied, and how many
+/// blocks there are: some pages of each shard.
+const THIN: [u64; 2] = [1, 8];
+const THIN_BLOCKS: u64 = 2 * COPY_BLOCKS;
+
 /// What else the store has to do while it takes records.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Beside {
     Nothing,
     /// So many read old records without a pause.
     Readers(usize),
+    /// Another node copies shards from it that have few records in each block.
+    Copy,
     /// It looks for damage.
     Check,
 }
 
-/// Records that were on the disk before the store was started.
+/// Records that are on the disk before a point begins.
 pub struct Old {
-    pub load: Load,
-    pub records: u64,
+    stretches: Vec<Stretch>,
+}
+
+// One queue, or a shard that is copied.
+struct Stretch {
+    key: EpochKey,
+    select: Select,
+    through: u64,
+    // How many of its records are in each block, if it is copied.
+    each: u64,
+}
+
+impl Stretch {
+    fn page(&self, after: u64, now: MonoTime) -> StoreOp {
+        let (max_items, max_bytes) = match self.select {
+            Select::Copy => (COPY_ITEMS as u32, MAX_RECORD_BYTES as u64),
+            _ => (PAGE_ITEMS, PAGE_BYTES),
+        };
+        StoreOp::Read(ReadOp {
+            key: self.key,
+            after: offset(after),
+            through: offset(self.through),
+            select: self.select.clone(),
+            start_ms: None,
+            max_items,
+            max_bytes,
+            deadline: now + COPY_TIME,
+        })
+    }
+}
+
+/// One page of a copy.
+#[derive(Clone, Copy)]
+pub struct Copied {
+    /// How many blocks have its records, and how many each of them has.
+    pub blocks: u64,
+    pub each: u64,
+    pub seconds: f64,
+    /// Whether it was there before the copy was given up.
+    pub in_time: bool,
+    pub asked: Asked,
 }
 
 pub struct Bench {
@@ -167,7 +222,93 @@ impl Bench {
             }
             thread::yield_now();
         };
-        Old { load, records }
+        let stretch = |at| {
+            let (name, key, through) = load.queue(at, records);
+            Stretch {
+                key,
+                select: Select::Queue(name.clone()),
+                through,
+                each: 0,
+            }
+        };
+        Old {
+            stretches: (0..load.queues()).map(stretch).collect(),
+        }
+    }
+
+    /// Writes the records of the shards that will be copied. In each block there is one record more, of another shard, so that all
+    /// of them take `bytes` on the disk. To the store they come a second apart,
+    /// as it goes by the time when it ends a part of the index, or a file.
+    pub fn fill_thin(&mut self, load: &Load, bytes: u64) -> Old {
+        let other = (bytes / THIN_BLOCKS).clamp(1, 512 << 10) as usize;
+        for at in 0..THIN_BLOCKS {
+            let filler = load.second(THIN.len(), at, 1, other);
+            let own = THIN.iter().enumerate();
+            let own = own.map(|(lane, each)| load.second(lane, at, *each, 100));
+            for append in own.chain([filler]) {
+                self.call(StoreOp::Append(append)).expect("an old record");
+            }
+            self.call(StoreOp::Flush).expect("old records on the disk");
+            self.skew += Duration::from_secs(1);
+        }
+        let stretch = |(lane, each): (usize, &u64)| Stretch {
+            key: load.lanes[lane].member.key,
+            select: Select::Copy,
+            through: THIN_BLOCKS * each,
+            each: *each,
+        };
+        Old {
+            stretches: THIN.iter().enumerate().map(stretch).collect(),
+        }
+    }
+
+    /// Copies each of the shards once, with nothing beside it.
+    pub fn copy(&mut self, old: &Old) -> Vec<Copied> {
+        let mut pages = Vec::new();
+        for of in &old.stretches {
+            let mut after = 0;
+            while after < of.through {
+                let (before, since) = (Asked::now(), Instant::now());
+                let op = of.page(after, self.now());
+                let result = self.call(op);
+                pages.push(of.copied(after, since, before, &result));
+                after = of.end(after);
+            }
+        }
+        pages
+    }
+}
+
+impl Stretch {
+    // Where a page of a copy ends.
+    fn end(&self, after: u64) -> u64 {
+        let page = COPY_ITEMS.min(COPY_BLOCKS * self.each);
+        self.through.min(after + page)
+    }
+
+    fn copied(
+        &self,
+        after: u64,
+        since: Instant,
+        before: Asked,
+        result: &Result<StoreReply, StoreError>,
+    ) -> Copied {
+        let seconds = since.elapsed().as_secs_f64();
+        let in_time = match result {
+            Ok(StoreReply::Page(page)) => {
+                assert_eq!(page.scanned_through.get(), self.end(after), "a whole page");
+                true
+            }
+            Err(StoreError::Busy) => false,
+            other => panic!("a page of a copy: {other:?}"),
+        };
+        Copied {
+            each: self.each,
+            blocks: (self.end(after) - after) / self.each,
+            seconds,
+            in_time,
+            asked: Asked::now().since(before),
+        }
     }
 }
 
@@ -239,6 +380,9 @@ pub struct Outcome {
     pub reads: Times,
     pub read_records: u64,
     pub read_bytes: u64,
+    /// The pages of copies, with nothing beside them and beside the writes.
+    pub at_rest: Vec<Copied>,
+    pub copied: Vec<Copied>,
     pub checked: f64,
     /// When there was nothing left to look at, in seconds from the begin.
     pub all_checked: Option<f64>,
@@ -247,9 +391,13 @@ pub struct Outcome {
 }
 
 struct Reader {
-    queue: usize,
+    // Which of the old stretches it reads.
+    of: usize,
     after: u64,
     asked: Option<(Ticket, Instant)>,
+    // What the disk was asked for before that. Only a copy is long enough to
+    // look.
+    before: Asked,
 }
 
 // What was there when the part of a point that counts began.
@@ -328,9 +476,12 @@ pub fn point(
     thread::sleep(Duration::from_millis(100));
     let readers = match (beside, old) {
         (Beside::Readers(count), Some(old)) => (0..count).map(|n| old.reader(n, count)).collect(),
+        (Beside::Copy, Some(old)) => vec![old.reader(0, 1)],
         _ => Vec::new(),
     };
     let lanes = load.lanes.iter().enumerate();
+    let page = Numbers::of(&bench.store);
+    let flushes = ["flush_seconds_sum", "flush_seconds_count"].map(|name| page.get(name));
     let mut run = Point {
         load,
         old,
@@ -346,7 +497,8 @@ pub fn point(
         files: Files::default(),
         records: 0,
         synced: 0,
-        flushes: (0.0, 0.0),
+        // Those of old records can be among them.
+        flushes: flushes.into(),
         checked: (0.0, Duration::ZERO),
         ages: Vec::new(),
         last_flush: (None, 0.0),
@@ -417,16 +569,16 @@ pub fn point(
 impl Old {
     // Each one of several begins somewhere else.
     fn reader(&self, n: usize, count: usize) -> Reader {
-        let queues = self.load.queues();
-        let (_, _, end) = self.load.queue(n * queues / count, self.records);
+        let of = n * self.stretches.len() / count;
         Reader {
-            queue: n * queues / count,
-            after: if queues < count {
-                end * n as u64 / count as u64
+            of,
+            after: if self.stretches.len() < count {
+                self.stretches[of].through * n as u64 / count as u64
             } else {
                 0
             },
             asked: None,
+            before: Asked::default(),
         }
     }
 }
@@ -585,21 +737,15 @@ impl Point<'_> {
             if reader.asked.is_some() {
                 continue;
             }
-            let (name, key, through) = old.load.queue(reader.queue, old.records);
-            let op = StoreOp::Read(ReadOp {
-                key,
-                after: offset(reader.after),
-                through: offset(through),
-                select: Select::Queue(name.clone()),
-                start_ms: None,
-                max_items: PAGE_ITEMS,
-                max_bytes: PAGE_BYTES,
-                deadline: self.bench.now() + Duration::from_secs(60),
-            });
+            let stretch = &old.stretches[reader.of];
+            let op = stretch.page(reader.after, self.bench.now());
+            if stretch.select == Select::Copy {
+                self.readers[at].before = Asked::now();
+            }
             let since = Instant::now();
             match self.bench.store.submit(op, self.bench.now()) {
                 Ok(Started::Pending(ticket)) => self.readers[at].asked = Some((ticket, since)),
-                Ok(Started::Ready(reply)) => self.got(at, since, reply),
+                Ok(Started::Ready(reply)) => self.got(at, since, Ok(reply)),
                 Err(StoreError::Busy) => {}
                 Err(error) => panic!("a read: {error:?}"),
             }
@@ -612,12 +758,28 @@ impl Point<'_> {
             return;
         };
         let (_, since) = self.readers[at].asked.take().expect("it was asked");
-        self.got(at, since, result.expect("a page"));
+        self.got(at, since, result);
     }
 
-    fn got(&mut self, at: usize, since: Instant, reply: StoreReply) {
-        let StoreReply::Page(page) = reply else {
-            panic!("{reply:?} is no page")
+    fn got(&mut self, at: usize, since: Instant, result: Result<StoreReply, StoreError>) {
+        let old = self.old.expect("there are old records");
+        let reader = &mut self.readers[at];
+        let stretch = &old.stretches[reader.of];
+        if stretch.select == Select::Copy {
+            self.reads += 1;
+            if self.counts {
+                let copied = stretch.copied(reader.after, since, reader.before, &result);
+                self.out.copied.push(copied);
+            }
+            reader.after = stretch.end(reader.after);
+            if reader.after >= stretch.through {
+                reader.of = (reader.of + 1) % old.stretches.len();
+                reader.after = 0;
+            }
+            return;
+        }
+        let Ok(StoreReply::Page(page)) = result else {
+            panic!("{result:?} is no page")
         };
         let ReadItems::Records(records) = &page.items else {
             panic!("a page of records")
@@ -629,12 +791,9 @@ impl Point<'_> {
             let bytes = records.iter().map(|record| record.encoded_len() as u64);
             self.out.read_bytes += bytes.sum::<u64>();
         }
-        let old = self.old.expect("there are old records");
-        let reader = &mut self.readers[at];
-        let (_, _, through) = old.load.queue(reader.queue, old.records);
         reader.after = page.scanned_through.get();
-        if reader.after >= through {
-            reader.queue = (reader.queue + 1) % old.load.queues();
+        if reader.after >= stretch.through {
+            reader.of = (reader.of + 1) % old.stretches.len();
             reader.after = 0;
         }
     }

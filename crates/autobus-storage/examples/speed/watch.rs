@@ -94,6 +94,38 @@ impl System {
     }
 }
 
+/// What the threads that read old records have asked the disk for.
+#[derive(Clone, Copy, Default)]
+pub struct Asked {
+    pub requests: f64,
+    pub bytes: f64,
+}
+
+impl Asked {
+    pub fn now() -> Self {
+        let mut all = Self::default();
+        for task in fs::read_dir("/proc/self/task").into_iter().flatten() {
+            let Ok(task) = task.map(|task| task.path()) else {
+                continue;
+            };
+            let name = fs::read_to_string(task.join("comm")).unwrap_or_default();
+            if name.starts_with("autobus-cold") {
+                let io = task.join("io").to_string_lossy().into_owned();
+                all.requests += field(&io, "syscr:");
+                all.bytes += field(&io, "read_bytes:");
+            }
+        }
+        all
+    }
+
+    pub fn since(self, before: Self) -> Self {
+        Self {
+            requests: self.requests - before.requests,
+            bytes: self.bytes - before.bytes,
+        }
+    }
+}
+
 /// The most memory the process had since [`forget_peak`], in bytes.
 pub fn peak() -> f64 {
     field("/proc/self/status", "VmHWM:") * 1024.0

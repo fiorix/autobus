@@ -420,6 +420,70 @@ fn a_page_that_goes_on_is_given_up_when_its_time_is_over() {
     assert!(few * 3 < all, "{few} of {all}");
 }
 
+// The pages of a copy up to `last`, by where each ends, if every block has
+// `each` records.
+fn copy_of(last: u64, each: usize, after: u64, max_items: u32) -> Vec<u64> {
+    let cfg = Config {
+        shards: SHARDS,
+        partition_bytes: 1 << 20,
+        ..config()
+    };
+    let mut s = Memory::default().open(cfg).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+    let records: Vec<_> = (1..=last).map(|n| record_of(0, n, 4)).collect();
+    for block in records.chunks(each) {
+        let append = Append {
+            member: member_of(0),
+            required_slot: Slot(12),
+            committed: off(0),
+            records: block.to_vec(),
+        };
+        call(&mut s, StoreOp::Append(append)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+    }
+    assert_eq!(s.listed(), (1, last.div_ceil(each as u64) as usize));
+    let whole = ReadOp {
+        key: member_of(0).key,
+        select: Select::Queue(queue_of(0, false)),
+        max_items: 1_000,
+        ..read(last)
+    };
+    let own = page(&mut s, whole.clone()).unwrap();
+    assert_eq!(own.scanned_through, off(last), "of a queue");
+    let mut ends = vec![after];
+    while ends[ends.len() - 1] < last {
+        let from = ends[ends.len() - 1];
+        let copy = ReadOp {
+            select: Select::Copy,
+            after: off(from),
+            max_items,
+            ..whole.clone()
+        };
+        let page = page(&mut s, copy).unwrap();
+        let to = page.scanned_through.get();
+        assert!(from < to, "a page without records after {from}");
+        let found = records[from as usize..to as usize].to_vec();
+        assert_eq!(page.items, ReadItems::Records(found));
+        ends.push(to);
+    }
+    ends.split_off(1)
+}
+
+#[test]
+fn a_page_of_a_copy_ends_after_so_many_blocks_and_the_next_goes_on_there() {
+    const BLOCKS: u64 = crate::read::COPY_BLOCKS as u64;
+    // The last page ends with the epoch, also if that is after just as many.
+    let thin = copy_of(3 * BLOCKS - 5, 1, 0, 100);
+    assert_eq!(thin, [BLOCKS, 2 * BLOCKS, 3 * BLOCKS - 5]);
+    assert_eq!(copy_of(2 * BLOCKS, 1, 0, 100), [BLOCKS, 2 * BLOCKS]);
+    // One that begins within a block takes the rest of that for one.
+    let from_within = copy_of(4 * BLOCKS, 2, 1, 100);
+    assert_eq!(from_within, [2 * BLOCKS, 4 * BLOCKS]);
+    // With more in each block the items come first.
+    assert_eq!(copy_of(200, 10, 0, 100), [100, 200]);
+    assert_eq!(copy_of(20, 1, 0, 7), [7, 14, 20]);
+}
+
 #[test]
 fn a_store_knows_of_no_block_that_is_trimmed() {
     let (_d, mut s, _, _) = ten_blocks();
