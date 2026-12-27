@@ -327,6 +327,55 @@ fn a_late_member_fences_flushes_verifies_and_replies_only_after_sync() {
     assert_eq!(host.query(Request::Verify(call)), Err(RangeError::Io));
 }
 
+// Whoever comes first, the fence is synced once for both.
+#[test]
+fn a_seal_and_a_check_that_meet_at_the_fence_are_both_answered() {
+    let (one, other) = (coordinators()[0], coordinators()[1]);
+    let call = decided_call(span(1, 1));
+    for (is_seal_first, to_the_fence) in [(true, false), (false, false), (true, true)] {
+        let mut host = closing();
+        host.replica.on_view(view(
+            EpochView {
+                committed_prefix: offset(1),
+                decision: decided().decision.map(|of| Decision {
+                    end: offset(1),
+                    ..of
+                }),
+                ..decided()
+            },
+            11,
+        ));
+        let mut both = [(one, seal()), (other, Request::Verify(call))];
+        if !is_seal_first {
+            both.reverse();
+        }
+        for (link, request) in both {
+            host.send(link, request);
+            if to_the_fence {
+                host.drive_to_the_fence();
+            }
+        }
+        host.drive();
+        let checked = host.out.extract_if(.., |output| {
+            matches!(
+                output,
+                Output::Reply {
+                    reply: Reply::Range(_),
+                    ..
+                }
+            )
+        });
+        let checked: Vec<_> = checked.collect();
+        assert!(
+            matches!(&checked[..], [Output::Reply { origin, reply: Reply::Range(answer) }]
+                if *origin == other && matches!(answer.result, Ok(RangeDone::Verified(_)))),
+            "{checked:?}"
+        );
+        assert_eq!(host.told_of_the_end(), (vec![one], vec![one]));
+        assert!(host.replica.pending.is_empty() && host.replica.range_count == 0);
+    }
+}
+
 #[test]
 fn loss_hides_the_unrecovered_suffix_and_ids_require_complete_location_coverage() {
     let mut host = Host::new();

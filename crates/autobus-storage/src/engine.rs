@@ -70,7 +70,9 @@ struct Epoch {
     damage: Vec<OffsetRange>,
     open: bool,
     opening: bool,
-    fencing: bool,
+    // All who wait for the fence that is being synced. Without them there is
+    // none on its way.
+    fencing: Vec<Ticket>,
     fence: Option<FenceReceipt>,
     sealed: Option<TailReport>,
     last: MonoTime,
@@ -94,7 +96,7 @@ impl Epoch {
             damage: vec![],
             open: false,
             opening: false,
-            fencing: false,
+            fencing: vec![],
             fence: None,
             sealed: None,
             last: MonoTime::ZERO,
@@ -636,7 +638,7 @@ impl Store {
 
     fn writable(&self, m: Member) -> Result<(Offset, u64)> {
         let epoch = self.member(m)?;
-        if epoch.is_some_and(|e| e.fence.is_some() || e.fencing) {
+        if epoch.is_some_and(|e| e.fence.is_some() || !e.fencing.is_empty()) {
             return Err(StoreError::Fenced);
         }
         if self.draining || Some(m.replica) != self.boot {
@@ -1480,9 +1482,11 @@ impl Store {
                 }
                 Entry::Fence(m, r) => {
                     let e = self.epochs.get_mut(&m.key).expect("fencing epoch");
-                    e.fencing = false;
                     e.fence = Some(r);
-                    StoreReply::Fenced(r)
+                    for t in std::mem::take(&mut e.fencing) {
+                        self.complete(t, Ok(StoreReply::Fenced(r)));
+                    }
+                    continue;
                 }
                 Entry::Sealed(m, report) => {
                     if let Err(error) = self.retained(m.key) {
@@ -1499,10 +1503,15 @@ impl Store {
                     }
                     // With a floor from before it is still true, and the
                     // next one tells of the new one.
+                    let mut waiting = Vec::from_iter(ticket);
                     if report.floor == e.floor {
                         e.sealed = Some(report.clone());
+                        waiting.extend(self.seals_of(m));
                     }
-                    StoreReply::Sealed(report)
+                    for t in waiting {
+                        self.complete(t, Ok(StoreReply::Sealed(report.clone())));
+                    }
+                    continue;
                 }
                 Entry::Verified(receipt) | Entry::Installed { receipt, .. } => {
                     let refuted = ticket.and_then(|t| self.refuted.remove(&t));
@@ -1540,6 +1549,20 @@ impl Store {
                 self.complete(t, Ok(reply));
             }
         }
+    }
+
+    // Those who asked for the same report since. They need not wait for
+    // another flush.
+    fn seals_of(&mut self, member: Member) -> Vec<Ticket> {
+        let mut waiting = Vec::new();
+        self.barriers.retain(|barrier| match barrier {
+            Barrier::Seal(t, of) if *of == member => {
+                waiting.push(*t);
+                false
+            }
+            _ => true,
+        });
+        waiting
     }
 
     fn capacity(&mut self, full: bool) {
@@ -1598,6 +1621,11 @@ impl Store {
             if let Some(t) = ticket {
                 self.complete(t, Err(error));
             }
+        }
+        let fencing = self.epochs.values_mut();
+        let fencing = fencing.flat_map(|e| std::mem::take(&mut e.fencing));
+        for t in fencing.collect::<Vec<_>>() {
+            self.complete(t, Err(error));
         }
         for barrier in std::mem::take(&mut self.barriers) {
             let (Barrier::Flush(t) | Barrier::Seal(t, _) | Barrier::Shutdown(t)) = barrier;
@@ -1851,7 +1879,7 @@ impl Store {
                 if member.replica != boot {
                     return Err(StoreError::Stale);
                 }
-                if e.fencing || e.fence.is_some() {
+                if !e.fencing.is_empty() || e.fence.is_some() {
                     return Err(StoreError::Fenced);
                 }
                 e.committed = e.committed.max(committed);
@@ -1859,33 +1887,31 @@ impl Store {
             }
             StoreOp::Fence { member, applied } => {
                 let known = self.member(member)?;
-                if let Some(e) = known {
-                    if let Some(synced) = e.fence {
-                        // The refusal belongs to the store and outlives the
-                        // boot that synced it, whose word may count for
-                        // nothing by now.
-                        let receipt = FenceReceipt {
-                            answered_by: boot,
-                            ..synced
-                        };
-                        return Ok(Started::Ready(StoreReply::Fenced(receipt)));
-                    }
-                    if e.fencing {
-                        return Err(StoreError::Busy);
-                    }
+                if let Some(synced) = known.and_then(|e| e.fence) {
+                    // The refusal belongs to the store and outlives the
+                    // boot that synced it, whose word may count for
+                    // nothing by now.
+                    let receipt = FenceReceipt {
+                        answered_by: boot,
+                        ..synced
+                    };
+                    return Ok(Started::Ready(StoreReply::Fenced(receipt)));
                 }
-                let r = FenceReceipt {
-                    key: member.key,
-                    member: member.replica,
-                    answered_by: boot,
-                    applied,
-                };
                 let floor = self.floor(member.key);
                 let e = self.epochs.entry(member.key);
                 let e = e.or_insert_with(|| Epoch::new(member));
-                e.fencing = true;
-                e.raise(floor);
-                self.changes.push((Entry::Fence(member, r), Some(t)));
+                // One is enough, and all who ask meanwhile get the same.
+                if e.fencing.is_empty() {
+                    let r = FenceReceipt {
+                        key: member.key,
+                        member: member.replica,
+                        answered_by: boot,
+                        applied,
+                    };
+                    e.raise(floor);
+                    self.changes.push((Entry::Fence(member, r), None));
+                }
+                e.fencing.push(t);
             }
             StoreOp::Seal { member } => {
                 let known = self.member(member)?;
@@ -2091,7 +2117,7 @@ impl LocalStore for Store {
         let rests = |e: &Epoch| {
             e.open
                 && !e.dirty
-                && !e.fencing
+                && e.fencing.is_empty()
                 && e.fence.is_none()
                 && e.tail == e.durable
                 && self.now.saturating_since(e.last) >= self.cfg.quiesce_after

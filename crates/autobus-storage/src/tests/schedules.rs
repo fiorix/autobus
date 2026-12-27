@@ -812,7 +812,6 @@ impl Rig {
             Err(StoreError::Trimmed { floor }) => {
                 assert_eq!((floor.get(), of.floor), (WHOLE, WHOLE));
             }
-            Err(StoreError::Busy) => assert!(of.closed && !of.fenced),
             other => panic!("{other:?}"),
         }
     }
