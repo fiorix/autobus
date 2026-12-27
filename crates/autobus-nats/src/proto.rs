@@ -834,9 +834,15 @@ pub fn encode_err(message: &str) -> Bytes {
     out.freeze()
 }
 
-/// Encodes `MSG <subject> <sid> [reply] <len>\r\n<payload>\r\n`.
-pub fn encode_msg(subject: &str, sid: &str, reply: Option<&str>, payload: &[u8]) -> Bytes {
-    let mut out = BytesMut::with_capacity(32 + subject.len() + sid.len() + payload.len());
+/// Appends `MSG <subject> <sid> [reply] <len>\r\n<payload>\r\n` to `out`.
+pub(crate) fn encode_msg_into(
+    out: &mut BytesMut,
+    subject: &str,
+    sid: &str,
+    reply: Option<&str>,
+    payload: &[u8],
+) {
+    out.reserve(32 + subject.len() + sid.len() + payload.len());
     out.put_slice(b"MSG ");
     out.put_slice(subject.as_bytes());
     out.put_u8(b' ');
@@ -850,19 +856,27 @@ pub fn encode_msg(subject: &str, sid: &str, reply: Option<&str>, payload: &[u8])
     out.put_slice(b"\r\n");
     out.put_slice(payload);
     out.put_slice(b"\r\n");
+}
+
+/// Encodes `MSG <subject> <sid> [reply] <len>\r\n<payload>\r\n`.
+pub fn encode_msg(subject: &str, sid: &str, reply: Option<&str>, payload: &[u8]) -> Bytes {
+    let mut out = BytesMut::with_capacity(32 + subject.len() + sid.len() + payload.len());
+    encode_msg_into(&mut out, subject, sid, reply, payload);
     out.freeze()
 }
 
-/// Encodes `HMSG <subject> <sid> [reply] <hdr_len> <total_len>\r\n<headers><payload>\r\n`.
-pub fn encode_hmsg(
+/// Appends `HMSG <subject> <sid> [reply] <hdr_len> <total_len>\r\n<headers><payload>\r\n`
+/// to `out`.
+pub(crate) fn encode_hmsg_into(
+    out: &mut BytesMut,
     subject: &str,
     sid: &str,
     reply: Option<&str>,
     headers: &[u8],
     payload: &[u8],
-) -> Bytes {
+) {
     let total_len = headers.len() + payload.len();
-    let mut out = BytesMut::with_capacity(48 + subject.len() + sid.len() + total_len);
+    out.reserve(48 + subject.len() + sid.len() + total_len);
     out.put_slice(b"HMSG ");
     out.put_slice(subject.as_bytes());
     out.put_u8(b' ');
@@ -879,6 +893,19 @@ pub fn encode_hmsg(
     out.put_slice(headers);
     out.put_slice(payload);
     out.put_slice(b"\r\n");
+}
+
+/// Encodes `HMSG <subject> <sid> [reply] <hdr_len> <total_len>\r\n<headers><payload>\r\n`.
+pub fn encode_hmsg(
+    subject: &str,
+    sid: &str,
+    reply: Option<&str>,
+    headers: &[u8],
+    payload: &[u8],
+) -> Bytes {
+    let total_len = headers.len() + payload.len();
+    let mut out = BytesMut::with_capacity(48 + subject.len() + sid.len() + total_len);
+    encode_hmsg_into(&mut out, subject, sid, reply, headers, payload);
     out.freeze()
 }
 
