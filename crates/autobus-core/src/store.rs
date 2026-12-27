@@ -398,8 +398,9 @@ pub enum Select {
     /// table.
     Ids,
     /// Every record of the stretch, read back from the device and
-    /// checked: what a copy of it consists of. No time filter applies,
-    /// and the page ends where the next offset is not held.
+    /// checked: what a copy of it consists of. No time filter applies.
+    /// The page ends where the next offset is not held, and can end
+    /// earlier if it takes many reads.
     Copy,
 }
 
