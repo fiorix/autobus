@@ -1126,6 +1126,9 @@ fn report_connect_error(cmd: &str, err: ClientError) -> u8 {
 }
 
 #[cfg(test)]
+mod json_names;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

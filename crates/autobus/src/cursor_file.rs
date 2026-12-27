@@ -160,6 +160,9 @@ fn unique_temp_path(parent: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
+mod json_names;
+
+#[cfg(test)]
 mod tests {
     use autobus_core::id::{Epoch, GenerationId, Offset};
     use tempfile::tempdir;
