@@ -602,6 +602,23 @@ fn a_page_reserves_the_largest_envelope_and_bounds_empty_scans() {
     }
 }
 
+#[test]
+fn a_page_of_a_copy_goes_as_far_as_its_items_and_no_peer_can_ask_for_more() {
+    for (max_items, len) in [(1, 1), (5_000, 5_000), (16_384, 16_384), (u32::MAX, 16_384)] {
+        let mut req = fetch(decided_call(span(7, 100_000)));
+        req.max_items = max_items;
+        for (select, len) in [(Select::Copy, len), (Select::Ids, 4096)] {
+            req.select = select;
+            let op = crate::range::page_request(req.clone(), NOW);
+            assert_eq!((op.after, op.through), (offset(6), offset(6 + len)));
+        }
+        // It ends with what was asked for all the same.
+        req.select = Select::Copy;
+        req.call.range = span(7, 7);
+        assert_eq!(crate::range::page_request(req, NOW).through, offset(7));
+    }
+}
+
 mod checks;
 mod counts;
 mod generations;

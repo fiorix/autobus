@@ -104,9 +104,13 @@ pub(super) fn link(boot: Incarnation, dialed: bool) -> Origin {
 }
 
 pub(super) fn serve(source: &mut Host, target: &Host, mut fetch: Fetch) -> Reply {
-    let from = link(target.replica.boot, false);
     // Exercise a source that returns a shorter page than requested.
     fetch.max_items = fetch.max_items.min(2);
+    serve_all(source, target, fetch)
+}
+
+fn serve_all(source: &mut Host, target: &Host, fetch: Fetch) -> Reply {
+    let from = link(target.replica.boot, false);
     source.out.clear();
     source.send(from, Request::Fetch(fetch.clone()));
     source.drive();
@@ -149,6 +153,49 @@ fn ban(view: &mut Arc<RegistryView>, boot: Incarnation) {
         .unwrap()
         .banned
         .push(boot);
+}
+
+#[test]
+fn a_copy_of_small_records_takes_few_pages() {
+    const LAST: u64 = 20_000;
+    let open = |boot| Host::start(Memory::default().open(checks::roomy(512)).unwrap(), boot);
+    let (mut source, mut target) = (open(member().replica), open(boot(4, 8)));
+    let records = (1..=LAST).map(|n| {
+        Record::new(RecordFields {
+            position: Position::new(GENERATION, Epoch::FIRST, offset(n)).unwrap(),
+            queue: QueueName::new("orders").unwrap(),
+            headers: Default::default(),
+            timestamp_ms: n,
+            msg_id: None,
+            payload: vec![1; 16].into(),
+        })
+    });
+    let store = Store {
+        member: member(),
+        required_slot: Slot(8),
+        committed: Offset::ZERO,
+        records: records.collect(),
+    };
+    source.send(origin(LinkClass::Data, 1), Request::Store(store));
+    source.flush();
+    let mut epoch = decided();
+    epoch.committed_prefix = Offset::ZERO;
+    epoch.decision.as_mut().unwrap().end = offset(LAST);
+    for host in [&mut source, &mut target] {
+        host.replica.on_view(view(epoch.clone(), 20));
+    }
+    let mut repair = request(&source, &target);
+    repair.call.range = span(1, LAST);
+    start(&mut target, repair);
+    for page in [span(1, 16_384), span(16_385, LAST)] {
+        let fetch = take_fetch(&mut target);
+        assert_eq!(fetch.call.range, span(page.first().get(), LAST));
+        let reply = serve_all(&mut source, &target, fetch);
+        assert!(matches!(&reply, Reply::Range(answer)
+            if matches!(&answer.result, Ok(RangeDone::Page(p)) if p.scanned_through == page.last())));
+        deliver(&mut target, link(repair.source, true), reply);
+    }
+    done(&mut target, repair);
 }
 
 #[test]
