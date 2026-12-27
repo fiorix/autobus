@@ -245,6 +245,8 @@ struct Recovery {
     // The last proposal: when, which command led it and on how much
     // evidence.
     proposed: Option<(MonoTime, &'static str, usize)>,
+    // Whether a member may have said something that is not on record yet.
+    has_news: bool,
 }
 
 impl Recovery {
@@ -475,6 +477,7 @@ impl Coordinator {
                     return false;
                 };
                 recovery.first_receipt_at.get_or_insert(now);
+                recovery.has_news = true;
                 recovery
                     .answers
                     .entry(fence.member.node)
@@ -505,6 +508,7 @@ impl Coordinator {
                     return false;
                 }
                 recovery.first_receipt_at.get_or_insert(now);
+                recovery.has_news = true;
                 recovery.answers.insert(node, answer);
             }
             Reply::SealBehind { member, .. } => {
@@ -1563,13 +1567,18 @@ impl Coordinator {
         // lost since, with its power or with its disk. Only the member can
         // say so, and the record has to say it: whoever may declare a
         // record lost goes by who is known to hold it. As long as all is
-        // found there is no need to ask.
+        // found there is no need to ask. But what was said goes on record at
+        // once all the same: another node can be the one that ends this, and
+        // it has not heard it.
         let mut news: Vec<SealAnswer> = Vec::new();
-        if lost {
-            self.ask_members(now, epoch, superseded, recovery, out);
+        if recovery.has_news {
             let answers = recovery.answers.values();
             let new = answers.filter(|answer| epoch.would_learn(answer) == Ok(true));
             news.extend(new.cloned());
+            recovery.has_news = !news.is_empty();
+        }
+        if lost {
+            self.ask_members(now, epoch, superseded, recovery, out);
         } else {
             recovery.seal_asked_at = None;
             recovery.behind.clear();
@@ -1894,8 +1903,10 @@ impl Coordinator {
                 key: epoch.key,
                 answers: news,
             });
-            self.propose(now, recovery, commands, out);
-            return;
+            if lost {
+                self.propose(now, recovery, commands, out);
+                return;
+            }
         }
         // The stop does not wait for the copies: recording it can itself
         // shrink what needs copying.
@@ -1913,18 +1924,6 @@ impl Coordinator {
             untold.retain(|receipt| !recovery.receipts.contains(receipt));
             if !untold.is_empty() {
                 commands.push(told(untold));
-            }
-            // The same holds for what a member said it lost. Whoever may later
-            // declare that lost goes by it, and would have to give the member
-            // up instead.
-            let answers = recovery.answers.values();
-            let news = answers.filter(|answer| epoch.would_learn(answer) == Ok(true));
-            let news: Vec<_> = news.cloned().collect();
-            if !news.is_empty() {
-                commands.push(Command::Fenced {
-                    key: epoch.key,
-                    answers: news,
-                });
             }
             commands.push(Command::Recovered {
                 key: epoch.key,
@@ -2704,7 +2703,9 @@ mod tests {
         let mut out = Vec::new();
         coordinator.on_view(at(0), view, &mut out);
         out.clear();
-        coordinator.on_reply(at(10), Reply::Sealed(answer(1, false, 40)), &mut out);
+        let mut said = answer(1, false, 40);
+        said.tail.as_mut().expect("a tail").committed = offset(38);
+        coordinator.on_reply(at(10), Reply::Sealed(said.clone()), &mut out);
         let commands = proposals(&out).pop().expect("a proposal");
         assert!(
             matches!(&commands[..], [Command::Decided { .. }]),
@@ -2713,7 +2714,10 @@ mod tests {
 
         // The registry fixed the end at 40 with an unknown tail lost.
         let loss = LossRange::unknown_tail(offset(41)).expect("tail");
-        let view = booted(handoff(1, Phase::Decided, 23, decided(40, vec![loss], 38)));
+        let view = booted(handoff(1, Phase::Decided, 23, |epoch| {
+            on_record(vec![said])(epoch);
+            decided(40, vec![loss], 38)(epoch);
+        }));
         out.clear();
         coordinator.on_view(at(20), view, &mut out);
         let stretch = OffsetRange::new(offset(39), offset(40)).expect("range");
@@ -2777,12 +2781,6 @@ mod tests {
                     key: key(0, 1),
                     sequencer: old_sequencer(),
                     evidence: StopEvidence::ProcessExited { attested_by: me() },
-                },
-                // What the member said is not on record yet, and cannot get
-                // there once the epoch is recovered.
-                Command::Fenced {
-                    key: key(0, 1),
-                    answers: vec![answer(1, false, 40)],
                 },
                 Command::Recovered {
                     key: key(0, 1),
@@ -5912,6 +5910,40 @@ mod tests {
         // The one that answered is not asked again, the others are.
         let asked: BTreeSet<u64> = seals(&out).iter().map(|(node, _)| *node).collect();
         assert_eq!(asked, BTreeSet::from([2, 3]));
+    }
+
+    #[test]
+    fn what_a_member_says_goes_on_record_also_while_nothing_is_missing() {
+        let known = |answers: Vec<SealAnswer>| {
+            handoff(3, Phase::Decided, 23, |epoch| {
+                on_record(answers)(epoch);
+                decided(40, Vec::new(), 38)(epoch);
+                epoch.durable = vec![offset(40); 3];
+            })
+        };
+        let first = vec![answer(1, true, 40)];
+        let view = known(first.clone());
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        assert!(!verifications(&out).is_empty(), "the copies are looked for");
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        // Another node can be the one that ends this, and it has not heard
+        // the member.
+        out.clear();
+        let shorter = booted_again(answer(2, false, 38));
+        coordinator.on_reply(at(1), Reply::Sealed(shorter.clone()), &mut out);
+        let told = Command::Fenced {
+            key: key(0, 1),
+            answers: vec![shorter.clone()],
+        };
+        assert_eq!(proposals(&out), [vec![told]]);
+        out.clear();
+        let mut record = first;
+        record.push(shorter);
+        coordinator.on_view(at(2), known(record), &mut out);
+        coordinator.on_timeout(at(1_500), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
     }
 
     #[test]

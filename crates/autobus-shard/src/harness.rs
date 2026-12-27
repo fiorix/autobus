@@ -12,7 +12,9 @@ use autobus_core::id::{Incarnation, NodeId, Offset, ShardId, Slot};
 use autobus_core::ingress::{Publish, PublishError, ReadBatch, ReadItem, ReadRequest, ReadStart};
 use autobus_core::peer::{Origin, PeerId};
 use autobus_core::range::LossRange;
-use autobus_core::registry::{Command, Decision, EpochView, Phase, RegistryView, StopEvidence};
+use autobus_core::registry::{
+    Command, Decision, EpochView, MemberEvidence, Phase, RegistryView, StopEvidence,
+};
 use autobus_core::store::{LocalStore, Started, StoreOp, StoreReply};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{Reply, Request};
@@ -454,10 +456,14 @@ fn an_unclean_restart_of_a_single_node_ends_in_an_explicit_loss_gap() {
     assert_eq!(answers[0].fence.member, first);
     assert_eq!(answers[0].fence.answered_by, second);
 
-    // The registry fixes the end at 2 and declares the rest lost.
+    // The registry fixes the end at 2 and declares the rest lost. It has what
+    // the member said on record.
     let loss = LossRange::unknown_tail(offset(3)).expect("tail");
+    let said = answers[0].clone();
     let decided = superseded(Phase::Decided, 22, &|old| {
-        decide(old, 2, vec![loss], 0, 22);
+        let known = MemberEvidence::default().merged(old.floor, old.durable[0], &said);
+        Arc::make_mut(&mut old.evidence).members = vec![known.expect("no contradiction")];
+        decide(old, 2, vec![loss], report.committed.get(), 22);
     });
     // The registry knows the node by the boot that holds its store now:
     // that boot is the one asked to verify.
@@ -465,8 +471,7 @@ fn an_unclean_restart_of_a_single_node_ends_in_an_explicit_loss_gap() {
     world.proposals.clear();
     world.apply(&decided);
     // The stretch above the proven commit was verified, the earlier boot's
-    // exit attested, and both go to the registry in one payload, with what
-    // the member said, which was not on record.
+    // exit attested, and both go to the registry in one payload.
     let [commands] = &world.proposals[..] else {
         panic!("expected one proposal, got {:?}", world.proposals);
     };
@@ -476,7 +481,6 @@ fn an_unclean_restart_of_a_single_node_ends_in_an_explicit_loss_gap() {
             evidence,
             ..
         },
-        Command::Fenced { .. },
         Command::Recovered {
             decided_at,
             receipts,
@@ -484,7 +488,7 @@ fn an_unclean_restart_of_a_single_node_ends_in_an_explicit_loss_gap() {
         },
     ] = &commands[..]
     else {
-        panic!("expected StopSequencer, Fenced and Recovered, got {commands:?}");
+        panic!("expected StopSequencer and Recovered, got {commands:?}");
     };
     assert_eq!(*sequencer, first);
     assert_eq!(
@@ -496,7 +500,7 @@ fn an_unclean_restart_of_a_single_node_ends_in_an_explicit_loss_gap() {
     assert_eq!(*decided_at, Slot(22));
     assert_eq!(receipts.len(), 1);
     assert_eq!(receipts[0].holder, second);
-    assert_eq!(receipts[0].ranges[0].to_string(), "1:2");
+    assert_eq!(receipts[0].ranges[0].to_string(), "2:2");
 
     // With the end fixed, plain publishes flow again; IDs still wait.
     world.publish(11, "orders", None);
@@ -505,9 +509,10 @@ fn an_unclean_restart_of_a_single_node_ends_in_an_explicit_loss_gap() {
         world.acks[1..],
         [(11, Ok((2, 1, false))), (12, Err(PublishError::IdNotReady))]
     );
-    // Reads stop at the unrecovered boundary: nothing was proven committed.
+    // Reads stop at the unrecovered boundary: only the first was proven
+    // committed.
     let batch = world.read(&decided, "orders", ReadStart::Oldest);
-    assert_eq!(delivered(&batch), Vec::<String>::new());
+    assert_eq!(delivered(&batch), ["1:1"]);
 
     // Recovered: the surviving records, the gap, then the new epoch.
     let recovered = superseded(Phase::Recovered, 23, &|old| {
