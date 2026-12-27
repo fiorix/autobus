@@ -549,7 +549,7 @@ fn a_block_is_cut_into_runs_and_chunks_of_a_limited_size() {
             let spans = runs.iter().map(|run| run.span);
             assert_eq!(spans.clone().reduce(index::extend), Some(own.span));
             assert_eq!(spans.map(|span| span.len()).sum::<u64>(), own.span.len());
-            for (is_run, limit) in [(true, 800), (false, 400)] {
+            for (is_run, limit) in [(true, 600), (false, 300)] {
                 for (_, _, place) in of(is_run) {
                     let frames = 50 * (1 + usize::from(is_run) * place.records as usize);
                     let fits = place.len as usize <= limit + frames;
@@ -608,6 +608,61 @@ fn a_head_that_says_anything_is_read_or_refused() {
         }
     }
     assert!(read > 1_000 && refused > 1_000, "{read} {refused}");
+}
+
+// A record in a chunk has a CRC of its own over what was accepted. So whatever
+// opens is what was put there, also if the chunk itself says that it is whole.
+#[test]
+fn a_chunk_that_says_anything_has_its_records_or_none() {
+    let whole = encoded(address(), None);
+    let (key, at, chunk) = damage::chunks(&whole.bytes).swap_remove(1);
+    let seed = block::seed(whole.header.address, None, key);
+    let bytes = &whole.bytes[at..at + chunk.len as usize];
+    let open = |bytes: &[u8]| {
+        let mut bytes = bytes.to_vec();
+        let len = bytes.len() as u32;
+        bytes[..4].copy_from_slice(&len.to_le_bytes());
+        let crc = crc32c::crc32c_append(seed, &bytes[..4]);
+        let crc = crc32c::crc32c_append(crc, &bytes[block::FRAME..]);
+        bytes[4..block::FRAME].copy_from_slice(&crc.to_le_bytes());
+        block::open_chunk(seed, key, &bytes)
+    };
+    let (queue, records) = open(bytes).unwrap();
+    assert!(records.len() > 1);
+    let start = block::FRAME + 4 + queue.as_str().len();
+    let mut dice = Dice(6);
+    let (mut same, mut fewer, mut refused) = (0, 0, 0);
+    for turn in 0..60_000 {
+        let mut bytes = bytes.to_vec();
+        match turn % 4 {
+            0 => bytes.truncate(start + dice.roll((bytes.len() - start) as u64) as usize),
+            1 => bytes[start..].fill_with(|| dice.roll(256) as u8),
+            _ => {
+                for _ in 0..1 + dice.roll(3) {
+                    let at = start + dice.roll((bytes.len() - start) as u64) as usize;
+                    // Also a length that is as large as they get.
+                    let to = (at + 1 + dice.roll(10) as usize).min(bytes.len());
+                    match dice.roll(2) {
+                        0 => bytes[at..to].fill(0xff),
+                        _ => bytes[at] = dice.roll(256) as u8,
+                    }
+                }
+            }
+        }
+        match open(&bytes) {
+            Some((of, found)) => {
+                assert_eq!(of, queue);
+                assert_eq!(found, records[..found.len()]);
+                same += u32::from(found.len() == records.len());
+                fewer += u32::from(found.len() < records.len());
+            }
+            None => refused += 1,
+        }
+    }
+    assert!(
+        same > 10 && fewer > 100 && refused > 40_000,
+        "{same} {fewer} {refused}"
+    );
 }
 
 #[test]

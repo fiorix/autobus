@@ -75,8 +75,9 @@ fn look(d: &Memory, block: &Arc<Block>, piece: usize) -> Option<read::Broken> {
 
 #[test]
 fn a_block_that_is_read_in_pieces_has_the_same_damage_as_a_whole_one() {
-    // Large records, and so many small ones that the head has several pages.
-    for (records, payload) in [(60, 900), (1_500, 5)] {
+    // Large records, and so many small ones that their lists have several
+    // pages.
+    for (records, payload) in [(60, 900), (2_400, 5)] {
         let d = Memory::default();
         let records: Vec<_> = (0..records)
             .map(|n| {
@@ -104,7 +105,7 @@ fn a_block_that_is_read_in_pieces_has_the_same_damage_as_a_whole_one() {
         };
         let new = block::encode(address, 0, &records, &commits, None, 4096);
         let len = new.bytes.len();
-        assert!(len > 40_000);
+        assert!(len > 32_000);
         let mut buf = AlignedBuf::new(len, 4096).unwrap();
         buf.copy_from_slice(&new.bytes);
         d.write_at(FILE, 4096, buf).1.unwrap();
@@ -338,7 +339,7 @@ fn a_file_can_go_while_it_is_read() {
         let (d, mut now) = (Memory::default(), NOW);
         let mut s = open(&d, small.clone());
         for n in 0..4 {
-            write(100 * n + 1, 100 * n + 100, &mut s);
+            write(104 * n + 1, 104 * n + 104, &mut s);
         }
         let blocks = written(&d);
         assert!(blocks[0].len > 4 * 4_096 && blocks[1].path != FILE);
@@ -370,8 +371,8 @@ fn a_block_can_be_trimmed_while_it_is_read() {
     for looks in [1, 2] {
         let (d, mut now) = (Memory::default(), NOW);
         let mut s = open(&d, wide());
-        write(1, 100, &mut s);
-        write(101, 103, &mut s);
+        write(1, 104, &mut s);
+        write(105, 107, &mut s);
         let blocks = written(&d);
         let pieces = blocks[0].len / 4_096;
         assert!(pieces > 4);
@@ -384,7 +385,7 @@ fn a_block_can_be_trimmed_while_it_is_read() {
             assert!(s.step(Worker::Checker) && s.step(Worker::Checker));
             assert_eq!(s.poll(), None);
         }
-        raise(&mut s, 100);
+        raise(&mut s, 104);
         pass(&mut s, &mut now, Duration::ZERO);
         let read = (looks * pieces * 4_096 + blocks[1].len) as f64;
         assert_eq!(shown(&s, "checked_bytes_total"), read);

@@ -485,23 +485,26 @@ fn a_change_of_a_block_has_a_new_number() {
         shard: ShardId(n.into()),
         epoch: Epoch::new(u32::from(n) + 1).unwrap(),
     };
-    let record = |n: u8, offset, queue, id: Option<&'static str>| {
+    let record = |n: u8, offset, queue, id: Option<&'static str>, ms, len| {
         let key = key(n);
         let fields = RecordFields {
             position: Position::new(key.generation, key.epoch, off(offset)).unwrap(),
             queue: QueueName::new(queue).unwrap(),
-            timestamp_ms: 1_000 + offset,
-            headers: Bytes::from_static(b"Name: value\r\n"),
-            payload: Bytes::from(vec![n; 20]),
+            timestamp_ms: ms,
+            headers: Bytes::from_static(id.map_or(b"", |_| b"Name: value\r\n")),
+            payload: Bytes::from(vec![n; len]),
             msg_id: id.map(Bytes::from),
         };
         (key, Record::new(fields))
     };
     let records = [
-        record(1, 5, "a", Some("first")),
-        record(1, 6, "b", None),
-        record(1, 7, "a", None),
-        record(2, 9, "c", Some("second")),
+        record(1, 5, "a", Some("first"), 1_005, 20),
+        record(1, 6, "b", None, 1_006, 20),
+        // With a hole before it, earlier than the last one, and empty.
+        record(1, 7, "a", None, 900, 0),
+        // Another run has more of the same queue.
+        record(1, 8, "a", None, 1_008, 700),
+        record(2, 9, "c", Some("second"), 1_009, 20),
     ];
     let commits = [(key(1), off(3)), (key(2), off(4))].into();
     let address = block::Address {
@@ -515,7 +518,7 @@ fn a_change_of_a_block_has_a_new_number() {
         required_slot: Slot(15),
     };
     let original = block::encode(address, 16, &records, &commits, None, 4096);
-    let copy = block::encode(address, 16, &records[..3], &commits, Some(stamp), 4096);
+    let copy = block::encode(address, 16, &records[..4], &commits, Some(stamp), 4096);
     let sums = |block: &block::Encoded| {
         let bytes = &block.bytes;
         let head = block::header_len(bytes).unwrap();
@@ -530,10 +533,12 @@ fn a_change_of_a_block_has_a_new_number() {
         ]
         .map(crc32c)
     };
+    // The first epoch has two runs, and in the first of them two queues.
+    assert_eq!(damage::chunks(&original.bytes).len(), 4);
     assert_eq!(&original.bytes[..8], b"ABDATA03");
-    let expected = [0x6ef5_3ca2, 0x220a_840e, 0x6572_db6f, 0xcc41_ecd9];
+    let expected = [0xbc08_b26a, 0x5a73_b738, 0x3967_35db, 0xae3a_e501];
     assert_eq!(sums(&original), expected);
     assert_eq!(&copy.bytes[..8], b"ABCOPY04");
-    let expected = [0x459f_331a, 0xafd4_84b9, 0xf3a3_6cd1, 0x013c_9690];
+    let expected = [0xdbb0_3d66, 0x6af9_ec3d, 0xf3a3_6cd1, 0xba99_a0d9];
     assert_eq!(sums(&copy), expected);
 }

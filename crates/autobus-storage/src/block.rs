@@ -6,9 +6,10 @@ use std::io;
 use autobus_core::codec::{Decode, DecodeError, Encode, Reader};
 use autobus_core::codec_struct;
 use autobus_core::id::{EpochKey, Offset, Slot};
+use autobus_core::position::Position;
 use autobus_core::queue::QueueName;
 use autobus_core::range::{OffsetRange, union};
-use autobus_core::record::Record;
+use autobus_core::record::{Record, RecordFields};
 use bytes::Bytes;
 use crc32c::{crc32c, crc32c_append};
 
@@ -33,8 +34,8 @@ const PREFIX: usize = 16;
 // About how much of an epoch is in one run, and of a queue in one chunk. Who
 // reads the epoch takes whole runs, and who reads a queue whole chunks. With
 // shorter runs a queue would be in more pieces than its reader has pages.
-const RUN: usize = if cfg!(test) { 800 } else { 1 << 20 };
-const CHUNK: usize = if cfg!(test) { 400 } else { 128 << 10 };
+const RUN: usize = if cfg!(test) { 600 } else { 1 << 20 };
+const CHUNK: usize = if cfg!(test) { 300 } else { 128 << 10 };
 
 // A chunk begins with its length and a CRC.
 pub(crate) const FRAME: usize = 8;
@@ -306,8 +307,9 @@ fn put_chunk(out: &mut Vec<u8>, seed: u32, queue: &QueueName, records: &[&Record
     let at = out.len();
     out.extend_from_slice(&[0; FRAME]);
     queue.encode(out);
+    let mut near = Near::default();
     for record in records {
-        record.encode_body(out);
+        near.put(record, out);
     }
     let len = (out.len() - at) as u32;
     out[at..at + 4].copy_from_slice(&len.to_le_bytes());
@@ -341,15 +343,79 @@ pub(crate) fn open_chunk(
     }
     let mut reader = Reader::new(&bytes[FRAME..]);
     let queue = QueueName::decode(&mut reader).ok()?;
+    let mut near = Near::default();
     let mut records = Vec::new();
     while reader.remaining() > 0 {
-        let record = Record::decode_body(&queue, &mut reader).ok()?;
-        if record.position().epoch_key(key.shard) != key {
-            return None;
-        }
-        records.push(record);
+        records.push(near.take(key, &queue, &mut reader)?);
     }
     Some((queue, records))
+}
+
+// What a record in a chunk counts from: the one before it is mostly near.
+#[derive(Default)]
+struct Near {
+    offset: u64,
+    ms: u64,
+}
+
+impl Near {
+    // The generation, the epoch and the queue are those of the chunk. The CRC
+    // is that of the whole record as it was accepted, so it also tells if
+    // anything went wrong in here.
+    fn put(&mut self, record: &Record, out: &mut Vec<u8>) {
+        let offset = record.position().offset().get();
+        put(out, offset - self.offset);
+        put_step(out, self.ms, record.timestamp_ms());
+        let id = record.msg_id();
+        put(out, id.map_or(0, |id| 1 + id.len() as u64));
+        put(out, record.headers().len() as u64);
+        put(out, record.payload().len() as u64);
+        for part in id.into_iter().chain([record.headers(), record.payload()]) {
+            out.extend_from_slice(part);
+        }
+        record.crc().encode(out);
+        *self = Self {
+            offset,
+            ms: record.timestamp_ms(),
+        };
+    }
+
+    fn take(
+        &mut self,
+        key: EpochKey,
+        queue: &QueueName,
+        reader: &mut Reader<'_>,
+    ) -> Option<Record> {
+        let offset = self.offset.checked_add(take(reader).ok()?)?;
+        let ms = take_step(reader, self.ms).ok()?;
+        *self = Self { offset, ms };
+        let id = take(reader).ok()?.checked_sub(1);
+        let [headers, payload] = [take(reader).ok()?, take(reader).ok()?];
+        // Nothing is made for a length that is not there.
+        let mut bytes = |len: u64| {
+            let bytes = reader.take(usize::try_from(len).ok()?).ok()?;
+            Some(Bytes::copy_from_slice(bytes))
+        };
+        let msg_id = match id {
+            Some(len) => Some(bytes(len)?),
+            None => None,
+        };
+        let fields = RecordFields {
+            position: Position::new(key.generation, key.epoch, Offset::new(offset)?)?,
+            queue: queue.clone(),
+            timestamp_ms: ms,
+            msg_id,
+            headers: bytes(headers)?,
+            payload: bytes(payload)?,
+        };
+        Record::from_parts(fields, u32::decode(reader).ok()?).ok()
+    }
+
+    // About how much a record takes.
+    fn size(record: &Record) -> usize {
+        let id = record.msg_id().map_or(0, Bytes::len);
+        12 + id + record.headers().len() + record.payload().len()
+    }
 }
 
 // Cuts records so that each part takes about `limit` bytes at most. One that
@@ -357,8 +423,8 @@ pub(crate) fn open_chunk(
 fn cut<'a, 'r>(records: &'a [&'r Record], limit: usize) -> impl Iterator<Item = &'a [&'r Record]> {
     let mut size = 0;
     records.chunk_by(move |one, next| {
-        size += one.body_len();
-        let fits = size + next.body_len() <= limit;
+        size += Near::size(one);
+        let fits = size + Near::size(next) <= limit;
         if !fits {
             size = 0;
         }

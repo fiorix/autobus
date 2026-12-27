@@ -1,7 +1,9 @@
 //! How large files get when no size is given.
 
 use super::*;
+use crate::io::{Device, finish};
 use autobus_core::hash::shard_of;
+use std::sync::Arc;
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
@@ -225,6 +227,61 @@ fn a_small_disk_takes_a_capped_write_with_less_free_space() {
 }
 
 // The first record of an epoch of its own, with nothing in it.
+// What a file may still take is reckoned by this, so it has to be true of the
+// smallest records with the largest numbers as well.
+#[test]
+fn an_index_takes_less_than_three_times_its_blocks() {
+    const RECORDS: u32 = 2_000;
+    let mut most: f64 = 0.0;
+    for (n, name) in [1, 5, 255].into_iter().flat_map(|len| [(0, len), (1, len)]) {
+        for (first, ms) in [(1, 0), (1, 1 << 63), (1 << 39, 0), (1 << 39, 1 << 63)] {
+            // An epoch for each record, or a queue for each in one epoch.
+            let of = |at: u32| match n {
+                0 => (at, first, format!("{:0name$}", 7)),
+                _ => (0, first + u64::from(at), format!("{at:0name$}")),
+            };
+            let records = (0..RECORDS).map(|at| {
+                let (shard, offset, queue) = of(at);
+                let key = blocks::key_of(shard, 1);
+                let record = Record::new(RecordFields {
+                    position: Position::new(key.generation, key.epoch, off(offset)).unwrap(),
+                    queue: QueueName::new(&queue).unwrap(),
+                    timestamp_ms: ms,
+                    headers: Bytes::new(),
+                    payload: Bytes::new(),
+                    msg_id: None,
+                });
+                (key, record)
+            });
+            let records: Vec<_> = records.collect();
+            let commits = records.iter().map(|(key, _)| (*key, off(first))).collect();
+            let address = block::Address {
+                part: 1,
+                seq: 1,
+                offset: 0,
+                len: 0,
+            };
+            let new = block::encode(address, 0, &records, &commits, None, 4_096);
+            let d = Memory::default();
+            let device = Device(Arc::new(d.clone()));
+            let cfg = Config {
+                segment_bytes: 1 << 20,
+                ..config()
+            };
+            let block = Arc::new(partition::Block::new(&new.header, None));
+            let mut index = index::Index::default();
+            finish(index.add(&device, &cfg, MonoTime::ZERO, block, new.listed)).unwrap();
+            finish(index.close(&device, 1, u64::MAX)).unwrap();
+            // Pages that are not full are reckoned on their own.
+            let len = d.bytes(&index::path(1)).unwrap().len() - 2 * 4_096;
+            let share = len as f64 / new.bytes.len() as f64;
+            assert!(share < 3.0, "{n} {name} {first} {ms}: {share}");
+            most = most.max(share);
+        }
+    }
+    assert!(most > 1.5, "{most}");
+}
+
 fn single(shard: u32, queue: QueueName) -> StoreOp {
     let key = EpochKey {
         shard: ShardId(shard),

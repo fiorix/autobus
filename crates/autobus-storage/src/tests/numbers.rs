@@ -440,7 +440,7 @@ fn the_readers_take_no_more_than_their_limit() {
     };
     let mut s = d.open(large).unwrap();
     call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
-    call(&mut s, append(1, 100)).unwrap();
+    call(&mut s, append(1, 160)).unwrap();
     call(&mut s, StoreOp::Shutdown).unwrap();
     drop(s);
     let block = &super::damage::written(&d)[0];
