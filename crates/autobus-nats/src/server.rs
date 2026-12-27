@@ -2716,16 +2716,35 @@ fn handle_publish_op<B: Backend>(
                             match validate_force_end_range_preview(&view, &parsed) {
                                 Ok(()) => match backend.who_has(parsed.key, range).await {
                                     Ok(holdings) => {
-                                        match build_force_end_range_review(
-                                            &view, &parsed, &holdings,
-                                        ) {
-                                            Ok(resp) => serde_json::to_vec(&resp).expect(
-                                                "ShardForceEndResponse serialization cannot fail",
-                                            ),
-                                            Err(err) => force_end_review_error_bytes(
-                                                err,
-                                                Some((&view, parsed.key, range, &holdings)),
-                                            ),
+                                        match fresh_authorized_view(
+                                            &*backend,
+                                            caller,
+                                            API_SHARD_FORCE_END,
+                                            Permissions::ADMIN,
+                                        )
+                                        .await
+                                        {
+                                            Ok(after_view) => {
+                                                match build_force_end_range_review(
+                                                    &after_view,
+                                                    &parsed,
+                                                    &holdings,
+                                                ) {
+                                                    Ok(resp) => serde_json::to_vec(&resp).expect(
+                                                        "ShardForceEndResponse serialization cannot fail",
+                                                    ),
+                                                    Err(err) => force_end_review_error_bytes(
+                                                        err,
+                                                        Some((
+                                                            &after_view,
+                                                            parsed.key,
+                                                            range,
+                                                            &holdings,
+                                                        )),
+                                                    ),
+                                                }
+                                            }
+                                            Err(body) => body,
                                         }
                                     }
                                     Err(_) => ErrorEnvelope::from_admin_error(AdminError::NotReady)
@@ -2796,7 +2815,38 @@ fn handle_publish_op<B: Backend>(
             let mut checked_view: Option<Arc<RegistryView>> = None;
             let mut checked_holders = Vec::new();
             if let Some(range) = parsed.range {
-                let view = match fresh_authorized_view(
+                if let Err(body) = fresh_authorized_view(
+                    &*backend,
+                    caller,
+                    API_SHARD_FORCE_END,
+                    Permissions::ADMIN,
+                )
+                .await
+                {
+                    return CompletedOp {
+                        reply: reply_subj,
+                        inflight_bytes: op_bytes,
+                        messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+                        publish_started: None,
+                    };
+                }
+                let holdings = match backend.who_has(parsed.key, range).await {
+                    Ok(holdings) => holdings,
+                    Err(_) => {
+                        let body =
+                            ErrorEnvelope::from_admin_error(AdminError::NotReady).to_json_bytes();
+                        return CompletedOp {
+                            reply: reply_subj,
+                            inflight_bytes: op_bytes,
+                            messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+                            publish_started: None,
+                        };
+                    }
+                };
+                // Re-read the registry view after who_has (which can take up
+                // to 30 s) so a holder that returned with the same boot while
+                // the others read is seen as up and refused as holder_no_answer.
+                let after_view = match fresh_authorized_view(
                     &*backend,
                     caller,
                     API_SHARD_FORCE_END,
@@ -2814,23 +2864,10 @@ fn handle_publish_op<B: Backend>(
                         };
                     }
                 };
-                let holdings = match backend.who_has(parsed.key, range).await {
-                    Ok(holdings) => holdings,
-                    Err(_) => {
-                        let body =
-                            ErrorEnvelope::from_admin_error(AdminError::NotReady).to_json_bytes();
-                        return CompletedOp {
-                            reply: reply_subj,
-                            inflight_bytes: op_bytes,
-                            messages: vec![ReplyPayload::Msg(Bytes::from(body))],
-                            publish_started: None,
-                        };
-                    }
-                };
-                match evaluate_range_holdings(&view, parsed.key, range, &holdings) {
+                match evaluate_range_holdings(&after_view, parsed.key, range, &holdings) {
                     Ok(holders) => {
                         checked_holders = holders;
-                        checked_view = Some(view);
+                        checked_view = Some(after_view);
                     }
                     Err(err) => {
                         let body = force_end_review_error_bytes(err, None);

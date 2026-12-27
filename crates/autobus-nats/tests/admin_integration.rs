@@ -9696,6 +9696,64 @@ async fn shard_force_end_range_who_has_rules_one_to_four() {
         "NotReady on apply must propose nothing"
     );
 
+    // 6b. A holder (node 3, same boot) that was down before who_has and comes
+    //     back UP while who_has runs must be seen in the post-who_has view and
+    //     refused as 503 holder_no_answer on both preview and apply, proposing nothing.
+    let base_view = backend.registry_view_snapshot().expect("view");
+    let mut returned_view = (*base_view).clone();
+    Arc::make_mut(&mut returned_view.nodes)
+        .get_mut(&NodeId(3))
+        .expect("node 3")
+        .up = true;
+    let returned_view = Arc::new(returned_view);
+
+    for dry_run in [true, false] {
+        backend.set_registry_view(Some(Arc::clone(&base_view)));
+        backend.clear_admin_commands();
+        backend.script_who_has(Ok(vec![
+            Holding {
+                node: NodeId(1),
+                has: Some(Vec::new()),
+            },
+            Holding {
+                node: NodeId(2),
+                has: Some(Vec::new()),
+            },
+            Holding {
+                node: NodeId(3),
+                has: None,
+            },
+        ]));
+        backend.script_who_has_view_after(Arc::clone(&returned_view));
+        let req = if dry_run {
+            preview_req.clone()
+        } else {
+            apply_req.clone()
+        };
+        let err_returned = admin_client
+            .force_end(&req)
+            .await
+            .expect_err("node returning during who_has must refuse");
+        let ClientError::Server(env_ret) = err_returned else {
+            panic!("expected server error for dry_run={dry_run}");
+        };
+        assert_eq!(env_ret.error.code, 503);
+        assert_eq!(env_ret.error.reason, "holder_no_answer");
+        assert!(
+            env_ret
+                .error
+                .description
+                .contains("node 3 is up and did not say"),
+            "dry_run={dry_run} desc={}",
+            env_ret.error.description
+        );
+        assert!(
+            backend.recorded_admin_commands().is_empty(),
+            "returning node refusal must propose nothing"
+        );
+    }
+    backend.set_registry_view(Some(base_view));
+
     // 7. Apply succeeds once who_has confirms no up holder has any part (and down node 3 is in gone).
     backend.script_who_has(Ok(vec![
         Holding {

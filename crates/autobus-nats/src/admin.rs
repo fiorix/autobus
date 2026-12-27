@@ -533,8 +533,9 @@ fn epoch_nodes(epoch: &EpochView) -> impl Iterator<Item = NodeId> + '_ {
 
 /// Appends a note to `takes_last_copy` and `hides_last_copy` concerns on a
 /// `node remove` or `node block` refusal when any up member node on record in
-/// an epoch with `target` has not yet compared what it holds since starting or
-/// currently lacks something of that epoch.
+/// an epoch with `target` has not yet compared what it holds since starting, or
+/// lacks records that `target` itself can still supply in a recovered epoch (or
+/// in an open epoch, where draining `target` ends the epoch so repair can run).
 pub fn enrich_node_unsafe_concerns(
     view: &RegistryView,
     target: NodeId,
@@ -549,13 +550,19 @@ pub fn enrich_node_unsafe_concerns(
     {
         return;
     }
+    let gives = view.nodes.get(&target).is_some_and(|n| {
+        n.up && n.compared && matches!(n.state, NodeState::Active | NodeState::Draining)
+    });
     let mut uncompared = BTreeSet::new();
     let mut lacking = BTreeSet::new();
+    let mut open_lacking = BTreeSet::new();
     for shard in &view.shards {
         for epoch in &shard.epochs {
             if !epoch_nodes(epoch).any(|n| n == target) {
                 continue;
             }
+            let target_has = (gives && matches!(epoch.phase, Phase::Recovered | Phase::Open))
+                .then(|| without(&epoch.on_record(target), epoch.lacks(target)));
             for node in epoch_nodes(epoch) {
                 if node == target {
                     continue;
@@ -569,17 +576,27 @@ pub fn enrich_node_unsafe_concerns(
                 if !nv.compared {
                     uncompared.insert(node.0);
                 }
-                if !epoch.lacks(node).is_empty() {
-                    lacking.insert(node.0);
+                if let Some(has) = target_has.as_deref()
+                    && epoch
+                        .lacks(node)
+                        .iter()
+                        .any(|hole| has.iter().any(|h| intersect(*h, *hole).is_some()))
+                {
+                    if epoch.phase == Phase::Recovered {
+                        lacking.insert(node.0);
+                    } else {
+                        open_lacking.insert(node.0);
+                    }
                 }
             }
         }
     }
-    if uncompared.is_empty() && lacking.is_empty() {
+    if uncompared.is_empty() && lacking.is_empty() && open_lacking.is_empty() {
         return;
     }
     let uncompared_nodes: Vec<u64> = uncompared.into_iter().collect();
     let lacking_nodes: Vec<u64> = lacking.into_iter().collect();
+    let open_lacking_nodes: Vec<u64> = open_lacking.into_iter().collect();
     let note = if !uncompared_nodes.is_empty() {
         if let [only] = uncompared_nodes.as_slice() {
             format!(
@@ -595,18 +612,35 @@ pub fn enrich_node_unsafe_concerns(
                 "nodes {joined} have not compared what they hold since they started, which takes a few seconds; what they have counts after that, so try again then"
             )
         }
-    } else if let [only] = lacking_nodes.as_slice() {
+    } else if !lacking_nodes.is_empty() {
+        if let [only] = lacking_nodes.as_slice() {
+            format!(
+                "node {only} lacks some of it and is getting it again from others, which takes a moment; try again then"
+            )
+        } else {
+            let joined = lacking_nodes
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "nodes {joined} lack some of it and are getting it again from others, which takes a moment; try again then"
+            )
+        }
+    } else if let [only] = open_lacking_nodes.as_slice() {
         format!(
-            "node {only} lacks some of it and is getting it again from others, which takes a moment; try again then"
+            "node {only} lacks some of an open epoch; draining node {} ends the epoch so node {only} can get those records back",
+            target.0
         )
     } else {
-        let joined = lacking_nodes
+        let joined = open_lacking_nodes
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "nodes {joined} lack some of it and are getting it again from others, which takes a moment; try again then"
+            "nodes {joined} lack some of an open epoch; draining node {} ends the epoch so they can get those records back",
+            target.0
         )
     };
     for concern in concerns.iter_mut() {
@@ -14634,13 +14668,15 @@ mod tests {
         assert!(jc[0].lacking_nodes.is_empty());
         assert!(!jc[0].description.contains("not compared"));
 
-        // 5. Lacking up member on record in an epoch with target is named in
-        //    lacking_nodes; down, non-member, cleared, and unrelated nodes are omitted.
+        // 5. Lacking up member on record in a recovered epoch where up,
+        //    compared, active/draining target surely holds what the peer lacks
+        //    is named in lacking_nodes; down, non-member, and unrelated nodes
+        //    are omitted.
         let off = |v: u64| Offset::new(v).expect("offset");
         let range = |a: u64, b: u64| OffsetRange::new(off(a), off(b)).expect("range");
         let mut l_nodes = BTreeMap::new();
         l_nodes.insert(NodeId(1), plain_node(1));
-        l_nodes.insert(NodeId(2), plain_node(2)); // up, member, compared, lacks in shard 0
+        l_nodes.insert(NodeId(2), plain_node(2)); // up, member, compared, lacks 5..=8 in shard 0
         l_nodes.insert(
             NodeId(3),
             NodeView {
@@ -14666,10 +14702,42 @@ mod tests {
             shard: ShardId(1),
             epoch: Epoch::FIRST,
         };
+        let locs0 = vec![
+            Location {
+                node: NodeId(1),
+                range: range(1, 20),
+            },
+            Location {
+                node: NodeId(2),
+                range: range(1, 20),
+            },
+            Location {
+                node: NodeId(3),
+                range: range(1, 20),
+            },
+            Location {
+                node: NodeId(4),
+                range: range(1, 20),
+            },
+        ];
         let s0 = Arc::new(ShardView {
             shard: ShardId(0),
-            current: Some(k0),
+            current: None,
             epochs: vec![Arc::new(EpochView {
+                phase: Phase::Recovered,
+                superseded: Some(Slot(8)),
+                recovered: Some(Slot(10)),
+                committed_prefix: off(20),
+                durable: vec![off(20); 4],
+                decision: Some(Decision {
+                    decided_at: Slot(9),
+                    version: 0,
+                    end: off(20),
+                    losses: Vec::new(),
+                    sources: locs0.clone(),
+                    retained_bytes: Some(200),
+                }),
+                locations: locs0,
                 lacking: vec![
                     Lacking {
                         node: NodeId(2),
@@ -14694,14 +14762,34 @@ mod tests {
             earlier_trims: Vec::new(),
             trim_ms: 0,
             marks: Vec::new(),
-            store_gate: Some(Slot(1)),
+            store_gate: None,
             write_cap: None,
             id_hold: None,
         });
         let s1 = Arc::new(ShardView {
             shard: ShardId(1),
-            current: Some(k1),
+            current: None,
             epochs: vec![Arc::new(EpochView {
+                phase: Phase::Recovered,
+                superseded: Some(Slot(8)),
+                recovered: Some(Slot(10)),
+                committed_prefix: off(10),
+                durable: vec![off(10)],
+                decision: Some(Decision {
+                    decided_at: Slot(9),
+                    version: 0,
+                    end: off(10),
+                    losses: Vec::new(),
+                    sources: vec![Location {
+                        node: NodeId(5),
+                        range: range(1, 10),
+                    }],
+                    retained_bytes: Some(100),
+                }),
+                locations: vec![Location {
+                    node: NodeId(5),
+                    range: range(1, 10),
+                }],
                 lacking: vec![Lacking {
                     node: NodeId(5),
                     ranges: vec![range(1, 3)],
@@ -14714,7 +14802,7 @@ mod tests {
             earlier_trims: Vec::new(),
             trim_ms: 0,
             marks: Vec::new(),
-            store_gate: Some(Slot(1)),
+            store_gate: None,
             write_cap: None,
             id_hold: None,
         });
@@ -14730,6 +14818,104 @@ mod tests {
             lc[0]
                 .description
                 .contains("node 2 lacks some of it and is getting it again from others")
+        );
+
+        // 6. Target cannot supply the missing range when blocked, down, or uncompared ->
+        //    lacking_nodes stays empty so force-end is not hidden.
+        for mutate in [
+            Box::new(|n: &mut NodeView| n.state = NodeState::Blocked) as Box<dyn Fn(&mut NodeView)>,
+            Box::new(|n: &mut NodeView| n.up = false),
+            Box::new(|n: &mut NodeView| n.compared = false),
+        ] {
+            let mut m_nodes = l_nodes.clone();
+            mutate(m_nodes.get_mut(&NodeId(1)).expect("n1"));
+            let m_view = mk_view(m_nodes, vec![s0.clone(), s1.clone()]);
+            let mut m_env = ErrorEnvelope::from_rejected(Rejected::Unsafe {
+                concerns: vec![Concern::TakesLastCopy { shards: 1 }],
+            });
+            enrich_node_unsafe_concerns(&m_view, NodeId(1), &mut m_env);
+            let mc = m_env.error.concerns.as_ref().expect("concerns");
+            assert!(mc[0].lacking_nodes.is_empty());
+            assert!(!mc[0].description.contains("getting it again"));
+        }
+
+        // 7. Target lacks the same range (nobody has it anymore) -> lacking_nodes stays empty.
+        let mut s0_both_lack = (*s0).clone();
+        Arc::make_mut(&mut s0_both_lack.epochs[0])
+            .lacking
+            .push(Lacking {
+                node: NodeId(1),
+                ranges: vec![range(5, 8)],
+                at: Slot(13),
+            });
+        let both_lack_view = mk_view(l_nodes.clone(), vec![Arc::new(s0_both_lack), s1.clone()]);
+        let mut both_lack_env = ErrorEnvelope::from_rejected(Rejected::Unsafe {
+            concerns: vec![Concern::TakesLastCopy { shards: 1 }],
+        });
+        enrich_node_unsafe_concerns(&both_lack_view, NodeId(1), &mut both_lack_env);
+        let blc = both_lack_env.error.concerns.as_ref().expect("concerns");
+        assert!(blc[0].lacking_nodes.is_empty());
+        assert!(!blc[0].description.contains("getting it again"));
+
+        // 8. Peer lacks a range target does not hold on record -> lacking_nodes stays empty.
+        let mut s0_disjoint_hole = (*s0).clone();
+        {
+            let ep = Arc::make_mut(&mut s0_disjoint_hole.epochs[0]);
+            ep.durable = vec![off(10), off(20), off(20), off(20)];
+            ep.locations = vec![
+                Location {
+                    node: NodeId(1),
+                    range: range(1, 10),
+                },
+                Location {
+                    node: NodeId(2),
+                    range: range(1, 20),
+                },
+            ];
+            ep.lacking = vec![Lacking {
+                node: NodeId(2),
+                ranges: vec![range(15, 18)],
+                at: Slot(12),
+            }];
+        }
+        let disjoint_hole_view = mk_view(
+            l_nodes.clone(),
+            vec![Arc::new(s0_disjoint_hole), s1.clone()],
+        );
+        let mut dh_env = ErrorEnvelope::from_rejected(Rejected::Unsafe {
+            concerns: vec![Concern::TakesLastCopy { shards: 1 }],
+        });
+        enrich_node_unsafe_concerns(&disjoint_hole_view, NodeId(1), &mut dh_env);
+        let dhc = dh_env.error.concerns.as_ref().expect("concerns");
+        assert!(dhc[0].lacking_nodes.is_empty());
+        assert!(!dhc[0].description.contains("getting it again"));
+
+        // 9. Open epoch: peer does not repair until the epoch ends, so lacking_nodes
+        //    stays empty and description adds the drain-ends-epoch note.
+        let mut s0_open = (*s0).clone();
+        {
+            s0_open.current = Some(k0);
+            let ep = Arc::make_mut(&mut s0_open.epochs[0]);
+            ep.phase = Phase::Open;
+            ep.superseded = None;
+            ep.recovered = None;
+            ep.decision = None;
+            ep.locations.clear();
+        }
+        let open_view = mk_view(l_nodes.clone(), vec![Arc::new(s0_open), s1.clone()]);
+        let mut open_env = ErrorEnvelope::from_rejected(Rejected::Unsafe {
+            concerns: vec![Concern::HidesLastCopy { shards: 1 }],
+        });
+        enrich_node_unsafe_concerns(&open_view, NodeId(1), &mut open_env);
+        let oc = open_env.error.concerns.as_ref().expect("concerns");
+        assert!(oc[0].lacking_nodes.is_empty());
+        assert!(!oc[0].description.contains("getting it again"));
+        assert!(
+            oc[0]
+                .description
+                .contains("draining node 1 ends the epoch so node 2 can get those records back"),
+            "desc={}",
+            oc[0].description
         );
 
         // When both uncompared and lacking peers exist, both lists are populated

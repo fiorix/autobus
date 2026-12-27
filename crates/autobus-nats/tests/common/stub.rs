@@ -127,6 +127,7 @@ struct StubState {
     queue_info_log: Vec<(QueueName, Option<Cursor>)>,
     queues_log: Vec<(Option<QueueName>, u32)>,
     who_has_scripts: VecDeque<Result<Vec<Holding>, NotReady>>,
+    who_has_after_views: VecDeque<Arc<RegistryView>>,
     who_has_log: Vec<(EpochKey, OffsetRange)>,
     release_cap: Option<Cursor>,
     next_timestamp_ms: u64,
@@ -244,6 +245,7 @@ impl StubBackend {
                 queue_info_log: Vec::new(),
                 queues_log: Vec::new(),
                 who_has_scripts: VecDeque::new(),
+                who_has_after_views: VecDeque::new(),
                 who_has_log: Vec::new(),
                 release_cap: None,
                 next_timestamp_ms: now_ms,
@@ -669,6 +671,14 @@ impl StubBackend {
             .push_back(result);
     }
 
+    pub fn script_who_has_view_after(&self, view: Arc<RegistryView>) {
+        self.state
+            .lock()
+            .expect("stub lock")
+            .who_has_after_views
+            .push_back(view);
+    }
+
     pub fn recorded_who_has(&self) -> Vec<(EpochKey, OffsetRange)> {
         self.state.lock().expect("stub lock").who_has_log.clone()
     }
@@ -677,6 +687,7 @@ impl StubBackend {
         let mut s = self.state.lock().expect("stub lock");
         s.who_has_log.clear();
         s.who_has_scripts.clear();
+        s.who_has_after_views.clear();
     }
 
     pub fn clear_scripts(&self) {
@@ -1306,13 +1317,20 @@ impl Backend for StubBackend {
         }
         let mut s = self.state.lock().expect("stub lock");
         s.who_has_log.push((key, range));
+        let next_view = s.who_has_after_views.pop_front();
         if let Some(scripted) = s.who_has_scripts.pop_front() {
+            if let Some(view) = next_view {
+                s.registry_view = Some(view);
+            }
             return scripted;
         }
         let Some(view) = s.registry_view.as_ref() else {
             return Err(NotReady);
         };
         let Some(epoch) = view.epoch(key).filter(|ep| ep.decision.is_some()) else {
+            if let Some(view) = next_view {
+                s.registry_view = Some(view);
+            }
             return Ok(Vec::new());
         };
         let nodes: BTreeSet<NodeId> = epoch
@@ -1330,6 +1348,9 @@ impl Backend for StubBackend {
                 }
             })
             .collect();
+        if let Some(view) = next_view {
+            s.registry_view = Some(view);
+        }
         Ok(holdings)
     }
 

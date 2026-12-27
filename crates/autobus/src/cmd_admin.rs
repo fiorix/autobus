@@ -5158,6 +5158,23 @@ fn uncompared_last_copy_nodes(err: &ClientError) -> Option<Vec<u64>> {
     (!nodes.is_empty()).then(|| nodes.into_iter().collect())
 }
 
+fn is_bare_last_copy_refusal(err: &ClientError) -> bool {
+    let ClientError::Server(env) = err else {
+        return false;
+    };
+    if env.error.reason != "unsafe" {
+        return false;
+    }
+    let Some(concerns) = env.error.concerns.as_deref() else {
+        return false;
+    };
+    concerns.iter().any(|concern| {
+        (concern.kind == "takes_last_copy" || concern.kind == "hides_last_copy")
+            && concern.uncompared_nodes.is_empty()
+            && concern.lacking_nodes.is_empty()
+    })
+}
+
 fn format_node_list(nodes: &[u64]) -> String {
     if let [only] = nodes {
         format!("node {only}")
@@ -5186,6 +5203,7 @@ where
     let deadline = Instant::now() + compare_wait;
     let mut announced = false;
     let mut final_try = false;
+    let mut confirmed_bare_last_copy = false;
     loop {
         match retry_admin_raw(client, global, cmd, op_timeout, policy, async |c| {
             call(c).await
@@ -5195,6 +5213,7 @@ where
             Ok(resp) => return Ok(resp),
             Err(err) => {
                 if let Some(uncompared) = uncompared_last_copy_nodes(&err) {
+                    confirmed_bare_last_copy = false;
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if final_try || remaining.is_zero() {
                         return Err(err);
@@ -5216,6 +5235,13 @@ where
                         COMPARE_POLL_INTERVAL
                     };
                     tokio::time::sleep(sleep_for).await;
+                    continue;
+                }
+                if is_bare_last_copy_refusal(&err) && !confirmed_bare_last_copy {
+                    // The registry refusal can predate the view that found both
+                    // lists empty (a peer finished comparing or mending in
+                    // between); ask once more immediately before reporting it.
+                    confirmed_bare_last_copy = true;
                     continue;
                 }
                 return Err(err);

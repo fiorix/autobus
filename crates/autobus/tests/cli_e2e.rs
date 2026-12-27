@@ -9587,12 +9587,14 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
         "stderr={bp_err}"
     );
 
-    backend.script_admin(Ok(Err(Rejected::Unsafe {
-        concerns: vec![
-            Concern::Unfinished { shards: 2 },
-            Concern::HidesLastCopy { shards: 1 },
-        ],
-    })));
+    for _ in 0..2 {
+        backend.script_admin(Ok(Err(Rejected::Unsafe {
+            concerns: vec![
+                Concern::Unfinished { shards: 2 },
+                Concern::HidesLastCopy { shards: 1 },
+            ],
+        })));
+    }
     let block_unsafe = run_cli(
         &["--server", &url, "--key", admin, "node", "block", "4"],
         None,
@@ -9644,16 +9646,18 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
         "stderr={ra_err}"
     );
 
-    backend.script_admin(Ok(Err(Rejected::Unsafe {
-        concerns: vec![
-            Concern::TakesLastCopy { shards: 1 },
-            Concern::HasCopies {
-                shards: 3,
-                left: 0,
-                for_ms: Some(122_000),
-            },
-        ],
-    })));
+    for _ in 0..2 {
+        backend.script_admin(Ok(Err(Rejected::Unsafe {
+            concerns: vec![
+                Concern::TakesLastCopy { shards: 1 },
+                Concern::HasCopies {
+                    shards: 3,
+                    left: 0,
+                    for_ms: Some(122_000),
+                },
+            ],
+        })));
+    }
     let rem_last = run_cli(
         &["--server", &url, "--key", admin, "node", "remove", "4"],
         None,
@@ -14413,8 +14417,8 @@ async fn cli_node_block_and_remove_wait_for_compare_and_report_lacking() {
     use autobus_core::id::{EpochKey, Incarnation, NodeId, ReplicaId, ShardId, Slot};
     use autobus_core::range::OffsetRange;
     use autobus_core::registry::{
-        Applied, ClusterView, Concern, EpochView, Lacking, NodeView, RegistryView, Rejected,
-        Settings, ShardView,
+        Applied, ClusterView, Concern, Decision, EpochView, Lacking, Location, NodeState, NodeView,
+        Phase, RegistryView, Rejected, Settings, ShardView,
     };
 
     let dir = tempdir().expect("tempdir");
@@ -14433,11 +14437,19 @@ async fn cli_node_block_and_remove_wait_for_compare_and_report_lacking() {
         boot_slot: Slot(slot),
     };
 
-    let build_view = |n2_up: bool, n2_compared: bool, n2_lacking: bool| {
+    let build_view = |n1_state: NodeState,
+                      n1_up: bool,
+                      n1_lacking: bool,
+                      n2_up: bool,
+                      n2_compared: bool,
+                      n2_lacking: bool,
+                      phase: Phase| {
         let mut nodes = BTreeMap::new();
         nodes.insert(
             NodeId(1),
             NodeView {
+                state: n1_state,
+                up: n1_up,
                 boot: Some(Slot(11)),
                 ..plain_node(1)
             },
@@ -14456,24 +14468,63 @@ async fn cli_node_block_and_remove_wait_for_compare_and_report_lacking() {
             shard: ShardId(0),
             epoch: Epoch::FIRST,
         };
-        let lacking = if n2_lacking {
-            vec![Lacking {
+        let mut lacking = Vec::new();
+        if n1_lacking {
+            lacking.push(Lacking {
+                node: NodeId(1),
+                ranges: vec![range(5, 10)],
+                at: Slot(21),
+            });
+        }
+        if n2_lacking {
+            lacking.push(Lacking {
                 node: NodeId(2),
                 ranges: vec![range(5, 10)],
                 at: Slot(20),
-            }]
+            });
+        }
+        let locs = vec![
+            Location {
+                node: NodeId(1),
+                range: range(1, 20),
+            },
+            Location {
+                node: NodeId(2),
+                range: range(1, 20),
+            },
+        ];
+        let epoch_view = if phase == Phase::Recovered {
+            EpochView {
+                phase: Phase::Recovered,
+                superseded: Some(Slot(15)),
+                recovered: Some(Slot(18)),
+                committed_prefix: off(20),
+                durable: vec![off(20), off(20)],
+                decision: Some(Decision {
+                    decided_at: Slot(16),
+                    version: 0,
+                    end: off(20),
+                    losses: Vec::new(),
+                    sources: locs.clone(),
+                    retained_bytes: Some(200),
+                }),
+                locations: locs,
+                lacking,
+                ..plain_epoch(k0, inc(1, 11), vec![inc(1, 11), inc(2, 12)])
+            }
         } else {
-            Vec::new()
-        };
-        let s0 = Arc::new(ShardView {
-            shard: ShardId(0),
-            current: Some(k0),
-            epochs: vec![Arc::new(EpochView {
+            EpochView {
+                phase: Phase::Open,
                 committed_prefix: off(20),
                 durable: vec![off(20), off(20)],
                 lacking,
                 ..plain_epoch(k0, inc(1, 11), vec![inc(1, 11), inc(2, 12)])
-            })],
+            }
+        };
+        let s0 = Arc::new(ShardView {
+            shard: ShardId(0),
+            current: (phase == Phase::Open).then_some(k0),
+            epochs: vec![Arc::new(epoch_view)],
             high_water: Some(Epoch::FIRST),
             trim: None,
             earlier_trims: Vec::new(),
@@ -14511,7 +14562,15 @@ async fn cli_node_block_and_remove_wait_for_compare_and_report_lacking() {
         })
     };
 
-    backend.set_registry_view(Some(build_view(true, false, false)));
+    backend.set_registry_view(Some(build_view(
+        NodeState::Active,
+        true,
+        false,
+        true,
+        false,
+        false,
+        Phase::Recovered,
+    )));
     grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
     let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
     let url = format!("ws://{addr}");
@@ -14678,9 +14737,18 @@ async fn cli_node_block_and_remove_wait_for_compare_and_report_lacking() {
         "must not suggest shard force-end while uncompared: {rt_err}"
     );
 
-    // 4. Up node has compared but lacks some of the epoch -> returns at once
-    //    without waiting, names node 2 getting records again from others.
-    backend.set_registry_view(Some(build_view(true, true, true)));
+    // 4. Up node has compared and lacks records that up active target holds in a
+    //    recovered epoch -> returns at once without waiting, names node 2 getting
+    //    records again from others.
+    backend.set_registry_view(Some(build_view(
+        NodeState::Active,
+        true,
+        false,
+        true,
+        true,
+        true,
+        Phase::Recovered,
+    )));
     grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
     backend.clear_scripts();
     backend.script_admin(Ok(Err(Rejected::Unsafe {
@@ -14721,13 +14789,157 @@ async fn cli_node_block_and_remove_wait_for_compare_and_report_lacking() {
         "stderr={lb_err}"
     );
 
-    // 5. Genuine last copy (node 2 is down): keeps today's text and shard force-end hint.
-    backend.set_registry_view(Some(build_view(false, true, false)));
+    // 4b. The three states where nobody can give node 2 its missing records:
+    //     (a) target is blocked or down, (b) target lacks the same records,
+    //     (c) epoch is still open. In all three, node remove does NOT claim
+    //     node 2 is getting them again and MUST show `autobus shard force-end`.
+    for (label, view, expect_drain_note) in [
+        (
+            "target blocked and down",
+            build_view(
+                NodeState::Blocked,
+                false,
+                false,
+                true,
+                true,
+                true,
+                Phase::Recovered,
+            ),
+            false,
+        ),
+        (
+            "target lacks same range",
+            build_view(
+                NodeState::Active,
+                true,
+                true,
+                true,
+                true,
+                true,
+                Phase::Recovered,
+            ),
+            false,
+        ),
+        (
+            "epoch still open",
+            build_view(
+                NodeState::Active,
+                true,
+                false,
+                true,
+                true,
+                true,
+                Phase::Open,
+            ),
+            true,
+        ),
+    ] {
+        backend.set_registry_view(Some(view));
+        grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+        backend.clear_scripts();
+        for _ in 0..2 {
+            backend.script_admin(Ok(Err(Rejected::Unsafe {
+                concerns: vec![Concern::TakesLastCopy { shards: 1 }],
+            })));
+        }
+        let rem = run_cli(
+            &["--server", &url, "--key", admin, "node", "remove", "1"],
+            None,
+        )
+        .await;
+        assert_eq!(rem.status.code(), Some(1), "case={label}");
+        let err = String::from_utf8_lossy(&rem.stderr);
+        assert!(
+            !err.contains("getting them again"),
+            "case={label} stderr={err}"
+        );
+        assert!(
+            err.contains("holds the only copy") && err.contains("autobus shard force-end"),
+            "case={label} stderr={err}"
+        );
+        if expect_drain_note {
+            assert!(
+                err.contains("draining node 1 ends the epoch"),
+                "case={label} stderr={err}"
+            );
+        }
+    }
+
+    // 4c. Stale bare last-copy refusal race (peer finished comparing between
+    //     the registry refusal and the view fetch): CLI asks once more
+    //     immediately and succeeds without showing --force or shard force-end.
+    backend.set_registry_view(Some(build_view(
+        NodeState::Active,
+        true,
+        false,
+        true,
+        true,
+        false,
+        Phase::Recovered,
+    )));
     grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+    backend.clear_scripts();
+    backend.script_admin(Ok(Err(Rejected::Unsafe {
+        concerns: vec![Concern::HidesLastCopy { shards: 1 }],
+    })));
+    backend.script_admin(Ok(Ok(Applied::Block { changed: Slot(33) })));
+    let race_block = run_cli(
+        &["--server", &url, "--key", admin, "node", "block", "1"],
+        None,
+    )
+    .await;
+    assert_eq!(
+        race_block.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&race_block.stderr)
+    );
+    let rb_err = String::from_utf8_lossy(&race_block.stderr);
+    assert!(
+        !rb_err.contains("waiting for") && !rb_err.contains("--force"),
+        "stderr={rb_err}"
+    );
+
     backend.clear_scripts();
     backend.script_admin(Ok(Err(Rejected::Unsafe {
         concerns: vec![Concern::TakesLastCopy { shards: 1 }],
     })));
+    backend.script_admin(Ok(Ok(Applied::Remove { changed: Slot(34) })));
+    let race_remove = run_cli(
+        &["--server", &url, "--key", admin, "node", "remove", "1"],
+        None,
+    )
+    .await;
+    assert_eq!(
+        race_remove.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&race_remove.stderr)
+    );
+    let rr_err = String::from_utf8_lossy(&race_remove.stderr);
+    assert!(
+        !rr_err.contains("waiting for") && !rr_err.contains("shard force-end"),
+        "stderr={rr_err}"
+    );
+
+    // 5. Genuine last copy (node 2 is down; confirmed on immediate re-ask):
+    //    keeps today's text and shard force-end hint.
+    backend.set_registry_view(Some(build_view(
+        NodeState::Active,
+        true,
+        false,
+        false,
+        true,
+        false,
+        Phase::Recovered,
+    )));
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+    backend.clear_scripts();
+    for _ in 0..2 {
+        backend.script_admin(Ok(Err(Rejected::Unsafe {
+            concerns: vec![Concern::TakesLastCopy { shards: 1 }],
+        })));
+    }
     let genuine_remove = run_cli(
         &["--server", &url, "--key", admin, "node", "remove", "1"],
         None,
