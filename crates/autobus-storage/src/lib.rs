@@ -96,7 +96,7 @@ pub struct Config {
     /// Maximum headers plus payload, in bytes.
     pub max_payload: u32,
     /// Byte budget per write buffer. Each record reserves its full
-    /// encoding, another copy of its ID and 128 bytes of framing.
+    /// encoding and 128 bytes of framing.
     pub buffer_bytes: usize,
     /// Recently flushed payloads kept hot.
     pub tail_bytes: usize,
@@ -189,9 +189,8 @@ impl Config {
     }
 
     fn validate(&self, align: usize) -> std::io::Result<()> {
-        // An ID may occupy almost all the original header budget and
-        // occurs independently in the record and in its block summary.
-        let max = 3 * self.max_payload as u64 + 1024;
+        // A block has to have room for the largest record.
+        let max = block::largest(self.max_payload as usize) as u64;
         let segment = self.segment_bytes as u64;
         for (name, invalid) in [
             (

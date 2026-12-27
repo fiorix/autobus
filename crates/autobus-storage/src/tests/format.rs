@@ -74,7 +74,7 @@ fn a_store_of_another_format_is_refused_by_name() {
         for error in [start, look] {
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
             let said = error.to_string();
-            for name in [file, "ABMETA01", "ABMETA05"] {
+            for name in [file, "ABMETA01", "ABMETA06"] {
                 assert!(said.contains(name), "{said}");
             }
         }
@@ -218,7 +218,7 @@ fn a_change_of_the_format_has_a_new_number() {
         0x8f24_2143,
     ];
     let sums: Vec<_> = entries.iter().map(|e| crc32c(&e.to_bytes())).collect();
-    assert_eq!(MAGIC, *b"ABMETA05");
+    assert_eq!(MAGIC, *b"ABMETA06");
     assert_eq!(crc32c(&state.to_bytes()), 0x0185_cc33);
     assert_eq!(sums, expected);
     // One of each kind, in the order of their numbers.
@@ -412,7 +412,14 @@ fn stopped() -> (Memory, Vec<damage::Written>) {
 
 #[test]
 fn a_block_of_another_version_is_refused_and_everything_stays_as_it_is() {
-    for format in [b"ABDATA04", b"ABDATA01", b"ABCOPY05", b"ABNEXT01"] {
+    for format in [
+        b"ABDATA05",
+        b"ABDATA03",
+        b"ABDATA01",
+        b"ABCOPY06",
+        b"ABCOPY04",
+        b"ABNEXT01",
+    ] {
         for which in [&[0, 1, 2][..], &[0], &[1], &[2]] {
             let (d, blocks) = stopped();
             for n in which {
@@ -424,12 +431,12 @@ fn a_block_of_another_version_is_refused_and_everything_stays_as_it_is() {
             assert!(said.starts_with(&place), "{said}");
             let at = format!(" at {} ", first.at);
             let format = std::str::from_utf8(format).unwrap();
-            for part in [&at, format, "ABDATA03", "ABCOPY04"] {
+            for part in [&at, format, "ABDATA04", "ABCOPY05"] {
                 assert!(said.contains(part), "{said}");
             }
             // Nothing is lost for whoever can read it.
             for n in which {
-                set_format(&d, &blocks[*n].path, blocks[*n].at, b"ABDATA03");
+                set_format(&d, &blocks[*n].path, blocks[*n].at, b"ABDATA04");
             }
             let s = d.open(config()).unwrap();
             let epoch = &s.startup().epochs[0];
@@ -461,10 +468,10 @@ fn a_start_that_refuses_a_block_puts_nothing_else_in_order_either() {
     assert_eq!((&damaged.path, damaged.at, last.at), (&last.path, 0, 4096));
     d.corrupt(&damaged.path, damaged.at + 20, 1).unwrap();
     let ours = d.copy();
-    set_format(&d, &last.path, last.at, b"ABDATA04");
+    set_format(&d, &last.path, last.at, b"ABDATA05");
     let said = refused(&d);
     assert!(
-        said.contains(" at 4096 ") && said.contains("ABDATA04"),
+        said.contains(" at 4096 ") && said.contains("ABDATA05"),
         "{said}"
     );
 
@@ -484,10 +491,10 @@ fn a_copy_of_another_version_is_refused() {
     let copy = StoreOp::Install(install::page(31, 33, None));
     call(&mut s, copy).unwrap();
     drop(s);
-    assert_eq!(&d.bytes(FILE).unwrap()[..8], b"ABCOPY04");
-    set_format(&d, FILE, 0, b"ABCOPY05");
+    assert_eq!(&d.bytes(FILE).unwrap()[..8], b"ABCOPY05");
+    set_format(&d, FILE, 0, b"ABCOPY06");
     let said = refused(&d);
-    assert!(said.contains("ABCOPY05"), "{said}");
+    assert!(said.contains("ABCOPY06"), "{said}");
 }
 
 // In a file that is given up nobody looks.
@@ -498,7 +505,7 @@ fn a_file_that_goes_may_have_what_nobody_knows() {
     raise(&mut s, 6);
     removal::remove(&mut s);
     drop(s);
-    set_format(&d, FILE, 0, b"ABDATA04");
+    set_format(&d, FILE, 0, b"ABDATA05");
     d.inspect(Look::Records).unwrap();
     d.open(config()).unwrap();
     assert_eq!(removal::parts(&d), [2]);
@@ -526,7 +533,7 @@ fn a_whole_head_that_belongs_elsewhere_is_no_other_version() {
     for (field, value) in [(16, 7), (32, 8192)] {
         let (d, blocks) = stopped();
         rewrite(&d, FILE, blocks[1].at, |head| {
-            head[..8].copy_from_slice(b"ABDATA04");
+            head[..8].copy_from_slice(b"ABDATA05");
             head[field..field + 8].copy_from_slice(&u64::to_le_bytes(value));
         });
         let s = d.open(config()).unwrap();
@@ -693,7 +700,7 @@ fn what_looks_like_a_head_costs_a_search_little() {
         for page in 1..PAGES {
             let at = page * 4_096;
             let head = &mut payload[at - start..][..40];
-            head[..8].copy_from_slice(b"ABDATA03");
+            head[..8].copy_from_slice(b"ABDATA04");
             head[8..12].copy_from_slice(&len.to_le_bytes());
             head[16..24].copy_from_slice(&part.to_le_bytes());
             head[32..40].copy_from_slice(&(at as u64).to_le_bytes());
@@ -752,7 +759,7 @@ fn a_store_that_runs_takes_a_block_of_another_version_for_no_damage() {
     let block = &damage::written(&d)[1];
     let ours = d.bytes(FILE).unwrap();
     damage::spoil(&d, block, |_| true);
-    set_format(&d, FILE, 4096, b"ABDATA04");
+    set_format(&d, FILE, 4096, b"ABDATA05");
     let failed = Err(StoreError::Io);
     for op in [install::copy(4, 6), verify(1, 9), copy] {
         assert_eq!(call(&mut s, op), failed);
@@ -775,7 +782,7 @@ fn a_store_that_runs_takes_a_block_of_another_version_for_no_damage() {
     // What does not need it goes on.
     call(&mut s, verify(1, 3)).unwrap();
     call(&mut s, append(1, 1)).unwrap_err();
-    set_format(&d, FILE, 4096, b"ABDATA03");
+    set_format(&d, FILE, 4096, b"ABDATA04");
     damage::spoil(&d, block, |_| true);
     assert_eq!(d.bytes(FILE).unwrap(), ours);
     call(&mut s, verify(1, 9)).unwrap();
@@ -883,25 +890,15 @@ fn a_change_of_a_block_has_a_new_number() {
         let bytes = &block.bytes;
         let head = block::header_len(bytes).unwrap();
         let chunks = damage::chunks_in(home, bytes);
-        let [(_, chunk, of), .., (_, last, end)] = &chunks[..] else {
-            unreachable!()
-        };
-        let summary = last + end.len as usize;
-        let end = summary + block.header.summary_len as usize;
-        [
-            &bytes[..head],
-            &bytes[head..chunk + of.len as usize],
-            &bytes[summary..end],
-            bytes,
-        ]
-        .map(crc32c)
+        let (_, chunk, of) = &chunks[0];
+        [&bytes[..head], &bytes[head..chunk + of.len as usize], bytes].map(crc32c)
     };
     // The first epoch has two runs, and in the first of them two queues.
     assert_eq!(damage::chunks_in(home, &original.bytes).len(), 4);
-    assert_eq!(&original.bytes[..8], b"ABDATA03");
-    let expected = [0x53f5_c9fc, 0x4234_bd5d, 0x3967_35db, 0x4aeb_269e];
+    assert_eq!(&original.bytes[..8], b"ABDATA04");
+    let expected = [0x7a1d_e820, 0x4234_bd5d, 0x920c_dfca];
     assert_eq!(sums(&original), expected);
-    assert_eq!(&copy.bytes[..8], b"ABCOPY04");
-    let expected = [0xee2c_cad6, 0xb3a6_d0af, 0xf3a3_6cd1, 0x7340_cac3];
+    assert_eq!(&copy.bytes[..8], b"ABCOPY05");
+    let expected = [0x182c_a65b, 0xb3a6_d0af, 0xb0c6_f13a];
     assert_eq!(sums(&copy), expected);
 }

@@ -484,7 +484,7 @@ fn the_readers_take_no_more_than_their_limit() {
     let d = Memory::default();
     let large = Config {
         buffer_bytes: 1 << 16,
-        segment_bytes: 1 << 15,
+        segment_bytes: 1 << 16,
         partition_bytes: 1 << 16,
         index_bytes: 1 << 18,
         ..config()

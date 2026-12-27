@@ -31,7 +31,7 @@ fn hurt(disk: &Memory, block: usize, hit: Hit) {
         let places = (0..bytes.len()).step_by(4096);
         let is_block = |at: &usize| {
             let start = &bytes[*at..];
-            start.starts_with(b"ABDATA03") || start.starts_with(b"ABCOPY04")
+            start.starts_with(b"ABDATA04") || start.starts_with(b"ABCOPY05")
         };
         let payload = |at: usize| bytes[at..].windows(64).position(|of| of == [1; 64]);
         let hits = places.filter(is_block);

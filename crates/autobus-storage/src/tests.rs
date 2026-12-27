@@ -481,15 +481,15 @@ fn tail_and_cold_pages_obey_limits() {
 }
 
 #[test]
-fn torn_final_block_and_summary_corruption() {
+fn a_final_block_that_ends_too_early_is_torn_and_its_filling_says_nothing() {
     let d = Memory::default();
     let mut s = running(&d);
     call(&mut s, append(1, 2)).unwrap();
     call(&mut s, StoreOp::Flush).unwrap();
     let data = d.bytes(FILE).unwrap();
     let payload = block::header_len(&data).unwrap();
-    let summary = damage::end(&data);
-    for at in [1, payload - 1, payload + 8, summary + 2, data.len() - 1] {
+    let end = damage::end(&data);
+    for at in [1, payload - 1, payload + 8, end - 1, data.len() - 1] {
         let image = Memory::default();
         let mut store = running(&image);
         call(&mut store, append(1, 2)).unwrap();
@@ -502,8 +502,10 @@ fn torn_final_block_and_summary_corruption() {
         assert!(r.beyond.is_empty());
         assert_eq!(image.bytes(FILE).unwrap().len(), 0);
     }
-    d.corrupt(FILE, summary + 3, 1).unwrap();
+    d.corrupt(FILE, end, 1).unwrap();
     let mut s = restart(s, &d);
+    let r = report(&mut s);
+    assert_eq!((r.tail, r.unavailable), (off(2), vec![]));
     let mut op = read(2);
     op.select = Select::Ids;
     let StoreReply::Page(page) = call(&mut s, StoreOp::Read(op)).unwrap() else {
@@ -513,7 +515,7 @@ fn torn_final_block_and_summary_corruption() {
 }
 
 #[test]
-fn intact_summary_cannot_restore_a_bad_chunk_or_hide_later_records() {
+fn a_bad_chunk_costs_its_ids_and_does_not_hide_later_records() {
     let d = Memory::default();
     let mut s = running(&d);
     call(&mut s, append(1, 2)).unwrap();
@@ -1313,14 +1315,14 @@ mod ext4 {
         let ours = fs::read(&last).unwrap();
         let mut bytes = ours.clone();
         format::reseal(lock.store_id(), &mut bytes, |head| {
-            head[..8].copy_from_slice(b"ABDATA04")
+            head[..8].copy_from_slice(b"ABDATA05")
         });
         fs::write(&last, bytes).unwrap();
 
         let before = everything(&dir.0);
         let said = start().map(drop).unwrap_err().to_string();
         assert!(everything(&dir.0) == before);
-        assert!(said.contains("p-00000002.data") && said.contains("ABDATA04"));
+        assert!(said.contains("p-00000002.data") && said.contains("ABDATA05"));
         for look in [Look::Headers, Look::Records] {
             let error = lock.inspect(config(), look).unwrap_err();
             assert_eq!(error.to_string(), said);
@@ -1341,7 +1343,7 @@ mod ext4 {
         fs::write(&journal, &bytes).unwrap();
         let error = ProvisionLock::acquire(&dir.0, None, false).map(drop);
         let said = error.unwrap_err().to_string();
-        for part in ["meta.journal", "ABMETA01", "ABMETA05"] {
+        for part in ["meta.journal", "ABMETA01", "ABMETA06"] {
             assert!(said.contains(part), "{said}");
         }
         assert_eq!(fs::read(&journal).unwrap(), bytes);

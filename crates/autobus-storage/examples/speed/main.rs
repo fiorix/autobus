@@ -79,7 +79,7 @@ pub struct Shape {
 impl Shape {
     // With what a block says of each record, more or less.
     fn on_disk(&self) -> u64 {
-        self.bytes as u64 + if self.ids { 150 } else { 70 }
+        self.bytes as u64 + if self.ids { 60 } else { 25 }
     }
 }
 
