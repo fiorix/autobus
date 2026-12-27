@@ -306,10 +306,10 @@ pub struct ConcernInfo {
     pub need: Option<u32>,
     /// Current replication factor (`"replication"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub now: Option<u8>,
+    pub current: Option<u8>,
     /// Current retention window in milliseconds (`"shorter_retention"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub now_ms: Option<u64>,
+    pub current_ms: Option<u64>,
     /// Affected shard count (`"unfinished"`, `"hides_last_copy"`,
     /// `"takes_last_copy"`, `"has_copies"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -344,8 +344,8 @@ impl From<Concern> for ConcernInfo {
                 ),
                 left: Some(left),
                 need: Some(need),
-                now: None,
-                now_ms: None,
+                current: None,
+                current_ms: None,
                 shards: None,
                 for_ms: None,
                 uncompared_nodes: Vec::new(),
@@ -357,8 +357,8 @@ impl From<Concern> for ConcernInfo {
                 description: "no active, up node with the sequencer role would remain to sequence shards; retry with force to override".to_owned(),
                 left: None,
                 need: None,
-                now: None,
-                now_ms: None,
+                current: None,
+                current_ms: None,
                 shards: None,
                 for_ms: None,
                 uncompared_nodes: Vec::new(),
@@ -373,8 +373,8 @@ impl From<Concern> for ConcernInfo {
                 ),
                 left: Some(left),
                 need: Some(need),
-                now: None,
-                now_ms: None,
+                current: None,
+                current_ms: None,
                 shards: None,
                 for_ms: None,
                 uncompared_nodes: Vec::new(),
@@ -389,8 +389,8 @@ impl From<Concern> for ConcernInfo {
                 ),
                 left: Some(left),
                 need: Some(need),
-                now: None,
-                now_ms: None,
+                current: None,
+                current_ms: None,
                 shards: None,
                 for_ms: None,
                 uncompared_nodes: Vec::new(),
@@ -404,8 +404,8 @@ impl From<Concern> for ConcernInfo {
                 ),
                 left: None,
                 need: None,
-                now: Some(now),
-                now_ms: None,
+                current: Some(now),
+                current_ms: None,
                 shards: None,
                 for_ms: None,
                 uncompared_nodes: Vec::new(),
@@ -419,8 +419,8 @@ impl From<Concern> for ConcernInfo {
                 ),
                 left: None,
                 need: None,
-                now: None,
-                now_ms: Some(now_ms),
+                current: None,
+                current_ms: Some(now_ms),
                 shards: None,
                 for_ms: None,
                 uncompared_nodes: Vec::new(),
@@ -435,8 +435,8 @@ impl From<Concern> for ConcernInfo {
                 ),
                 left: None,
                 need: None,
-                now: None,
-                now_ms: None,
+                current: None,
+                current_ms: None,
                 shards: Some(shards),
                 for_ms: None,
                 uncompared_nodes: Vec::new(),
@@ -451,8 +451,8 @@ impl From<Concern> for ConcernInfo {
                 ),
                 left: None,
                 need: None,
-                now: None,
-                now_ms: None,
+                current: None,
+                current_ms: None,
                 shards: Some(shards),
                 for_ms: None,
                 uncompared_nodes: Vec::new(),
@@ -467,8 +467,8 @@ impl From<Concern> for ConcernInfo {
                 ),
                 left: None,
                 need: None,
-                now: None,
-                now_ms: None,
+                current: None,
+                current_ms: None,
                 shards: Some(shards),
                 for_ms: None,
                 uncompared_nodes: Vec::new(),
@@ -505,8 +505,8 @@ impl From<Concern> for ConcernInfo {
                     description,
                     left: Some(left),
                     need: None,
-                    now: None,
-                    now_ms: None,
+                    current: None,
+                    current_ms: None,
                     shards: Some(shards),
                     for_ms,
                     uncompared_nodes: Vec::new(),
@@ -683,7 +683,7 @@ pub struct VoterChangeInfo {
     /// Registry slot that recorded the voter change.
     pub requested_slot: u64,
     /// Target voter consensus replica IDs once the change takes effect.
-    pub voters: Vec<u32>,
+    pub voter_replicas: Vec<u32>,
     /// Slot at which the new voter set activates, once fixed by consensus.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_slot: Option<u64>,
@@ -696,7 +696,7 @@ impl From<&VoterChange> for VoterChangeInfo {
     fn from(change: &VoterChange) -> Self {
         Self {
             requested_slot: change.requested.0,
-            voters: change.voters.iter().map(|r| r.0).collect(),
+            voter_replicas: change.voters.iter().map(|r| r.0).collect(),
             effective_slot: change.effective.map(|s| s.0),
             cancelled: change.cancelled,
         }
@@ -764,8 +764,8 @@ pub struct ClusterInfoResponse {
     /// First slot decided by the current voter set (`ClusterView::elected`).
     pub elected_slot: u64,
     /// Consensus replica IDs currently voting.
-    pub voters: Vec<u32>,
-    /// Permanent node IDs corresponding to `voters`, where resolved in the view.
+    pub voter_replicas: Vec<u32>,
+    /// Permanent node IDs corresponding to `voter_replicas`, where resolved in the view.
     pub voter_nodes: Vec<u64>,
     /// Pending voter reconfiguration, if one is in progress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -833,7 +833,7 @@ pub fn build_cluster_info(view: &RegistryView) -> ClusterInfoResponse {
         max_dedup_window_ms: view.cluster.max_dedup_window_ms,
         configured_slot: view.cluster.configured.0,
         elected_slot: view.cluster.elected.0,
-        voters: view.cluster.voters.iter().map(|r| r.0).collect(),
+        voter_replicas: view.cluster.voters.iter().map(|r| r.0).collect(),
         voter_nodes,
         voter_change: view.cluster.change.as_ref().map(VoterChangeInfo::from),
         settings: ClusterSettingsInfo::from(&view.cluster.settings),
@@ -1551,7 +1551,7 @@ pub struct NodePromoteResponse {
     /// The `expect` slot used for the command (`ClusterView::elected`).
     pub expect: u64,
     /// Consensus replica IDs that will vote once the recorded change activates.
-    pub voters: Vec<u32>,
+    pub voter_replicas: Vec<u32>,
 }
 
 impl NodePromoteRequest {
@@ -1604,7 +1604,7 @@ pub struct NodeDemoteResponse {
     /// The `expect` slot used for the command (`ClusterView::elected`).
     pub expect: u64,
     /// Consensus replica IDs that will vote once the recorded change activates.
-    pub voters: Vec<u32>,
+    pub voter_replicas: Vec<u32>,
 }
 
 /// JSON request payload for `$AB.API.CLUSTER.CANCEL_VOTERS`.
@@ -1615,7 +1615,7 @@ pub struct ClusterCancelVotersRequest {
     /// (`VoterChange::requested`); when omitted, the edge reads
     /// `view.cluster.change.requested` from `Backend::registry()`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub requested: Option<u64>,
+    pub requested_slot: Option<u64>,
     /// When `true`, rehearse the command via `Backend::rehearse` without
     /// proposing any change.
     #[serde(default)]
@@ -1628,8 +1628,8 @@ pub struct ClusterCancelVotersResponse {
     /// `true` when this reply came from `dry_run` (nothing was proposed or changed).
     #[serde(default)]
     pub dry_run: bool,
-    /// The `requested` slot used for the command (`VoterChange::requested`).
-    pub requested: u64,
+    /// The `requested_slot` used for the command (`VoterChange::requested`).
+    pub requested_slot: u64,
 }
 
 /// JSON request payload for `$AB.API.CLUSTER.ADMIT_CLIENTS`.
@@ -2480,7 +2480,7 @@ pub struct ShardSummary {
     pub unresolved_count: usize,
     /// Highest epoch allocated in the active generation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub high_water: Option<u32>,
+    pub highest_epoch: Option<u32>,
     /// Trim cursor right after the last trimmed record or gap (`generation:epoch:offset`
     /// or `generation:epoch:end`), absent while nothing is trimmed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2928,6 +2928,10 @@ impl ShardAbandonEpochRequest {
 
 /// Reviewed end offset and accepted loss ranges reviewed by an operator before
 /// applying `$AB.API.SHARD.FORCE_END` on a fenced epoch.
+///
+/// Unknown fields are rejected on purpose: this is what an operator reviews and
+/// confirms to give up records, so an older client must show it whole or refuse
+/// it rather than silently dropping a field it cannot display.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewedEndInfo {
@@ -3499,7 +3503,6 @@ pub struct ForceEndPlanEntry {
 
 /// One in-scope epoch excluded from a destroyed-node plan and why.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ForceEndPlanExcluded {
     /// Recovery generation owning the epoch.
     pub generation: String,
@@ -4914,6 +4917,9 @@ pub fn format_holder_no_answer_envelope(
             "nodes {ids} are up and did not say whether they hold {range}; nothing was given up, ask again later"
         )
     };
+    // Non-retryable despite 503: each try asks holders to read their disks for
+    // up to 30s and a force-end plan can have many entries, so a client must
+    // not loop automatically; the operator decides when to ask again.
     let mut body = crate::envelope::ErrorBody::new(
         503,
         crate::envelope::ERR_CODE_TEMPORARY_UNAVAILABLE,
@@ -5399,11 +5405,11 @@ pub struct EpochInfo {
     /// leaves them uncovered), e.g. after every source withdrew them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unheld_repair_ranges: Vec<OffsetRangeInfo>,
-    /// Remaining seconds while recovery may still be searching other nodes for
-    /// an unrecorded copy of `unheld_repair_ranges`. Present only while
+    /// Remaining milliseconds while recovery may still be searching other nodes
+    /// for an unrecorded copy of `unheld_repair_ranges`. Present only while
     /// `unheld_repair_ranges` is non-empty and the takeover wait has not elapsed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unheld_search_remaining_s: Option<u64>,
+    pub unheld_search_remaining_ms: Option<u64>,
     /// Node IDs (epoch members, or active/draining storage nodes with an
     /// unbanned boot) that are currently down while `unheld_repair_ranges` is
     /// non-empty (they may still come back with an unrecorded copy).
@@ -5518,7 +5524,7 @@ pub struct ShardInfoResponse {
     pub current_epoch: Option<u32>,
     /// Highest epoch allocated in the active generation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub high_water: Option<u32>,
+    pub highest_epoch: Option<u32>,
     /// Trim cursor right after the last trimmed record or gap (`generation:epoch:offset`
     /// or `generation:epoch:end`), absent while nothing is trimmed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5596,7 +5602,7 @@ pub fn build_shard_info(
         shard: shard_view.shard.0,
         current_generation: shard_view.current.map(|k| k.generation.to_string()),
         current_epoch: shard_view.current.map(|k| k.epoch.get()),
-        high_water: shard_view.high_water.map(|e| e.get()),
+        highest_epoch: shard_view.high_water.map(|e| e.get()),
         trim: shard_view.trim.map(|p| p.to_string()),
         earlier_trims: shard_view
             .earlier_trims
@@ -5825,7 +5831,7 @@ fn build_shard_summary(view: &RegistryView, shard: &ShardView) -> ShardSummary {
             .unwrap_or_default(),
         retained_epochs: shard.epochs.len(),
         unresolved_count: unresolved.len(),
-        high_water: shard.high_water.map(|e| e.get()),
+        highest_epoch: shard.high_water.map(|e| e.get()),
         trim: shard.trim.map(|p| p.to_string()),
         store_gate: shard.store_gate.map(|s| s.0),
         write_cap: shard.write_cap.map(WriteCapInfo::from),
@@ -5856,7 +5862,7 @@ fn build_epoch_info(
 ) -> EpochInfo {
     let repair_ranges = epoch_repair_ranges(epoch);
     let unheld_repair_ranges = epoch_unheld_repair_ranges(epoch);
-    let unheld_search_remaining_s = if unheld_repair_ranges.is_empty() {
+    let unheld_search_remaining_ms = if unheld_repair_ranges.is_empty() {
         None
     } else {
         let searchable_count = view
@@ -5872,7 +5878,7 @@ fn build_epoch_info(
         let wait_ms = view.cluster.settings.recovery_takeover_timeout_ms;
         let elapsed_ms = view.time_ms.saturating_sub(epoch.last_transition_ms);
         if could_search && elapsed_ms < wait_ms {
-            Some((wait_ms - elapsed_ms).div_ceil(1_000))
+            Some(wait_ms - elapsed_ms)
         } else {
             None
         }
@@ -5936,7 +5942,7 @@ fn build_epoch_info(
             .into_iter()
             .map(OffsetRangeInfo::from)
             .collect(),
-        unheld_search_remaining_s,
+        unheld_search_remaining_ms,
         unheld_down_nodes,
         stopped: epoch.stopped,
         recovered_slot: epoch.recovered.map(|s| s.0),
@@ -6319,11 +6325,11 @@ impl From<QueueEntry> for QueueEntryInfo {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct QueueListResponse {
     /// Queues in ascending name order. A page may contain fewer queues than
-    /// requested, or none, and still have more pages when `next_after` is set.
+    /// requested, or none, and still have more pages when `next_cursor` is set.
     pub queues: Vec<QueueEntryInfo>,
     /// Queue name after which the next page begins, omitted on the final page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_after: Option<String>,
+    pub next_cursor: Option<String>,
     /// Offsets across all shards that could not be counted because no holder
     /// answered.
     pub uncounted: u64,
@@ -6332,7 +6338,7 @@ pub struct QueueListResponse {
 /// Encodes a backend [`QueuePage`] as JSON fitting within `max_payload` bytes.
 ///
 /// If the full page exceeds `max_payload`, trailing queues are cut and
-/// `next_after` is set to the last kept queue name (even if the backend's
+/// `next_cursor` is set to the last kept queue name (even if the backend's
 /// `next_after` was `None`). Returns [`ReadError::TooLarge`] if even a single
 /// queue (or an empty envelope) cannot fit.
 pub fn encode_queue_list_page(page: QueuePage, max_payload: usize) -> Result<Vec<u8>, ReadError> {
@@ -6342,7 +6348,7 @@ pub fn encode_queue_list_page(page: QueuePage, max_payload: usize) -> Result<Vec
 
     let full = QueueListResponse {
         queues: entries,
-        next_after: original_next,
+        next_cursor: original_next,
         uncounted,
     };
     let full_bytes =
@@ -6359,11 +6365,11 @@ pub fn encode_queue_list_page(page: QueuePage, max_payload: usize) -> Result<Vec
     }
 
     // Measure the static wrapper with an empty `queues` array and empty
-    // `next_after` string (`""`), then accumulate exact serialized entry sizes
+    // `next_cursor` string (`""`), then accumulate exact serialized entry sizes
     // so alternating long and short queue names cannot mislead a binary search.
     let wrapper_overhead = serde_json::to_vec(&QueueListResponse {
         queues: Vec::new(),
-        next_after: Some(String::new()),
+        next_cursor: Some(String::new()),
         uncounted,
     })
     .expect("QueueListResponse serialization cannot fail")
@@ -6395,7 +6401,7 @@ pub fn encode_queue_list_page(page: QueuePage, max_payload: usize) -> Result<Vec
     let last_name = entries[keep - 1].queue.clone();
     let cut = QueueListResponse {
         queues: entries.into_iter().take(keep).collect(),
-        next_after: Some(last_name),
+        next_cursor: Some(last_name),
         uncounted,
     };
     let bytes = serde_json::to_vec(&cut).expect("QueueListResponse serialization cannot fail");
@@ -6817,13 +6823,13 @@ mod tests {
         assert_eq!(info.shard_count, 3);
         assert_eq!(info.configured_slot, 25);
         assert_eq!(info.elected_slot, 20);
-        assert_eq!(info.voters, vec![1, 2, 3]);
+        assert_eq!(info.voter_replicas, vec![1, 2, 3]);
         assert_eq!(info.voter_nodes, vec![1, 2, 3]);
         assert_eq!(
             info.voter_change,
             Some(VoterChangeInfo {
                 requested_slot: 28,
-                voters: vec![1, 2, 4],
+                voter_replicas: vec![1, 2, 4],
                 effective_slot: Some(35),
                 cancelled: false,
             })
@@ -9511,7 +9517,7 @@ mod tests {
             early_info.epochs[1].unheld_repair_ranges,
             vec![OffsetRangeInfo { first: 5, last: 5 }]
         );
-        assert_eq!(early_info.epochs[1].unheld_search_remaining_s, Some(5));
+        assert_eq!(early_info.epochs[1].unheld_search_remaining_ms, Some(5_000));
         assert_eq!(early_info.epochs[1].unheld_down_nodes, vec![3]);
         let plan_req = ShardForceEndPlanRequest {
             destroyed_node: inc(3, 13).to_string(),
@@ -9542,7 +9548,7 @@ mod tests {
             info.epochs[1].unheld_repair_ranges,
             vec![OffsetRangeInfo { first: 5, last: 5 }]
         );
-        assert_eq!(info.epochs[1].unheld_search_remaining_s, None);
+        assert_eq!(info.epochs[1].unheld_search_remaining_ms, None);
         assert_eq!(info.epochs[1].unheld_down_nodes, vec![3]);
 
         // 2. SHARD.LIST sums known epochs and marks retained_bytes_lower_bound = true.
@@ -11296,7 +11302,7 @@ mod tests {
             ))
         );
 
-        // Empty middle page preserves next_after untouched.
+        // Empty middle page preserves next_cursor untouched.
         let empty_mid = encode_queue_list_page(
             QueuePage {
                 queues: Vec::new(),
@@ -11309,10 +11315,10 @@ mod tests {
         let empty_mid_resp: QueueListResponse =
             serde_json::from_slice(&empty_mid).expect("parse empty mid");
         assert!(empty_mid_resp.queues.is_empty());
-        assert_eq!(empty_mid_resp.next_after.as_deref(), Some("mid.marker"));
+        assert_eq!(empty_mid_resp.next_cursor.as_deref(), Some("mid.marker"));
         assert_eq!(empty_mid_resp.uncounted, 3);
 
-        // Page cutting under tight max_payload sets next_after to last kept entry
+        // Page cutting under tight max_payload sets next_cursor to last kept entry
         // even when the backend's next_after was None.
         let entries: Vec<QueueEntry> = (0..5)
             .map(|i| QueueEntry {
@@ -11335,13 +11341,13 @@ mod tests {
         let cut_resp: QueueListResponse = serde_json::from_slice(&cut_bytes).expect("parse cut");
         assert!(!cut_resp.queues.is_empty() && cut_resp.queues.len() < 5);
         assert_eq!(
-            cut_resp.next_after.as_deref(),
+            cut_resp.next_cursor.as_deref(),
             Some(cut_resp.queues.last().expect("last").queue.as_str())
         );
         assert_eq!(cut_resp.uncounted, 2);
 
         // Alternating long/short queue names: a 2-entry prefix ending on a short
-        // name can be smaller than a 1-entry prefix whose next_after repeats a
+        // name can be smaller than a 1-entry prefix whose next_cursor repeats a
         // 250-byte name; linear prefix scanning still finds the fitting prefix.
         let long_first = QueueEntry {
             queue: QueueName::new(&format!("a.{}", "x".repeat(248))).expect("q"),
@@ -11363,7 +11369,7 @@ mod tests {
         };
         let one_prefix_len = serde_json::to_vec(&QueueListResponse {
             queues: vec![QueueEntryInfo::from(long_first.clone())],
-            next_after: Some(long_first.queue.as_str().to_owned()),
+            next_cursor: Some(long_first.queue.as_str().to_owned()),
             uncounted: 0,
         })
         .expect("ser")
@@ -11373,7 +11379,7 @@ mod tests {
                 QueueEntryInfo::from(long_first.clone()),
                 QueueEntryInfo::from(short_second.clone()),
             ],
-            next_after: Some(short_second.queue.as_str().to_owned()),
+            next_cursor: Some(short_second.queue.as_str().to_owned()),
             uncounted: 0,
         })
         .expect("ser")
@@ -11393,7 +11399,7 @@ mod tests {
         .expect("two-entry prefix fits exact cap");
         let alt_resp: QueueListResponse = serde_json::from_slice(&alt_cut).expect("parse alt");
         assert_eq!(alt_resp.queues.len(), 2);
-        assert_eq!(alt_resp.next_after.as_deref(), Some("b"));
+        assert_eq!(alt_resp.next_cursor.as_deref(), Some("b"));
 
         // Single oversized entry returns ReadError::TooLarge.
         let too_big = encode_queue_list_page(
@@ -11430,8 +11436,8 @@ mod tests {
         };
         let bytes_1000 = make_ordinary_page(1_000);
         let bytes_4096 = make_ordinary_page(MAX_QUEUE_LIST_LIMIT as u64);
-        assert_eq!(bytes_1000.len(), 144_264);
-        assert_eq!(bytes_4096.len(), 596_280);
+        assert_eq!(bytes_1000.len(), 144_265);
+        assert_eq!(bytes_4096.len(), 596_281);
     }
 
     #[test]
@@ -15270,6 +15276,46 @@ mod tests {
     }
 
     #[test]
+    fn force_end_plan_excluded_ignores_unknown_fields_while_reviewed_end_refuses_them() {
+        let excluded_json = r#"{
+            "generation": "11111111111111111111111111111111",
+            "shard": 0,
+            "epoch": 1,
+            "phase": "future_phase",
+            "reason": "future_reason",
+            "detail": "left out by newer server",
+            "future_field": { "nested": 42 }
+        }"#;
+        let excluded: ForceEndPlanExcluded =
+            serde_json::from_str(excluded_json).expect("excluded must ignore unknown fields");
+        assert_eq!(excluded.phase, "future_phase");
+        assert_eq!(excluded.reason, "future_reason");
+
+        let plan_json = format!(
+            r#"{{
+                "dry_run": true,
+                "cluster_id": "22222222222222222222222222222222",
+                "applied_slot": 10,
+                "destroyed_node": "11111111111111111111111111111111:3:1",
+                "entries": [],
+                "excluded": [{excluded_json}]
+            }}"#
+        );
+        let plan: ShardForceEndPlanResponse =
+            serde_json::from_str(&plan_json).expect("plan response must ignore unknown fields");
+        assert_eq!(plan.excluded, vec![excluded]);
+
+        let reviewed_err = serde_json::from_str::<ReviewedEndInfo>(
+            r#"{"end": 5, "losses": [], "extra_field": true}"#,
+        )
+        .expect_err("ReviewedEndInfo must reject unknown fields");
+        assert!(
+            reviewed_err.to_string().contains("unknown field"),
+            "err={reviewed_err}"
+        );
+    }
+
+    #[test]
     fn admin_json_answers_match_pinned_v1_schema() {
         use autobus_core::id::{NodeKey, TokenId};
         use autobus_core::position::{LogPoint, Position};
@@ -15788,11 +15834,11 @@ mod tests {
                 "max_dedup_window_ms": 120000,
                 "configured_slot": 8,
                 "elected_slot": 12,
-                "voters": [11, 2],
+                "voter_replicas": [11, 2],
                 "voter_nodes": [1, 2],
                 "voter_change": {
                     "requested_slot": 45,
-                    "voters": [11],
+                    "voter_replicas": [11],
                     "effective_slot": 48,
                     "cancelled": false
                 },
@@ -15965,7 +16011,7 @@ mod tests {
                         ],
                         "retained_epochs": 4,
                         "unresolved_count": 1,
-                        "high_water": 4,
+                        "highest_epoch": 4,
                         "trim": "22222222222222222222222222222222:1:5",
                         "store_gate": 40,
                         "write_cap": {
@@ -16013,7 +16059,7 @@ mod tests {
                 "shard": 0,
                 "current_generation": "22222222222222222222222222222222",
                 "current_epoch": 4,
-                "high_water": 4,
+                "highest_epoch": 4,
                 "trim": "22222222222222222222222222222222:1:5",
                 "earlier_trims": ["11111111111111111111111111111111:1:end"],
                 "trim_ms": 90000,
@@ -16157,7 +16203,7 @@ mod tests {
                         "phase": "decided",
                         "repair_ranges": [{{"first": 5, "last": 10}}],
                         "unheld_repair_ranges": [{{"first": 5, "last": 6}}],
-                        "unheld_search_remaining_s": 10,
+                        "unheld_search_remaining_ms": 10000,
                         "unheld_down_nodes": [2],
                         "stop_evidence": {{
                             "kind": "stopped",

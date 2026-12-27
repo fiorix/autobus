@@ -1,5 +1,5 @@
-//! What `local inspect --json` prints. Scripts read these names and words, so
-//! none may change.
+//! What `local inspect --json` and `local rebind-registry --json` print.
+//! Scripts read these names and words, so none may change.
 
 use std::fs::OpenOptions;
 use std::sync::Arc;
@@ -315,4 +315,25 @@ fn the_words_for_states() {
     for made in [Trimmed::Nothing, Trimmed::Through(at(1)), Trimmed::Whole] {
         assert_eq!(trimmed_text(made), trimmed(made));
     }
+}
+
+#[test]
+fn a_node_with_a_new_registry() {
+    let rebound = Rebound {
+        node: NodeId(1),
+        previous: 2,
+        replica: 3,
+        registry: "registry-3".into(),
+        unused: vec!["registry-2".into()],
+    };
+    assert_eq!(
+        rebound_json(&rebound),
+        json!({
+            "node": 1,
+            "previous_replica": 2,
+            "replica": 3,
+            "registry": "registry-3",
+            "unused": ["registry-2"],
+        })
+    );
 }

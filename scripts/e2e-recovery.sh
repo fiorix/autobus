@@ -260,7 +260,7 @@ wait_voters() {
     wv_node=$1
     wv_want=$2
     for _ in $(seq 1 400); do
-        got=$("$BIN" --server "$(url "$wv_node")" info 2> /dev/null | awk '$1 == "voters:" { print $2 }')
+        got=$("$BIN" --server "$(url "$wv_node")" info 2> /dev/null | awk '$1 == "voter_replicas:" { print $2 }')
         [ "$got" = "$wv_want" ] && return 0
         sleep 0.1
     done

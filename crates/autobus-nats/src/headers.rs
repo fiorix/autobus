@@ -700,4 +700,101 @@ mod tests {
         assert_eq!(framed.items.len(), 2);
         assert_eq!(framed.next_after, r2.position().cursor());
     }
+
+    #[test]
+    fn all_wire_headers_match_exact_bytes() {
+        let generation: GenerationId = "7d91aa3f8e6d4920b65a741ac5500cef".parse().expect("valid");
+        let pos = Position::new(
+            generation,
+            Epoch::new(7).expect("epoch"),
+            Offset::new(42).expect("offset"),
+        )
+        .expect("pos");
+        let record = Record::new(RecordFields {
+            position: pos,
+            queue: QueueName::new("orders").expect("valid"),
+            timestamp_ms: 1_700_000_000_123,
+            msg_id: Some(Bytes::from_static(b"id-1")),
+            headers: Bytes::from_static(b"X-Env: prod\r\n"),
+            payload: Bytes::from_static(b"hi"),
+        });
+
+        let publish_actual = encode_publish_headers(
+            Some("id-1"),
+            Some(generation),
+            Some(120_000),
+            &[("X-Env".to_owned(), "prod".to_owned())],
+        );
+        let publish_expected = concat!(
+            "NATS/1.0\r\n",
+            "Nats-Msg-Id: id-1\r\n",
+            "Autobus-Expected-Generation: 7d91aa3f8e6d4920b65a741ac5500cef\r\n",
+            "Autobus-Min-Dedup-Ms: 120000\r\n",
+            "X-Env: prod\r\n",
+            "\r\n",
+        );
+
+        let record_actual = encode_record_headers(&record);
+        let record_expected = concat!(
+            "NATS/1.0\r\n",
+            "Nats-Subject: orders\r\n",
+            "Nats-Sequence: 7696581394474\r\n",
+            "Nats-Time-Stamp: 2023-11-14T22:13:20.123Z\r\n",
+            "Autobus-Cursor: 7d91aa3f8e6d4920b65a741ac5500cef:7:42\r\n",
+            "Nats-Msg-Id: id-1\r\n",
+            "X-Env: prod\r\n",
+            "\r\n",
+        );
+
+        let gap_actual = encode_gap_headers(&Gap {
+            kind: GapKind::Loss,
+            next_after: Cursor::GenerationStart(generation),
+            reason: Some(GapReason::ClusterRecovery),
+        });
+        let gap_expected = concat!(
+            "NATS/1.0\r\n",
+            "Autobus-Gap: loss\r\n",
+            "Autobus-Next-After: 7d91aa3f8e6d4920b65a741ac5500cef:0:0\r\n",
+            "Autobus-Gap-Reason: cluster_recovery\r\n",
+            "\r\n",
+        );
+
+        let eob_actual = encode_eob_headers(pos.cursor(), 3);
+        let eob_expected = concat!(
+            "NATS/1.0 204 EOB\r\n",
+            "Autobus-Next-After: 7d91aa3f8e6d4920b65a741ac5500cef:7:42\r\n",
+            "Autobus-Batch-Count: 3\r\n",
+            "\r\n",
+        );
+
+        // Compare every block before failing so renaming all headers at once
+        // reports every changed name in one run.
+        let mut mismatches = Vec::new();
+        for (kind, actual, expected) in [
+            ("publish", publish_actual.as_ref(), publish_expected),
+            ("record", record_actual.as_ref(), record_expected),
+            ("gap", gap_actual.as_ref(), gap_expected),
+            ("eob", eob_actual.as_ref(), eob_expected),
+        ] {
+            if actual != expected.as_bytes() {
+                mismatches.push(format!(
+                    "{kind} headers changed:\n  actual:   {:?}\n  expected: {:?}",
+                    String::from_utf8_lossy(actual),
+                    expected,
+                ));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "wire headers changed (clients of other versions read and write these exact bytes):\n{}",
+            mismatches.join("\n")
+        );
+
+        let parsed = parse_publish_headers(publish_expected.as_bytes(), 16 * 1024, 64)
+            .expect("pinned publish headers must parse");
+        assert_eq!(parsed.msg_id, Some(Bytes::from_static(b"id-1")));
+        assert_eq!(parsed.expected_generation, Some(generation));
+        assert_eq!(parsed.min_dedup_ms, Some(120_000));
+        assert_eq!(parsed.stored, Bytes::from_static(b"X-Env: prod\r\n"));
+    }
 }

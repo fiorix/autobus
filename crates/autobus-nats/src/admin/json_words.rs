@@ -215,6 +215,7 @@ unknown_outcome 504 40007\n"
     let range = OffsetRange::new(at(1), at(2)).expect("valid");
     let refusals = vec![
         ErrorEnvelope::node_url_not_reached(NodeId(1)),
+        ErrorEnvelope::node_is_up(NodeId(1)),
         ErrorEnvelope::token_expired(),
         ErrorEnvelope::permission_denied(""),
         ErrorEnvelope::ingress_not_ready(),
@@ -230,6 +231,7 @@ unknown_outcome 504 40007\n"
         all(refusals),
         "\
 node_not_reached 503 10008 again\n\
+node_is_up 409 40009\n\
 token_expired 409 40009\n\
 permission_denied 403 40006\n\
 ingress_not_ready 503 10008 again\n\

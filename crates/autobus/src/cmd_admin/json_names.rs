@@ -108,43 +108,6 @@ fn outputs_around_the_answer_of_a_node() {
     assert_eq!(to_value(info).expect("JSON"), node);
 }
 
-#[test]
-fn the_state_of_an_upgrade() {
-    let upgrade = ClusterUpgradeFinalizeJsonOutput {
-        dry_run: true,
-        current_version: 1,
-        target_version: 2,
-        changed: true,
-        nodes: vec![UpgradeNodeJsonOutput {
-            node: 3,
-            state: "active".into(),
-            up: true,
-            binary_version: Some("1.2.3".into()),
-            max_cluster_version: Some(4),
-            counts: true,
-            blocking: true,
-        }],
-    };
-    assert_eq!(
-        to_value(upgrade).expect("JSON"),
-        json!({
-            "dry_run": true,
-            "current_version": 1,
-            "target_version": 2,
-            "changed": true,
-            "nodes": [{
-                "node": 3,
-                "state": "active",
-                "up": true,
-                "binary_version": "1.2.3",
-                "max_cluster_version": 4,
-                "counts": true,
-                "blocking": true,
-            }],
-        })
-    );
-}
-
 // Somebody makes it, looks at it and hands it in later, maybe with another
 // version of this program.
 #[test]

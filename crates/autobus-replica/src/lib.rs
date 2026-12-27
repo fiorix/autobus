@@ -389,6 +389,22 @@ impl Replica {
         if !ours || !sealable {
             return;
         }
+        // A coordinator asks again while the disk is slow. The answer to what
+        // it asked first is on its way.
+        let repeated = |pending: &Pending| match pending {
+            Pending::Fence {
+                member: of,
+                origin: from,
+            } => (of.key, *from) == (member.key, origin),
+            Pending::Seal {
+                fence,
+                origin: from,
+            } => (fence.key, *from) == (member.key, origin),
+            _ => false,
+        };
+        if self.pending.values().any(repeated) {
+            return;
+        }
         let op = StoreOp::Fence {
             member,
             applied: self.view.applied,

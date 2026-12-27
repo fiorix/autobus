@@ -681,6 +681,21 @@ impl ErrorEnvelope {
         Self::from_body(error)
     }
 
+    /// Builds a 409 envelope when a destroyed-node force-end plan names a node
+    /// that is currently up in the registry view.
+    pub fn node_is_up(node: NodeId) -> Self {
+        Self::from_body(ErrorBody::new(
+            409,
+            ERR_CODE_CONFLICT,
+            format!(
+                "node {} is currently up in the registry view and may still answer; cannot build a destroyed-node plan for a live node",
+                node.0
+            ),
+            false,
+            "node_is_up",
+        ))
+    }
+
     /// Builds a non-retryable refusal envelope when a `TokenCreate` command
     /// applied at or after its own `expires_ms`.
     pub fn token_expired() -> Self {
@@ -1246,13 +1261,13 @@ mod tests {
 
         assert_eq!(concerns[3].kind, "replication");
         assert!(concerns[3].forceable);
-        assert_eq!(concerns[3].now, Some(3));
+        assert_eq!(concerns[3].current, Some(3));
         assert!(concerns[3].description.contains('3'));
         assert!(concerns[3].description.contains("force"));
 
         assert_eq!(concerns[4].kind, "shorter_retention");
         assert!(concerns[4].forceable);
-        assert_eq!(concerns[4].now_ms, Some(86_400_000));
+        assert_eq!(concerns[4].current_ms, Some(86_400_000));
         assert!(concerns[4].description.contains("86400000"));
         assert!(concerns[4].description.contains("force"));
 

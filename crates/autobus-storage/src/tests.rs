@@ -282,6 +282,123 @@ fn clean_shutdown_fence_and_verification_survive_restart() {
 }
 
 #[test]
+fn all_who_ask_for_a_fence_or_a_seal_wait_for_the_same_sync() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    call(&mut s, append(1, 1)).unwrap();
+    let started = |s: &mut Store, op| match s.submit(op, NOW) {
+        Ok(Started::Pending(ticket)) => ticket,
+        other => panic!("{other:?}"),
+    };
+    // Goes on until one of the two is answered, which has to be both.
+    let answers = |s: &mut Store, first, second| {
+        let mut answers = Vec::new();
+        while answers.is_empty() {
+            assert!(s.step(Worker::Flusher));
+            while let Some(event) = s.poll() {
+                if let StoreEvent::Complete { ticket, result } = event
+                    && [first, second].contains(&ticket)
+                {
+                    answers.push((ticket, result.unwrap()));
+                }
+            }
+        }
+        let [(one, answer), (other, same)] = &answers[..] else {
+            panic!("{answers:?}")
+        };
+        assert_eq!((*one, *other), (first, second));
+        assert_eq!(answer, same);
+        answer.clone()
+    };
+    let first = started(&mut s, fence());
+    let later = StoreOp::Fence {
+        member: member(),
+        applied: Slot(40),
+    };
+    let second = started(&mut s, later);
+    // It holds from when it was asked for.
+    assert_eq!(s.submit(append(2, 2), NOW), Err(StoreError::Fenced));
+    let commit = StoreOp::Commit {
+        member: member(),
+        committed: off(1),
+    };
+    assert_eq!(s.submit(commit, NOW), Err(StoreError::Fenced));
+    let receipt = FenceReceipt {
+        key: member().key,
+        member: boot(1),
+        answered_by: boot(1),
+        applied: Slot(30),
+    };
+    let fenced = Ok(StoreReply::Fenced(receipt));
+    assert_eq!(Ok(answers(&mut s, first, second)), fenced);
+    drive(&mut s);
+    assert_eq!(call(&mut s, fence()), fenced);
+
+    // The second one asks while the tail is written, and another epoch has
+    // something to write by then.
+    let first = started(&mut s, seal());
+    assert!(s.step(Worker::Flusher));
+    let second = started(&mut s, seal());
+    let next = damage::second();
+    let record = Record::new(RecordFields {
+        position: Position::new(next.key.generation, next.key.epoch, off(1)).unwrap(),
+        queue: QueueName::new("a").unwrap(),
+        timestamp_ms: 10,
+        headers: Bytes::new(),
+        payload: Bytes::new(),
+        msg_id: None,
+    });
+    let append = StoreOp::Append(Append {
+        member: next,
+        required_slot: Slot(31),
+        committed: off(0),
+        records: vec![record],
+    });
+    started(&mut s, append);
+    let flush = started(&mut s, StoreOp::Flush);
+    let StoreReply::Sealed(report) = answers(&mut s, first, second) else {
+        panic!()
+    };
+    assert_eq!((report.tail, report.clean), (off(1), true));
+    // That one is about the other epoch as well.
+    let flushed = StoreEvent::Complete {
+        ticket: flush,
+        result: Ok(StoreReply::Done),
+    };
+    assert!(drive(&mut s).contains(&flushed));
+}
+
+#[test]
+fn an_epoch_does_not_come_to_rest_while_its_fence_is_synced() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    call(&mut s, append(1, 1)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    s.submit(fence(), NOW).unwrap();
+    s.advance(NOW + config().quiesce_after, 0);
+    drive(&mut s);
+    let s = reopen(s, &d);
+    let found = &s.startup().epochs[0];
+    assert_eq!((found.marker, found.fenced), (Marker::Open, true));
+}
+
+#[test]
+fn a_fence_that_fails_is_told_to_all_who_ask_for_it() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    d.inject(Fault::MetaSync);
+    let asked: Vec<_> = (0..3).map(|_| s.submit(fence(), NOW)).collect();
+    let mut failed = Vec::new();
+    for event in drive(&mut s) {
+        if let StoreEvent::Complete { ticket, result } = event {
+            assert_eq!(result, Err(StoreError::Io));
+            failed.push(Ok(Started::Pending(ticket)));
+        }
+    }
+    assert_eq!(asked, failed);
+}
+
+#[test]
 fn retry_across_disk_and_memory_compares_before_appending() {
     let d = Memory::default();
     let mut s = running(&d);
@@ -643,9 +760,9 @@ mod ext4 {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    struct Scratch(PathBuf);
+    pub(super) struct Scratch(pub(super) PathBuf);
     impl Scratch {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../target")
@@ -704,13 +821,16 @@ mod ext4 {
             self.0.unpark();
         }
     }
-    fn waker() -> Waker {
+    pub(super) fn waker() -> Waker {
         Waker::from(Arc::new(Signal(thread::current())))
     }
 
     fn wait(s: &mut Store, op: StoreOp) -> StoreReply {
-        let pending = match s.submit(op, NOW).unwrap() {
-            Started::Ready(r) => return r,
+        ask(s, op).unwrap()
+    }
+    pub(super) fn ask(s: &mut Store, op: StoreOp) -> Result<StoreReply, StoreError> {
+        let pending = match s.submit(op, NOW)? {
+            Started::Ready(r) => return Ok(r),
             Started::Pending(t) => t,
         };
         let until = Instant::now() + Duration::from_secs(10);
@@ -719,7 +839,7 @@ mod ext4 {
                 match event {
                     StoreEvent::Complete { ticket, result } => {
                         assert_eq!(ticket, pending);
-                        return result.unwrap();
+                        return result;
                     }
                     StoreEvent::Fault { error, .. } => panic!("storage fault: {error:?}"),
                     _ => {}
@@ -3116,6 +3236,7 @@ mod surplus;
 mod torn;
 mod truth;
 mod unreadable;
+mod versions;
 
 // Five boots of one store under random operations, faults, damage and
 // floors. Returns how many reports they gave, how many boots reported other

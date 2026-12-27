@@ -82,7 +82,7 @@ fn check_store_id(path: &Path, bytes: &[u8]) -> io::Result<()> {
     check_number(bytes, STORE_MAGIC, 1).at("read", path)
 }
 
-fn store_id_bytes(node: NodeId, id: [u8; 16]) -> Vec<u8> {
+pub(crate) fn store_id_bytes(node: NodeId, id: [u8; 16]) -> Vec<u8> {
     let mut bytes = STORE_MAGIC.to_vec();
     bytes.extend_from_slice(&node.0.to_le_bytes());
     bytes.extend_from_slice(&id);
