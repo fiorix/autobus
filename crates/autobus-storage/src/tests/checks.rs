@@ -294,10 +294,7 @@ fn what_it_finds_counts_as_what_a_client_runs_into() {
 // The two looks at a block are some time apart.
 #[test]
 fn one_read_that_fails_costs_nothing_that_was_seen_to_be_good() {
-    for (looks, fails) in [(0, Fault::ReadGlitch(0)), (1, Fault::ReadGlitch(0))]
-        .into_iter()
-        .chain([(0, Fault::ReadFlip(30)), (1, Fault::ReadFlip(30))])
-    {
+    for (looks, fails) in (0..2).flat_map(|looks| (0..3).map(move |fails| (looks, fails))) {
         let (d, mut now) = (Memory::default(), NOW);
         let mut s = open(&d, wide());
         write(1, 4, &mut s);
@@ -305,6 +302,14 @@ fn one_read_that_fails_costs_nothing_that_was_seen_to_be_good() {
         assert_eq!((block.len, block.chunks.len()), (4_096, 2));
         let (at, bad) = &block.chunks[1];
         d.corrupt(FILE, at + 8, 0x80).unwrap();
+        // All of it, its head, or the chunk that is good.
+        let good = block.chunks[0].0 as u64 + 8;
+        let faults = [
+            Fault::ReadGlitch(0),
+            Fault::ReadFlip(30),
+            Fault::ReadFlip(good),
+        ];
+        let fails = faults[fails];
         now = now + DAY;
         s.advance(now, 0);
         for look in 0..2 {

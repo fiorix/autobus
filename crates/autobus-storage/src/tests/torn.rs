@@ -233,6 +233,57 @@ fn an_unreadable_block_that_nobody_had_confirmed_is_left_out_in_front_of_a_whole
     }
 }
 
+// Only what does not read behind the last whole block can be one, and keeps the
+// end of the file.
+#[test]
+fn a_torn_end_goes_also_if_a_confirmed_block_does_not_read() {
+    let (d, blocks) = blocks_of(&[1, 1, 1], 2);
+    d.corrupt(FILE, blocks[2].at + 8, 0x80).unwrap();
+    d.inject(Fault::ReadError(0));
+    let s = d.open(large_steps()).unwrap();
+    assert!(!d.is_armed());
+    assert_eq!(s.startup().epochs[0].unavailable, [range(1, 1)]);
+    drop(s);
+    assert_eq!(d.bytes(FILE).unwrap().len(), blocks[2].at);
+    // It was there all the time.
+    let s = d.open(large_steps()).unwrap();
+    assert_eq!(s.startup().epochs[0].durable, off(2));
+}
+
+#[test]
+fn a_block_that_nobody_had_confirmed_is_not_damaged_if_it_does_not_read() {
+    let (d, blocks) = blocks_of(&[1, 1, 1], 2);
+    d.corrupt(FILE, blocks[0].chunks[0].0 + 8, 0x80).unwrap();
+    d.inject(Fault::ReadError(blocks[2].at as u64));
+    let s = d.open(large_steps()).unwrap();
+    assert!(!d.is_armed());
+    assert_eq!(s.startup().epochs[0].unavailable, [range(1, 1)]);
+    assert_eq!(shown(&s, "damaged_blocks_total"), 1.0);
+}
+
+// Its head can still say what was in it.
+#[test]
+fn no_file_is_kept_for_what_was_in_a_torn_block() {
+    for is_torn in [true, false] {
+        let (d, blocks) = blocks_of(&[1, 1], 1);
+        if is_torn {
+            d.corrupt(FILE, blocks[1].chunks[0].0 + 8, 0x80).unwrap();
+        }
+        let mut s = d.open(large_steps()).unwrap();
+        call(&mut s, StoreOp::BeginBoot(boot(21))).unwrap();
+        let trim = StoreOp::SetFloors {
+            applied: Slot(10_000),
+            floors: vec![Floor {
+                key: member().key,
+                trimmed: Trimmed::Through(off(1)),
+            }],
+        };
+        call(&mut s, trim).unwrap();
+        remove(&mut s);
+        assert_eq!(d.bytes(FILE).is_none(), is_torn);
+    }
+}
+
 // The places are on record as long as the file is.
 #[test]
 fn the_journal_forgets_a_torn_block_with_its_file() {

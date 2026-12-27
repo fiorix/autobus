@@ -1052,6 +1052,8 @@ fn a_list_that_says_anything_loses_nothing_without_a_word() {
             bytes[at] ^= 1 << dice.roll(8);
         }
         let found = decode(home(), &bytes, expected).unwrap();
+        // The index has all of a block or nothing.
+        assert_eq!(found.listed.is_empty(), !found.bad.is_empty(), "{turn}");
         let here = found.records.iter();
         let here = here.map(|(key, record)| (*key, record.position().offset().get()));
         let here: Vec<_> = here.collect();

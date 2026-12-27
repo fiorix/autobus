@@ -337,6 +337,23 @@ fn a_disk_with_smaller_steps_than_the_blocks_reads_all_of_them() {
     assert!(refused_with(&d, large_steps()).contains("steps of 4096"));
 }
 
+// The next block would begin where the disk cannot read.
+#[test]
+fn a_block_that_ends_between_two_steps_is_damaged_and_the_next_ones_are_there() {
+    for more in [1, 8, 4_095] {
+        let (d, blocks) = torn::blocks_of(&[2, 1, 1], 3);
+        rewrite(&d, FILE, blocks[0].at, |head| {
+            let len = &mut head[40..44];
+            assert_eq!(len, 8_192_u32.to_le_bytes());
+            len.copy_from_slice(&(8_192_u32 + more).to_le_bytes());
+        });
+        let s = d.open(large_steps()).unwrap();
+        let epoch = &s.startup().epochs[0];
+        assert_eq!(epoch.unavailable, [range(1, 1)]);
+        assert_eq!(epoch.beyond, [range(2, 3)]);
+    }
+}
+
 /// Changes a head, and makes it whole again. This knows only what the heads of
 /// all versions have to have in common.
 pub(super) fn reseal(store: [u8; 16], block: &mut [u8], change: impl FnOnce(&mut [u8])) {
