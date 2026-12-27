@@ -331,11 +331,12 @@ struct Cluster {
     whole_counts: u64,
 }
 
-// Whether `record` is in what a file has, whole.
+// Whether `record` is in what a file has. How a record is written is up to the
+// store, but its CRC comes right after the payload, and covers its queue, its
+// place and all else.
 fn has_record(file: &[u8], record: &Record) -> bool {
-    let mut body = Vec::new();
-    record.encode_body(&mut body);
-    file.windows(body.len()).any(|part| part == body)
+    let end = [record.payload(), &record.crc().to_le_bytes()[..]].concat();
+    file.windows(end.len()).any(|part| part == end)
 }
 
 // The payloads that are in `bytes`, by their numbers.
