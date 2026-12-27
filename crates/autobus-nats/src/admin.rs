@@ -11302,7 +11302,7 @@ mod tests {
             ))
         );
 
-        // Empty middle page preserves next_after untouched.
+        // Empty middle page preserves next_cursor untouched.
         let empty_mid = encode_queue_list_page(
             QueuePage {
                 queues: Vec::new(),
@@ -11318,7 +11318,7 @@ mod tests {
         assert_eq!(empty_mid_resp.next_cursor.as_deref(), Some("mid.marker"));
         assert_eq!(empty_mid_resp.uncounted, 3);
 
-        // Page cutting under tight max_payload sets next_after to last kept entry
+        // Page cutting under tight max_payload sets next_cursor to last kept entry
         // even when the backend's next_after was None.
         let entries: Vec<QueueEntry> = (0..5)
             .map(|i| QueueEntry {
@@ -11347,7 +11347,7 @@ mod tests {
         assert_eq!(cut_resp.uncounted, 2);
 
         // Alternating long/short queue names: a 2-entry prefix ending on a short
-        // name can be smaller than a 1-entry prefix whose next_after repeats a
+        // name can be smaller than a 1-entry prefix whose next_cursor repeats a
         // 250-byte name; linear prefix scanning still finds the fitting prefix.
         let long_first = QueueEntry {
             queue: QueueName::new(&format!("a.{}", "x".repeat(248))).expect("q"),

@@ -4978,7 +4978,7 @@ enum RetryPolicy {
     /// Mutating command without a pinned slot (idempotent by request/token ID):
     /// does not retry `unknown_outcome`, but warns if every try gets no answer.
     Mutate,
-    /// Mutating command pinning `expect` or `requested` across retries: also
+    /// Mutating command pinning `expect` or `requested_slot` across retries: also
     /// retries `unknown_outcome`, warns if time runs out or no answer arrives,
     /// and qualifies `changed` / `change_pending` after an uncertain try.
     PinnedSlot,
@@ -6017,7 +6017,7 @@ fn write_cluster_info_text(out: &mut impl Write, info: &ClusterInfoResponse) -> 
     if let Some(change) = &info.voter_change {
         write!(
             out,
-            "voter_change: requested_slot={} effective={} voter_replicas=[{}]",
+            "voter_change: requested_slot={} effective_slot={} voter_replicas=[{}]",
             change.requested_slot,
             change
                 .effective_slot
@@ -8373,7 +8373,7 @@ mod tests {
         let info_text = String::from_utf8(buf).expect("utf8");
         assert!(
             info_text.contains(
-                "voter_change: requested_slot=48 effective=- voter_replicas=[1,2,3,4] cancelled=true\n"
+                "voter_change: requested_slot=48 effective_slot=- voter_replicas=[1,2,3,4] cancelled=true\n"
             ),
             "text={info_text}"
         );
