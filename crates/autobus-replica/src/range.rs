@@ -10,7 +10,7 @@ use std::time::Duration;
 use autobus_core::hash::shard_of;
 use autobus_core::id::{Incarnation, Member, NodeId, Offset, Roles};
 use autobus_core::peer::{LinkClass, MAX_CHUNKED, MAX_RECORD_BYTES, Origin, PAGE_ENVELOPE};
-use autobus_core::range::OffsetRange;
+use autobus_core::range::{LossRange, OffsetRange};
 use autobus_core::registry::{
     Decision, EpochView, Location, NodeState, Phase, RegistryView, RepairReceipt, ShardView,
     Trimmed,
@@ -446,7 +446,9 @@ impl Replica {
         // even intact records beyond it are behind the boundary.
         if let Some(decision) = &epoch.decision {
             limit = limit.min(decision.end);
-            if let Some(loss) = decision.losses.first() {
+            // One that is trimmed is behind every reader.
+            let is_left = |loss: &&LossRange| loss.last().is_none_or(|last| last > epoch.floor);
+            if let Some(loss) = decision.losses.iter().find(is_left) {
                 limit = limit
                     .min(Offset::new(loss.first().get() - 1).expect("loss starts at a record"));
             }

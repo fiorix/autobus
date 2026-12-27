@@ -374,6 +374,37 @@ fn loss_hides_the_unrecovered_suffix_and_ids_require_complete_location_coverage(
     );
 }
 
+// Nobody asks for what is trimmed, so a loss in there is in nobody's way.
+#[test]
+fn a_loss_that_is_trimmed_ends_no_page_of_what_is_left() {
+    let mut host = Host::new();
+    host.write(20);
+    let mut epoch = EpochView {
+        floor: offset(10),
+        committed_prefix: offset(18),
+        ..decided()
+    };
+    let asked = span(11, 20);
+    for (applied, (losses, gap)) in (11..).zip([
+        (vec![span(1, 5)], span(19, 20)),
+        (vec![span(1, 5), span(8, 10)], span(19, 20)),
+        (vec![span(1, 5), span(13, 14)], span(13, 20)),
+        (vec![span(12, 12)], span(12, 20)),
+        (vec![span(8, 11)], asked),
+        (vec![span(1, 5), span(11, 11)], asked),
+    ]) {
+        let decision = epoch.decision.as_mut().unwrap();
+        decision.end = offset(20);
+        decision.losses = losses.into_iter().map(LossRange::bounded).collect();
+        host.replica.on_view(view(epoch.clone(), applied));
+        let request = fetch(decided_call(asked));
+        match gap == asked {
+            true => assert_eq!(host.page(request), Err(RangeError::Unavailable(gap))),
+            false => host.page_ends_at(request, gap),
+        }
+    }
+}
+
 #[test]
 fn a_dirty_restart_caps_reads_but_can_verify_the_whole_surviving_range() {
     let image = Memory::default();
