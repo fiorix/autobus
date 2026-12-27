@@ -1614,13 +1614,26 @@ fn a_voter_answers_for_what_a_snapshot_hides_with_the_first_slot_or_not_at_all()
 #[test]
 fn a_voter_goes_on_only_from_a_state_of_its_own_cluster() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [(&str, Option<Edit>, bool); 5] = [
+    let edits: [(&str, Option<Edit>, bool); 7] = [
         ("its own", Some(|_| {}), true),
         ("no state", None, false),
+        (
+            "other voters all along",
+            Some(|s| s.cluster.voters.truncate(2)),
+            false,
+        ),
         // Only what consensus makes of the other part tells this one.
         (
-            "other voters",
-            Some(|s| s.cluster.voters.truncate(2)),
+            "other voters since then",
+            Some(|s| {
+                s.cluster.voters.truncate(2);
+                s.cluster.elected = Slot(1);
+            }),
+            false,
+        ),
+        (
+            "another past of a node",
+            Some(|s| s.nodes.get_mut(&NODES[0]).expect("node").weight += 1),
             false,
         ),
         (
@@ -1653,14 +1666,11 @@ fn a_voter_goes_on_only_from_a_state_of_its_own_cluster() {
         }
         snapshot.state = registry.snapshot().into();
         let (mut both, mut reads) = ([leader, voter], 0);
-        let mut halted = None;
-        'time: for tenth in 1..40 {
+        for tenth in 1..40 {
             let now = MonoTime::ZERO + tenth * SECOND / 10;
             for at in [1, 0] {
-                if let Err(reason) = both[at].run(now, &mut Vec::new()) {
-                    halted = Some((at, reason));
-                    break 'time;
-                }
+                let went_on = both[at].run(now, &mut Vec::new());
+                went_on.unwrap_or_else(|reason| panic!("{what}: {at} halts: {reason:?}"));
                 let messages = std::mem::take(&mut *sent.0.lock().expect("sent"));
                 for (to, message) in messages {
                     // This stands in for what the leader would answer.
@@ -1694,12 +1704,6 @@ fn a_voter_goes_on_only_from_a_state_of_its_own_cluster() {
         }
         let [_, voter] = both;
         assert!(reads > 0, "{what}: it never asked");
-        let slot = Slot(snapshot.through.0 + 1);
-        let corrupt = (what == "other voters").then_some((1, HaltReason::Corrupt { slot }));
-        assert_eq!(halted, corrupt, "{what}");
-        if halted.is_some() {
-            continue;
-        }
         let went_on = voter.registry().applied() >= Some(snapshot.through);
         assert_eq!(went_on, fits, "{what}");
     }

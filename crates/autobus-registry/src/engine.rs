@@ -259,6 +259,7 @@ pub(crate) struct Engine<F> {
     outbox: Box<dyn Outbox>,
     log: Log<F>,
     registry: Registry,
+    genesis: Genesis,
     max_payload: u32,
     /// What the replica asked for and nobody carried out yet, in its order.
     actions: VecDeque<Action>,
@@ -604,6 +605,7 @@ impl<F: Files> Engine<F> {
             log,
             registry,
             max_payload: max_payload(&seat.genesis),
+            genesis: seat.genesis,
             actions: actions.into(),
             writes: Writes::default(),
             snapshot: None,

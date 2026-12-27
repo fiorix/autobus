@@ -190,7 +190,7 @@ impl Inspection {
 
         let read = Snapshot::from_bytes(through, &bytes);
         let read = read.ok_or(OpenError::Unfit("it does not decode"))?;
-        if receive(read, &held.genesis, held.replica)?.digest() != state.sha256 {
+        if receive(read, &held.genesis, held.replica, SCHEMA_VERSION)?.digest() != state.sha256 {
             return Err(OpenError::Unfit("it reads as something else"));
         }
         Ok(Export {
@@ -201,13 +201,16 @@ impl Inspection {
     }
 }
 
-/// Starts `replica` from `snapshot`, without a disk.
+/// Starts `replica` from `snapshot`, without a disk, as a binary that can follow
+/// a cluster up to the version `latest`.
 pub(crate) fn receive(
     snapshot: Snapshot,
     genesis: &Genesis,
     replica: ReplicaId,
+    latest: u32,
 ) -> Result<Registry, OpenError> {
-    let seat = Seat::new(genesis.clone(), replica, [0; 32], Box::new(()));
+    let mut seat = Seat::new(genesis.clone(), replica, [0; 32], Box::new(()));
+    seat.latest = latest;
     let engine = Engine::receive(Discarding(()), seat, snapshot)?;
     if engine.agrees_on_voters() {
         Ok(engine.into_parts().0)

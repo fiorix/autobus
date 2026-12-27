@@ -23,7 +23,7 @@ use crate::engine::TOO_LARGE;
 use crate::inspect::receive;
 use crate::machine::{Registry, SnapshotError};
 use crate::record::Record;
-use crate::state::{EpochState, Generation, MemberState, Node, Shard, State};
+use crate::state::{EpochState, Generation, MemberState, Node, SCHEMA_VERSION, Shard, State};
 use crate::transfer::Snapshot;
 use crate::voters::MAX_VOTERS;
 
@@ -244,7 +244,7 @@ pub(crate) fn read(snapshot: &Bytes, genesis: &Genesis) -> Result<(Registry, Sna
     let is_new = begins > Some(&through);
     if !(is_new && goes_on(&snapshot, genesis, first, &view)) {
         // It makes no difference for whom it is read.
-        receive(snapshot.clone(), genesis, first)?;
+        receive(snapshot.clone(), genesis, first, SCHEMA_VERSION)?;
     }
     Ok((registry, snapshot))
 }
