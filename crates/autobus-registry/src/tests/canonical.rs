@@ -1,11 +1,15 @@
 //! Canonical bytes, digests, order independence and view sharing.
 
+use std::any::type_name;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use autobus_core::id::{Paths, Permissions, ShardId, TokenId};
+use autobus_core::codec::{Decode, DecodeError};
+use autobus_core::id::{Epoch, Paths, Permissions, ShardId, TokenId};
+use autobus_core::position::{Cursor, LogPoint};
 use autobus_core::registry::{
-    Applied, Changed, Command, ExpectedState, KeyAuthor, MAX_TOKEN_LIFE_MS, NodeChange, Phase,
-    Rebind, SettingsChange, StopEvidence,
+    Applied, Changed, Command, Concern, ExpectedState, KeyAuthor, MAX_TOKEN_LIFE_MS, NodeChange,
+    Phase, Rebind, SettingsChange, StopEvidence,
 };
 
 use sha2::{Digest, Sha256};
@@ -50,12 +54,13 @@ impl Random {
 }
 
 /// Runs a trace that applies every command at least once and rejects some.
-/// `arrange` may reorder the lists of each command before it is encoded.
-fn trace(mut arrange: impl FnMut(&mut Command)) -> (Rig, Vec<Outcome>) {
+/// `arrange` sees the registry before each command, and may reorder the lists
+/// of the command before it is encoded.
+fn trace(mut arrange: impl FnMut(&Rig, &mut Command)) -> (Rig, Vec<Outcome>) {
     let mut rig = Rig::new(3, 2, 4);
     let mut outcomes = Vec::new();
     let mut run = |rig: &mut Rig, node: u64, mut command: Command| {
-        arrange(&mut command);
+        arrange(rig, &mut command);
         let outcome = rig.by(node, command);
         outcomes.push(outcome.clone());
         outcome
@@ -443,26 +448,11 @@ fn trace(mut arrange: impl FnMut(&mut Command)) -> (Rig, Vec<Outcome>) {
 }
 
 #[test]
-fn the_trace_covers_every_command() {
-    let (_, outcomes) = trace(|_| {});
-    let mut kinds: Vec<u8> = outcomes
-        .iter()
-        .filter_map(|outcome| Some(outcome.as_ref().ok()?.to_bytes()[0]))
-        .collect();
-    kinds.sort_unstable();
-    kinds.dedup();
-    // Every tag but 0 and 2: the rig bootstraps and boots by itself. And no
-    // binary of a release can switch to a later version yet.
-    let all: Vec<u8> = (1..=37).filter(|kind| ![2, 36].contains(kind)).collect();
-    assert_eq!(kinds, all);
-}
-
-#[test]
 fn the_order_of_evidence_lists_changes_nothing() {
-    let (rig, outcomes) = trace(|_| {});
+    let (rig, outcomes) = trace(|_, _| {});
     for seed in 0..64 {
         let mut random = Random::new(seed);
-        let (other, shuffled) = trace(|command| match command {
+        let (other, shuffled) = trace(|_, command| match command {
             Command::Reseat {
                 timed_out, durable, ..
             } => {
@@ -648,20 +638,234 @@ fn a_fixed_record_has_fixed_bytes() {
     assert_eq!(hex(&record.to_bytes()), name + &hex(&sha256) + &outcome);
 }
 
-#[test]
-fn a_fixed_trace_has_a_fixed_digest() {
-    // Covers the encoding of every command, outcome and state field.
-    let mut commands = Vec::new();
-    let (rig, outcomes) = trace(|command| commands.extend(command.to_bytes()));
-    let digests = [commands, outcomes_bytes(&outcomes), rig.registry.snapshot()]
-        .map(|bytes| hex(&<sha2::Sha256 as sha2::Digest>::digest(bytes)));
-    assert_eq!(digests, TRACE_DIGESTS);
+/// What a cluster can have in its log and in its state, as bytes, and which
+/// variants of each enum there are among them.
+#[derive(Default)]
+struct Kept {
+    commands: Vec<u8>,
+    outcomes: Vec<u8>,
+    states: Vec<u8>,
+    variants: BTreeMap<&'static str, Variants>,
 }
 
-const TRACE_DIGESTS: [&str; 3] = [
-    "fcdda3c240aadda85d44c65eafc97fac3c64e6a29581e18648a2f86d7b777850",
-    "e16e2be972dcc2d2e4148b03a1dc584b15c58c113bd35f55884c3525989a8064",
-    "55af700359a23fb79014b1462206a8084c9d5fd416cc9d02373c06a245d19f92",
+struct Variants {
+    /// Those that can be read, by the tag that they begin with.
+    known: BTreeSet<u8>,
+    seen: BTreeSet<u8>,
+}
+
+impl Kept {
+    /// Everything that the trace comes by, and beside that whatever else there
+    /// is.
+    fn all() -> Self {
+        let mut kept = Self::default();
+        let (rig, outcomes) = trace(|rig, command| {
+            kept.state(rig);
+            kept.command(command);
+        });
+        kept.state(&rig);
+        for outcome in outcomes.iter().chain(&other_outcomes()) {
+            kept.outcome(outcome);
+        }
+        for command in other_commands(&rig) {
+            kept.command(&command);
+        }
+        kept.other_states();
+        kept
+    }
+
+    fn command(&mut self, command: &Command) {
+        self.see(command);
+        command.encode(&mut self.commands);
+    }
+
+    fn outcome(&mut self, outcome: &Outcome) {
+        match outcome {
+            Ok(applied) => {
+                self.see(applied);
+                applied.encode(&mut self.outcomes);
+            }
+            Err(rejected) => {
+                self.see(rejected);
+                if let Rejected::Unsafe { concerns } = rejected {
+                    concerns.iter().for_each(|concern| self.see(concern));
+                }
+                rejected.encode(&mut self.outcomes);
+            }
+        }
+    }
+
+    fn state(&mut self, rig: &Rig) {
+        let state = rig.registry.state().expect("a cluster");
+        for node in state.nodes.values() {
+            self.see(&node.state);
+        }
+        for author in state.keys.values().filter_map(|key| key.by.as_ref()) {
+            self.see(author);
+        }
+        for shard in &state.shards {
+            for cursor in shard.trim.iter().chain(&shard.earlier_trims) {
+                self.see(cursor);
+            }
+            for epoch in &shard.epochs {
+                self.see(&epoch.phase);
+                epoch.stop.iter().for_each(|stop| self.see(stop));
+            }
+        }
+        self.states.extend(rig.registry.snapshot());
+    }
+
+    /// Parts of a state that take a recovery of the cluster or a trim.
+    fn other_states(&mut self) {
+        let stop = StopEvidence::Recovery {
+            generation: GenerationId([0x22; 16]),
+            was_open: true,
+        };
+        self.see(&stop);
+        stop.encode(&mut self.states);
+        let (generation, epoch) = (GENERATION, Epoch::new(3).expect("an epoch"));
+        for cursor in [
+            Cursor::GenerationStart(generation),
+            Cursor::At {
+                generation,
+                epoch,
+                offset: offset(4),
+            },
+            Cursor::EpochEnd { generation, epoch },
+        ] {
+            self.see(&cursor);
+            cursor.encode(&mut self.states);
+        }
+    }
+
+    fn see<T: Encode + Decode>(&mut self, value: &T) {
+        let tag = value.to_bytes()[0];
+        // A tag that is known is one that something is missing behind.
+        let is_known = |tag: &u8| {
+            let read = T::from_slice(&[*tag]);
+            !matches!(read, Err(DecodeError::InvalidTag { .. }))
+        };
+        let variants = self.variants.entry(type_name::<T>());
+        let variants = variants.or_insert_with(|| Variants {
+            known: (0..=u8::MAX).filter(is_known).collect(),
+            seen: BTreeSet::new(),
+        });
+        variants.seen.insert(tag);
+    }
+}
+
+/// The commands that a [`Rig`] gives by itself, and the one that a binary with
+/// a single version has no use for.
+fn other_commands(rig: &Rig) -> [Command; 3] {
+    [
+        Command::Bootstrap(Box::new(bootstrap(3, 2))),
+        rig.boot_command(1),
+        Command::UpgradeFinalize {
+            by: ADMIN,
+            target: 2,
+        },
+    ]
+}
+
+/// What comes of these, and the refusals that the trace does not meet.
+fn other_outcomes() -> Vec<Outcome> {
+    let (node, replica) = (NodeId(2), ReplicaId(3));
+    let applied = [
+        Applied::Bootstrap { node, replica },
+        Applied::Boot {
+            incarnation: Incarnation {
+                generation: GENERATION,
+                node,
+                boot_slot: Slot(5),
+            },
+        },
+        Applied::UpgradeFinalize { is_new: true },
+    ];
+    let concerns = vec![
+        Concern::NoSequencer,
+        Concern::NoMajority { left: 1, need: 2 },
+        Concern::Replication { now: 3 },
+        Concern::ShorterRetention { now_ms: 4 },
+        Concern::TakesLastCopy { shards: 5 },
+        Concern::HasCopies {
+            shards: 6,
+            left: 7,
+            for_ms: Some(8),
+        },
+        Concern::FewerZones { left: 9, need: 10 },
+    ];
+    let floor = LogPoint {
+        generation: GENERATION,
+        epoch: Epoch::new(3).expect("an epoch"),
+        offset: offset(4),
+    };
+    let now = ReviewedEnd {
+        end: offset(30),
+        losses: vec![LossRange::bounded(range(4, 5))],
+    };
+    let rejected = [
+        Rejected::NotBootstrapped,
+        Rejected::AlreadyBootstrapped,
+        Rejected::StaleTick { seq: 3 },
+        Rejected::StaleBoot {
+            current: Some(Slot(9)),
+            nonce: Some([0x5a; 16]),
+        },
+        Rejected::NonceConflict,
+        Rejected::VersionTooOld { need: 2 },
+        Rejected::StaleIncarnation {
+            current: Some(Slot(1)),
+        },
+        Rejected::UnknownNode,
+        Rejected::UnknownEpoch,
+        Rejected::WrongState {
+            phase: Phase::Recovered,
+            version: Some(1),
+        },
+        Rejected::NotMember { node },
+        Rejected::Contradiction { node },
+        Rejected::StopRequired,
+        Rejected::RetryAfter { registry_ms: 6 },
+        Rejected::NotPermitted,
+        Rejected::Invalid,
+        Rejected::Exhausted,
+        Rejected::ReviewChanged { now },
+        Rejected::TokenRefused,
+        Rejected::ChangePending,
+        Rejected::NotReady { node },
+        Rejected::StaleReport { seq: 7 },
+        Rejected::Trimmed { floor },
+        Rejected::Changed { current: Slot(8) },
+        Rejected::Unsafe { concerns },
+        Rejected::StillAssigned { shards: 9 },
+        Rejected::NodesTooOld {
+            nodes: vec![(node, Some(1)), (NodeId(4), None)],
+        },
+        Rejected::VersionOver { now: 3 },
+    ];
+    let applied = applied.into_iter().map(Ok);
+    applied.chain(rejected.into_iter().map(Err)).collect()
+}
+
+#[test]
+fn a_change_of_what_is_kept_needs_a_new_version() {
+    let kept = Kept::all();
+    let missing = kept.variants.iter().filter_map(|(name, variants)| {
+        let missing = &variants.known - &variants.seen;
+        (!missing.is_empty()).then_some((name, missing))
+    });
+    assert_eq!(Vec::from_iter(missing), []);
+    // A log or a state of this version is read as long as there are clusters
+    // that have one. Whatever is encoded in another way comes with a version
+    // of its own, and what these are made of stays.
+    let digests = [kept.commands, kept.outcomes, kept.states];
+    assert_eq!(digests.map(|bytes| hex(&Sha256::digest(bytes))), KEPT);
+}
+
+const KEPT: [&str; 3] = [
+    "be5b142622ba79c1c2ee5589488eb0c8e0bcd5957454900f3a842e9281ade9d5",
+    "a294880d0130dc02b2fc9326e492108131b7443696f37f655ccb4df8fa500772",
+    "d05a9877e24180ec844601641f3d7830a435537c846d98a7a2298b8e6c7a8988",
 ];
 
 /// Copies that are told of after the recovery, by a member that was never
@@ -762,17 +966,6 @@ fn what_is_told_after_the_recovery_has_a_fixed_digest_in_any_order() {
 
 const TOLD_DIGEST: &str = "ccee2ed56f5e98e51b673e50cf8ce124f7eab8bea515b483dc826e610ea1beb0";
 
-fn outcomes_bytes(outcomes: &[Outcome]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for outcome in outcomes {
-        match outcome {
-            Ok(applied) => applied.encode(&mut out),
-            Err(rejected) => rejected.encode(&mut out),
-        }
-    }
-    out
-}
-
 #[test]
 fn digests_follow_every_1024_slots_and_four_are_kept() {
     let mut registry = Registry::new();
@@ -799,7 +992,7 @@ fn digests_follow_every_1024_slots_and_four_are_kept() {
 
 #[test]
 fn damaged_snapshots_are_refused() {
-    let (rig, _) = trace(|_| {});
+    let (rig, _) = trace(|_, _| {});
     let snapshot = rig.registry.snapshot();
     for len in 0..snapshot.len() {
         assert!(
@@ -980,7 +1173,7 @@ fn an_abandonment_is_restored_only_as_it_was_written() {
             abandonment_of(s).reason = "x".repeat(1_025);
         }),
     ];
-    let (rig, _) = trace(|_| {});
+    let (rig, _) = trace(|_, _| {});
     let state = rig.registry.state().expect("state");
     for (what, edit) in edits {
         let mut state = state.clone();
@@ -1209,7 +1402,7 @@ fn impossible_states_are_refused() {
         },
         |s| s.in_place = s.cluster.shard_count + 1,
     ];
-    let (rig, _) = trace(|_| {});
+    let (rig, _) = trace(|_, _| {});
     for (index, edit) in edits.into_iter().enumerate() {
         let mut state = rig.registry.state().expect("state").clone();
         edit(&mut state);
