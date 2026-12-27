@@ -3,9 +3,11 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
+use autobus_core::codec::{DecodeError, Reader};
 use autobus_core::id::{Epoch, EpochKey, Offset};
 use autobus_core::range::{OffsetRange, intersect};
 
+use crate::packed::{self, put, put_step, take, take_step};
 use crate::partition::Block;
 
 /// A block, with what it has of each epoch.
@@ -133,8 +135,7 @@ impl Pack {
             if !is_next {
                 put(&mut bytes, skipped);
                 // Mostly some blocks ahead, and at times back.
-                let ahead = of.wrapping_sub(number) as i64;
-                put(&mut bytes, (ahead << 1 ^ ahead >> 63) as u64);
+                put_step(&mut bytes, number, of);
             }
             (number, offset) = (of + 1, part.last().get() + 1);
         }
@@ -147,7 +148,7 @@ impl Pack {
 
     fn parts(&self) -> Unpack<'_> {
         Unpack {
-            bytes: &self.bytes,
+            bytes: Reader::new(&self.bytes),
             number: self.block,
             offset: self.span.first().get(),
         }
@@ -155,7 +156,7 @@ impl Pack {
 }
 
 struct Unpack<'a> {
-    bytes: &'a [u8],
+    bytes: Reader<'a>,
     // What the next part is of, unless it says otherwise.
     number: u64,
     offset: u64,
@@ -165,45 +166,25 @@ impl Iterator for Unpack<'_> {
     type Item = Numbered;
 
     fn next(&mut self) -> Option<Numbered> {
-        if self.bytes.is_empty() {
+        if self.bytes.remaining() == 0 {
             return None;
         }
-        let len = take(&mut self.bytes);
+        Some(self.part().expect("it was packed here"))
+    }
+}
+
+impl Unpack<'_> {
+    fn part(&mut self) -> Result<Numbered, DecodeError> {
+        let len = take(&mut self.bytes)?;
         if len & 1 == 1 {
-            self.offset += take(&mut self.bytes);
-            let ahead = take(&mut self.bytes);
-            let ahead = (ahead >> 1) ^ (ahead & 1).wrapping_neg();
-            self.number = self.number.wrapping_add(ahead);
+            self.offset += take(&mut self.bytes)?;
+            self.number = take_step(&mut self.bytes, self.number)?;
         }
-        let last = self.offset + (len >> 1);
-        let part = Offset::new(self.offset).zip(Offset::new(last));
-        let part = part.and_then(|(first, last)| OffsetRange::new(first, last));
-        let found = (self.number, part.expect("it was a range"));
-        (self.number, self.offset) = (self.number + 1, last + 1);
-        Some(found)
+        let part = packed::range(self.offset, (len >> 1) + 1)?;
+        let found = (self.number, part);
+        (self.number, self.offset) = (self.number + 1, part.last().get() + 1);
+        Ok(found)
     }
-}
-
-// Seven bits in each byte, the lowest ones first.
-fn put(bytes: &mut Vec<u8>, mut value: u64) {
-    while value > 0x7f {
-        bytes.push(value as u8 | 0x80);
-        value >>= 7;
-    }
-    bytes.push(value as u8);
-}
-
-fn take(bytes: &mut &[u8]) -> u64 {
-    let (mut value, mut shift) = (0, 0);
-    while let Some((byte, rest)) = bytes.split_first() {
-        *bytes = rest;
-        value |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            break;
-        }
-        shift += 7;
-    }
-    value
 }
 
 // What is there already, and is no longer what counts, can go on before the

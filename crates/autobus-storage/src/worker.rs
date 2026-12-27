@@ -19,7 +19,7 @@ use crate::io::{Device, ReadSlot, poll, step};
 use crate::journal::{Entry, Journal};
 use crate::partition::{self, Batch, Block, Flush, Partitions};
 use crate::pins::{self, Update};
-use crate::read::{self, Broken, Scan};
+use crate::read::{self, Broken, By, Scan};
 use autobus_core::time::MonoTime;
 
 /// Independently scheduled workers on a memory image.
@@ -69,10 +69,14 @@ impl Look {
     }
 
     pub async fn run_on(self, ticket: Ticket, d: &Device, slot: &mut ReadSlot) -> Output {
-        match self {
+        let output = match self {
             Self::Read(scan) => Output::Read(ticket, scan.run_on(d, slot).await),
             Self::Count(count) => Output::Counted(ticket, count.run_on(d, slot).await),
-        }
+        };
+        // Hardly any other needs as much as one large record, and it would be
+        // kept for good.
+        slot.shrink(2 * read::AT_ONCE.max(d.alignment()));
+        output
     }
 }
 
@@ -109,21 +113,19 @@ impl Installation {
             // What is damaged is a hole, and so is what the disk does not give
             // back. Only verified records can contradict the source or
             // satisfy part of the install.
-            let read = read::load(d, &mut slot, entry, broken).await;
-            let Some(decoded) = read.map_err(|_| StoreError::Io)? else {
-                continue;
-            };
-            for (key, record) in decoded.records {
-                let off = record.position().offset();
-                // A record that a copy has taken the place of is not what a
-                // read gets, and is no reason to leave the copy as it is.
-                if key == page.key && part.contains(off) {
-                    let index = (off.get() - page.range.first().get()) as usize;
-                    if page.records[index] != record {
-                        return Err(StoreError::Conflict);
-                    }
-                    held[index] = true;
+            let found = read::stretch(d, &mut slot, entry, page.key, *part, By::Head).await;
+            let found = found.map_err(|_| StoreError::Io)?;
+            broken.extend(found.broken);
+            // A record that a copy has taken the place of is not among them. A
+            // read does not get it, so it is no reason to leave the copy as it
+            // is.
+            for record in found.records {
+                let index = record.position().offset().get() - page.range.first().get();
+                let index = index as usize;
+                if page.records[index] != record {
+                    return Err(StoreError::Conflict);
                 }
+                held[index] = true;
             }
         }
         // A block that counts for several parts is read for each of them. One

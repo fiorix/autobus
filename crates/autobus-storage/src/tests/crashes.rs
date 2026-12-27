@@ -159,8 +159,8 @@ fn an_idle_marker_needs_its_sync_and_matching_bytes() {
                     image.crash();
                 }
                 if damaged {
-                    let payload = block::header_len(&image.bytes(FILE).unwrap()).unwrap();
-                    image.corrupt(FILE, payload + 6, 1).unwrap();
+                    let (_, payload, _) = damage::chunks(&image.bytes(FILE).unwrap())[0];
+                    image.corrupt(FILE, payload + 8, 1).unwrap();
                 }
                 let mut reopened = image.open(config()).unwrap();
                 let epoch = &reopened.startup().epochs[0];

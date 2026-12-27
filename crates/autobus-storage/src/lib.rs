@@ -70,6 +70,7 @@ mod journal;
 mod kept;
 mod memory;
 mod numbers;
+mod packed;
 mod partition;
 mod pins;
 mod read;

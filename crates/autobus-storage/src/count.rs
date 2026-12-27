@@ -5,17 +5,16 @@ use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use autobus_core::codec::DecodeError;
 use autobus_core::id::{EpochKey, Offset};
 use autobus_core::queue::QueueName;
 use autobus_core::range::OffsetRange;
 use autobus_core::store::{CountOf, CountPage, QueueCount, StoreError};
 
 use crate::blocks::Part;
-use crate::index::{Directory, Epoch, extend};
+use crate::index::{Contents, Directory, Lookup, Piece, extend};
 use crate::io::{Device, ReadSlot};
 use crate::partition::Block;
-use crate::read::{self, Broken};
+use crate::read::{self, Broken, By};
 
 /// One answer's worth of a count.
 pub(crate) struct Count {
@@ -173,6 +172,7 @@ struct Walk<'a> {
     slot: &'a mut ReadSlot,
     // The last file that did not tell of all of it at once.
     parted: Option<u64>,
+    lookup: Lookup,
     broken: Vec<Broken>,
     read: u64,
 }
@@ -195,6 +195,7 @@ impl Count {
             d,
             slot,
             parted: None,
+            lookup: Lookup::default(),
             broken: Vec::new(),
             read: 0,
         };
@@ -279,12 +280,15 @@ impl Count {
         let (taken, last) = blocks.fold((0, None), |(n, _), (_, range)| (n + 1, Some(range)));
         let last = last?.last();
         let contents = directory.contents().await?;
-        let epoch = contents.epoch(self.key)?;
+        let epoch = directory.row(&contents, self.key, None).await?;
         let range = OffsetRange::new(Offset::new(tally.next)?, last)?;
-        if !epoch.is_all(range) {
+        // For this all of them have to be in the file once, and no others. It
+        // can have a copy of some as well, or what is before or behind them,
+        // and then it is another number.
+        if epoch.first()?.place.records != range.len() {
             return None;
         }
-        let queues = gather(directory, epoch, tally, |_| true).await?;
+        let queues = self.gather(directory, &contents, tally, |_| true).await?;
         Some((taken, last, queues))
     }
 
@@ -295,25 +299,78 @@ impl Count {
         tally: &Tally,
     ) -> Option<Told> {
         let contents = directory.contents().await?;
-        let epoch = contents.epoch(self.key)?;
-        let spans = directory.spans(epoch).await?;
+        let epoch = directory.row(&contents, self.key, None).await?;
         let mut counts = vec![false; contents.blocks()];
         let mut taken = 0;
         let mut last = None;
         for (block, range) in self.in_a_row(at, tally.next) {
             // One that the range cuts, or a copy, has more than what counts.
-            let is_whole = |place: &u32| spans.binary_search(&(*place, *range)).is_ok();
-            let Some(place) = contents.place(block.addr).filter(is_whole) else {
+            let Some(place) = contents.place(block.addr) else {
                 break;
             };
+            let from = epoch.partition_point(|run| run.block < place);
+            let runs = epoch[from..].iter().take_while(|run| run.block == place);
+            if runs.map(|run| run.place.span).reduce(extend) != Some(*range) {
+                break;
+            }
             counts[place as usize] = true;
             taken += 1;
             last = Some(range.last());
         }
         let last = last?;
         let counts = |block: u32| counts.get(block as usize) == Some(&true);
-        let queues = gather(directory, epoch, tally, counts).await?;
+        let queues = self.gather(directory, &contents, tally, counts).await?;
         Some((taken, last, queues))
+    }
+
+    // What a directory has of the queues that are asked for, in the blocks
+    // that count. It is none of it if a part of it does not read.
+    async fn gather(
+        &self,
+        directory: &mut Directory<'_>,
+        contents: &Contents,
+        tally: &Tally,
+        counts: impl Fn(u32) -> bool,
+    ) -> Option<Vec<QueueCount>> {
+        let mut found = Vec::new();
+        let mut bytes = 0;
+        let collect = |key: EpochKey, name: Option<&str>, pieces: &[Piece]| {
+            if key != self.key {
+                return Some(ControlFlow::Break(()));
+            }
+            let Some(name) = name else {
+                return Some(ControlFlow::Continue(()));
+            };
+            match tally.place(name) {
+                Ordering::Less => return Some(ControlFlow::Continue(())),
+                Ordering::Equal => {}
+                Ordering::Greater => return Some(ControlFlow::Break(())),
+            }
+            let pieces = pieces.iter().filter(|piece| counts(piece.block));
+            let sum = pieces.map(|piece| piece.place).reduce(|mut sum, place| {
+                sum.extend(place);
+                sum
+            });
+            let Some(sum) = sum else {
+                return Some(ControlFlow::Continue(()));
+            };
+            let queue = QueueName::new(name).ok()?;
+            bytes += size(&queue);
+            found.push(QueueCount {
+                queue,
+                span: sum.span,
+                records: sum.records,
+            });
+            // They are in order, so of those behind there is none that the
+            // answer has room for.
+            Some(match tally.is_over(found.len(), bytes) {
+                true => ControlFlow::Break(()),
+                false => ControlFlow::Continue(()),
+            })
+        };
+        let first = tally.first();
+        directory.rows(contents, self.key, first, collect).await?;
+        Some(found)
     }
 
     // Counts the records of a block one by one. Returns whether there was
@@ -325,18 +382,21 @@ impl Count {
         walk: &mut Walk<'_>,
         tally: &mut Tally,
     ) -> Result<bool, StoreError> {
-        walk.read += u64::from(block.addr.len);
-        let read = read::load(walk.d, walk.slot, block, &mut walk.broken).await;
+        let by = By::Index(&mut walk.lookup);
+        let read = read::stretch(walk.d, walk.slot, block, self.key, range, by).await;
         let records = match read {
-            Ok(decoded) => decoded.map_or(Vec::new(), |decoded| decoded.records),
+            Ok(found) => {
+                walk.read += found.cost;
+                walk.broken.extend(found.broken);
+                found.records
+            }
             // What was counted before stands. Whoever goes on from there
             // hears of this.
             Err(_) if tally.next > self.range.first().get() => return Ok(false),
             Err(_) => return Err(StoreError::Io),
         };
-        for (key, record) in &records {
-            let offset = record.position().offset();
-            if *key == self.key && range.contains(offset) && !tally.record(offset, record.queue()) {
+        for record in &records {
+            if !tally.record(record.position().offset(), record.queue()) {
                 return Ok(false);
             }
         }
@@ -352,49 +412,4 @@ impl Count {
         }
         tally.lack_before(self.range.last().get() + 1);
     }
-}
-
-// What a directory has of the queues that are asked for, in the blocks that
-// count. It is none of it if a part of it does not read.
-async fn gather(
-    directory: &mut Directory<'_>,
-    epoch: &Epoch,
-    tally: &Tally,
-    counts: impl Fn(u32) -> bool,
-) -> Option<Vec<QueueCount>> {
-    let mut found = Vec::new();
-    let mut bytes = 0;
-    for part in epoch.names(tally.first()) {
-        let names = directory.names(part).await?;
-        let walked = names.each(|name, pieces| {
-            match tally.place(name) {
-                Ordering::Less => return Ok(ControlFlow::Continue(())),
-                Ordering::Equal => {}
-                Ordering::Greater => return Ok(ControlFlow::Break(())),
-            }
-            let mut pieces = pieces.iter().filter(|piece| counts(piece.block));
-            let Some(mut sum) = pieces.next().copied() else {
-                return Ok(ControlFlow::Continue(()));
-            };
-            pieces.for_each(|piece| sum.extend(*piece));
-            let queue = QueueName::new(name);
-            let queue = queue.map_err(|_| DecodeError::InvalidValue("queue name"))?;
-            bytes += size(&queue);
-            found.push(QueueCount {
-                queue,
-                span: sum.span,
-                records: sum.records,
-            });
-            // They are in order, so of those behind there is none that the
-            // answer has room for.
-            Ok(match tally.is_over(found.len(), bytes) {
-                true => ControlFlow::Break(()),
-                false => ControlFlow::Continue(()),
-            })
-        });
-        if walked.ok()?.is_break() {
-            break;
-        }
-    }
-    Some(found)
 }

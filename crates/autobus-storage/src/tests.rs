@@ -27,6 +27,10 @@ fn config() -> Config {
         ..Config::default()
     }
 }
+// Of a store that has the ID of a new image.
+fn home() -> block::Home {
+    block::Home::of([0; 16])
+}
 fn off(n: u64) -> Offset {
     Offset::new(n).unwrap()
 }
@@ -469,7 +473,7 @@ fn tail_and_cold_pages_obey_limits() {
             scanned_through: off(3)
         }))
     );
-    d.inject(Fault::ShortReads { most: 0, times: 2 });
+    d.inject(Fault::ShortReads { most: 0, times: 4 });
     assert_eq!(
         call(&mut s, StoreOp::Read(op)),
         Err(StoreError::Corrupt(range(1, 3)))
@@ -483,9 +487,8 @@ fn torn_final_block_and_summary_corruption() {
     call(&mut s, append(1, 2)).unwrap();
     call(&mut s, StoreOp::Flush).unwrap();
     let data = d.bytes(FILE).unwrap();
-    let header = block::header(&data).unwrap();
     let payload = block::header_len(&data).unwrap();
-    let summary = payload + header.chunks.iter().map(|c| c.len as usize).sum::<usize>();
+    let summary = damage::end(&data);
     for at in [1, payload - 1, payload + 8, summary + 2, data.len() - 1] {
         let image = Memory::default();
         let mut store = running(&image);
@@ -518,9 +521,8 @@ fn intact_summary_cannot_restore_a_bad_chunk_or_hide_later_records() {
     call(&mut s, append(3, 4)).unwrap();
     call(&mut s, StoreOp::Shutdown).unwrap();
     let data = d.bytes(FILE).unwrap();
-    let b =
-        block::header_len(&data).unwrap() + block::header(&data).unwrap().chunks[0].len as usize;
-    d.corrupt(FILE, b + 6, 1).unwrap();
+    let (_, b, _) = damage::chunks(&data).swap_remove(1);
+    d.corrupt(FILE, b + 8, 1).unwrap();
     let mut s = restart(s, &d);
     let r = report(&mut s);
     assert_eq!(r.tail, off(1));
@@ -1310,13 +1312,15 @@ mod ext4 {
         let last = data.join("log/p-00000002.data");
         let ours = fs::read(&last).unwrap();
         let mut bytes = ours.clone();
-        format::reseal(&mut bytes, |head| head[..8].copy_from_slice(b"ABDATA03"));
+        format::reseal(lock.store_id(), &mut bytes, |head| {
+            head[..8].copy_from_slice(b"ABDATA04")
+        });
         fs::write(&last, bytes).unwrap();
 
         let before = everything(&dir.0);
         let said = start().map(drop).unwrap_err().to_string();
         assert!(everything(&dir.0) == before);
-        assert!(said.contains("p-00000002.data") && said.contains("ABDATA03"));
+        assert!(said.contains("p-00000002.data") && said.contains("ABDATA04"));
         for look in [Look::Headers, Look::Records] {
             let error = lock.inspect(config(), look).unwrap_err();
             assert_eq!(error.to_string(), said);
@@ -1337,7 +1341,7 @@ mod ext4 {
         fs::write(&journal, &bytes).unwrap();
         let error = ProvisionLock::acquire(&dir.0, None, false).map(drop);
         let said = error.unwrap_err().to_string();
-        for part in ["meta.journal", "ABMETA01", "ABMETA04"] {
+        for part in ["meta.journal", "ABMETA01", "ABMETA05"] {
             assert!(said.contains(part), "{said}");
         }
         assert_eq!(fs::read(&journal).unwrap(), bytes);
@@ -1376,6 +1380,42 @@ mod ext4 {
         fs::write(data.join(FILE), b"payload").unwrap();
         assert!(ProvisionLock::acquire(data, None, false).is_err());
         assert_eq!(fs::read(data.join(FILE)).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn the_identity_of_a_store_has_its_format() {
+        let dir = Scratch::new();
+        let data = &dir.0;
+        let path = data.join("store.id");
+        drop(StoreLock::create(data, None, NodeId(1), false).unwrap());
+        let mut bytes = b"ABSTORE1".to_vec();
+        bytes.extend([2, 1, 0, 0, 0, 0, 0, 0]);
+        bytes.extend([7; 16]);
+        bytes.extend(0xd30c_681f_u32.to_le_bytes());
+        fs::write(&path, &bytes).unwrap();
+        let lock = StoreLock::open(data, None, false).unwrap();
+        assert_eq!((lock.node_id(), lock.store_id()), (NodeId(258), [7; 16]));
+        drop(lock);
+        // One that is of another version can have any length.
+        for len in [8, 36, 60] {
+            let mut other = bytes.clone();
+            other[7] = b'2';
+            other.resize(len, 9);
+            fs::write(&path, &other).unwrap();
+            for error in [
+                StoreLock::open(data, None, false).map(drop).unwrap_err(),
+                ReadLock::open(data, None).map(drop).unwrap_err(),
+                ProvisionLock::acquire(data, None, false)
+                    .map(drop)
+                    .unwrap_err(),
+            ] {
+                let said = error.to_string();
+                for part in ["store.id", "ABSTORE2", "ABSTORE1"] {
+                    assert!(said.contains(part), "{said}");
+                }
+            }
+            assert_eq!(fs::read(&path).unwrap(), other);
+        }
     }
 
     #[test]
@@ -1771,7 +1811,7 @@ fn invalid_index_falls_back_and_restart_rebuilds_the_segment_and_footer() {
     call(&mut s, StoreOp::Flush).unwrap();
     let name = index::path(1);
     let original = image.bytes(&name).unwrap();
-    assert_eq!(&original[..8], b"ABIDX002");
+    assert_eq!(&original[..8], b"ABIDX003");
     image.corrupt(&name, 40, 1).unwrap();
     let expected = StoreReply::Page(ReadPage {
         items: ReadItems::Records(vec![record(1), record(3)]),
@@ -1780,12 +1820,12 @@ fn invalid_index_falls_back_and_restart_rebuilds_the_segment_and_footer() {
     assert_eq!(call(&mut s, StoreOp::Read(read(4))), Ok(expected.clone()));
     call(&mut s, StoreOp::Shutdown).unwrap();
     let n = original.len();
-    assert_eq!(&image.bytes(&name).unwrap()[n..n + 8], b"ABFILE01");
+    assert_eq!(&image.bytes(&name).unwrap()[n..n + 8], b"ABFILE02");
     image.corrupt(&name, n + 20, 1).unwrap();
     let mut s = restart(s, &image);
     let rebuilt = image.bytes(&name).unwrap();
     assert_eq!(rebuilt[..n], original);
-    assert_eq!(&rebuilt[n..n + 8], b"ABFILE01");
+    assert_eq!(&rebuilt[n..n + 8], b"ABFILE02");
     assert_eq!(call(&mut s, StoreOp::Read(read(4))), Ok(expected));
     let mut absent = read(4);
     absent.select = Select::Queue(QueueName::new("absent").unwrap());
@@ -1961,7 +2001,9 @@ fn timer_cuts_a_segment_then_closes_the_partition_without_a_new_store() {
         through: off(2)
     }));
     assert_eq!(
-        block::header(&image.bytes(FILE).unwrap()).unwrap().estimate,
+        block::header(home(), &image.bytes(FILE).unwrap())
+            .unwrap()
+            .estimate,
         1000
     );
     let name = index::path(1);
@@ -1969,17 +2011,17 @@ fn timer_cuts_a_segment_then_closes_the_partition_without_a_new_store() {
     s.advance(MonoTime::from_millis(11_000), 90);
     drive(&mut s);
     let segment = image.bytes(&name).unwrap();
-    assert_eq!(&segment[..8], b"ABIDX002");
+    assert_eq!(&segment[..8], b"ABIDX003");
     s.advance(MonoTime::from_millis(16_000), 80);
     drive(&mut s);
     assert_eq!(
         &image.bytes(&name).unwrap()[segment.len()..segment.len() + 8],
-        b"ABFILE01"
+        b"ABFILE02"
     );
     call(&mut s, append(3, 4)).unwrap();
     call(&mut s, StoreOp::Flush).unwrap();
     let data = image.bytes(&partition::data_path(2)).unwrap();
-    assert_eq!(block::header(&data).unwrap().estimate, 16000);
+    assert_eq!(block::header(home(), &data).unwrap().estimate, 16000);
 }
 
 // What every block on the disk is stamped with, in the order they were
@@ -1988,7 +2030,10 @@ fn stamps(image: &Memory) -> Vec<u64> {
     let mut stamps = Vec::new();
     for data in (1..).map_while(|part| image.bytes(&partition::data_path(part))) {
         let mut at = 0;
-        while let Some(header) = data.get(at..).and_then(block::header) {
+        while let Some(header) = data
+            .get(at..)
+            .and_then(|bytes| block::header(home(), bytes))
+        {
             stamps.push(header.estimate);
             at += header.address.len as usize;
         }
@@ -2214,7 +2259,7 @@ fn observed_damage_withdraws_a_clean_seal_and_the_next_one_names_it() {
     assert!(report(&mut s).clean);
     let data = image.bytes(FILE).unwrap();
     image
-        .corrupt(FILE, block::header_len(&data).unwrap() + 8, 1)
+        .corrupt(FILE, damage::chunks(&data)[0].1 + 8, 1)
         .unwrap();
     let error = StoreError::Corrupt(range(1, 1));
     assert_eq!(call(&mut s, StoreOp::Read(read(2))), Err(error));
@@ -2286,9 +2331,9 @@ fn same_block_can_hold_multiple_epochs_and_sorted_queue_runs() {
     assert_eq!(call(&mut s, append(5, 5)), Err(StoreError::Stale));
     call(&mut s, StoreOp::Shutdown).unwrap();
     let data = image.bytes(FILE).unwrap();
-    let header = block::header(&data).unwrap();
-    assert_eq!(header.ranges.len(), 2);
-    assert_eq!(header.chunks.len(), 3);
+    let header = block::header(home(), &data).unwrap();
+    assert_eq!(header.epochs.len(), 2);
+    assert_eq!(damage::chunks(&data).len(), 3);
     let mut s = restart(s, &image);
     assert_eq!(s.startup().highest_slot, Slot(54));
     assert!(s.startup().epochs.iter().all(|e| e.clean));
@@ -2477,8 +2522,7 @@ fn rescanned_prefix_survives_later_damage_without_a_receipt() {
     let s = d.open(config()).unwrap();
     assert_eq!(s.startup().epochs[0].durable, off(2));
     let data = d.bytes(FILE).unwrap();
-    d.corrupt(FILE, block::header_len(&data).unwrap() + 6, 1)
-        .unwrap();
+    d.corrupt(FILE, damage::chunks(&data)[0].1 + 8, 1).unwrap();
     let s = restart(s, &d);
     let e = &s.startup().epochs[0];
     assert!(!e.clean);
@@ -2525,9 +2569,9 @@ fn full_length_torn_block_discards_even_an_intact_chunk() {
     call(&mut s, append(1, 2)).unwrap();
     call(&mut s, StoreOp::Flush).unwrap();
     let bytes = d.bytes(FILE).unwrap();
-    let start = block::header_len(&bytes).unwrap();
-    let first_chunk = start + bytes[start..].iter().position(|&b| b != 0).unwrap();
-    for at in [first_chunk, bytes.len() - 1] {
+    let list = block::header_len(&bytes).unwrap();
+    let (_, first_chunk, _) = damage::chunks(&bytes).remove(0);
+    for at in [0, list, first_chunk, damage::end(&bytes) - 1] {
         assert_ne!(bytes[at], 0);
         let d = Memory::default();
         let mut s = running(&d);
@@ -2611,7 +2655,7 @@ fn crash_at_every_flush_seal_and_shutdown_boundary() {
                     d.bytes(&index::path(1))
                         .unwrap()
                         .windows(8)
-                        .any(|b| b == b"ABFILE01")
+                        .any(|b| b == b"ABFILE02")
                 );
             }
             let s = d.open(cfg).unwrap();
@@ -2699,8 +2743,7 @@ fn verify_refuses_unflushed_missing_and_corrupt_offsets() {
         Err(StoreError::Unavailable(range(3, 3)))
     );
     let bytes = d.bytes(FILE).unwrap();
-    d.corrupt(FILE, block::header_len(&bytes).unwrap() + 6, 1)
-        .unwrap();
+    d.corrupt(FILE, damage::chunks(&bytes)[0].1 + 8, 1).unwrap();
     assert_eq!(
         call(&mut s, verify(1, 2)),
         Err(StoreError::Corrupt(range(1, 1)))
@@ -3062,11 +3105,13 @@ mod install;
 mod kept;
 mod numbers;
 mod pages;
+mod parts;
 mod pins;
 mod removal;
 mod schedules;
 mod sizes;
 mod surplus;
+mod torn;
 mod truth;
 mod unreadable;
 

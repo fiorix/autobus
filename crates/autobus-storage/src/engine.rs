@@ -1467,7 +1467,7 @@ impl Store {
     fn journal_done(&mut self, changes: Vec<Change>) {
         for (entry, ticket) in changes {
             let reply = match entry {
-                Entry::Boot(b) => {
+                Entry::Boot(b, _) => {
                     self.boot = Some(b);
                     self.starting = false;
                     StoreReply::Done
@@ -1836,7 +1836,8 @@ impl Store {
                 return Err(StoreError::Stale);
             }
             self.starting = true;
-            self.changes.push((Entry::Boot(b), Some(t)));
+            let steps = self.d.alignment() as u64;
+            self.changes.push((Entry::Boot(b, steps), Some(t)));
             return Ok(Started::Pending(t));
         }
         let boot = self.boot.ok_or(StoreError::Stale)?;

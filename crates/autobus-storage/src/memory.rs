@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Error, ErrorKind};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
+use crate::block::Home;
 use crate::inspect::{Look, Report, inspect};
 use crate::io::{AlignedBuf, Backend, PAGE, Reads, Transfer, invalid};
 
@@ -34,6 +35,9 @@ pub enum Fault {
     /// Fail a data read covering this file offset, and the next one that does.
     /// One alone counts for nothing.
     ReadError(u64),
+    /// Fail three of them: one of a part of a block, and both looks at the
+    /// whole of it.
+    ReadLost(u64),
     /// Fail only one data read covering this file offset.
     ReadGlitch(u64),
     /// Bring a wrong byte for this file offset in one data read.
@@ -73,6 +77,10 @@ struct Image {
     // Not a byte is left, until a data file goes.
     filled: bool,
     capacity: Option<u64>,
+    // The ID of the store.
+    id: [u8; 16],
+    // What it can be read in, if that is more than usual.
+    steps: Option<usize>,
     headroom: Option<u64>,
     owner: Weak<()>,
 }
@@ -193,6 +201,16 @@ impl Memory {
     pub fn make_room(&self) {
         self.image().filled = false;
     }
+    /// Makes this another store. A new image has an ID of zeros.
+    #[cfg(test)]
+    pub(crate) fn set_id(&self, id: [u8; 16]) {
+        self.image().id = id;
+    }
+    /// Has the disk refuse reads in smaller steps than these.
+    #[cfg(test)]
+    pub(crate) fn set_steps(&self, bytes: usize) {
+        self.image().steps = Some(bytes);
+    }
     /// Sets the size of the disk. A new image has no end.
     pub fn set_capacity(&self, bytes: u64) {
         self.image().capacity = Some(bytes);
@@ -244,8 +262,11 @@ impl Memory {
 }
 
 impl Reads for Memory {
+    fn home(&self) -> Home {
+        Home::of(self.image().id)
+    }
     fn alignment(&self) -> usize {
-        PAGE
+        self.image().steps.unwrap_or(PAGE)
     }
     fn partitions(&self) -> io::Result<Vec<u64>> {
         let mut ids: Vec<_> = self
@@ -279,7 +300,8 @@ impl Reads for Memory {
     }
     fn read_at(&self, path: &str, offset: u64, mut buf: AlignedBuf) -> Transfer {
         // Direct IO on a real disk refuses the same.
-        let aligned = |n: usize| n.is_multiple_of(PAGE);
+        let steps = self.alignment();
+        let aligned = |n: usize| n.is_multiple_of(steps);
         if !aligned(offset as usize) || !aligned(buf.len()) || !aligned(buf.as_ptr().addr()) {
             return (buf, Err(invalid("misaligned direct IO")));
         }
@@ -296,11 +318,15 @@ impl Reads for Memory {
                 let error = Error::new(ErrorKind::PermissionDenied, format!("refused {path}"));
                 return (buf, Err(error));
             }
-            if let Some(Fault::ReadError(at) | Fault::ReadGlitch(at)) = i.fault
+            if let Some(Fault::ReadLost(at) | Fault::ReadError(at) | Fault::ReadGlitch(at)) =
+                i.fault
                 && (offset..offset + buf.len() as u64).contains(&at)
             {
-                let is_first = matches!(i.fault, Some(Fault::ReadError(_)));
-                i.fault = is_first.then_some(Fault::ReadGlitch(at));
+                i.fault = match i.fault {
+                    Some(Fault::ReadLost(_)) => Some(Fault::ReadError(at)),
+                    Some(Fault::ReadError(_)) => Some(Fault::ReadGlitch(at)),
+                    _ => None,
+                };
                 #[cfg(target_os = "linux")]
                 let error = Error::from_raw_os_error(libc::EIO);
                 #[cfg(not(target_os = "linux"))]

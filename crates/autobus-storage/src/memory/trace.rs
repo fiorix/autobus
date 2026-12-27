@@ -7,6 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{Fault, Memory};
+use crate::block::Home;
 #[cfg(test)]
 use crate::inspect::{Look, Report, inspect};
 use crate::io::{AlignedBuf, Backend, Device, Reads, Transfer};
@@ -47,7 +48,7 @@ pub enum JournalKind {
 impl From<Entry> for JournalKind {
     fn from(entry: Entry) -> Self {
         match entry {
-            Entry::Boot(_) => Self::Boot,
+            Entry::Boot(..) => Self::Boot,
             Entry::Open(..) => Self::Open,
             Entry::Progress { .. } => Self::Progress,
             Entry::Quiesced(..) => Self::Quiesced,
@@ -345,6 +346,9 @@ impl Traced {
 }
 
 impl Reads for Traced {
+    fn home(&self) -> Home {
+        self.disk.home()
+    }
     fn alignment(&self) -> usize {
         self.disk.alignment()
     }

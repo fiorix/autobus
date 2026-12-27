@@ -61,7 +61,7 @@ fn size(d: &Memory) -> u64 {
     written(d).iter().map(|of| of.len as u64).sum()
 }
 
-fn look(d: &Memory, block: &Arc<Block>, piece: usize) -> Option<read::Broken> {
+pub(super) fn look(d: &Memory, block: &Arc<Block>, piece: usize) -> Option<read::Broken> {
     let (d, mut slot) = (Device(Arc::new(d.clone())), ReadSlot::default());
     let mut check = Box::new(Check::new(block.clone(), piece, Arc::default()));
     loop {
@@ -75,8 +75,9 @@ fn look(d: &Memory, block: &Arc<Block>, piece: usize) -> Option<read::Broken> {
 
 #[test]
 fn a_block_that_is_read_in_pieces_has_the_same_damage_as_a_whole_one() {
-    // Large records, and so many small ones that the head has several pages.
-    for (records, payload) in [(60, 900), (1_500, 5)] {
+    // Large records, and so many small ones that their lists have several
+    // pages.
+    for (records, payload) in [(60, 900), (2_400, 5)] {
         let d = Memory::default();
         let records: Vec<_> = (0..records)
             .map(|n| {
@@ -102,9 +103,9 @@ fn a_block_that_is_read_in_pieces_has_the_same_damage_as_a_whole_one() {
             offset: 4096,
             len: 0,
         };
-        let new = block::encode(address, 0, &records, &commits, None, 4096);
+        let new = block::encode(home(), address, 0, &records, &commits, None, 4096);
         let len = new.bytes.len();
-        assert!(len > 40_000);
+        assert!(len > 32_000);
         let mut buf = AlignedBuf::new(len, 4096).unwrap();
         buf.copy_from_slice(&new.bytes);
         d.write_at(FILE, 4096, buf).1.unwrap();
@@ -274,7 +275,7 @@ fn what_it_finds_counts_as_what_a_client_runs_into() {
     // The epoch goes on, and says at the end what is gone.
     write(10, 10, &mut s);
     // The next round finds the same again, and what a client found first.
-    d.corrupt(FILE, blocks[2].at, 0x80).unwrap();
+    damage::ruin(&d, &blocks[2]);
     let read = StoreOp::Read(ReadOp {
         after: off(6),
         select: Select::Copy,
@@ -293,17 +294,22 @@ fn what_it_finds_counts_as_what_a_client_runs_into() {
 // The two looks at a block are some time apart.
 #[test]
 fn one_read_that_fails_costs_nothing_that_was_seen_to_be_good() {
-    for (looks, fails) in [(0, Fault::ReadGlitch(0)), (1, Fault::ReadGlitch(0))]
-        .into_iter()
-        .chain([(0, Fault::ReadFlip(30)), (1, Fault::ReadFlip(30))])
-    {
+    for (looks, fails) in (0..2).flat_map(|looks| (0..3).map(move |fails| (looks, fails))) {
         let (d, mut now) = (Memory::default(), NOW);
         let mut s = open(&d, wide());
-        write(1, 6, &mut s);
+        write(1, 4, &mut s);
         let block = &written(&d)[0];
         assert_eq!((block.len, block.chunks.len()), (4_096, 2));
         let (at, bad) = &block.chunks[1];
-        d.corrupt(FILE, at + 6, 0x80).unwrap();
+        d.corrupt(FILE, at + 8, 0x80).unwrap();
+        // All of it, its head, or the chunk that is good.
+        let good = block.chunks[0].0 as u64 + 8;
+        let faults = [
+            Fault::ReadGlitch(0),
+            Fault::ReadFlip(30),
+            Fault::ReadFlip(good),
+        ];
+        let fails = faults[fails];
         now = now + DAY;
         s.advance(now, 0);
         for look in 0..2 {
@@ -338,7 +344,7 @@ fn a_file_can_go_while_it_is_read() {
         let (d, mut now) = (Memory::default(), NOW);
         let mut s = open(&d, small.clone());
         for n in 0..4 {
-            write(100 * n + 1, 100 * n + 100, &mut s);
+            write(104 * n + 1, 104 * n + 104, &mut s);
         }
         let blocks = written(&d);
         assert!(blocks[0].len > 4 * 4_096 && blocks[1].path != FILE);
@@ -370,13 +376,13 @@ fn a_block_can_be_trimmed_while_it_is_read() {
     for looks in [1, 2] {
         let (d, mut now) = (Memory::default(), NOW);
         let mut s = open(&d, wide());
-        write(1, 100, &mut s);
-        write(101, 103, &mut s);
+        write(1, 104, &mut s);
+        write(105, 107, &mut s);
         let blocks = written(&d);
         let pieces = blocks[0].len / 4_096;
         assert!(pieces > 4);
-        d.corrupt(FILE, blocks[0].at + blocks[0].len - 1, 0x80)
-            .unwrap();
+        let (last, _) = blocks[0].chunks.last().unwrap();
+        d.corrupt(FILE, last + 8, 0x80).unwrap();
         now = now + DAY;
         s.advance(now, 0);
         // As far as the last piece of the first look, or of the second one.
@@ -384,7 +390,7 @@ fn a_block_can_be_trimmed_while_it_is_read() {
             assert!(s.step(Worker::Checker) && s.step(Worker::Checker));
             assert_eq!(s.poll(), None);
         }
-        raise(&mut s, 100);
+        raise(&mut s, 104);
         pass(&mut s, &mut now, Duration::ZERO);
         let read = (looks * pieces * 4_096 + blocks[1].len) as f64;
         assert_eq!(shown(&s, "checked_bytes_total"), read);

@@ -24,8 +24,7 @@ pub(super) fn block_at(n: u64) -> Arc<Block> {
             len: 4_096,
         },
         estimate: 0,
-        ranges: BTreeMap::new(),
-        chunks: Vec::new(),
+        epochs: BTreeMap::new(),
         summary_len: 0,
         summary_crc: 0,
     };

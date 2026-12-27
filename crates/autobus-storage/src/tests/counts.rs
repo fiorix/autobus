@@ -382,7 +382,7 @@ fn a_closed_file_tells_of_itself_at_once_and_what_it_is_made_from_stands_in_for_
     let index = index::path(1);
     // A segment for each block, and what they have between them.
     assert_eq!(d.bytes(&index).unwrap().len(), 4 * 4_096);
-    assert_eq!(&d.bytes(&index).unwrap()[3 * 4_096..][..8], b"ABFILE01");
+    assert_eq!(&d.bytes(&index).unwrap()[3 * 4_096..][..8], b"ABFILE02");
     let segments = || (0..3).for_each(|n| d.corrupt(&index, n * 4_096 + 9, 1).unwrap());
     let file = || d.corrupt(&index, 3 * 4_096 + 20, 1).unwrap();
     let blocks = || (0..3).for_each(|n| d.corrupt(FILE, n * 4_096 + 20, 1).unwrap());
@@ -434,7 +434,7 @@ fn a_file_with_very_many_names_is_counted_by_its_segments() {
     call(&mut s, StoreOp::Flush).unwrap();
     let mut s = again(s, &d, 60);
     let index = d.bytes(&index::path(1)).unwrap();
-    assert!(!index.windows(8).any(|bytes| bytes == b"ABFILE01"));
+    assert!(!index.windows(8).any(|bytes| bytes == b"ABFILE02"));
     for of in [all(), CountOf::Queue(queue_of(5)), names(None, 7, 1 << 20)] {
         let op = stretch(0, 300, of);
         let page = count(&mut s, &op).unwrap();
@@ -458,7 +458,7 @@ fn every_queue_is_found_by_its_name_and_none_that_is_not_there() {
     index_all(&mut s);
     for closed in [false, true] {
         let index = d.bytes(&index::path(1)).unwrap();
-        assert_eq!(index.windows(8).any(|bytes| bytes == b"ABFILE01"), closed);
+        assert_eq!(index.windows(8).any(|bytes| bytes == b"ABFILE02"), closed);
         for n in 0..81 {
             let op = stretch(0, 40, CountOf::Queue(name(n)));
             verify(&op, &count(&mut s, &op).unwrap(), 0, queue_of);
@@ -529,7 +529,7 @@ fn a_block_that_a_copy_or_the_stretch_cuts_is_counted_in_part() {
     // The first record of queue `a` in the second block goes bad, and what
     // another member has of it takes its place.
     let block = &damage::written(&d)[1];
-    d.corrupt(&block.path, block.chunks[0].0 + 6, 0x80).unwrap();
+    damage::spoil(&d, block, |first| first % 2 == 1);
     call(&mut s, install::copy(1, 12)).unwrap();
     let install = install::page(8, 10, Some(member()));
     call(&mut s, StoreOp::Install(install)).unwrap();
@@ -558,7 +558,7 @@ fn damage_is_named_from_the_next_start_on_and_as_soon_as_a_count_meets_it() {
     };
     assert!(report.clean);
     let block = &damage::written(&d)[1];
-    d.corrupt(&block.path, block.chunks[0].0 + 6, 0x80).unwrap();
+    damage::spoil(&d, block, |first| first % 2 == 1);
     // The index has the number, and nobody has looked at the records.
     let op = stretch(0, 12, all());
     check(&mut s, &op, &[]);
@@ -602,7 +602,7 @@ fn an_answer_stops_where_it_would_name_too_many_ranges() {
     let end = 2 * CountPage::MAX_MISSING as u64 + 9;
     let (d, s) = blocks_of(end, end, 1 << 20);
     let block = &damage::written(&d)[0];
-    d.corrupt(&block.path, block.chunks[0].0 + 6, 0x80).unwrap();
+    damage::spoil(&d, block, |first| first % 2 == 1);
     let mut s = again(s, &d, 60);
     let op = stretch(0, end, all());
     let page = count(&mut s, &op).unwrap();
@@ -628,7 +628,7 @@ fn what_cannot_be_read_just_now_ends_an_answer_and_is_not_called_missing() {
     let page = check(&mut s, &op, &[]);
     assert_eq!(page.scanned_through, off(2));
     // A sector that is gone is damage.
-    d.inject(Fault::ReadError(4_096));
+    d.inject(Fault::ReadLost(4_096));
     let page = check(&mut s, &op, &[range(3, 4)]);
     assert_eq!(page.scanned_through, off(6));
 }

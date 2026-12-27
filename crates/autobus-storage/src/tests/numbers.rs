@@ -393,6 +393,57 @@ fn a_read_is_counted_by_where_it_looked_and_why_it_was_turned_away() {
     assert_eq!(shed(&s), [only("late", 5.0), only("room", 2.0)].concat());
 }
 
+// One large record was read once, or counted.
+#[test]
+fn a_slot_does_not_keep_what_only_a_large_record_needed() {
+    let cfg = Config {
+        max_payload: 65_536,
+        buffer_bytes: 1 << 20,
+        segment_bytes: 1 << 18,
+        partition_bytes: 1 << 20,
+        index_bytes: 1 << 20,
+        tail_bytes: 0,
+        ..config()
+    };
+    let old = record(1);
+    let large = Record::new(RecordFields {
+        position: old.position(),
+        queue: old.queue().clone(),
+        timestamp_ms: old.timestamp_ms(),
+        headers: Bytes::new(),
+        payload: Bytes::from(vec![7; 40_000]),
+        msg_id: None,
+    });
+    let look = StoreOp::Read(ReadOp {
+        max_bytes: 1 << 20,
+        ..read(1)
+    });
+    let count = StoreOp::Count(CountOp {
+        key: member().key,
+        after: off(0),
+        through: off(1),
+        of: counts::all(),
+        deadline: ms(60_000),
+    });
+    // The head has to tell, so a count reads the record as well.
+    for op in [look, count] {
+        let d = Memory::default();
+        let mut s = d.open(cfg.clone()).unwrap();
+        call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+        let append = Append {
+            member: member(),
+            required_slot: Slot(12),
+            committed: off(0),
+            records: vec![large.clone()],
+        };
+        call(&mut s, StoreOp::Append(append)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+        call(&mut s, op).unwrap();
+        let kept = shown(&s, "memory_bytes{pool=\"read\"}");
+        assert!(kept <= 2.0 * 4_096.0 + 4_095.0, "{kept}");
+    }
+}
+
 #[test]
 fn the_records_that_are_kept_are_shown_with_their_limit() {
     let d = Memory::default();
@@ -426,8 +477,8 @@ fn the_records_that_are_kept_are_shown_with_their_limit() {
     assert_eq!(limit, 2.0 * slot + f64::from(4_096 + 4_095));
 }
 
-// A reader takes a whole block, however large the blocks were when it was
-// written.
+// A reader takes a whole block if a part of it is damaged, however large the
+// blocks were when it was written. It does not keep the memory for that.
 #[test]
 fn the_readers_take_no_more_than_their_limit() {
     let d = Memory::default();
@@ -440,17 +491,31 @@ fn the_readers_take_no_more_than_their_limit() {
     };
     let mut s = d.open(large).unwrap();
     call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
-    call(&mut s, append(1, 100)).unwrap();
+    call(&mut s, append(1, 160)).unwrap();
     call(&mut s, StoreOp::Shutdown).unwrap();
     drop(s);
+    let block = &super::damage::written(&d)[0];
+    assert!(block.len > 4 * 4_096);
     let mut s = d.open(config()).unwrap();
     call(&mut s, StoreOp::BeginBoot(boot(2))).unwrap();
-    call(&mut s, StoreOp::Read(read(1))).unwrap();
-    let [used, limit] = ["memory_bytes", "memory_limit_bytes"].map(|name| {
-        let name = format!("{name}{{pool=\"read\"}}");
-        shown(&s, &name)
-    });
-    assert!(used > 2.0 * 4_096.0 && used <= limit, "{used} of {limit}");
+    let takes = |s: &Store| {
+        let [used, limit] = ["memory_bytes", "memory_limit_bytes"].map(|name| {
+            let name = format!("{name}{{pool=\"read\"}}");
+            shown(s, &name)
+        });
+        assert!(used <= limit, "{used} of {limit}");
+        used
+    };
+    call(&mut s, install::copy(1, 1)).unwrap();
+    let part = takes(&s);
+    assert!((4_096.0..4.0 * 4_096.0).contains(&part), "{part}");
+    super::damage::spoil(&d, block, |first| first > 90);
+    let StoreReply::Page(page) = call(&mut s, install::copy(1, 100)).unwrap() else {
+        panic!()
+    };
+    assert!(page.scanned_through < off(100));
+    assert_eq!(shown(&s, "damaged_blocks_total"), 1.0);
+    assert!(takes(&s) < 4.0 * 4_096.0);
 }
 
 #[test]
@@ -538,7 +603,7 @@ fn a_damaged_block_is_counted_once_however_often_it_is_read() {
     let expected = [[1.0, 1.0], [2.0, 1.0], [3.0, 2.0]];
     for ((block, first), expected) in blocks.iter().zip([1, 4, 7]).zip(expected) {
         let (chunk, _) = block.chunks[0];
-        d.corrupt(&block.path, chunk + 6, 0x80).unwrap();
+        d.corrupt(&block.path, chunk + 8, 0x80).unwrap();
         let verify = StoreOp::Verify {
             key: member().key,
             decided_at: Slot(35),
@@ -593,7 +658,7 @@ fn a_file_that_nobody_can_make_out_is_damaged_and_shown_with_its_size() {
 // Nobody was told that it was there. Its header can be whole or not.
 #[test]
 fn a_block_that_was_never_finished_is_no_damage() {
-    for fault in [Fault::Tear(2_000), Fault::DataTear(300)] {
+    for fault in [Fault::Tear(2_000), Fault::DataTear(1), Fault::DataTear(200)] {
         let d = Memory::default();
         let mut s = running(&d);
         call(&mut s, append(1, 3)).unwrap();

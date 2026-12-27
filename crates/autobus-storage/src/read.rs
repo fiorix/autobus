@@ -4,11 +4,12 @@ use std::io;
 use std::sync::Arc;
 
 use autobus_core::id::{EpochKey, Offset};
-use autobus_core::range::{OffsetRange, intersect, union};
+use autobus_core::queue::QueueName;
+use autobus_core::range::{OffsetRange, intersect};
 use autobus_core::record::Record;
 use autobus_core::store::{IdHit, ReadItems, ReadOp, ReadPage, Select, StoreError};
 
-use crate::block::{self, Address, Decoded};
+use crate::block::{self, Address, Bad, Decoded, Home, Place};
 use crate::blocks::Part;
 use crate::index::{Lookup, Told};
 use crate::io::{Device, ReadSlot, step};
@@ -51,7 +52,7 @@ pub(crate) struct Outcome {
 pub(crate) struct Broken {
     pub block: Arc<Block>,
     /// What is gone, if that is not all of it.
-    pub bad: Option<Vec<(EpochKey, Offset)>>,
+    pub bad: Option<Bad>,
 }
 
 impl Broken {
@@ -61,15 +62,13 @@ impl Broken {
         let Some(bad) = &self.bad else {
             return held.to_vec();
         };
-        shared(held, &damage(bad, key))
+        shared(held, damage(bad, key))
     }
 }
 
 /// What of `bad` is of the epoch `key`.
-pub(crate) fn damage(bad: &[(EpochKey, Offset)], key: EpochKey) -> Vec<OffsetRange> {
-    let bad = bad.iter().filter(|(of, _)| *of == key);
-    let bad = bad.map(|(_, at)| OffsetRange::new(*at, *at).expect("record offset"));
-    union(bad.collect())
+pub(crate) fn damage(bad: &Bad, key: EpochKey) -> &[OffsetRange] {
+    bad.get(&key).map_or(&[], Vec::as_slice)
 }
 
 impl From<StoreError> for Outcome {
@@ -269,6 +268,19 @@ impl Collector {
         Ok(count == op.max_items as usize)
     }
 
+    // How many records and bytes the page still has room for.
+    fn room(&self, op: &ReadOp) -> (u64, u64) {
+        let taken = match self.page.as_ref().map(|page| &page.items) {
+            Some(ReadItems::Records(records)) => records.len(),
+            Some(ReadItems::Ids(ids)) => ids.len(),
+            None => 0,
+        };
+        (
+            u64::from(op.max_items) - taken as u64,
+            op.max_bytes - self.used,
+        )
+    }
+
     // Takes the next record. Returns whether the scan is done.
     fn push(&mut self, scan: &Scan, record: &Record) -> Result<bool> {
         let off = record.position().offset();
@@ -314,9 +326,9 @@ pub(crate) fn empty(op: &ReadOp) -> ReadPage {
 
 /// Passes on what was read of a block, unless another version wrote it. That
 /// is no damage, and nobody may make up for it as if it were.
-pub(crate) fn known(bytes: Option<&[u8]>, at: Address) -> io::Result<Option<&[u8]>> {
+fn known(home: Home, bytes: Option<&[u8]>, at: Address) -> io::Result<Option<&[u8]>> {
     if let Some(bytes) = bytes {
-        block::check_format(bytes, at.part, at.offset)?;
+        block::check_format(home, bytes, at.part, at.offset)?;
     }
     Ok(bytes)
 }
@@ -355,17 +367,247 @@ async fn look(d: &Device, slot: &mut ReadSlot, block: &Block) -> io::Result<Opti
     // start, and never make another.
     let bytes = slot
         .probe(d, &path, addr.offset, addr.len as usize)
-        .and_then(|bytes| known(bytes, addr))
+        .and_then(|bytes| known(d.home(), bytes, addr))
         .inspect_err(|e| eprintln!("{e}"))?;
-    Ok(match bytes.map(|bytes| block::decode(bytes, addr)) {
-        Some(Ok(decoded)) if decoded.stamp == block.stamp => Some(decoded),
-        Some(other) => {
-            let why = other.map_or_else(|e| e.to_string(), |_| "another stamp".into());
-            eprintln!("decode {path} at {}: {why}", addr.offset);
-            None
+    Ok(
+        match bytes.map(|bytes| block::decode(d.home(), bytes, addr)) {
+            Some(Ok(decoded)) if decoded.stamp == block.stamp => Some(decoded),
+            Some(other) => {
+                let why = other.map_or_else(|e| e.to_string(), |_| "another stamp".into());
+                eprintln!("decode {path} at {}: {why}", addr.offset);
+                None
+            }
+            None => None,
+        },
+    )
+}
+
+// The most that is read at once, unless one record is larger. What lies
+// between two places is read as well if it is no more than the gap.
+pub(crate) const AT_ONCE: usize = if cfg!(test) { 1600 } else { 1 << 20 };
+const GAP: usize = if cfg!(test) { 200 } else { 64 << 10 };
+
+// How much of a block is read for its head, before it says how long that is.
+const HEAD: usize = if cfg!(test) { 100 } else { 32 << 10 };
+
+/// Reads parts of blocks.
+struct Parts<'a> {
+    d: &'a Device,
+    slot: &'a mut ReadSlot,
+    // How many bytes it read.
+    cost: u64,
+}
+
+impl Parts<'_> {
+    // `None` if the disk does not give it back, or the block ends before. The
+    // whole block tells what that means.
+    async fn bytes(&mut self, block: &Block, at: usize, len: usize) -> io::Result<Option<&[u8]>> {
+        let alignment = self.d.alignment();
+        let from = at / alignment * alignment;
+        let to = (at + len).next_multiple_of(alignment);
+        if to > block.addr.len as usize {
+            return Ok(None);
         }
-        None => None,
+        let path = data_path(block.addr.part);
+        let offset = block.addr.offset + from as u64;
+        self.cost += (to - from) as u64;
+        step().await;
+        let bytes = self.slot.probe(self.d, &path, offset, to - from);
+        let bytes = bytes.inspect_err(|e| eprintln!("{e}"))?;
+        Ok(bytes.and_then(|bytes| bytes.get(at - from..at - from + len)))
+    }
+
+    // Where the runs of an epoch are by the head of the block, and the list
+    // that the epoch has there.
+    async fn runs(&mut self, block: &Block, key: EpochKey) -> io::Result<Option<Vec<Place>>> {
+        let home = self.d.home();
+        let all = block.addr.len as usize;
+        let mut len = HEAD.min(all);
+        loop {
+            let bytes = self.bytes(block, 0, len).await?;
+            let Some(head) = bytes.and_then(block::header_len) else {
+                return Ok(None);
+            };
+            if head <= len {
+                let header = bytes.and_then(|bytes| block::parse_header(home, bytes));
+                let is_it = |(header, stamp): &(block::Header, _)| {
+                    header.address == block.addr && *stamp == block.stamp
+                };
+                let header = header.filter(is_it);
+                let own = header.as_ref().and_then(|(of, _)| {
+                    let mut stretches = of.stretches(head);
+                    stretches.find(|(of, ..)| *of == key)
+                });
+                let Some((_, at, own)) = own else {
+                    return Ok(None);
+                };
+                let list = self.bytes(block, at, own.list as usize).await?;
+                let runs = list.and_then(|list| own.runs(list));
+                return Ok(runs.and_then(|runs| own.places(&runs, at)));
+            }
+            len = head;
+        }
+    }
+
+    // The records at some places in a row, which are all of one queue if that
+    // is given. `None` if any of it is not what it should be.
+    async fn records(
+        &mut self,
+        block: &Block,
+        key: EpochKey,
+        queue: Option<&QueueName>,
+        places: &[Place],
+    ) -> io::Result<Option<Vec<Record>>> {
+        let start = places[0].at as usize;
+        let ends = places.iter().map(|of| of.at as usize + of.len as usize);
+        let end = ends.max().expect("there is a place");
+        let seed = block::seed(self.d.home(), block.addr, block.stamp, key);
+        let bytes = self.bytes(block, start, end - start).await?;
+        Ok(bytes.and_then(|bytes| {
+            let mut records = Vec::new();
+            for place in places {
+                let at = (place.at as usize).checked_sub(start)?;
+                let bytes = bytes.get(at..at + place.len as usize)?;
+                records.extend(open(bytes, seed, key, queue, place)?);
+            }
+            Some(records)
+        }))
+    }
+}
+
+// The records at one place, in their order.
+fn open(
+    mut bytes: &[u8],
+    seed: u32,
+    key: EpochKey,
+    queue: Option<&QueueName>,
+    place: &Place,
+) -> Option<Vec<Record>> {
+    let mut records = Vec::new();
+    while !bytes.is_empty() {
+        let (len, _) = block::frame(bytes)?;
+        let (chunk, others) = bytes.split_at_checked(len)?;
+        let (name, found) = block::open_chunk(seed, key, chunk)?;
+        if queue.is_some_and(|queue| *queue != name) {
+            return None;
+        }
+        records.extend(found);
+        bytes = others;
+    }
+    records.sort_unstable_by_key(offset_of);
+    let span = OffsetRange::new(offset_of(records.first()?), offset_of(records.last()?));
+    let is_in_order = records.is_sorted_by(|one, next| offset_of(one) < offset_of(next));
+    let is_it = is_in_order && span == Some(place.span) && records.len() as u64 == place.records;
+    is_it.then_some(records)
+}
+
+fn offset_of(record: &Record) -> Offset {
+    record.position().offset()
+}
+
+// How many of the places are read at once: those that lie close together, and
+// no more than it takes for so many records or bytes.
+pub(crate) fn together(places: &[Place], records: u64, bytes: u64) -> usize {
+    let start = places[0].at as usize;
+    let (mut found, mut size) = (0, 0);
+    let mut fits = |pair: &[Place]| {
+        found += pair[0].records;
+        size += u64::from(pair[0].len);
+        let next = pair[1].at as usize;
+        let end = pair[0].at as usize + pair[0].len as usize;
+        let is_near = next >= end && next - end <= GAP;
+        found < records && size < bytes && is_near && next + pair[1].len as usize - start <= AT_ONCE
+    };
+    1 + places
+        .windows(2)
+        .map_while(|pair| fits(pair).then_some(()))
+        .count()
+}
+
+/// What tells where the records of an epoch are in a block.
+pub(crate) enum By<'a> {
+    /// The index, or the head if that cannot tell.
+    Index(&'a mut Lookup),
+    /// Only the head. A start does not find the records again without it, so
+    /// whoever vouches for them has to have seen it.
+    Head,
+}
+
+/// What a block has of a stretch of an epoch.
+pub(crate) struct Stretch {
+    pub records: Vec<Record>,
+    pub broken: Vec<Broken>,
+    /// How many bytes were read for it.
+    pub cost: u64,
+}
+
+/// Reads the runs of a stretch that a block has, or all of the block if any
+/// of that is not as it should be. Only the block as a whole can tell what is
+/// damaged.
+pub(crate) async fn stretch(
+    d: &Device,
+    slot: &mut ReadSlot,
+    block: &Arc<Block>,
+    key: EpochKey,
+    range: OffsetRange,
+    by: By<'_>,
+) -> io::Result<Stretch> {
+    let mut cost = 0;
+    let mut told = Told::Unknown;
+    if let By::Index(lookup) = by {
+        let before = lookup.cost;
+        told = lookup.find(d, slot, key, None, block).await;
+        cost += lookup.cost - before;
+    }
+    let mut parts = Parts { d, slot, cost };
+    let runs = match told {
+        Told::Has(runs) => Some(runs),
+        _ => parts.runs(block, key).await?,
+    };
+    let mut records = Vec::new();
+    let mut runs = runs.unwrap_or_default();
+    runs.retain(|run| intersect(run.span, range).is_some());
+    let mut rest = &runs[..];
+    while !rest.is_empty() {
+        let (runs, others) = rest.split_at(together(rest, u64::MAX, u64::MAX));
+        let Some(found) = parts.records(block, key, None, runs).await? else {
+            break;
+        };
+        let found = found.into_iter();
+        records.extend(found.filter(|record| range.contains(offset_of(record))));
+        rest = others;
+    }
+    let mut cost = parts.cost;
+    let mut broken = Vec::new();
+    let is_all = |records: &[Record]| {
+        let found = records.iter().map(offset_of);
+        found.eq(block::each(std::slice::from_ref(&range)))
+    };
+    if !is_all(&records) {
+        cost += u64::from(block.addr.len);
+        let decoded = load(d, slot, block, &mut broken).await?;
+        let decoded = decoded.map_or(Vec::new(), |decoded| decoded.records);
+        let own = decoded.into_iter().filter(|(of, _)| *of == key);
+        let own = own.map(|(_, record)| record);
+        records = own
+            .filter(|record| range.contains(offset_of(record)))
+            .collect();
+    }
+    Ok(Stretch {
+        records,
+        broken,
+        cost,
     })
+}
+
+// How far a scan got with the parts of a block.
+enum Got {
+    // All that it asked for, or the page is full.
+    All,
+    // Whatever this block has.
+    Block,
+    // Something is not as it should be. What came before it is taken.
+    Trouble,
 }
 
 impl Scan {
@@ -414,29 +656,12 @@ impl Scan {
                     return Ok(false);
                 }
             }
-            if let Purpose::Page(ReadOp {
-                select: Select::Queue(queue),
-                start_ms,
-                ..
-            }) = &self.purpose
-            {
-                let may_match = match lookup.find(d, slot, self.key, queue, entry).await {
-                    Told::Unknown => true,
-                    Told::Nothing => false,
-                    Told::Has(piece) => {
-                        intersect(piece.span, *range).is_some()
-                            && start_ms.is_none_or(|ms| ms <= piece.last_ms)
-                    }
-                };
-                if !may_match {
-                    let through = range.last();
-                    out.page.as_mut().expect("page collector").scanned_through = through;
-                    if through == self.range.last() {
-                        return Ok(false);
-                    }
-                    out.next = through.get() + 1;
-                    continue;
-                }
+            match self.parts(d, slot, entry, *range, &mut lookup, out).await {
+                Ok(Got::All) => return Ok(false),
+                Ok(Got::Block) => continue,
+                Ok(Got::Trouble) => {}
+                Err(StoreError::Io) if self.stands(out) => return Ok(false),
+                Err(e) => return Err(e),
             }
             let decoded = match load(d, slot, entry, &mut out.broken).await {
                 Ok(Some(decoded)) => decoded,
@@ -447,16 +672,8 @@ impl Scan {
                     }
                     continue;
                 }
-                Err(_) => {
-                    // A page, and what is known to be missing, stand as far
-                    // as they go. Whoever goes on from there hears of this.
-                    // A check that got here has proven nothing.
-                    let paged = out.page.is_some() && out.next > self.range.first().get();
-                    if paged || out.lacking.is_some() {
-                        return Ok(false);
-                    }
-                    return Err(StoreError::Io);
-                }
+                Err(_) if self.stands(out) => return Ok(false),
+                Err(_) => return Err(StoreError::Io),
             };
             // Whatever a decoded block has of its span and gives no record
             // for is damaged.
@@ -483,6 +700,95 @@ impl Scan {
             }
         }
         Ok(true)
+    }
+
+    // A page, and what is known to be missing, stand as far as they go if the
+    // disk fails behind that. Whoever goes on from there hears of this. A check
+    // that got here has proven nothing.
+    fn stands(&self, out: &Collector) -> bool {
+        let is_paged = out.page.is_some() && out.next > self.range.first().get();
+        is_paged || out.lacking.is_some()
+    }
+
+    // Takes from a block what is asked for, and reads no more of it than it
+    // has to.
+    async fn parts(
+        &self,
+        d: &Device,
+        slot: &mut ReadSlot,
+        block: &Block,
+        range: OffsetRange,
+        lookup: &mut Lookup,
+        out: &mut Collector,
+    ) -> Result<Got> {
+        let (mut queue, mut start_ms) = (None, None);
+        if let Purpose::Page(op) = &self.purpose
+            && let Select::Queue(of) = &op.select
+        {
+            (queue, start_ms) = (Some(of), op.start_ms);
+        }
+        let told = match self.purpose {
+            Purpose::Verify => Told::Unknown,
+            _ => lookup.find(d, slot, self.key, queue, block).await,
+        };
+        let mut parts = Parts { d, slot, cost: 0 };
+        let mut places = match told {
+            Told::Has(places) => places,
+            Told::Nothing => Vec::new(),
+            // The head has no names, so this is all of the epoch.
+            Told::Unknown => {
+                queue = None;
+                let runs = parts.runs(block, self.key).await;
+                match runs.map_err(|_| StoreError::Io)? {
+                    Some(runs) => runs,
+                    None => return Ok(Got::Trouble),
+                }
+            }
+        };
+        places.retain(|place| {
+            let is_new = queue.is_none() || start_ms.is_none_or(|ms| ms <= place.last_ms);
+            is_new && place.span.last().get() >= out.next && place.span.first() <= range.last()
+        });
+        let mut rest = &places[..];
+        while !rest.is_empty() {
+            let (records, bytes) = match &self.purpose {
+                Purpose::Page(op) => out.room(op),
+                _ => (u64::MAX, u64::MAX),
+            };
+            let (places, others) = rest.split_at(together(rest, records, bytes));
+            let records = parts.records(block, self.key, queue, places).await;
+            let Some(records) = records.map_err(|_| StoreError::Io)? else {
+                return Ok(Got::Trouble);
+            };
+            for record in &records {
+                let offset = offset_of(record);
+                if offset.get() < out.next || offset > range.last() {
+                    continue;
+                }
+                if queue.is_some() {
+                    // The others in between are of other queues.
+                    out.next = offset.get();
+                } else if offset.get() != out.next {
+                    return Ok(Got::Trouble);
+                }
+                if out.lacking.is_some() || out.push(self, record)? {
+                    return Ok(Got::All);
+                }
+            }
+            rest = others;
+        }
+        if queue.is_some() {
+            let page = out.page.as_mut().expect("a queue is read in pages");
+            page.scanned_through = range.last();
+            out.next = range.last().get() + 1;
+        }
+        Ok(if out.next <= range.last().get() {
+            Got::Trouble
+        } else if range.last() == self.range.last() {
+            Got::All
+        } else {
+            Got::Block
+        })
     }
 
     // Goes on with what is in memory.

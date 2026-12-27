@@ -5,6 +5,7 @@ use super::*;
 use crate::inspect::Look;
 use crate::io::Backend;
 use crate::journal::{Entry, MAGIC, State, Status};
+use crate::trace::{Operation, Trace};
 use crate::trim::Floors;
 use autobus_core::codec::{Decode, DecodeError, Encode};
 use autobus_core::registry::RepairReceipt;
@@ -73,7 +74,7 @@ fn a_store_of_another_format_is_refused_by_name() {
         for error in [start, look] {
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
             let said = error.to_string();
-            for name in [file, "ABMETA01", "ABMETA04"] {
+            for name in [file, "ABMETA01", "ABMETA05"] {
                 assert!(said.contains(name), "{said}");
             }
         }
@@ -123,7 +124,7 @@ fn samples() -> (State, Vec<Entry>) {
     };
     let copies = || vec![(key(20), vec![range(1, 2)]), (key(21), vec![range(3, 4)])];
     let entries = vec![
-        Entry::Boot(boot(1)),
+        Entry::Boot(boot(1), 4_096),
         Entry::Open(member(1), Slot(5)),
         Entry::Progress {
             tails: vec![(member(1), off(2), off(1))],
@@ -139,6 +140,7 @@ fn samples() -> (State, Vec<Entry>) {
             tails: vec![(member(1), off(2), off(1))],
             copies: copies(),
             ends: vec![(3, 4)],
+            torn: vec![(9, vec![(10, 11)])],
         },
         Entry::Installed {
             receipt: receipt(1),
@@ -184,9 +186,11 @@ fn samples() -> (State, Vec<Entry>) {
             .collect(),
         copies: copies().into_iter().collect(),
         confirmed: [(53, 54)].into(),
+        torn: [(57, vec![(58, 59)])].into(),
         floors,
         dropped: [55].into(),
         last: 56,
+        steps: Some(60),
     };
     (state, entries)
 }
@@ -199,7 +203,7 @@ fn samples() -> (State, Vec<Entry>) {
 fn a_change_of_the_format_has_a_new_number() {
     let (state, entries) = samples();
     let expected = [
-        0x0ed5_ab4b,
+        0x77d4_effb,
         0x6d13_7a2e,
         0x216a_5c88,
         0xf936_d857,
@@ -207,15 +211,15 @@ fn a_change_of_the_format_has_a_new_number() {
         0x8997_0222,
         0x4a23_8536,
         0xce46_9402,
-        0x1668_85c3,
+        0x7ca2_a660,
         0x0844_1a6f,
         0x5d62_3876,
         0x3c64_1d0f,
         0x8f24_2143,
     ];
     let sums: Vec<_> = entries.iter().map(|e| crc32c(&e.to_bytes())).collect();
-    assert_eq!(MAGIC, *b"ABMETA04");
-    assert_eq!(crc32c(&state.to_bytes()), 0x412e_4adf);
+    assert_eq!(MAGIC, *b"ABMETA05");
+    assert_eq!(crc32c(&state.to_bytes()), 0x0185_cc33);
     assert_eq!(sums, expected);
     // One of each kind, in the order of their numbers.
     let numbers = entries.iter().map(|entry| entry.to_bytes()[0]);
@@ -224,20 +228,147 @@ fn a_change_of_the_format_has_a_new_number() {
     assert!(matches!(next, Err(DecodeError::InvalidTag { .. })));
 }
 
+// For a disk that has them.
+pub(super) fn large_steps() -> Config {
+    Config {
+        max_payload: 1 << 14,
+        buffer_bytes: 1 << 16,
+        segment_bytes: 1 << 16,
+        partition_bytes: 1 << 17,
+        index_bytes: 1 << 18,
+        allocation_step: 1 << 16,
+        ..config()
+    }
+}
+
+// The files were copied to a disk that takes only larger steps. A store that
+// called all of them damaged would have everything copied again.
+#[test]
+fn a_disk_with_larger_steps_than_the_blocks_is_refused_and_not_called_damage() {
+    let (d, _) = stopped();
+    let one = {
+        let d = Memory::default();
+        let mut s = running(&d);
+        for n in [1, 2] {
+            call(&mut s, append(n, n)).unwrap();
+            call(&mut s, StoreOp::Flush).unwrap();
+        }
+        drop(s);
+        d
+    };
+    // This one has a file that ends with a step, and blocks that do not.
+    assert_eq!(one.bytes(FILE).unwrap().len(), 8_192);
+    for (d, steps) in [(&d, 8_192), (&d, 65_536), (&one, 8_192), (&one, 16_384)] {
+        d.set_steps(steps);
+        let said = refused_with(d, large_steps());
+        for part in [
+            "not damaged",
+            "steps of 4096",
+            &format!("steps of {steps} bytes"),
+        ] {
+            assert!(said.contains(part), "{said}");
+        }
+        d.set_steps(4_096);
+        let s = d.open(config()).unwrap();
+        let epoch = &s.startup().epochs[0];
+        assert!(epoch.unavailable.is_empty() && epoch.durable > off(1));
+        drop(s);
+    }
+}
+
+// Something is wrong with the store as well, so that a start does not come by
+// each of the blocks. What such a disk cannot read must not count as damaged
+// or as gone, whatever the start does come by.
+#[test]
+fn a_disk_with_larger_steps_is_refused_whatever_is_wrong_with_the_blocks() {
+    for (pages, confirmed, broken) in [
+        // Short ones that were never written to their end.
+        (&[2, 1, 1, 2][..], 1, &[1, 2][..]),
+        (&[2, 1, 1], 1, &[1]),
+        // A search passes over a whole one, by one step for two blocks, and by
+        // as many steps as there are blocks.
+        (&[2, 1, 1, 2], 4, &[1]),
+        (&[2, 3, 1, 2], 4, &[1]),
+        // The last one is shorter than a step.
+        (&[2, 1], 1, &[]),
+    ] {
+        let (d, blocks) = torn::blocks_of(pages, confirmed);
+        for n in broken {
+            d.corrupt(FILE, blocks[*n].at + 8, 0x80).unwrap();
+        }
+        let mut before = None;
+        for _ in 0..2 {
+            d.set_steps(8_192);
+            let said = refused_with(&d, large_steps());
+            assert!(said.contains("not damaged"), "{pages:?}: {said}");
+            d.set_steps(4_096);
+            let s = d.open(large_steps()).unwrap();
+            let epochs = s.startup().epochs.clone();
+            assert!(
+                before
+                    .replace(epochs.clone())
+                    .is_none_or(|old| old == epochs)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_disk_with_smaller_steps_than_the_blocks_reads_all_of_them() {
+    let cfg = large_steps();
+    let d = Memory::default();
+    d.set_steps(16_384);
+    let mut s = d.open(cfg.clone()).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+    for n in 1..=3 {
+        call(&mut s, append(n, n)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+    }
+    drop(s);
+    assert_eq!(d.bytes(FILE).unwrap().len(), 3 * 16_384);
+    d.set_steps(4_096);
+    let mut s = d.open(cfg).unwrap();
+    assert_eq!(s.startup().epochs[0].durable, off(3));
+    call(&mut s, StoreOp::BeginBoot(boot(21))).unwrap();
+    assert!(call(&mut s, StoreOp::Read(read(3))).is_ok());
+    // From now on it can have smaller ones, and there is no way back.
+    drop(s);
+    d.set_steps(16_384);
+    assert!(refused_with(&d, large_steps()).contains("steps of 4096"));
+}
+
+// The next block would begin where the disk cannot read.
+#[test]
+fn a_block_that_ends_between_two_steps_is_damaged_and_the_next_ones_are_there() {
+    for more in [1, 8, 4_095] {
+        let (d, blocks) = torn::blocks_of(&[2, 1, 1], 3);
+        rewrite(&d, FILE, blocks[0].at, |head| {
+            let len = &mut head[40..44];
+            assert_eq!(len, 8_192_u32.to_le_bytes());
+            len.copy_from_slice(&(8_192_u32 + more).to_le_bytes());
+        });
+        let s = d.open(large_steps()).unwrap();
+        let epoch = &s.startup().epochs[0];
+        assert_eq!(epoch.unavailable, [range(1, 1)]);
+        assert_eq!(epoch.beyond, [range(2, 3)]);
+    }
+}
+
 /// Changes a head, and makes it whole again. This knows only what the heads of
 /// all versions have to have in common.
-pub(super) fn reseal(block: &mut [u8], change: impl FnOnce(&mut [u8])) {
+pub(super) fn reseal(store: [u8; 16], block: &mut [u8], change: impl FnOnce(&mut [u8])) {
     let len = u32::from_le_bytes(block[8..12].try_into().unwrap()) as usize;
     let head = &mut block[..16 + len];
     change(head);
-    let covered = [&head[..12], &head[16..]].concat();
+    // The ID of the store is in front of it.
+    let covered = [&store, &head[..12], &head[16..]].concat();
     head[12..16].copy_from_slice(&crc32c(&covered).to_le_bytes());
 }
 
 pub(super) fn rewrite(d: &Memory, path: &str, at: usize, change: impl FnOnce(&mut [u8])) {
     let before = d.bytes(path).unwrap();
     let mut after = before.clone();
-    reseal(&mut after[at..], change);
+    reseal([0; 16], &mut after[at..], change);
     for (at, (old, new)) in before.iter().zip(after).enumerate() {
         if *old != new {
             d.corrupt(path, at, old ^ new).unwrap();
@@ -252,8 +383,12 @@ fn set_format(d: &Memory, path: &str, at: usize, format: &[u8; 8]) {
 // Starts and looks, and holds that nothing changes. Returns what all of them
 // say.
 fn refused(d: &Memory) -> String {
+    refused_with(d, config())
+}
+
+fn refused_with(d: &Memory, cfg: Config) -> String {
     let before = d.everything();
-    let start = d.open(config()).map(drop).unwrap_err();
+    let start = d.open(cfg).map(drop).unwrap_err();
     assert!(d.everything() == before, "{start}");
     assert_eq!(start.kind(), std::io::ErrorKind::InvalidData);
     let said = start.to_string();
@@ -277,7 +412,7 @@ fn stopped() -> (Memory, Vec<damage::Written>) {
 
 #[test]
 fn a_block_of_another_version_is_refused_and_everything_stays_as_it_is() {
-    for format in [b"ABDATA03", b"ABDATA01", b"ABCOPY04", b"ABNEXT01"] {
+    for format in [b"ABDATA04", b"ABDATA01", b"ABCOPY05", b"ABNEXT01"] {
         for which in [&[0, 1, 2][..], &[0], &[1], &[2]] {
             let (d, blocks) = stopped();
             for n in which {
@@ -289,12 +424,12 @@ fn a_block_of_another_version_is_refused_and_everything_stays_as_it_is() {
             assert!(said.starts_with(&place), "{said}");
             let at = format!(" at {} ", first.at);
             let format = std::str::from_utf8(format).unwrap();
-            for part in [&at, format, "ABDATA02", "ABCOPY03"] {
+            for part in [&at, format, "ABDATA03", "ABCOPY04"] {
                 assert!(said.contains(part), "{said}");
             }
             // Nothing is lost for whoever can read it.
             for n in which {
-                set_format(&d, &blocks[*n].path, blocks[*n].at, b"ABDATA02");
+                set_format(&d, &blocks[*n].path, blocks[*n].at, b"ABDATA03");
             }
             let s = d.open(config()).unwrap();
             let epoch = &s.startup().epochs[0];
@@ -326,10 +461,10 @@ fn a_start_that_refuses_a_block_puts_nothing_else_in_order_either() {
     assert_eq!((&damaged.path, damaged.at, last.at), (&last.path, 0, 4096));
     d.corrupt(&damaged.path, damaged.at + 20, 1).unwrap();
     let ours = d.copy();
-    set_format(&d, &last.path, last.at, b"ABDATA03");
+    set_format(&d, &last.path, last.at, b"ABDATA04");
     let said = refused(&d);
     assert!(
-        said.contains(" at 4096 ") && said.contains("ABDATA03"),
+        said.contains(" at 4096 ") && said.contains("ABDATA04"),
         "{said}"
     );
 
@@ -349,10 +484,10 @@ fn a_copy_of_another_version_is_refused() {
     let copy = StoreOp::Install(install::page(31, 33, None));
     call(&mut s, copy).unwrap();
     drop(s);
-    assert_eq!(&d.bytes(FILE).unwrap()[..8], b"ABCOPY03");
-    set_format(&d, FILE, 0, b"ABCOPY04");
+    assert_eq!(&d.bytes(FILE).unwrap()[..8], b"ABCOPY04");
+    set_format(&d, FILE, 0, b"ABCOPY05");
     let said = refused(&d);
-    assert!(said.contains("ABCOPY04"), "{said}");
+    assert!(said.contains("ABCOPY05"), "{said}");
 }
 
 // In a file that is given up nobody looks.
@@ -363,7 +498,7 @@ fn a_file_that_goes_may_have_what_nobody_knows() {
     raise(&mut s, 6);
     removal::remove(&mut s);
     drop(s);
-    set_format(&d, FILE, 0, b"ABDATA03");
+    set_format(&d, FILE, 0, b"ABDATA04");
     d.inspect(Look::Records).unwrap();
     d.open(config()).unwrap();
     assert_eq!(removal::parts(&d), [2]);
@@ -391,11 +526,214 @@ fn a_whole_head_that_belongs_elsewhere_is_no_other_version() {
     for (field, value) in [(16, 7), (32, 8192)] {
         let (d, blocks) = stopped();
         rewrite(&d, FILE, blocks[1].at, |head| {
-            head[..8].copy_from_slice(b"ABDATA03");
+            head[..8].copy_from_slice(b"ABDATA04");
             head[field..field + 8].copy_from_slice(&u64::to_le_bytes(value));
         });
         let s = d.open(config()).unwrap();
         assert_eq!(s.startup().epochs[0].unavailable, [range(4, 6)]);
+    }
+}
+
+// The same was written to two stores, and then somebody copied a file from the
+// one to the other.
+#[test]
+fn a_block_of_another_store_is_damage() {
+    let write = |id| {
+        let d = Memory::default();
+        d.set_id(id);
+        let mut s = running(&d);
+        call(&mut s, append(1, 3)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+        (d, s)
+    };
+    let (other, _) = write([1; 16]);
+    for is_running in [true, false] {
+        let (d, mut s) = write([2; 16]);
+        let (from, to) = (other.bytes(FILE).unwrap(), d.bytes(FILE).unwrap());
+        assert_eq!(from.len(), to.len());
+        for (at, (from, to)) in from.iter().zip(&to).enumerate() {
+            d.corrupt(FILE, at, from ^ to).unwrap();
+        }
+        let gone = [range(1, 3)];
+        if is_running {
+            let read = call(&mut s, StoreOp::Read(read(3)));
+            assert_eq!(read, Err(StoreError::Corrupt(gone[0])));
+        }
+        drop(s);
+        inspect::foretells(&d, config());
+        let s = d.open(config()).unwrap();
+        assert_eq!(s.startup().epochs[0].unavailable, gone);
+        drop(s);
+        // With the ID that belongs to it, it is what it was.
+        d.set_id([1; 16]);
+        let s = d.open(config()).unwrap();
+        assert_eq!(s.startup().epochs[0].durable, off(3));
+    }
+}
+
+// A client sends a payload that has a whole block in it, made for the very place
+// where it will be. If the head of the real block is damaged, the search for the
+// next one comes by there.
+#[test]
+fn a_payload_that_looks_like_a_block_is_none() {
+    let cfg = Config {
+        max_payload: 65_536,
+        buffer_bytes: 1 << 20,
+        segment_bytes: 1 << 18,
+        partition_bytes: 1 << 20,
+        index_bytes: 1 << 20,
+        ..config()
+    };
+    let key = member().key;
+    let record = |n, queue: &str, payload| {
+        Record::new(RecordFields {
+            position: Position::new(key.generation, key.epoch, off(n)).unwrap(),
+            queue: QueueName::new(queue).unwrap(),
+            timestamp_ms: 0,
+            headers: Bytes::new(),
+            payload: Bytes::from(payload),
+            msg_id: None,
+        })
+    };
+    let write = |payload| {
+        let d = Memory::default();
+        let mut s = d.open(cfg.clone()).unwrap();
+        call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+        let append = Append {
+            member: member(),
+            required_slot: Slot(12),
+            committed: off(0),
+            records: vec![record(1, "theirs", payload)],
+        };
+        call(&mut s, StoreOp::Append(append)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+        d
+    };
+    let plain = vec![9; 20_000];
+    let bytes = write(plain.clone()).bytes(FILE).unwrap();
+    let start = bytes.windows(8).position(|bytes| bytes == [9; 8]).unwrap();
+    let at = start.next_multiple_of(4_096);
+    // Only who knows the ID could do it.
+    for (id, passes) in [([1; 16], false), ([0; 16], true)] {
+        let address = block::Address {
+            part: 1,
+            seq: 1,
+            offset: at as u64,
+            len: 0,
+        };
+        let forged = [(key, record(2, "others", vec![8; 10]))];
+        let commits = [(key, off(0))].into();
+        let block = block::encode(
+            block::Home::of(id),
+            address,
+            0,
+            &forged,
+            &commits,
+            None,
+            4_096,
+        );
+        let mut payload = plain.clone();
+        payload[at - start..][..block.bytes.len()].copy_from_slice(&block.bytes);
+        let d = write(payload);
+        assert_eq!(
+            d.bytes(FILE).unwrap()[at..][..block.bytes.len()],
+            block.bytes
+        );
+        d.corrupt(FILE, 20, 1).unwrap();
+        let s = d.open(cfg.clone()).unwrap();
+        let epoch = &s.startup().epochs[0];
+        assert_eq!(epoch.unavailable, [range(1, 1)]);
+        assert_eq!(epoch.beyond.is_empty(), !passes);
+    }
+}
+
+// A payload can have the begin of a head in each page, with the right place and
+// a length as large as any. A search that comes by reads each of them once, and
+// no further than a head can be long. Where the place is wrong it reads on
+// nowhere.
+#[test]
+fn what_looks_like_a_head_costs_a_search_little() {
+    const PAGES: usize = 40;
+    let cfg = Config {
+        max_payload: 1 << 20,
+        buffer_bytes: 4 << 20,
+        segment_bytes: 4 << 20,
+        partition_bytes: 16 << 20,
+        index_bytes: 16 << 20,
+        ..config()
+    };
+    let write = |payload: &[u8]| {
+        let d = Memory::default();
+        let mut s = d.open(cfg.clone()).unwrap();
+        call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+        let old = record(1);
+        let large = Record::new(RecordFields {
+            position: old.position(),
+            queue: old.queue().clone(),
+            timestamp_ms: 0,
+            headers: Bytes::new(),
+            payload: Bytes::copy_from_slice(payload),
+            msg_id: None,
+        });
+        let append = Append {
+            member: member(),
+            required_slot: Slot(12),
+            committed: off(0),
+            records: vec![large],
+        };
+        call(&mut s, StoreOp::Append(append)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+        d
+    };
+    let mut payload = vec![9; (PAGES + 1) * 4_096];
+    let bytes = write(&payload).bytes(FILE).unwrap();
+    let start = bytes.windows(8).position(|bytes| bytes == [9; 8]).unwrap();
+    // What a start reads of the file, with so long a head in each page.
+    let mut read = |len: u32, part: u64| {
+        for page in 1..PAGES {
+            let at = page * 4_096;
+            let head = &mut payload[at - start..][..40];
+            head[..8].copy_from_slice(b"ABDATA03");
+            head[8..12].copy_from_slice(&len.to_le_bytes());
+            head[16..24].copy_from_slice(&part.to_le_bytes());
+            head[32..40].copy_from_slice(&(at as u64).to_le_bytes());
+        }
+        let d = write(&payload);
+        d.corrupt(FILE, 20, 1).unwrap();
+        let trace = Trace::default();
+        let s = d.open_traced(cfg.clone(), &trace).unwrap();
+        assert_eq!(s.startup().epochs[0].unavailable, [range(1, 1)]);
+        let events = trace.take().into_iter();
+        let events = events.filter(|event| event.io.path == FILE);
+        let reads = events.filter(|event| matches!(event.io.operation, Operation::Read(_)));
+        reads
+            .map(|event| event.result.unwrap() / 4_096)
+            .sum::<usize>()
+    };
+    let all = bytes.len() / 4_096;
+    let none = read(0, 2);
+    assert!(none <= all + 2, "{none}");
+    // Of another file.
+    assert_eq!(read(100_000, 2), none);
+    // Those of 25 pages that end before the file does, once each.
+    let some = read(100_000, 1);
+    assert!(some > none + 14 * 25 && some <= none + 18 * 25, "{some}");
+    // Longer than any.
+    assert_eq!(read(u32::MAX, 1), none);
+}
+
+// Whoever looks for a record in a file from outside finds it by this.
+#[test]
+fn the_crc_of_a_record_is_right_behind_its_payload() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    call(&mut s, append(1, 3)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    let bytes = d.bytes(FILE).unwrap();
+    for record in (1..=3).map(record) {
+        let wanted = [record.payload(), &record.crc().to_le_bytes()[..]].concat();
+        let found = bytes.windows(wanted.len()).filter(|bytes| *bytes == wanted);
+        assert_eq!(found.count(), 1);
     }
 }
 
@@ -409,19 +747,36 @@ fn a_store_that_runs_takes_a_block_of_another_version_for_no_damage() {
         range: range(first, last),
     };
     let copy = StoreOp::Install(install::page(4, 6, Some(member())));
+    // Whoever finds a chunk by the index looks at the head if that is not what
+    // it should be.
+    let block = &damage::written(&d)[1];
     let ours = d.bytes(FILE).unwrap();
-    set_format(&d, FILE, 4096, b"ABDATA03");
+    damage::spoil(&d, block, |_| true);
+    set_format(&d, FILE, 4096, b"ABDATA04");
     let failed = Err(StoreError::Io);
     for op in [install::copy(4, 6), verify(1, 9), copy] {
         assert_eq!(call(&mut s, op), failed);
         assert_eq!(numbers::damage(&s), [0.0, 0.0]);
     }
+    // Nor does the one that looks for damage take it for any.
+    let mut now = NOW;
+    let mut looks = 0;
+    while looks < 20 {
+        now = MonoTime::from_millis(now.as_millis() + 60_000);
+        s.advance(now, 0);
+        while s.step(Worker::Checker) {
+            looks += 1;
+            drive(&mut s);
+        }
+    }
+    assert_eq!(numbers::damage(&s), [0.0, 0.0]);
     assert_eq!(removal::parts(&d), [1, 2]);
     assert_eq!(d.bytes(FILE).unwrap().len(), ours.len());
     // What does not need it goes on.
     call(&mut s, verify(1, 3)).unwrap();
     call(&mut s, append(1, 1)).unwrap_err();
-    set_format(&d, FILE, 4096, b"ABDATA02");
+    set_format(&d, FILE, 4096, b"ABDATA03");
+    damage::spoil(&d, block, |_| true);
     assert_eq!(d.bytes(FILE).unwrap(), ours);
     call(&mut s, verify(1, 9)).unwrap();
     assert!(report(&mut s).clean);
@@ -432,8 +787,8 @@ fn an_index_of_another_version_is_made_again() {
     let (d, _) = stopped();
     let index = index::path(1);
     let ours = d.bytes(&index).unwrap();
-    d.corrupt(&index, 7, b'2' ^ b'3').unwrap();
-    assert_eq!(&d.bytes(&index).unwrap()[..8], b"ABIDX003");
+    d.corrupt(&index, 7, b'3' ^ b'4').unwrap();
+    assert_eq!(&d.bytes(&index).unwrap()[..8], b"ABIDX004");
     let s = d.open(config()).unwrap();
     let epoch = &s.startup().epochs[0];
     assert_eq!((epoch.durable, epoch.clean), (off(9), true));
@@ -480,23 +835,26 @@ fn a_change_of_a_block_has_a_new_number() {
         shard: ShardId(n.into()),
         epoch: Epoch::new(u32::from(n) + 1).unwrap(),
     };
-    let record = |n: u8, offset, queue, id: Option<&'static str>| {
+    let record = |n: u8, offset, queue, id: Option<&'static str>, ms, len| {
         let key = key(n);
         let fields = RecordFields {
             position: Position::new(key.generation, key.epoch, off(offset)).unwrap(),
             queue: QueueName::new(queue).unwrap(),
-            timestamp_ms: 1_000 + offset,
-            headers: Bytes::from_static(b"Name: value\r\n"),
-            payload: Bytes::from(vec![n; 20]),
+            timestamp_ms: ms,
+            headers: Bytes::from_static(id.map_or(b"", |_| b"Name: value\r\n")),
+            payload: Bytes::from(vec![n; len]),
             msg_id: id.map(Bytes::from),
         };
         (key, Record::new(fields))
     };
     let records = [
-        record(1, 5, "a", Some("first")),
-        record(1, 6, "b", None),
-        record(1, 7, "a", None),
-        record(2, 9, "c", Some("second")),
+        record(1, 5, "a", Some("first"), 1_005, 20),
+        record(1, 6, "b", None, 1_006, 20),
+        // With a hole before it, earlier than the last one, and empty.
+        record(1, 7, "a", None, 900, 0),
+        // Another run has more of the same queue.
+        record(1, 8, "a", None, 1_008, 700),
+        record(2, 9, "c", Some("second"), 1_009, 20),
     ];
     let commits = [(key(1), off(3)), (key(2), off(4))].into();
     let address = block::Address {
@@ -509,27 +867,41 @@ fn a_change_of_a_block_has_a_new_number() {
         decided_at: Slot(14),
         required_slot: Slot(15),
     };
-    let original = block::encode(address, 16, &records, &commits, None, 4096);
-    let copy = block::encode(address, 16, &records[..3], &commits, Some(stamp), 4096);
+    // Each byte of the ID counts.
+    let home = block::Home::of(std::array::from_fn(|n| n as u8 + 17));
+    let original = block::encode(home, address, 16, &records, &commits, None, 4096);
+    let copy = block::encode(
+        home,
+        address,
+        16,
+        &records[..4],
+        &commits,
+        Some(stamp),
+        4096,
+    );
     let sums = |block: &block::Encoded| {
         let bytes = &block.bytes;
         let head = block::header_len(bytes).unwrap();
-        let chunk = head + block.header.chunks[0].len as usize;
-        let chunks = block.header.chunks.iter().map(|chunk| chunk.len as usize);
-        let summary = head + chunks.sum::<usize>();
+        let chunks = damage::chunks_in(home, bytes);
+        let [(_, chunk, of), .., (_, last, end)] = &chunks[..] else {
+            unreachable!()
+        };
+        let summary = last + end.len as usize;
         let end = summary + block.header.summary_len as usize;
         [
             &bytes[..head],
-            &bytes[head..chunk],
+            &bytes[head..chunk + of.len as usize],
             &bytes[summary..end],
             bytes,
         ]
         .map(crc32c)
     };
-    assert_eq!(&original.bytes[..8], b"ABDATA02");
-    let expected = [0xb19d_73ac, 0x72ad_a998, 0x6572_db6f, 0x0a5b_a594];
+    // The first epoch has two runs, and in the first of them two queues.
+    assert_eq!(damage::chunks_in(home, &original.bytes).len(), 4);
+    assert_eq!(&original.bytes[..8], b"ABDATA03");
+    let expected = [0x53f5_c9fc, 0x4234_bd5d, 0x3967_35db, 0x4aeb_269e];
     assert_eq!(sums(&original), expected);
-    assert_eq!(&copy.bytes[..8], b"ABCOPY03");
-    let expected = [0x244a_66e3, 0x72ad_a998, 0xf3a3_6cd1, 0x5dec_e203];
+    assert_eq!(&copy.bytes[..8], b"ABCOPY04");
+    let expected = [0xee2c_cad6, 0xb3a6_d0af, 0xf3a3_6cd1, 0x7340_cac3];
     assert_eq!(sums(&copy), expected);
 }

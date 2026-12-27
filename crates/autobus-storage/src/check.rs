@@ -4,20 +4,21 @@
 //! One piece is read at a time, and before each one the store looks again
 //! whether it is still wanted. So nothing has to wait for more than that.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use autobus_core::id::{EpochKey, Offset};
+use autobus_core::id::EpochKey;
 use autobus_core::time::MonoTime;
 use crc32c::crc32c_append;
 
-use crate::block::{self, Chunk};
+use crate::block::{self, Bad, Chunk, Home, Own, in_order};
 use crate::io::{Device, ReadSlot, step};
 use crate::partition::{Block, data_path};
-use crate::read::Broken;
+use crate::read::{Broken, damage};
+use crate::trim::shared;
 
 /// The most that is read at once.
 pub(crate) const PIECE: usize = if cfg!(test) { 4096 } else { 1 << 20 };
@@ -188,6 +189,34 @@ impl Checks {
     }
 }
 
+// What comes next in a block.
+enum Next {
+    List(EpochKey, Own),
+    Chunk(EpochKey, Chunk),
+    // Chunks of which the list is damaged.
+    Lost(usize),
+}
+
+impl Next {
+    fn len(&self) -> usize {
+        match self {
+            Self::List(_, own) => own.list as usize,
+            Self::Chunk(_, chunk) => chunk.len as usize,
+            Self::Lost(len) => *len,
+        }
+    }
+
+    // How much of it has to be in memory at once. It can come in several
+    // pieces.
+    fn holds(&self) -> usize {
+        match self {
+            Self::List(..) => self.len(),
+            Self::Chunk(..) => block::FRAME,
+            Self::Lost(_) => 0,
+        }
+    }
+}
+
 /// A block that is read piece by piece.
 pub(crate) struct Check {
     pub block: Arc<Block>,
@@ -197,27 +226,29 @@ pub(crate) struct Check {
     // The head, until there is all of it.
     head: Vec<u8>,
     // What is still to come behind the head, and how far the first of it is.
-    chunks: Option<VecDeque<Chunk>>,
+    parts: Option<VecDeque<Next>>,
     len: usize,
+    held: Vec<u8>,
     crc: u32,
-    bad: Vec<(EpochKey, Offset)>,
+    bad: Bad,
     // What was wrong the first time. Only what is so twice counts.
-    first: Option<Bad>,
+    first: Option<Option<Bad>>,
     // Whether the file is given up, so that it can be removed at any time.
     is_gone: Arc<AtomicBool>,
 }
 
-// What is damaged of a block, if that is not all of it.
-type Bad = Option<Vec<(EpochKey, Offset)>>;
-
-// What is damaged by both accounts. They are some time apart, and one read
-// that fails must not cost what the other one has seen.
-fn both(one: Bad, other: Bad) -> Bad {
-    let (Some(one), Some(mut other)) = (&one, other.clone()) else {
-        return one.or(other);
+// What is damaged by both accounts, of which `None` is all of the block. They
+// are some time apart, and one read that fails must not cost what the other
+// one has seen.
+fn both(one: Option<Bad>, other: Option<Bad>) -> Option<Bad> {
+    let (one, mut other) = match (one, other) {
+        (Some(one), Some(other)) => (one, other),
+        (one, other) => return one.or(other),
     };
-    let one: BTreeSet<_> = one.iter().collect();
-    other.retain(|at| one.contains(at));
+    other.retain(|key, bad| {
+        *bad = shared(bad, damage(&one, *key));
+        !bad.is_empty()
+    });
     Some(other)
 }
 
@@ -238,10 +269,11 @@ impl Check {
             piece,
             read: 0,
             head: Vec::new(),
-            chunks: None,
+            parts: None,
             len: 0,
+            held: Vec::new(),
             crc: 0,
-            bad: Vec::new(),
+            bad: Bad::new(),
             first: None,
             is_gone,
         }
@@ -258,19 +290,26 @@ impl Check {
         }
         let offset = addr.offset + self.read as u64;
         let is_known = match slot.probe(d, &data_path(addr.part), offset, len) {
-            Ok(bytes) => bytes.is_some_and(|bytes| self.take(bytes).is_some()),
+            Ok(bytes) => bytes.is_some_and(|bytes| self.take(d.home(), bytes).is_some()),
             Err(e) => return (Checked::Failed(e), 0),
         };
+        // What another version wrote is not damaged. The head is still there if
+        // nothing could be made of it.
+        if !is_known
+            && let Err(e) = block::check_format(d.home(), &self.head, addr.part, addr.offset)
+        {
+            return (Checked::Failed(e), 0);
+        }
         if is_known && self.read < addr.len as usize {
             return (Checked::More(self), len as u64);
         }
-        let bad = is_known.then_some(self.bad);
+        let bad = is_known.then_some(in_order(self.bad));
         let is_first = self.first.is_none();
         let bad = match self.first {
             Some(first) => both(first, bad),
             None => bad,
         };
-        let result = if bad.as_ref().is_some_and(Vec::is_empty) {
+        let result = if bad.as_ref().is_some_and(Bad::is_empty) {
             Checked::Over(None)
         } else if is_first {
             let mut again = Self::new(self.block, self.piece, self.is_gone);
@@ -287,43 +326,68 @@ impl Check {
     // out of the block, by the same rules as `block::decode`. That also looks
     // into the chunks, but whoever wrote them is to blame if one is whole and
     // makes no sense, and a start tells of it.
-    fn take(&mut self, bytes: &[u8]) -> Option<()> {
+    fn take(&mut self, home: Home, bytes: &[u8]) -> Option<()> {
         let all = self.block.addr.len as usize;
         self.read += bytes.len();
         let is_last = self.read == all;
-        if is_last && !bytes.ends_with(&block::END) {
-            return None;
-        }
         let mut rest = bytes;
-        if self.chunks.is_none() {
+        if self.parts.is_none() {
             self.head.extend_from_slice(bytes);
             let len = block::header_len(&self.head).filter(|len| *len <= all)?;
             if self.head.len() < len {
                 return (!is_last).then_some(());
             }
-            let (header, stamp) = block::parse_header(&self.head)?;
+            let (header, stamp) = block::parse_header(home, &self.head)?;
             if header.address != self.block.addr || stamp != self.block.stamp {
                 return None;
             }
             rest = &bytes[bytes.len() - (self.head.len() - len)..];
             self.head = Vec::new();
-            self.chunks = Some(header.chunks.into());
+            let stretches = header.stretches(0);
+            let lists = stretches.map(|(key, _, own)| Next::List(key, own.clone()));
+            self.parts = Some(lists.collect());
         }
-        let chunks = self.chunks.as_mut().expect("the head is there");
-        while let Some(chunk) = chunks.front() {
-            let left = chunk.len as usize - self.len;
+        let parts = self.parts.as_mut().expect("the head is there");
+        while let Some(part) = parts.front() {
+            let left = part.len() - self.len;
             let (own, others) = rest.split_at(left.min(rest.len()));
-            self.crc = crc32c_append(self.crc, own);
             self.len += own.len();
-            if own.len() < left {
+            rest = others;
+            let missing = part.holds().saturating_sub(self.held.len());
+            let (held, own) = own.split_at(missing.min(own.len()));
+            self.held.extend_from_slice(held);
+            if let Next::Chunk(key, _) = part
+                && !held.is_empty()
+                && self.held.len() == block::FRAME
+            {
+                let seed = block::seed(home, self.block.addr, self.block.stamp, *key);
+                self.crc = crc32c_append(seed, &self.held[..4]);
+            }
+            self.crc = crc32c_append(self.crc, own);
+            if self.len < part.len() {
                 return (!is_last).then_some(());
             }
-            if self.crc != chunk.crc {
-                let bad = chunk.offsets.iter().map(|at| (chunk.key, *at));
-                self.bad.extend(bad);
+            let (len, crc) = (self.len, self.crc);
+            (self.len, self.crc) = (0, 0);
+            let held = std::mem::take(&mut self.held);
+            match parts.pop_front().expect("it was the first") {
+                Next::List(key, own) => match own.runs(&held) {
+                    Some(runs) => {
+                        let chunks = runs.into_iter().flatten().rev();
+                        chunks.for_each(|chunk| parts.push_front(Next::Chunk(key, chunk)));
+                    }
+                    None => {
+                        self.bad.insert(key, vec![own.span]);
+                        parts.push_front(Next::Lost((own.len - own.list) as usize));
+                    }
+                },
+                Next::Chunk(key, chunk) => {
+                    if block::frame(&held) != Some((len, crc)) {
+                        self.bad.entry(key).or_default().extend(chunk.offsets);
+                    }
+                }
+                Next::Lost(_) => {}
             }
-            (self.crc, self.len, rest) = (0, 0, others);
-            chunks.pop_front();
         }
         Some(())
     }
