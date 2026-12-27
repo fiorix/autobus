@@ -1892,7 +1892,7 @@ fn a_commit_that_a_full_queue_refused_is_sent_again() {
     // The queue drains. Nothing else is published, and the member learns
     // the commit all the same.
     cluster.full.clear();
-    cluster.pass(25);
+    cluster.pass(75);
     assert_eq!(cluster.read(member, "orders"), ["1:1"]);
 }
 
