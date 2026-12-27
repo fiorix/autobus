@@ -135,7 +135,7 @@ impl SharedClient {
                         return Err(ClientError::ServiceUnavailable(msg));
                     }
                     attempt = attempt.saturating_add(1);
-                    let base = backoff_ms(attempt);
+                    let base = backoff_ms(attempt, start.elapsed());
                     let jittered = (base.saturating_mul(500 + random_permille() / 2) / 1000).max(1);
                     let sleep_dur = Duration::from_millis(jittered).min(rem);
                     if verbose {
@@ -769,16 +769,16 @@ async fn fetch_pub_info_with_retry(
         }
 
         attempt = attempt.saturating_add(1);
-        let delay = if shard_warming {
-            let exp = backoff_ms(attempt).min(autobus_nats::FAST_READY_MAX_BACKOFF_MS);
-            let half = exp / 2;
-            let remaining =
-                u64::try_from(retry_timeout.saturating_sub(start.elapsed()).as_millis())
-                    .unwrap_or(u64::MAX);
-            (half + ((exp - half) * random_permille()) / 1000).min(remaining)
+        let elapsed = start.elapsed();
+        let exp = if shard_warming {
+            backoff_ms(attempt, elapsed).min(autobus_nats::FAST_READY_MAX_BACKOFF_MS)
         } else {
-            backoff_ms(attempt)
+            backoff_ms(attempt, elapsed)
         };
+        let half = exp / 2;
+        let remaining =
+            u64::try_from(retry_timeout.saturating_sub(elapsed).as_millis()).unwrap_or(u64::MAX);
+        let delay = (half + ((exp - half) * random_permille()) / 1000).min(remaining);
         if verbose {
             eprintln!(
                 "autobus pub: retrying PUB.INFO in {delay}ms (elapsed={}ms reconnect={need_reconnect})",
@@ -1100,9 +1100,14 @@ fn emit_publish_reply(reply: &PublishReply, json_out: bool) -> io::Result<()> {
     stdout.flush()
 }
 
-fn backoff_ms(attempt: u32) -> u64 {
+fn backoff_ms(attempt: u32, elapsed: Duration) -> u64 {
+    let cap = if elapsed < Duration::from_millis(autobus_nats::EARLY_RETRY_WINDOW_MS) {
+        autobus_nats::EARLY_MAX_BACKOFF_MS
+    } else {
+        autobus_nats::DEFAULT_MAX_BACKOFF_MS
+    };
     let shift = attempt.saturating_sub(1).min(8);
-    (50u64.saturating_mul(1u64 << shift)).min(1_000)
+    (50u64.saturating_mul(1u64 << shift)).min(cap)
 }
 
 fn random_permille() -> u64 {
@@ -1144,5 +1149,21 @@ mod tests {
             EXIT_AMBIGUOUS
         );
         assert_eq!(merge_exit_severity(EXIT_ERR, EXIT_AUTH), EXIT_AUTH);
+    }
+
+    #[test]
+    fn backoff_row_caps_at_250ms_during_first_5s_and_1000ms_after() {
+        let early: Vec<u64> = (1..=7).map(|a| backoff_ms(a, Duration::ZERO)).collect();
+        assert_eq!(early, vec![50, 100, 200, 250, 250, 250, 250]);
+
+        let just_before: Vec<u64> = (1..=7)
+            .map(|a| backoff_ms(a, Duration::from_millis(4_999)))
+            .collect();
+        assert_eq!(just_before, vec![50, 100, 200, 250, 250, 250, 250]);
+
+        let after: Vec<u64> = (1..=7)
+            .map(|a| backoff_ms(a, Duration::from_secs(5)))
+            .collect();
+        assert_eq!(after, vec![50, 100, 200, 400, 800, 1_000, 1_000]);
     }
 }
