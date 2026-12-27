@@ -86,7 +86,8 @@ pub use proto::{
     WireServerInfo,
 };
 pub use retry::{
-    AttemptOutcome, FAST_READY_MAX_BACKOFF_MS, PublishRetryState, RetryAction, RetryPolicy,
+    AttemptOutcome, DEFAULT_MAX_BACKOFF_MS, EARLY_MAX_BACKOFF_MS, EARLY_RETRY_WINDOW_MS,
+    FAST_READY_MAX_BACKOFF_MS, PublishRetryState, RetryAction, RetryPolicy,
     is_shard_warming_reason,
 };
 pub use server::{HealthCheck, IngressHandle, Server, ServerConfig};
