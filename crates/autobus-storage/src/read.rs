@@ -580,7 +580,11 @@ pub(crate) async fn stretch(
     }
     let mut cost = parts.cost;
     let mut broken = Vec::new();
-    if records.len() as u64 != range.len() {
+    let is_all = |records: &[Record]| {
+        let found = records.iter().map(offset_of);
+        found.eq(block::each(std::slice::from_ref(&range)))
+    };
+    if !is_all(&records) {
         cost += u64::from(block.addr.len);
         let decoded = load(d, slot, block, &mut broken).await?;
         let decoded = decoded.map_or(Vec::new(), |decoded| decoded.records);

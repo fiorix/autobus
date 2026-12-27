@@ -61,7 +61,7 @@ fn size(d: &Memory) -> u64 {
     written(d).iter().map(|of| of.len as u64).sum()
 }
 
-fn look(d: &Memory, block: &Arc<Block>, piece: usize) -> Option<read::Broken> {
+pub(super) fn look(d: &Memory, block: &Arc<Block>, piece: usize) -> Option<read::Broken> {
     let (d, mut slot) = (Device(Arc::new(d.clone())), ReadSlot::default());
     let mut check = Box::new(Check::new(block.clone(), piece, Arc::default()));
     loop {

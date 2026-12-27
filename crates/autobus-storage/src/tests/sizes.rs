@@ -379,21 +379,57 @@ fn single(shard: u32, queue: QueueName) -> StoreOp {
 
 // The least that a record can take in a block, against the most that it can
 // take in the index: an epoch and a queue of its own for each.
+// A name for each shard, all of this length.
+fn names(shards: u32, len: usize) -> Vec<QueueName> {
+    let mut names = vec![None; shards as usize];
+    for n in 0.. {
+        let name = QueueName::new(&format!("{n:0len$}")).unwrap();
+        names[shard_of(&name, shards).0 as usize].get_or_insert(name);
+        if n % 256 == 0 && names.iter().all(Option::is_some) {
+            break;
+        }
+    }
+    names.into_iter().flatten().collect()
+}
+
+// A head has a limit, and so have the epochs of a block.
+#[test]
+fn a_flush_with_very_many_epochs_makes_several_blocks() {
+    const SHARDS: u32 = 900;
+    let cfg = Config {
+        shards: SHARDS,
+        segment_bytes: 1 << 19,
+        partition_bytes: 1 << 20,
+        index_bytes: 1 << 21,
+        buffer_bytes: 1 << 20,
+        ..config()
+    };
+    let d = Memory::default();
+    let mut s = d.open(cfg.clone()).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+    for (shard, name) in names(SHARDS, 5).into_iter().enumerate() {
+        call(&mut s, single(shard as u32, name)).unwrap();
+    }
+    call(&mut s, StoreOp::Flush).unwrap();
+    drop(s);
+    let blocks = damage::written(&d);
+    let epochs = |of: &damage::Written| {
+        of.keys
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    };
+    let epochs: Vec<_> = blocks.iter().map(epochs).collect();
+    assert_eq!(epochs, [400, 400, 100]);
+    let s = d.open(cfg).unwrap();
+    assert_eq!(s.startup().epochs.len(), SHARDS as usize);
+    assert!(s.startup().epochs.iter().all(|of| of.durable == off(1)));
+}
+
 #[test]
 fn a_file_ends_before_its_index_is_larger_than_it_may_be() {
     const SHARDS: u32 = 384;
-    let names = |len: usize| {
-        let mut names = vec![None; SHARDS as usize];
-        for n in 0.. {
-            let name = QueueName::new(&format!("{n:0len$}")).unwrap();
-            names[shard_of(&name, SHARDS).0 as usize].get_or_insert(name);
-            if n % 256 == 0 && names.iter().all(Option::is_some) {
-                break;
-            }
-        }
-        names.into_iter().flatten().collect::<Vec<_>>()
-    };
-    let names = [4, 40, 255].map(names);
+    let names = [4, 40, 255].map(|len| names(SHARDS, len));
     // How many pages a segment and an index can have.
     let sizes = [(1, 7), (1, 12), (1, 17)].into_iter();
     let sizes = sizes.chain((16..26).map(|limit| (4, limit)));

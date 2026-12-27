@@ -1,7 +1,7 @@
 //! Payload allocation, sequential writes and restart verification.
 
 use crate::index::{self, Index, Pointer, extend};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, OnceLock};
 
@@ -321,10 +321,15 @@ impl Partitions {
                 required_slot: *required_slot,
             });
         let mut rest = &flush.batch.records[..];
+        let is_crowded = flush.commits.len() > block::MAX_EPOCHS;
         while !rest.is_empty() {
             let mut size = block::ENVELOPE;
             let mut count = 0;
-            for (_, r) in rest {
+            let mut epochs = BTreeSet::new();
+            for (key, r) in rest {
+                if is_crowded && epochs.insert(*key) && epochs.len() > block::MAX_EPOCHS {
+                    break;
+                }
                 // Already-held records were removed from a copy. A
                 // logical gap starts a new physical block.
                 if stamp.is_some()
@@ -765,9 +770,13 @@ fn head(
         return Ok(Err(Trouble::Unreadable));
     };
     let Some(len) = block::header_len(&page) else {
-        return Ok(Err(Trouble::NoHeader));
+        return Ok(Err(match block::is_named(&page) {
+            true => Trouble::BrokenHeader,
+            false => Trouble::NoHeader,
+        }));
     };
-    if len > crate::MAX_BLOCK {
+    // Between two blocks can be anything, also what looks like a head.
+    if !block::says(&page, part, offset) {
         return Ok(Err(Trouble::BrokenHeader));
     }
     let pages = len.next_multiple_of(alignment);

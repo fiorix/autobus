@@ -555,6 +555,23 @@ fn an_index_that_points_to_the_wrong_place_is_no_damage() {
         }
     });
     assert_eq!(laid.answers(), good);
+    // One of the runs in the place of another that has as many records.
+    let runs = encoded(address(), None).listed;
+    let runs: Vec<_> = runs.iter().enumerate().collect();
+    let runs = runs.into_iter().filter(|(_, of)| own(of) && of.1.is_none());
+    let runs: Vec<_> = runs.map(|(at, of)| (at, of.2)).collect();
+    let mut like = 0;
+    for ((at, one), (_, other)) in runs
+        .iter()
+        .flat_map(|one| runs.iter().map(move |of| (one, of)))
+    {
+        if one != other && one.records == other.records {
+            like += 1;
+            let laid = Laid::new(None, |listed| listed[*at].2 = *other);
+            assert_eq!(laid.answers(), good);
+        }
+    }
+    assert!(like > 0);
     // Without one of the runs, or all of them.
     let runs = |of: &Entry| own(of) && of.1.is_none();
     let count = encoded(address(), None).listed;
@@ -682,6 +699,134 @@ fn a_block_is_cut_into_runs_and_chunks_of_a_limited_size() {
         }
     }
     assert!(large > 20, "{large}");
+}
+
+// The block with another head, which has the right CRC.
+fn with_head(whole: &block::Encoded, change: impl FnOnce(&mut block::Header)) -> Vec<u8> {
+    use autobus_core::codec::Encode;
+    let head = block::header_len(&whole.bytes).unwrap();
+    let mut header = whole.header.clone();
+    change(&mut header);
+    let body = header.to_bytes();
+    let mut bytes = whole.bytes[..8].to_vec();
+    (body.len() as u32).encode(&mut bytes);
+    crc32c::crc32c_append(crc32c::crc32c(&bytes), &body).encode(&mut bytes);
+    bytes.extend(body);
+    bytes.extend_from_slice(&whole.bytes[head..]);
+    bytes.resize(whole.bytes.len(), 0);
+    bytes
+}
+
+// Whoever has a head goes by it before anything else is read, so it cannot say
+// that there is more than fits into the block.
+#[test]
+fn a_head_that_does_not_fit_its_block_is_none() {
+    let whole = encoded(address(), None);
+    let left = |header: &block::Header| {
+        let parts = header.epochs.values().map(|own| own.len).sum::<u32>();
+        let head = block::header_len(&whole.bytes).unwrap() as u32;
+        header.address.len - head - parts - header.summary_len
+    };
+    type Change<'a> = &'a dyn Fn(&mut block::Header);
+    let last =
+        |header: &mut block::Header, len| header.epochs.values_mut().last().unwrap().len += len;
+    let changes: [(&str, Change, bool); 8] = [
+        ("nothing", &|_| {}, true),
+        ("an epoch to the end", &|head| last(head, left(head)), true),
+        (
+            "an epoch and a byte",
+            &|head| last(head, left(head) + 1),
+            false,
+        ),
+        (
+            "a huge epoch",
+            &|head| last(head, u32::MAX - 100_000),
+            false,
+        ),
+        (
+            "a summary to the end",
+            &|head| head.summary_len += left(head),
+            true,
+        ),
+        (
+            "a summary and a byte",
+            &|head| head.summary_len += left(head) + 1,
+            false,
+        ),
+        ("a huge summary", &|head| head.summary_len = u32::MAX, false),
+        ("no epoch", &|head| head.epochs.clear(), false),
+    ];
+    for (what, change, fits) in changes {
+        let bytes = with_head(&whole, change);
+        assert_eq!(block::parse_header(&bytes).is_some(), fits, "{what}");
+        assert_eq!(decode(&bytes, whole.header.address).is_ok(), fits, "{what}");
+        let laid = Laid::new(None, |_| {});
+        laid.write(&bytes);
+        // The search goes by the head as well, and says the same.
+        let found = checks::look(&laid.d, &laid.block, 4_096);
+        let all = found.is_some_and(|of| of.bad.is_none());
+        assert_eq!(all, !fits, "{what}");
+    }
+    // Nobody reads on where the length alone is too much.
+    let mut bytes = whole.bytes.clone();
+    for (len, is_one) in [
+        ((4 << 20) - 16, true),
+        ((4 << 20) - 15, false),
+        (u32::MAX, false),
+    ] {
+        bytes[8..12].copy_from_slice(&len.to_le_bytes());
+        assert_eq!(block::header_len(&bytes).is_some(), is_one);
+    }
+}
+
+// The runs are read one after the other, and by their places alone.
+#[test]
+fn a_list_has_its_runs_in_order_and_nothing_empty() {
+    let whole = encoded(address(), None);
+    let head = block::header_len(&whole.bytes).unwrap();
+    let (_, start, own) = whole.header.stretches(head).nth(1).unwrap();
+    let runs = own.runs(&whole.bytes[start..]).unwrap();
+    assert!(runs.len() > 2 && runs[0].len() > 1);
+    let nothing = block::Chunk {
+        len: block::FRAME as u32,
+        offsets: Vec::new(),
+    };
+    type Change<'a> = &'a dyn Fn(&mut block::Runs);
+    let changes: [(&str, Change); 11] = [
+        ("nothing", &|_| {}),
+        ("no run", &|runs| runs.clear()),
+        ("an empty run", &|runs| runs.push(Vec::new())),
+        ("an empty run first", &|runs| runs.insert(0, Vec::new())),
+        ("an empty chunk", &|runs| {
+            runs[0][0].len -= nothing.len;
+            runs[0].push(nothing.clone());
+        }),
+        ("a chunk with no room", &|runs| {
+            runs[0][1].len += runs[0][0].len - 7;
+            runs[0][0].len = 7;
+        }),
+        ("runs in another order", &|runs| runs.swap(0, 1)),
+        ("a chunk in the next run", &|runs| {
+            let chunk = runs[0].remove(0);
+            runs[1].push(chunk);
+        }),
+        ("a run twice", &|runs| runs[1] = runs[0].clone()),
+        ("less than the head has", &|runs| runs[0][0].len -= 1),
+        ("more than the head has", &|runs| runs[0][0].len += 1),
+    ];
+    for (at, (what, change)) in changes.into_iter().enumerate() {
+        let mut runs = runs.clone();
+        change(&mut runs);
+        let mut list = Vec::new();
+        block::put_runs(&runs, own.span.first(), &mut list);
+        let own = block::Own {
+            len: own.len - own.list + list.len() as u32,
+            list: list.len() as u32,
+            crc: crc32c::crc32c(&list),
+            ..own.clone()
+        };
+        assert_eq!(own.runs(&list).is_some(), at == 0, "{what}");
+    }
 }
 
 // A damaged list costs all offsets that the head has for it, so that cannot be

@@ -31,6 +31,14 @@ pub(crate) const COPY_MAGIC: [u8; 8] = *b"ABCOPY04";
 const CRC: usize = 12;
 const PREFIX: usize = 16;
 
+/// How long a head can be, in this version and in all others. Its length is
+/// read before its CRC, and nobody reads more than this to find it wrong.
+pub(crate) const MAX_HEAD: usize = 4 << 20;
+
+/// How many epochs a block can have, so that its head is never longer.
+pub(crate) const MAX_EPOCHS: usize = if cfg!(test) { 400 } else { 1 << 16 };
+const _: () = assert!(ENVELOPE + MAX_EPOCHS * (24 + 3 * 6 + 2 * 5 + 4) <= MAX_HEAD);
+
 // About how much of an epoch is in one run, and of a queue in one chunk. Who
 // reads the epoch takes whole runs, and who reads a queue whole chunks. With
 // shorter runs a queue would be in more pieces than its reader has pages.
@@ -105,30 +113,47 @@ pub(crate) fn put_runs(runs: &Runs, first: Offset, out: &mut Vec<u8>) {
     }
 }
 
-fn take_runs(bytes: &[u8], first: Offset) -> Result<Runs, DecodeError> {
+// The runs have the offsets of `span` one after the other, and each has chunks
+// for all that lies in it. The chunks take `size` bytes together. Every count
+// that is wrong comes to the end of the bytes or of these soon.
+fn take_runs(bytes: &[u8], span: OffsetRange, size: u32) -> Result<Runs, DecodeError> {
+    let wrong = || DecodeError::InvalidValue("list of chunks");
     let mut reader = Reader::new(bytes);
     let reader = &mut reader;
-    // A count that is wrong comes to the end of the bytes soon.
     let mut runs = Vec::new();
+    let mut at = span.first().get();
+    let mut left = size;
     for _ in 0..take(reader)? {
         let mut run = Vec::new();
+        let mut all = Vec::new();
         for _ in 0..take(reader)? {
             let len = take_u32(reader)?;
             let mut offsets = Vec::new();
-            let mut next = first.get();
+            let mut next = span.first().get();
             for _ in 0..take(reader)? {
                 let from = next.saturating_add(take(reader)?);
                 let range = packed::range(from, take(reader)?)?;
                 next = range.last().get() + 1;
                 offsets.push(range);
             }
+            if (len as usize) < FRAME || offsets.is_empty() {
+                return Err(wrong());
+            }
+            left = left.checked_sub(len).ok_or_else(wrong)?;
+            all.extend_from_slice(&offsets);
             run.push(Chunk { len, offsets });
         }
+        let records = all.iter().map(OffsetRange::len);
+        let records = records.fold(0, u64::saturating_add);
+        if union(all) != [packed::range(at, records)?] {
+            return Err(wrong());
+        }
+        at += records;
         runs.push(run);
     }
-    match reader.remaining() {
-        0 => Ok(runs),
-        _ => Err(DecodeError::InvalidValue("list of chunks")),
+    match reader.remaining() == 0 && left == 0 && at == span.last().get() + 1 {
+        true => Ok(runs),
+        false => Err(wrong()),
     }
 }
 
@@ -142,7 +167,7 @@ pub(crate) struct Own {
     /// How long the list and the chunks are, and how much of it is the list.
     pub len: u32,
     pub list: u32,
-    crc: u32,
+    pub crc: u32,
 }
 
 impl Encode for Own {
@@ -186,16 +211,7 @@ impl Own {
         if crc32c(list) != self.crc {
             return None;
         }
-        let runs = take_runs(list, self.span.first()).ok()?;
-        let chunks = || runs.iter().flatten();
-        let len = chunks().map(|chunk| u64::from(chunk.len)).sum::<u64>();
-        let mut offsets = chunks().flat_map(|chunk| &chunk.offsets);
-        let records = offsets.try_fold(0u64, |n, range| n.checked_add(range.len()));
-        let offsets = chunks().flat_map(|chunk| chunk.offsets.iter().copied());
-        let fits = len == u64::from(self.len - self.list)
-            && records == Some(self.span.len())
-            && union(offsets.collect()) == [self.span];
-        fits.then_some(runs)
+        take_runs(list, self.span, self.len - self.list).ok()
     }
 
     /// Where the runs are, if the list begins at `at`.
@@ -573,15 +589,32 @@ pub(crate) fn encode(
     }
 }
 
+/// Whether this begins with the name of a format, of any version.
+pub(crate) fn is_named(data: &[u8]) -> bool {
+    data.first_chunk::<8>().is_some_and(|format| {
+        let (name, number) = format.split_at(6);
+        name.starts_with(b"AB")
+            && name.iter().all(u8::is_ascii_uppercase)
+            && number.iter().all(u8::is_ascii_digit)
+    })
+}
+
 /// How long the head of the block is that begins here, also if it is of a
-/// version that this one does not know. `None` if no block begins here.
+/// version that this one does not know. `None` if no block begins here, or if
+/// it is longer than any head.
 pub(crate) fn header_len(data: &[u8]) -> Option<usize> {
-    let (name, number) = data.first_chunk::<8>()?.split_at(6);
-    let is_format = name.starts_with(b"AB")
-        && name.iter().all(u8::is_ascii_uppercase)
-        && number.iter().all(u8::is_ascii_digit);
-    let len = data.get(8..CRC).filter(|_| is_format)?;
-    PREFIX.checked_add(u32::from_le_bytes(len.try_into().ok()?) as usize)
+    let len = data.get(8..CRC).filter(|_| is_named(data))?;
+    let len = PREFIX.checked_add(u32::from_le_bytes(len.try_into().ok()?) as usize);
+    len.filter(|len| *len <= MAX_HEAD)
+}
+
+/// Whether the head that begins here says that the block is in this place.
+/// Nobody has checked yet that it is whole.
+pub(crate) fn says(data: &[u8], part: u64, offset: u64) -> bool {
+    let address = data
+        .get(PREFIX..)
+        .map(|body| Address::decode(&mut Reader::new(body)));
+    address.is_some_and(|of| of.is_ok_and(|of| (of.part, of.offset) == (part, offset)))
 }
 
 // What follows the CRC in a head that is whole.
@@ -633,7 +666,11 @@ pub(crate) fn parse_header(data: &[u8]) -> Option<(Header, Option<Stamp>)> {
     {
         return None;
     }
-    Some((header, stamp))
+    // Whoever has the head goes by its lengths, so the block has room for them.
+    let parts = header.epochs.values().map(|own| u64::from(own.len));
+    let len = header_len(data)? as u64 + parts.sum::<u64>() + u64::from(header.summary_len);
+    let fits = len <= header.address.len.into() && !header.epochs.is_empty();
+    fits.then_some((header, stamp))
 }
 
 pub(crate) struct Decoded {
@@ -650,13 +687,9 @@ pub(crate) fn decode(data: &[u8], expected: Address) -> io::Result<Decoded> {
     if header.address != expected || expected.len as usize != data.len() {
         return Err(invalid("wrong block address or incomplete write"));
     }
-    if header.epochs.is_empty() {
-        return Err(invalid("missing block range"));
-    }
-    let part = |at: usize, len: u32| {
-        let bytes = data.get(at..at + len as usize);
-        bytes.ok_or_else(|| invalid("bad block length"))
-    };
+    // The lengths in the head fit into the block, and those in a list into what
+    // the head has for it.
+    let part = |at: usize, len: u32| &data[at..at + len as usize];
     let mut records = Vec::new();
     let mut bad = Bad::new();
     let mut listed = Listed::new();
@@ -664,7 +697,7 @@ pub(crate) fn decode(data: &[u8], expected: Address) -> io::Result<Decoded> {
     let mut count = 0;
     let mut end = header_len(data).expect("header length already checked");
     for (key, at, own) in header.stretches(end) {
-        let bytes = part(at, own.len)?;
+        let bytes = part(at, own.len);
         end = at + bytes.len();
         let Some(runs) = own.runs(bytes) else {
             bad.insert(key, vec![own.span]);
@@ -676,7 +709,7 @@ pub(crate) fn decode(data: &[u8], expected: Address) -> io::Result<Decoded> {
             let mut whole: Option<Place> = None;
             for chunk in run {
                 let from = at;
-                let bytes = part(from, chunk.len)?;
+                let bytes = part(from, chunk.len);
                 at += bytes.len();
                 let found = open_chunk(seed, key, bytes).filter(|(_, records)| {
                     let found = records.iter().map(|record| record.position().offset());
@@ -708,7 +741,12 @@ pub(crate) fn decode(data: &[u8], expected: Address) -> io::Result<Decoded> {
             listed.extend(whole.map(|place| (key, None, place)));
         }
     }
-    let summary = part(end, header.summary_len)?;
+    let summary = part(end, header.summary_len);
+    // Nobody reads a damaged block by the index, and what is left of a run is
+    // not a place.
+    if !bad.is_empty() {
+        listed.clear();
+    }
     // Never source an ID from the summary alone. The verified records
     // reconstruct the exact table, including its chunk references.
     let rebuilt = crc32c(summary) != header.summary_crc || ids.to_bytes() != summary;
