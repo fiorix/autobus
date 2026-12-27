@@ -294,18 +294,19 @@ fn a_disk_with_smaller_steps_than_the_blocks_reads_all_of_them() {
 
 /// Changes a head, and makes it whole again. This knows only what the heads of
 /// all versions have to have in common.
-pub(super) fn reseal(block: &mut [u8], change: impl FnOnce(&mut [u8])) {
+pub(super) fn reseal(store: [u8; 16], block: &mut [u8], change: impl FnOnce(&mut [u8])) {
     let len = u32::from_le_bytes(block[8..12].try_into().unwrap()) as usize;
     let head = &mut block[..16 + len];
     change(head);
-    let covered = [&head[..12], &head[16..]].concat();
+    // The ID of the store is in front of it.
+    let covered = [&store, &head[..12], &head[16..]].concat();
     head[12..16].copy_from_slice(&crc32c(&covered).to_le_bytes());
 }
 
 pub(super) fn rewrite(d: &Memory, path: &str, at: usize, change: impl FnOnce(&mut [u8])) {
     let before = d.bytes(path).unwrap();
     let mut after = before.clone();
-    reseal(&mut after[at..], change);
+    reseal([0; 16], &mut after[at..], change);
     for (at, (old, new)) in before.iter().zip(after).enumerate() {
         if *old != new {
             d.corrupt(path, at, old ^ new).unwrap();
@@ -471,6 +472,134 @@ fn a_whole_head_that_belongs_elsewhere_is_no_other_version() {
     }
 }
 
+// The same was written to two stores, and then somebody copied a file from the
+// one to the other.
+#[test]
+fn a_block_of_another_store_is_damage() {
+    let write = |id| {
+        let d = Memory::default();
+        d.set_id(id);
+        let mut s = running(&d);
+        call(&mut s, append(1, 3)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+        (d, s)
+    };
+    let (other, _) = write([1; 16]);
+    for is_running in [true, false] {
+        let (d, mut s) = write([2; 16]);
+        let (from, to) = (other.bytes(FILE).unwrap(), d.bytes(FILE).unwrap());
+        assert_eq!(from.len(), to.len());
+        for (at, (from, to)) in from.iter().zip(&to).enumerate() {
+            d.corrupt(FILE, at, from ^ to).unwrap();
+        }
+        let gone = [range(1, 3)];
+        if is_running {
+            let read = call(&mut s, StoreOp::Read(read(3)));
+            assert_eq!(read, Err(StoreError::Corrupt(gone[0])));
+        }
+        drop(s);
+        inspect::foretells(&d, config());
+        let s = d.open(config()).unwrap();
+        assert_eq!(s.startup().epochs[0].unavailable, gone);
+        drop(s);
+        // With the ID that belongs to it, it is what it was.
+        d.set_id([1; 16]);
+        let s = d.open(config()).unwrap();
+        assert_eq!(s.startup().epochs[0].durable, off(3));
+    }
+}
+
+// A client sends a payload that has a whole block in it, made for the very place
+// where it will be. If the head of the real block is damaged, the search for the
+// next one comes by there.
+#[test]
+fn a_payload_that_looks_like_a_block_is_none() {
+    let cfg = Config {
+        max_payload: 65_536,
+        buffer_bytes: 1 << 20,
+        segment_bytes: 1 << 18,
+        partition_bytes: 1 << 20,
+        index_bytes: 1 << 20,
+        ..config()
+    };
+    let key = member().key;
+    let record = |n, queue: &str, payload| {
+        Record::new(RecordFields {
+            position: Position::new(key.generation, key.epoch, off(n)).unwrap(),
+            queue: QueueName::new(queue).unwrap(),
+            timestamp_ms: 0,
+            headers: Bytes::new(),
+            payload: Bytes::from(payload),
+            msg_id: None,
+        })
+    };
+    let write = |payload| {
+        let d = Memory::default();
+        let mut s = d.open(cfg.clone()).unwrap();
+        call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+        let append = Append {
+            member: member(),
+            required_slot: Slot(12),
+            committed: off(0),
+            records: vec![record(1, "theirs", payload)],
+        };
+        call(&mut s, StoreOp::Append(append)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+        d
+    };
+    let plain = vec![9; 20_000];
+    let bytes = write(plain.clone()).bytes(FILE).unwrap();
+    let start = bytes.windows(8).position(|bytes| bytes == [9; 8]).unwrap();
+    let at = start.next_multiple_of(4_096);
+    // Only who knows the ID could do it.
+    for (id, passes) in [([1; 16], false), ([0; 16], true)] {
+        let address = block::Address {
+            part: 1,
+            seq: 1,
+            offset: at as u64,
+            len: 0,
+        };
+        let forged = [(key, record(2, "others", vec![8; 10]))];
+        let commits = [(key, off(0))].into();
+        let block = block::encode(
+            block::Home::of(id),
+            address,
+            0,
+            &forged,
+            &commits,
+            None,
+            4_096,
+        );
+        let mut payload = plain.clone();
+        payload[at - start..][..block.bytes.len()].copy_from_slice(&block.bytes);
+        let d = write(payload);
+        assert_eq!(
+            d.bytes(FILE).unwrap()[at..][..block.bytes.len()],
+            block.bytes
+        );
+        d.corrupt(FILE, 20, 1).unwrap();
+        let s = d.open(cfg.clone()).unwrap();
+        let epoch = &s.startup().epochs[0];
+        assert_eq!(epoch.unavailable, [range(1, 1)]);
+        assert_eq!(epoch.beyond.is_empty(), !passes);
+    }
+}
+
+// Whoever looks for a record in a file from outside finds it by this.
+#[test]
+fn the_crc_of_a_record_is_right_behind_its_payload() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    call(&mut s, append(1, 3)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    let bytes = d.bytes(FILE).unwrap();
+    for record in (1..=3).map(record) {
+        let wanted = [record.payload(), &record.crc().to_le_bytes()[..]].concat();
+        let found = bytes.windows(wanted.len()).filter(|bytes| *bytes == wanted);
+        assert_eq!(found.count(), 1);
+    }
+}
+
 #[test]
 fn a_store_that_runs_takes_a_block_of_another_version_for_no_damage() {
     let (d, mut s) = removal::two_files();
@@ -601,13 +730,26 @@ fn a_change_of_a_block_has_a_new_number() {
         decided_at: Slot(14),
         required_slot: Slot(15),
     };
-    let original = block::encode(address, 16, &records, &commits, None, 4096);
-    let copy = block::encode(address, 16, &records[..4], &commits, Some(stamp), 4096);
+    // Each byte of the ID counts.
+    let home = block::Home::of(std::array::from_fn(|n| n as u8 + 17));
+    let original = block::encode(home, address, 16, &records, &commits, None, 4096);
+    let copy = block::encode(
+        home,
+        address,
+        16,
+        &records[..4],
+        &commits,
+        Some(stamp),
+        4096,
+    );
     let sums = |block: &block::Encoded| {
         let bytes = &block.bytes;
         let head = block::header_len(bytes).unwrap();
-        let (_, chunk, of) = damage::chunks(bytes).remove(0);
-        let summary = damage::end(bytes);
+        let chunks = damage::chunks_in(home, bytes);
+        let [(_, chunk, of), .., (_, last, end)] = &chunks[..] else {
+            unreachable!()
+        };
+        let summary = last + end.len as usize;
         let end = summary + block.header.summary_len as usize;
         [
             &bytes[..head],
@@ -618,11 +760,11 @@ fn a_change_of_a_block_has_a_new_number() {
         .map(crc32c)
     };
     // The first epoch has two runs, and in the first of them two queues.
-    assert_eq!(damage::chunks(&original.bytes).len(), 4);
+    assert_eq!(damage::chunks_in(home, &original.bytes).len(), 4);
     assert_eq!(&original.bytes[..8], b"ABDATA03");
-    let expected = [0xbc08_b26a, 0x5a73_b738, 0x3967_35db, 0xae3a_e501];
+    let expected = [0x53f5_c9fc, 0x4234_bd5d, 0x3967_35db, 0x4aeb_269e];
     assert_eq!(sums(&original), expected);
     assert_eq!(&copy.bytes[..8], b"ABCOPY04");
-    let expected = [0xdbb0_3d66, 0x6af9_ec3d, 0xf3a3_6cd1, 0xba99_a0d9];
+    let expected = [0xee2c_cad6, 0xb3a6_d0af, 0xf3a3_6cd1, 0x7340_cac3];
     assert_eq!(sums(&copy), expected);
 }

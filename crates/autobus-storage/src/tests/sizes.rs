@@ -280,7 +280,7 @@ impl Indexed {
             len: 0,
         };
         let commits = records.iter().map(|(key, r)| (*key, r.position().offset()));
-        let new = block::encode(address, 0, records, &commits.collect(), None, 4_096);
+        let new = block::encode(home(), address, 0, records, &commits.collect(), None, 4_096);
         self.len += new.bytes.len();
         let cfg = Config {
             segment_bytes: 1 << 20,

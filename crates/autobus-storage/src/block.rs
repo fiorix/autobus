@@ -27,9 +27,32 @@ pub(crate) const COPY_MAGIC: [u8; 8] = *b"ABCOPY04";
 // Every version begins a block with the same four things: its format, the
 // length of the head, a CRC of all of the head but itself, and the address.
 // By them a version tells a block that it does not know from a damaged one.
-// The last of them is the first field of `Header`.
+// The last of them is the first field of `Header`. In every version the CRC
+// goes on from that of the ID of the store.
 const CRC: usize = 12;
 const PREFIX: usize = 16;
+
+/// The store that a block is of. The CRC of its head and those of its chunks go
+/// on from this, so neither a block that somebody copied over from another
+/// store is one here, nor a payload that looks like one.
+///
+/// The ID is in `store.id` and in `node.json`, and in no message to a client or
+/// to another node. It has to stay so: whoever knows it can send a payload that
+/// passes for a block. A CRC is no signature, so this does not keep out anybody
+/// who can read the files.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Home(u32);
+
+impl Home {
+    pub fn of(store: [u8; 16]) -> Self {
+        Self(crc32c(&store))
+    }
+
+    // The CRC of a head: all of it but the CRC itself.
+    fn head(self, prefix: &[u8], body: &[u8]) -> u32 {
+        crc32c_append(crc32c_append(self.0, prefix), body)
+    }
+}
 
 /// How long a head can be, in this version and in all others. Its length is
 /// read before its CRC, and nobody reads more than this to find it wrong.
@@ -328,12 +351,12 @@ pub(crate) fn charge(record: &Record) -> usize {
 
 /// The CRC of a chunk goes on from this. So a chunk that is whole is of the
 /// block that was meant, also if nobody has read the head of that.
-pub(crate) fn seed(address: Address, stamp: Option<Stamp>, key: EpochKey) -> u32 {
+pub(crate) fn seed(home: Home, address: Address, stamp: Option<Stamp>, key: EpochKey) -> u32 {
     let mut of = Vec::new();
     (address.part, address.seq, address.offset).encode(&mut of);
     stamp.encode(&mut of);
     key.encode(&mut of);
-    crc32c(&of)
+    crc32c_append(home.0, &of)
 }
 
 fn put_chunk(out: &mut Vec<u8>, seed: u32, queue: &QueueName, records: &[&Record]) {
@@ -479,6 +502,7 @@ fn ranges(records: &[&Record]) -> Vec<OffsetRange> {
 }
 
 pub(crate) fn encode(
+    home: Home,
     mut address: Address,
     estimate: u64,
     records: &[Keyed],
@@ -497,7 +521,7 @@ pub(crate) fn encode(
     let mut payload = Vec::new();
     let mut chunks = Vec::new();
     for (key, records) in of_epoch {
-        let seed = seed(address, stamp, key);
+        let seed = seed(home, address, stamp, key);
         let from = listed.len();
         let mut runs = Runs::new();
         for records in cut(&records, RUN) {
@@ -575,7 +599,7 @@ pub(crate) fn encode(
     let mut bytes = Vec::with_capacity(len);
     if stamp.is_some() { COPY_MAGIC } else { MAGIC }.encode(&mut bytes);
     (body.len() as u32).encode(&mut bytes);
-    crc32c_append(crc32c(&bytes), &body).encode(&mut bytes);
+    home.head(&bytes, &body).encode(&mut bytes);
     bytes.extend_from_slice(&body);
     bytes.extend_from_slice(&payload);
     bytes.extend_from_slice(&summary);
@@ -619,16 +643,17 @@ pub(crate) fn says(data: &[u8], part: u64, offset: u64) -> bool {
 }
 
 // What follows the CRC in a head that is whole.
-fn body(data: &[u8]) -> Option<&[u8]> {
+fn body(home: Home, data: &[u8]) -> Option<&[u8]> {
     let body = data.get(PREFIX..header_len(data)?)?;
-    let crc = crc32c_append(crc32c(&data[..CRC]), body);
+    let crc = home.head(&data[..CRC], body);
     (crc.to_le_bytes() == data[CRC..PREFIX]).then_some(body)
 }
 
 /// Refuses a block of another version. One that is damaged is not refused, and
-/// neither is one that belongs somewhere else: that can be what somebody sent.
-pub(crate) fn check_format(data: &[u8], part: u64, offset: u64) -> io::Result<()> {
-    let Some(body) = body(data).filter(|_| data[..8] != MAGIC && data[..8] != COPY_MAGIC) else {
+/// neither is one that belongs somewhere else.
+pub(crate) fn check_format(home: Home, data: &[u8], part: u64, offset: u64) -> io::Result<()> {
+    let is_other = |_: &&[u8]| data[..8] != MAGIC && data[..8] != COPY_MAGIC;
+    let Some(body) = body(home, data).filter(is_other) else {
         return Ok(());
     };
     let address = Address::decode(&mut Reader::new(body));
@@ -646,12 +671,12 @@ pub(crate) fn check_format(data: &[u8], part: u64, offset: u64) -> io::Result<()
     )))
 }
 
-pub(crate) fn header(data: &[u8]) -> Option<Header> {
-    parse_header(data).map(|(header, _)| header)
+pub(crate) fn header(home: Home, data: &[u8]) -> Option<Header> {
+    parse_header(home, data).map(|(header, _)| header)
 }
 
-pub(crate) fn parse_header(data: &[u8]) -> Option<(Header, Option<Stamp>)> {
-    let mut reader = Reader::new(body(data)?);
+pub(crate) fn parse_header(home: Home, data: &[u8]) -> Option<(Header, Option<Stamp>)> {
+    let mut reader = Reader::new(body(home, data)?);
     let is_copy = data[..8] == COPY_MAGIC;
     if !is_copy && data[..8] != MAGIC {
         return None;
@@ -683,8 +708,8 @@ pub(crate) struct Decoded {
     pub rebuilt: bool,
 }
 
-pub(crate) fn decode(data: &[u8], expected: Address) -> io::Result<Decoded> {
-    let (header, stamp) = parse_header(data).ok_or_else(|| invalid("bad block header"))?;
+pub(crate) fn decode(home: Home, data: &[u8], expected: Address) -> io::Result<Decoded> {
+    let (header, stamp) = parse_header(home, data).ok_or_else(|| invalid("bad block header"))?;
     if header.address != expected || expected.len as usize != data.len() {
         return Err(invalid("wrong block address or incomplete write"));
     }
@@ -704,7 +729,7 @@ pub(crate) fn decode(data: &[u8], expected: Address) -> io::Result<Decoded> {
             bad.insert(key, vec![own.span]);
             continue;
         };
-        let seed = seed(expected, stamp, key);
+        let seed = seed(home, expected, stamp, key);
         let mut at = at + own.list as usize;
         for run in runs {
             let mut whole: Option<Place> = None;

@@ -21,6 +21,7 @@ use autobus_core::disk::{DiskCalls, StoreWork};
 use autobus_core::id::NodeId;
 use crc32c::crc32c;
 
+use crate::block::Home;
 use crate::inspect::{Look, Report, inspect};
 use crate::io::{
     AlignedBuf, Backend, Device, Directories, PAGE, Reads, Role, Transfer, context, invalid,
@@ -309,7 +310,7 @@ impl ReadLock {
         let path = self.pair.data.join("store.id");
         let align = alignment(&File::open(&path).at("open", &path)?)?;
         let shared = self.pair.on_one_disk()?;
-        let mut files = Files::new(self.pair.clone(), align, shared, config);
+        let mut files = Files::new(self.pair.clone(), self.id, align, shared, config);
         files.only_read = true;
         let files = Arc::new(files);
         Ok(Linux { files, role: None })
@@ -394,7 +395,13 @@ impl StoreLock {
         if self.pair.running.swap(true, Ordering::AcqRel) {
             return Err(Error::other("store already running"));
         }
-        Ok(Files::new(self.pair.clone(), align, shared, config))
+        Ok(Files::new(
+            self.pair.clone(),
+            self.id,
+            align,
+            shared,
+            config,
+        ))
     }
 
     pub(crate) fn device(&self, config: Config) -> io::Result<Device> {
@@ -445,6 +452,7 @@ struct Linux {
 
 struct Files {
     pair: Arc<Pair>,
+    home: Home,
     align: usize,
     config: Config,
     shared: bool,
@@ -461,9 +469,10 @@ struct Files {
     syncs: Mutex<Syncs>,
 }
 impl Files {
-    fn new(pair: Arc<Pair>, align: usize, shared: bool, config: Config) -> Self {
+    fn new(pair: Arc<Pair>, id: [u8; 16], align: usize, shared: bool, config: Config) -> Self {
         Self {
             pair,
+            home: Home::of(id),
             align,
             config,
             shared,
@@ -707,6 +716,9 @@ fn retry_interrupted<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> 
 }
 
 impl Reads for Linux {
+    fn home(&self) -> Home {
+        self.files.home
+    }
     fn alignment(&self) -> usize {
         self.files.align
     }
@@ -1029,6 +1041,7 @@ mod tests {
         let shared = false;
         let files = Arc::new(Files::new(
             lock.pair.clone(),
+            lock.id,
             PAGE,
             shared,
             Config::default(),

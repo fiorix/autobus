@@ -9,6 +9,7 @@ use std::task::{Context, Poll, Waker};
 
 use autobus_core::disk::StoreWork;
 
+use crate::block::Home;
 use crate::numbers::Syncs;
 
 pub(crate) const PAGE: usize = 4096;
@@ -64,6 +65,8 @@ pub(crate) type Transfer = (AlignedBuf, io::Result<usize>);
 
 /// What changes nothing on the disks. Whoever has only this cannot write.
 pub(crate) trait Reads: Send + Sync {
+    /// The store that these files are of.
+    fn home(&self) -> Home;
     fn alignment(&self) -> usize;
     fn partitions(&self) -> io::Result<Vec<u64>>;
     fn len(&self, path: &str) -> io::Result<u64>;

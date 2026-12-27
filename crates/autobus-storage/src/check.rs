@@ -14,7 +14,7 @@ use autobus_core::id::EpochKey;
 use autobus_core::time::MonoTime;
 use crc32c::crc32c_append;
 
-use crate::block::{self, Bad, Chunk, Own, in_order};
+use crate::block::{self, Bad, Chunk, Home, Own, in_order};
 use crate::io::{Device, ReadSlot, step};
 use crate::partition::{Block, data_path};
 use crate::read::{Broken, damage};
@@ -290,12 +290,14 @@ impl Check {
         }
         let offset = addr.offset + self.read as u64;
         let is_known = match slot.probe(d, &data_path(addr.part), offset, len) {
-            Ok(bytes) => bytes.is_some_and(|bytes| self.take(bytes).is_some()),
+            Ok(bytes) => bytes.is_some_and(|bytes| self.take(d.home(), bytes).is_some()),
             Err(e) => return (Checked::Failed(e), 0),
         };
         // What another version wrote is not damaged. The head is still there if
         // nothing could be made of it.
-        if !is_known && let Err(e) = block::check_format(&self.head, addr.part, addr.offset) {
+        if !is_known
+            && let Err(e) = block::check_format(d.home(), &self.head, addr.part, addr.offset)
+        {
             return (Checked::Failed(e), 0);
         }
         if is_known && self.read < addr.len as usize {
@@ -324,7 +326,7 @@ impl Check {
     // out of the block, by the same rules as `block::decode`. That also looks
     // into the chunks, but whoever wrote them is to blame if one is whole and
     // makes no sense, and a start tells of it.
-    fn take(&mut self, bytes: &[u8]) -> Option<()> {
+    fn take(&mut self, home: Home, bytes: &[u8]) -> Option<()> {
         let all = self.block.addr.len as usize;
         self.read += bytes.len();
         let is_last = self.read == all;
@@ -335,7 +337,7 @@ impl Check {
             if self.head.len() < len {
                 return (!is_last).then_some(());
             }
-            let (header, stamp) = block::parse_header(&self.head)?;
+            let (header, stamp) = block::parse_header(home, &self.head)?;
             if header.address != self.block.addr || stamp != self.block.stamp {
                 return None;
             }
@@ -358,7 +360,7 @@ impl Check {
                 && !held.is_empty()
                 && self.held.len() == block::FRAME
             {
-                let seed = block::seed(self.block.addr, self.block.stamp, *key);
+                let seed = block::seed(home, self.block.addr, self.block.stamp, *key);
                 self.crc = crc32c_append(seed, &self.held[..4]);
             }
             self.crc = crc32c_append(self.crc, own);

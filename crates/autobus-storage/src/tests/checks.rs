@@ -103,7 +103,7 @@ fn a_block_that_is_read_in_pieces_has_the_same_damage_as_a_whole_one() {
             offset: 4096,
             len: 0,
         };
-        let new = block::encode(address, 0, &records, &commits, None, 4096);
+        let new = block::encode(home(), address, 0, &records, &commits, None, 4096);
         let len = new.bytes.len();
         assert!(len > 32_000);
         let mut buf = AlignedBuf::new(len, 4096).unwrap();

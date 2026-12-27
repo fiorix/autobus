@@ -29,7 +29,11 @@ impl Written {
 
 /// The chunks of the block that begins here, and where each of them is.
 pub(super) fn chunks(data: &[u8]) -> Vec<(EpochKey, usize, block::Chunk)> {
-    let header = block::header(data).unwrap();
+    chunks_in(home(), data)
+}
+
+pub(super) fn chunks_in(home: block::Home, data: &[u8]) -> Vec<(EpochKey, usize, block::Chunk)> {
+    let header = block::header(home, data).unwrap();
     let mut chunks = Vec::new();
     for (key, at, own) in header.stretches(block::header_len(data).unwrap()) {
         let mut at = at + own.list as usize;
@@ -61,7 +65,7 @@ pub(super) fn written(d: &Memory) -> Vec<Written> {
         while at < bytes.len() {
             // Blocks begin at sectors. One can be damaged, cut off, or not used
             // yet.
-            let header = block::header(&bytes[at..]);
+            let header = block::header(home(), &bytes[at..]);
             let whole = |of: &block::Header| of.address.len as usize <= bytes.len() - at;
             let Some(header) = header.filter(whole) else {
                 at += 4096;

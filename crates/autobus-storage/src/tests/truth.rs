@@ -111,8 +111,8 @@ impl Rig {
         let mut good: BTreeMap<EpochKey, BTreeSet<u64>> = BTreeMap::new();
         for of in written(&self.d) {
             let bytes = &self.d.bytes(&of.path).unwrap()[of.at..][..of.len];
-            let address = block::header(bytes).unwrap().address;
-            let Ok(decoded) = block::decode(bytes, address) else {
+            let address = block::header(home(), bytes).unwrap().address;
+            let Ok(decoded) = block::decode(home(), bytes, address) else {
                 continue;
             };
             for (key, record) in decoded.records {
@@ -677,7 +677,7 @@ impl Rig {
         let first = 1 + self.dice.roll(durable);
         let through = durable.min(first + self.dice.roll(6));
         let before = self.good(key);
-        let address = block::header(&bytes[last.at..]).unwrap().address;
+        let address = block::header(home(), &bytes[last.at..]).unwrap().address;
         let address = block::Address {
             seq: address.seq + 1,
             offset: end as u64,
@@ -688,7 +688,7 @@ impl Rig {
             .map(|n| (key, record_of(key, n)))
             .collect();
         let commits = [(key, off(0))].into();
-        let new = block::encode(address, 0, &records, &commits, None, 4096);
+        let new = block::encode(home(), address, 0, &records, &commits, None, 4096);
         let mut buf = AlignedBuf::new(new.bytes.len(), 4096).unwrap();
         buf.copy_from_slice(&new.bytes);
         self.d.write_at(&last.path, end as u64, buf).1.unwrap();
@@ -898,7 +898,7 @@ fn copy(first: u64, last: u64) -> StoreOp {
 fn write_behind(d: &Memory, first: u64, last: u64) {
     let of = written(d).pop().unwrap();
     let bytes = d.bytes(&of.path).unwrap();
-    let address = block::header(&bytes[of.at..]).unwrap().address;
+    let address = block::header(home(), &bytes[of.at..]).unwrap().address;
     let address = block::Address {
         seq: address.seq + 1,
         offset: (of.at + of.len) as u64,
@@ -907,7 +907,7 @@ fn write_behind(d: &Memory, first: u64, last: u64) {
     };
     let records: Vec<_> = (first..=last).map(|n| (member().key, record(n))).collect();
     let commits = [(member().key, off(0))].into();
-    let new = block::encode(address, 0, &records, &commits, None, 4096);
+    let new = block::encode(home(), address, 0, &records, &commits, None, 4096);
     let mut buf = AlignedBuf::new(new.bytes.len(), 4096).unwrap();
     buf.copy_from_slice(&new.bytes);
     d.write_at(&of.path, address.offset, buf).1.unwrap();

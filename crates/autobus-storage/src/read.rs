@@ -9,7 +9,7 @@ use autobus_core::range::{OffsetRange, intersect};
 use autobus_core::record::Record;
 use autobus_core::store::{IdHit, ReadItems, ReadOp, ReadPage, Select, StoreError};
 
-use crate::block::{self, Address, Bad, Decoded, Place};
+use crate::block::{self, Address, Bad, Decoded, Home, Place};
 use crate::blocks::Part;
 use crate::index::{Lookup, Told};
 use crate::io::{Device, ReadSlot, step};
@@ -326,9 +326,9 @@ pub(crate) fn empty(op: &ReadOp) -> ReadPage {
 
 /// Passes on what was read of a block, unless another version wrote it. That
 /// is no damage, and nobody may make up for it as if it were.
-pub(crate) fn known(bytes: Option<&[u8]>, at: Address) -> io::Result<Option<&[u8]>> {
+fn known(home: Home, bytes: Option<&[u8]>, at: Address) -> io::Result<Option<&[u8]>> {
     if let Some(bytes) = bytes {
-        block::check_format(bytes, at.part, at.offset)?;
+        block::check_format(home, bytes, at.part, at.offset)?;
     }
     Ok(bytes)
 }
@@ -367,17 +367,19 @@ async fn look(d: &Device, slot: &mut ReadSlot, block: &Block) -> io::Result<Opti
     // start, and never make another.
     let bytes = slot
         .probe(d, &path, addr.offset, addr.len as usize)
-        .and_then(|bytes| known(bytes, addr))
+        .and_then(|bytes| known(d.home(), bytes, addr))
         .inspect_err(|e| eprintln!("{e}"))?;
-    Ok(match bytes.map(|bytes| block::decode(bytes, addr)) {
-        Some(Ok(decoded)) if decoded.stamp == block.stamp => Some(decoded),
-        Some(other) => {
-            let why = other.map_or_else(|e| e.to_string(), |_| "another stamp".into());
-            eprintln!("decode {path} at {}: {why}", addr.offset);
-            None
-        }
-        None => None,
-    })
+    Ok(
+        match bytes.map(|bytes| block::decode(d.home(), bytes, addr)) {
+            Some(Ok(decoded)) if decoded.stamp == block.stamp => Some(decoded),
+            Some(other) => {
+                let why = other.map_or_else(|e| e.to_string(), |_| "another stamp".into());
+                eprintln!("decode {path} at {}: {why}", addr.offset);
+                None
+            }
+            None => None,
+        },
+    )
 }
 
 // The most that is read at once, unless one record is larger. What lies
@@ -418,6 +420,7 @@ impl Parts<'_> {
     // Where the runs of an epoch are by the head of the block, and the list
     // that the epoch has there.
     async fn runs(&mut self, block: &Block, key: EpochKey) -> io::Result<Option<Vec<Place>>> {
+        let home = self.d.home();
         let all = block.addr.len as usize;
         let mut len = HEAD.min(all);
         loop {
@@ -426,7 +429,7 @@ impl Parts<'_> {
                 return Ok(None);
             };
             if head <= len {
-                let header = bytes.and_then(block::parse_header);
+                let header = bytes.and_then(|bytes| block::parse_header(home, bytes));
                 let is_it = |(header, stamp): &(block::Header, _)| {
                     header.address == block.addr && *stamp == block.stamp
                 };
@@ -458,8 +461,8 @@ impl Parts<'_> {
         let start = places[0].at as usize;
         let ends = places.iter().map(|of| of.at as usize + of.len as usize);
         let end = ends.max().expect("there is a place");
+        let seed = block::seed(self.d.home(), block.addr, block.stamp, key);
         let bytes = self.bytes(block, start, end - start).await?;
-        let seed = block::seed(block.addr, block.stamp, key);
         Ok(bytes.and_then(|bytes| {
             let mut records = Vec::new();
             for place in places {

@@ -365,6 +365,7 @@ impl Partitions {
                 len: 0,
             };
             let block = block::encode(
+                d.home(),
                 addr,
                 flush.estimate,
                 records,
@@ -431,7 +432,7 @@ impl Partitions {
                 let path = data_path(addr.part);
                 step().await;
                 let bytes = d.read(&path, addr.offset, addr.len as usize)?;
-                let decoded = block::decode(&bytes, addr)
+                let decoded = block::decode(d.home(), &bytes, addr)
                     .map_err(|e| crate::io::context("verify copy", &path, e))?;
                 if decoded.stamp != stamp
                     || !decoded.bad.is_empty()
@@ -807,8 +808,8 @@ fn head(
             None => return Ok(Err(Trouble::Unreadable)),
         };
     }
-    block::check_format(&page, part, offset)?;
-    let head = block::header(&page).filter(|of| placed(&of.address, part, offset));
+    block::check_format(d.home(), &page, part, offset)?;
+    let head = block::header(d.home(), &page).filter(|of| placed(&of.address, part, offset));
     if let Some(head) = &head {
         check_steps(d, part, head.address.len.into())?;
     }
@@ -835,7 +836,7 @@ pub(crate) fn heads(d: &dyn Reads, state: &State) -> io::Result<BTreeMap<u64, He
 fn whole(d: &dyn Reads, addr: Address) -> io::Result<Option<io::Result<Decoded>>> {
     let look = || {
         let data = d.probe(&data_path(addr.part), addr.offset, addr.len as usize)?;
-        io::Result::Ok(data.map(|data| block::decode(&data, addr)))
+        io::Result::Ok(data.map(|data| block::decode(d.home(), &data, addr)))
     };
     match look()? {
         Some(Ok(decoded)) if decoded.bad.is_empty() => Ok(Some(Ok(decoded))),

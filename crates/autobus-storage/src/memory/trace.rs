@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{Fault, Memory};
 #[cfg(test)]
+use crate::block::Home;
 use crate::inspect::{Look, Report, inspect};
 use crate::io::{AlignedBuf, Backend, Device, Reads, Transfer};
 use crate::journal::{self, Entry};
@@ -345,6 +346,9 @@ impl Traced {
 }
 
 impl Reads for Traced {
+    fn home(&self) -> Home {
+        self.disk.home()
+    }
     fn alignment(&self) -> usize {
         self.disk.alignment()
     }

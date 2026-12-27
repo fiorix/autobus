@@ -304,7 +304,7 @@ struct Harm {
 fn whoever_reads_what_is_damaged_says_so_and_nobody_else() {
     let (d, ..) = one_block(50, true);
     let bytes = d.bytes(FILE).unwrap();
-    let header = block::header(&bytes).unwrap();
+    let header = block::header(home(), &bytes).unwrap();
     let chunks = damage::chunks(&bytes);
     let own = chunks.iter().filter(|(key, ..)| *key == member_of(1).key);
     let own = own.map(|(_, at, of)| (at + 20, of.offsets[0].first().get()));
@@ -420,7 +420,7 @@ fn encoded(address: Address, stamp: Option<Stamp>) -> block::Encoded {
         .map(|(shard, n)| (member_of(shard).key, record_of(shard, n, 50)))
         .collect();
     let commits = records.iter().map(|(key, _)| (*key, off(0))).collect();
-    encode(address, 0, &records, &commits, stamp, 4_096)
+    encode(home(), address, 0, &records, &commits, stamp, 4_096)
 }
 
 impl Laid {
@@ -663,8 +663,8 @@ fn a_block_is_cut_into_runs_and_chunks_of_a_limited_size() {
             }
         }
         let commits = records.iter().map(|(key, _)| (*key, off(5))).collect();
-        let new = encode(address(), 9, &records, &commits, None, 4_096);
-        let found = decode(&new.bytes, new.header.address).unwrap();
+        let new = encode(home(), address(), 9, &records, &commits, None, 4_096);
+        let found = decode(home(), &new.bytes, new.header.address).unwrap();
         assert_eq!(found.records, records);
         assert_eq!(found.listed, new.listed);
         assert!(found.bad.is_empty() && !found.rebuilt);
@@ -710,7 +710,7 @@ fn with_head(whole: &block::Encoded, change: impl FnOnce(&mut block::Header)) ->
     let body = header.to_bytes();
     let mut bytes = whole.bytes[..8].to_vec();
     (body.len() as u32).encode(&mut bytes);
-    crc32c::crc32c_append(crc32c::crc32c(&bytes), &body).encode(&mut bytes);
+    crc32c::crc32c(&[&[0; 16], &bytes[..], &body].concat()).encode(&mut bytes);
     bytes.extend(body);
     bytes.extend_from_slice(&whole.bytes[head..]);
     bytes.resize(whole.bytes.len(), 0);
@@ -758,8 +758,16 @@ fn a_head_that_does_not_fit_its_block_is_none() {
     ];
     for (what, change, fits) in changes {
         let bytes = with_head(&whole, change);
-        assert_eq!(block::parse_header(&bytes).is_some(), fits, "{what}");
-        assert_eq!(decode(&bytes, whole.header.address).is_ok(), fits, "{what}");
+        assert_eq!(
+            block::parse_header(home(), &bytes).is_some(),
+            fits,
+            "{what}"
+        );
+        assert_eq!(
+            decode(home(), &bytes, whole.header.address).is_ok(),
+            fits,
+            "{what}"
+        );
         let laid = Laid::new(None, |_| {});
         laid.write(&bytes);
         // The search goes by the head as well, and says the same.
@@ -880,7 +888,7 @@ fn a_block_that_is_too_far_ahead_is_none() {
                 len: 0,
             };
             let commits = BTreeMap::from([(key, off(0))]);
-            let new = encode(address, 0, &[record], &commits, None, 4_096);
+            let new = encode(home(), address, 0, &[record], &commits, None, 4_096);
             let mut buf = AlignedBuf::new(new.bytes.len(), 4_096).unwrap();
             buf.copy_from_slice(&new.bytes);
             d.write_at(FILE, offset, buf).1.unwrap();
@@ -981,7 +989,7 @@ fn a_list_that_says_anything_loses_nothing_without_a_word() {
         let is_sealed = turn % 8 < 6;
         if is_sealed {
             let crc = crc32c::crc32c(&bytes[start..end]).to_le_bytes();
-            format::reseal(&mut bytes, |head| {
+            format::reseal([0; 16], &mut bytes, |head| {
                 head[crc_at..crc_at + 4].copy_from_slice(&crc);
             });
         }
@@ -989,7 +997,7 @@ fn a_list_that_says_anything_loses_nothing_without_a_word() {
             let at = end + dice.roll((own.len - own.list) as u64) as usize;
             bytes[at] ^= 1 << dice.roll(8);
         }
-        let found = decode(&bytes, expected).unwrap();
+        let found = decode(home(), &bytes, expected).unwrap();
         let here = found.records.iter();
         let here = here.map(|(key, record)| (*key, record.position().offset().get()));
         let here: Vec<_> = here.collect();
@@ -1034,10 +1042,9 @@ fn a_head_that_says_anything_is_read_or_refused() {
             let from = 60 + dice.roll(len as u64 - 60) as usize;
             bytes[from..len].fill_with(|| dice.roll(256) as u8);
         }
-        let crc = crc32c::crc32c(&bytes[..12]);
-        let crc = crc32c::crc32c_append(crc, &bytes[16..len]);
+        let crc = crc32c::crc32c(&[&[0; 16], &bytes[..12], &bytes[16..len]].concat());
         bytes[12..16].copy_from_slice(&crc.to_le_bytes());
-        match block::parse_header(&bytes) {
+        match block::parse_header(home(), &bytes) {
             Some((header, _)) => {
                 read += 1;
                 for (_, at, own) in header.stretches(len) {
@@ -1047,7 +1054,7 @@ fn a_head_that_says_anything_is_read_or_refused() {
                 // What the ranges say has to be what the chunks have.
                 let mut expected = header.address;
                 expected.len = bytes.len() as u32;
-                if let Ok(found) = decode(&bytes, expected) {
+                if let Ok(found) = decode(home(), &bytes, expected) {
                     for (key, own) in &found.header.epochs {
                         let here = found.records.iter().filter(|(of, _)| of == key).count();
                         let bad = found.bad.get(key).into_iter().flatten();
@@ -1068,7 +1075,7 @@ fn a_head_that_says_anything_is_read_or_refused() {
 fn a_chunk_that_says_anything_has_its_records_or_none() {
     let whole = encoded(address(), None);
     let (key, at, chunk) = damage::chunks(&whole.bytes).swap_remove(1);
-    let seed = block::seed(whole.header.address, None, key);
+    let seed = block::seed(home(), whole.header.address, None, key);
     let bytes = &whole.bytes[at..at + chunk.len as usize];
     // With the length and the CRC that belong to it.
     let open = |bytes: &[u8]| {

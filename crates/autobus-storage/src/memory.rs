@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Error, ErrorKind};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
+use crate::block::Home;
 use crate::inspect::{Look, Report, inspect};
 use crate::io::{AlignedBuf, Backend, PAGE, Reads, Transfer, invalid};
 
@@ -76,6 +77,8 @@ struct Image {
     // Not a byte is left, until a data file goes.
     filled: bool,
     capacity: Option<u64>,
+    // The ID of the store.
+    id: [u8; 16],
     // What it can be read in, if that is more than usual.
     steps: Option<usize>,
     headroom: Option<u64>,
@@ -198,6 +201,11 @@ impl Memory {
     pub fn make_room(&self) {
         self.image().filled = false;
     }
+    /// Makes this another store. A new image has an ID of zeros.
+    #[cfg(test)]
+    pub(crate) fn set_id(&self, id: [u8; 16]) {
+        self.image().id = id;
+    }
     /// Has the disk refuse reads in smaller steps than these.
     #[cfg(test)]
     pub(crate) fn set_steps(&self, bytes: usize) {
@@ -254,6 +262,9 @@ impl Memory {
 }
 
 impl Reads for Memory {
+    fn home(&self) -> Home {
+        Home::of(self.image().id)
+    }
     fn alignment(&self) -> usize {
         self.image().steps.unwrap_or(PAGE)
     }

@@ -27,6 +27,10 @@ fn config() -> Config {
         ..Config::default()
     }
 }
+// Of a store that has the ID of a new image.
+fn home() -> block::Home {
+    block::Home::of([0; 16])
+}
 fn off(n: u64) -> Offset {
     Offset::new(n).unwrap()
 }
@@ -1308,7 +1312,9 @@ mod ext4 {
         let last = data.join("log/p-00000002.data");
         let ours = fs::read(&last).unwrap();
         let mut bytes = ours.clone();
-        format::reseal(&mut bytes, |head| head[..8].copy_from_slice(b"ABDATA04"));
+        format::reseal(lock.store_id(), &mut bytes, |head| {
+            head[..8].copy_from_slice(b"ABDATA04")
+        });
         fs::write(&last, bytes).unwrap();
 
         let before = everything(&dir.0);
@@ -1995,7 +2001,9 @@ fn timer_cuts_a_segment_then_closes_the_partition_without_a_new_store() {
         through: off(2)
     }));
     assert_eq!(
-        block::header(&image.bytes(FILE).unwrap()).unwrap().estimate,
+        block::header(home(), &image.bytes(FILE).unwrap())
+            .unwrap()
+            .estimate,
         1000
     );
     let name = index::path(1);
@@ -2013,7 +2021,7 @@ fn timer_cuts_a_segment_then_closes_the_partition_without_a_new_store() {
     call(&mut s, append(3, 4)).unwrap();
     call(&mut s, StoreOp::Flush).unwrap();
     let data = image.bytes(&partition::data_path(2)).unwrap();
-    assert_eq!(block::header(&data).unwrap().estimate, 16000);
+    assert_eq!(block::header(home(), &data).unwrap().estimate, 16000);
 }
 
 // What every block on the disk is stamped with, in the order they were
@@ -2022,7 +2030,10 @@ fn stamps(image: &Memory) -> Vec<u64> {
     let mut stamps = Vec::new();
     for data in (1..).map_while(|part| image.bytes(&partition::data_path(part))) {
         let mut at = 0;
-        while let Some(header) = data.get(at..).and_then(block::header) {
+        while let Some(header) = data
+            .get(at..)
+            .and_then(|bytes| block::header(home(), bytes))
+        {
             stamps.push(header.estimate);
             at += header.address.len as usize;
         }
@@ -2320,7 +2331,7 @@ fn same_block_can_hold_multiple_epochs_and_sorted_queue_runs() {
     assert_eq!(call(&mut s, append(5, 5)), Err(StoreError::Stale));
     call(&mut s, StoreOp::Shutdown).unwrap();
     let data = image.bytes(FILE).unwrap();
-    let header = block::header(&data).unwrap();
+    let header = block::header(home(), &data).unwrap();
     assert_eq!(header.epochs.len(), 2);
     assert_eq!(damage::chunks(&data).len(), 3);
     let mut s = restart(s, &image);
