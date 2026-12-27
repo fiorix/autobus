@@ -16,6 +16,8 @@ use crate::placement::Cause;
 type Seats = (u64, Vec<u64>);
 
 const HOLDDOWN_MS: u64 = 30_000;
+/// For how long a process that timed out on a shard counts as slow.
+const COOLDOWN_MS: u64 = 30_000;
 
 fn seats_of(epoch: &EpochView) -> Seats {
     let replicas = epoch.replicas.iter().map(|member| member.node.0);
@@ -312,8 +314,104 @@ fn a_shard_waits_if_one_of_its_nodes_was_too_slow_for_it() {
     assert!(!open.1.contains(&slow) && open.1.contains(&4), "{open:?}");
 }
 
+/// Four nodes, of which the last one is gone for good, and nobody has told the
+/// cluster. So every shard is on the other three.
+fn beside_a_dead_node() -> Rig {
+    let mut rig = Rig::new(3, 8, 4);
+    rig.down(4).expect("down");
+    rig.finish_all();
+    rig
+}
+
+/// Has `node` stop while records still arrive. Its store takes none of them any
+/// more, and the sequencer of the first shard notices that before the others
+/// know why.
+fn stop_under_load(rig: &mut Rig, node: u64) {
+    rig.reseat(&[node], 0).expect("reseat");
+    rig.down(node).expect("down");
+    assert!(open(&rig.view()).iter().all(Option::is_none));
+}
+
+/// What timed out is gone, and says nothing of the process that is there now.
+#[test]
+fn a_shard_does_not_wait_because_of_a_process_that_is_gone() {
+    let mut rig = beside_a_dead_node();
+    // Each one follows before the time of the mark before it is over.
+    for node in [1, 2, 3, 1] {
+        stop_under_load(&mut rig, node);
+        let seats: Vec<_> = last(&rig).into_iter().map(Some).collect();
+        rig.tick(1_000).expect("tick");
+        rig.boot(node);
+        assert_eq!(open(&rig.view()), seats, "after a restart of {node}");
+        assert!(!rig.waits());
+        rig.elapse(COOLDOWN_MS / 2);
+        rig.finish_all();
+    }
+}
+
+/// The nodes that are there already do not get its seat, though a placement
+/// from nothing would prefer them to one that was too slow.
+#[test]
+fn a_shard_goes_back_to_a_node_that_was_too_slow_before_its_start() {
+    let mut rig = Rig::new(3, 64, 6);
+    let stores = last(&rig)[0].1.clone();
+    let others: Vec<u64> = (1..=6).filter(|node| !stores.contains(node)).collect();
+    for node in &others {
+        rig.down(*node).expect("down");
+    }
+    let slow = stores[0];
+    rig.reseat(&[slow], 0).expect("reseat");
+    rig.stop_all();
+    let seats = last(&rig);
+    for node in stores[1..].iter().chain(&others[1..]) {
+        rig.boot(*node);
+        assert_eq!(open(&rig.view())[0], None);
+    }
+    assert!(rig.waits(), "{} is not there", others[0]);
+    rig.boot(slow);
+    assert_eq!(open(&rig.view())[0], Some(seats[0].clone()));
+}
+
+/// The process that was too slow is still there, so its mark counts as ever,
+/// also if it was started in the same wait.
+#[test]
+fn a_shard_waits_because_of_a_process_that_runs() {
+    let mut rig = beside_a_dead_node();
+    let seats: Vec<_> = last(&rig).into_iter().map(Some).collect();
+    rig.down(1).expect("down");
+    rig.boot(1);
+    assert_eq!(open(&rig.view()), seats);
+    rig.reseat(&[1], 0).expect("reseat");
+    rig.down(2).expect("down");
+    rig.boot(2);
+    let mut expected = seats.clone();
+    expected[0] = None;
+    assert_eq!(open(&rig.view()), expected);
+    assert!(rig.waits());
+    // Once it is started again, there is nothing left to wait for.
+    rig.down(1).expect("down");
+    rig.boot(1);
+    assert_eq!(open(&rig.view()), seats);
+}
+
+/// The processes that timed out on a shard, and when.
+type Slow = Vec<(ShardId, Incarnation, u64)>;
+
+/// Reseats `shard` because of one of its nodes, if it is open and has not been
+/// reseated too often already.
+fn reseat_one(rig: &mut Rig, random: &mut Random, shard: ShardId, slow: &mut Slow) {
+    let view = rig.view();
+    let Some(epoch) = view.shard(shard).and_then(ShardView::current) else {
+        return;
+    };
+    let member = epoch.replicas[random.below(epoch.replicas.len() as u64) as usize];
+    if rig.reseat_shard(shard, &[member.node.0], 0).is_ok() {
+        slow.push((shard, member, view.time_ms));
+    }
+}
+
 /// A cluster in which nodes come and go until none is left, and then come back
-/// one after the other. Some of them fall again meanwhile.
+/// one after the other. Some of them fall again meanwhile, or time out.
 fn one_cold_start(seed: u64) -> BTreeMap<&'static str, u32> {
     let mut random = Random::new(seed);
     let mut seen = BTreeMap::new();
@@ -333,21 +431,14 @@ fn one_cold_start(seed: u64) -> BTreeMap<&'static str, u32> {
     for node in 1..=nodes {
         rig.boot(node);
     }
+    let mut slow = Slow::new();
     for _ in 0..random.below(8) {
         let node = 1 + random.below(nodes);
         let shard = ShardId(random.below(12) as u32);
         let is_up = rig.view().nodes[&NodeId(node)].up;
-        let current = rig
-            .view()
-            .shard(shard)
-            .and_then(ShardView::current)
-            .map(seats_of);
-        match (random.below(3), current) {
-            (0, Some((_, stores))) => {
-                let slow = stores[random.below(stores.len() as u64) as usize];
-                // It may have been reseated too often already.
-                let _ = rig.reseat_shard(shard, &[slow], 0);
-            }
+        let is_open = open(&rig.view())[shard.0 as usize].is_some();
+        match random.below(3) {
+            0 if is_open => reseat_one(&mut rig, &mut random, shard, &mut slow),
             _ if is_up => _ = rig.down(node).expect("down"),
             _ => _ = rig.boot(node),
         }
@@ -384,6 +475,10 @@ fn one_cold_start(seed: u64) -> BTreeMap<&'static str, u32> {
     };
     let before = load(&mut had.iter());
     for _ in 0..40 {
+        if random.below(3) == 0 {
+            let shard = ShardId(random.below(12) as u32);
+            reseat_one(&mut rig, &mut random, shard, &mut slow);
+        }
         let node = 1 + random.below(nodes);
         let is_up = rig.view().nodes[&NodeId(node)].up;
         match is_up {
@@ -405,9 +500,25 @@ fn one_cold_start(seed: u64) -> BTreeMap<&'static str, u32> {
         }
         assert!(!all.waits());
         let state = all.registry.state().expect("a cluster");
-        let open = open(&rig.view());
+        let view = rig.view();
+        let open = open(&view);
         for (id, open) in (0..).map(ShardId).zip(&open) {
             let had = &had[id.0 as usize];
+            let (sequencer, stores) = had;
+            let mut seats = stores.iter().chain([sequencer]);
+            let are_up = seats.all(|node| view.nodes[&NodeId(*node)].up);
+            let runs = |process: &Incarnation| {
+                let node = &view.nodes[&process.node];
+                node.up && node.boot == Some(process.boot_slot)
+            };
+            let of_shard = slow.iter().filter(|(shard, _, _)| *shard == id);
+            let lately = of_shard.filter(|(_, _, at)| view.time_ms - at < COOLDOWN_MS);
+            let lately: Vec<_> = lately.map(|(_, process, _)| process).collect();
+            let is_slow = lately.iter().any(|process| runs(process));
+            assert_eq!(open.is_some(), are_up && !is_slow, "{id}: {lately:?}");
+            let was_slow = lately
+                .iter()
+                .any(|process| stores.contains(&process.node.0));
             *seen
                 .entry(match open {
                     Some(open) => {
@@ -420,8 +531,9 @@ fn one_cold_start(seed: u64) -> BTreeMap<&'static str, u32> {
                             later.replicas.iter().map(|n| n.0).collect(),
                         );
                         assert_eq!(*open, later, "{id} would go elsewhere after the wait");
-                        "back"
+                        if was_slow { "back anew" } else { "back" }
                     }
+                    None if are_up => "waits for a slow one",
                     None => "waits",
                 })
                 .or_insert(0) += 1;
@@ -442,5 +554,12 @@ fn one_cold_start(seed: u64) -> BTreeMap<&'static str, u32> {
 /// would be after the wait.
 #[test]
 fn what_does_not_wait_is_where_it_would_be_after_the_wait() {
-    super::crowd::stores::each_seed(100, &["back", "waits", "the wait is over"], one_cold_start);
+    let all = [
+        "back",
+        "back anew",
+        "waits",
+        "waits for a slow one",
+        "the wait is over",
+    ];
+    super::crowd::stores::each_seed(100, &all, one_cold_start);
 }
