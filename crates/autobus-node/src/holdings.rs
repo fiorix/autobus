@@ -72,7 +72,7 @@ pub(crate) struct Holdings {
     // What the store has and the registry does not list yet, and which of
     // it was told.
     found: BTreeMap<EpochKey, RepairReceipt>,
-    told: BTreeSet<EpochKey>,
+    told: BTreeMap<EpochKey, Vec<OffsetRange>>,
     tell_at: Option<MonoTime>,
     // What the store is at, and since when.
     asked: Option<(RangeCall, MonoTime)>,
@@ -96,7 +96,7 @@ impl Holdings {
             denied: BTreeMap::new(),
             filled: BTreeMap::new(),
             found: BTreeMap::new(),
-            told: BTreeSet::new(),
+            told: BTreeMap::new(),
             tell_at: None,
             asked: None,
             ask_at: None,
@@ -363,10 +363,17 @@ impl Holdings {
     }
 
     // One proposal at a time. What is found while one is out goes with the
-    // next.
+    // next, which follows as soon as nothing of the last is left to tell.
     fn tell(&mut self, now: MonoTime, out: &mut Vec<Output>) {
         let found = &self.found;
-        self.told.retain(|key| found.contains_key(key));
+        self.told.retain(|key, told| {
+            let left = found
+                .get(key)
+                .into_iter()
+                .flat_map(|receipt| &receipt.ranges);
+            left.flat_map(|range| told.iter().map(|told| intersect(*range, *told)))
+                .any(|both| both.is_some())
+        });
         if self.told.is_empty() {
             self.tell_at = None;
         }
@@ -374,7 +381,10 @@ impl Holdings {
             return;
         }
         self.tell_at = Some(now + TELL_AGAIN);
-        self.told = self.found.keys().copied().collect();
+        let told = self.found.iter();
+        self.told = told
+            .map(|(key, receipt)| (*key, receipt.ranges.clone()))
+            .collect();
         let commands = self.found.iter().map(|(key, receipt)| Command::Repaired {
             key: *key,
             receipts: vec![receipt.clone()],
@@ -763,6 +773,30 @@ pub(crate) mod tests {
         rig.holdings
             .copied(at(rig.now), &rig.view, key(1), &mut rig.out);
         assert_eq!(rig.call().map(|call| call.range), Some(range(4, 10)));
+    }
+
+    #[test]
+    fn what_is_found_while_the_registry_decides_is_told_once_it_has() {
+        let mut rig = Rig::new(&[], view(vec![recovered(1)]));
+        let whole = rig.call().expect("a call");
+        rig.reply(whole, Err(RangeError::Unavailable(range(4, 6))));
+        let lower = rig.call().expect("a call");
+        rig.verified(lower);
+        let [Output::Verify(upper), Output::Tell(_)] = rig.out[..] else {
+            panic!("expected a call and a proposal, got {:?}", rig.out);
+        };
+        rig.out.clear();
+        rig.verified(upper);
+        assert_eq!(rig.told(), []);
+        // A state in which it does not show yet changes nothing.
+        rig.show(view(vec![recovered(1), recovered(2)]));
+        assert!(rig.out.iter().all(|out| matches!(out, Output::Verify(_))));
+        rig.out.clear();
+        rig.show(view(vec![
+            listed(recovered(1), &[range(1, 3)]),
+            recovered(2),
+        ]));
+        assert_eq!(rig.told(), [(1, vec![range(7, 10)])]);
     }
 
     #[test]

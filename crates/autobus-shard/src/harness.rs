@@ -465,7 +465,8 @@ fn an_unclean_restart_of_a_single_node_ends_in_an_explicit_loss_gap() {
     world.proposals.clear();
     world.apply(&decided);
     // The stretch above the proven commit was verified, the earlier boot's
-    // exit attested, and both go to the registry in one payload.
+    // exit attested, and both go to the registry in one payload, with what
+    // the member said, which was not on record.
     let [commands] = &world.proposals[..] else {
         panic!("expected one proposal, got {:?}", world.proposals);
     };
@@ -475,6 +476,7 @@ fn an_unclean_restart_of_a_single_node_ends_in_an_explicit_loss_gap() {
             evidence,
             ..
         },
+        Command::Fenced { .. },
         Command::Recovered {
             decided_at,
             receipts,
@@ -482,7 +484,7 @@ fn an_unclean_restart_of_a_single_node_ends_in_an_explicit_loss_gap() {
         },
     ] = &commands[..]
     else {
-        panic!("expected StopSequencer and Recovered, got {commands:?}");
+        panic!("expected StopSequencer, Fenced and Recovered, got {commands:?}");
     };
     assert_eq!(*sequencer, first);
     assert_eq!(

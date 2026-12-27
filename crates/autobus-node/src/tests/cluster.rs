@@ -86,6 +86,8 @@ struct Log {
     // lost on its way to the registry.
     loses_seals: bool,
     applied: Vec<(Command, Outcome)>,
+    // How many requests the nodes made to have commands decided.
+    submissions: u32,
     // How often a node asked for a barrier, in all and by process.
     barriers: u64,
     barriers_by: BTreeMap<[u8; 16], u64>,
@@ -215,6 +217,7 @@ impl RegistryClient for Voice {
     }
 
     fn submit(&mut self, commands: Vec<Command>) -> RequestId {
+        self.log.borrow_mut().submissions += 1;
         self.client.submit(commands)
     }
 
@@ -437,6 +440,7 @@ impl Cluster {
                 trace: Arc::clone(&trace),
                 loses_seals: false,
                 applied: Vec::new(),
+                submissions: 0,
                 barriers: 0,
                 barriers_by: BTreeMap::new(),
                 probes: VecDeque::new(),
@@ -513,7 +517,12 @@ impl Cluster {
         assert!(member.core.is_none(), "one process at a time");
         member.starts += 1;
         let nonce = [node as u8 * 16 + member.starts; 16];
-        let store = Stepped::new(member.disk.open(storage_config()).expect("opens"));
+        let shards = log.borrow().registry.view().cluster.shard_count;
+        let storage = autobus_storage::Config {
+            shards,
+            ..storage_config()
+        };
+        let store = Stepped::new(member.disk.open(storage).expect("opens"));
         let voice = Voice::new(&log, NodeId(node), nonce);
         let config = Config {
             node: NodeId(node),
@@ -5890,10 +5899,6 @@ impl Drop for Named {
     }
 }
 
-// The same three nodes, each in its own host loop, with links that are
-// queues between the loops. What the rig above carries by hand here goes
-// the way it goes in a process: out of the core, through the loop, onto a
-// link, into the other loop and its core, and back.
 /// What a node does about a shard that ended takes it through all of them.
 /// Those that end at once have to share that, or a node with many shards needs
 /// minutes to stop.
@@ -5901,17 +5906,33 @@ impl Drop for Named {
 fn a_node_that_stops_does_not_go_through_all_shards_for_each_of_them() {
     let mut cluster = Cluster::with_shards(3, Settings::default(), 64);
     cluster.pass(1_000);
-    let open = |cluster: &Cluster| {
+    // The epochs that each shard had at first and that are not recovered.
+    let left = |cluster: &Cluster| {
         let view = cluster.view();
-        view.shards.iter().filter(|s| s.current().is_some()).count()
+        let epochs = view.shards.iter().flat_map(|shard| &shard.epochs);
+        let first = epochs.filter(|epoch| epoch.key.epoch.get() == 1);
+        first
+            .filter(|epoch| epoch.phase != Phase::Recovered)
+            .count()
     };
-    assert_eq!(open(&cluster), 64);
+    assert_eq!(left(&cluster), 64);
     let before = cluster.core(1).recovered;
+    let asked = cluster.log.borrow().submissions;
     cluster.core(1).stop();
-    cluster.pass(5_000);
-    assert_eq!(cluster.core(1).status(), Status::Stopped);
+    cluster.pass_until(10, 4_000, "an end", |cluster| {
+        cluster.members[0]
+            .core
+            .as_ref()
+            .is_some_and(|core| core.status() == Status::Stopped)
+    });
+    // It was done, and did not only run out of time.
+    assert_eq!(left(&cluster), 0);
     let times = cluster.core(1).recovered - before;
+    let asked = cluster.log.borrow().submissions - asked;
     assert!((1..=4).contains(&times), "{times} times");
+    // Neither is the registry asked about each of them. It takes only so many
+    // requests at once and refuses the rest.
+    assert!(asked <= 8, "asked {asked} times");
 }
 
 /// The store can finish something while the node goes on from what it finished
@@ -5930,6 +5951,10 @@ fn a_store_that_never_rests_does_not_keep_a_node_from_its_messages() {
     assert_eq!(cluster.core(1).next_deadline(), Some(now));
 }
 
+// The same three nodes, each in its own host loop, with links that are
+// queues between the loops. What the rig above carries by hand here goes
+// the way it goes in a process: out of the core, through the loop, onto a
+// link, into the other loop and its core, and back.
 mod hosts {
     use std::collections::BTreeMap;
     use std::pin::{Pin, pin};
@@ -6143,6 +6168,7 @@ mod hosts {
             trace: Trace::default(),
             loses_seals: false,
             applied: Vec::new(),
+            submissions: 0,
             barriers: 0,
             barriers_by: BTreeMap::new(),
             probes: VecDeque::new(),
