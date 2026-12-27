@@ -226,6 +226,72 @@ fn a_change_of_the_format_has_a_new_number() {
     assert!(matches!(next, Err(DecodeError::InvalidTag { .. })));
 }
 
+// For a disk that has them.
+fn large_steps() -> Config {
+    Config {
+        segment_bytes: 1 << 16,
+        partition_bytes: 1 << 17,
+        index_bytes: 1 << 18,
+        allocation_step: 1 << 16,
+        ..config()
+    }
+}
+
+// The files were copied to a disk that takes only larger steps. A store that
+// called all of them damaged would have everything copied again.
+#[test]
+fn a_disk_with_larger_steps_than_the_blocks_is_refused_and_not_called_damage() {
+    let (d, _) = stopped();
+    let one = {
+        let d = Memory::default();
+        let mut s = running(&d);
+        for n in [1, 2] {
+            call(&mut s, append(n, n)).unwrap();
+            call(&mut s, StoreOp::Flush).unwrap();
+        }
+        drop(s);
+        d
+    };
+    // This one has a file that ends with a step, and blocks that do not.
+    assert_eq!(one.bytes(FILE).unwrap().len(), 8_192);
+    for (d, steps) in [(&d, 8_192), (&d, 65_536), (&one, 8_192), (&one, 16_384)] {
+        d.set_steps(steps);
+        let said = refused_with(d, large_steps());
+        for part in [
+            "log/p-0000000",
+            "not damaged",
+            &format!("steps of {steps} bytes"),
+        ] {
+            assert!(said.contains(part), "{said}");
+        }
+        d.set_steps(4_096);
+        let s = d.open(config()).unwrap();
+        let epoch = &s.startup().epochs[0];
+        assert!(epoch.unavailable.is_empty() && epoch.durable > off(1));
+        drop(s);
+    }
+}
+
+#[test]
+fn a_disk_with_smaller_steps_than_the_blocks_reads_all_of_them() {
+    let cfg = large_steps();
+    let d = Memory::default();
+    d.set_steps(16_384);
+    let mut s = d.open(cfg.clone()).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+    for n in 1..=3 {
+        call(&mut s, append(n, n)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+    }
+    drop(s);
+    assert_eq!(d.bytes(FILE).unwrap().len(), 3 * 16_384);
+    d.set_steps(4_096);
+    let mut s = d.open(cfg).unwrap();
+    assert_eq!(s.startup().epochs[0].durable, off(3));
+    call(&mut s, StoreOp::BeginBoot(boot(21))).unwrap();
+    assert!(call(&mut s, StoreOp::Read(read(3))).is_ok());
+}
+
 /// Changes a head, and makes it whole again. This knows only what the heads of
 /// all versions have to have in common.
 pub(super) fn reseal(block: &mut [u8], change: impl FnOnce(&mut [u8])) {
@@ -254,8 +320,12 @@ fn set_format(d: &Memory, path: &str, at: usize, format: &[u8; 8]) {
 // Starts and looks, and holds that nothing changes. Returns what all of them
 // say.
 fn refused(d: &Memory) -> String {
+    refused_with(d, config())
+}
+
+fn refused_with(d: &Memory, cfg: Config) -> String {
     let before = d.everything();
-    let start = d.open(config()).map(drop).unwrap_err();
+    let start = d.open(cfg).map(drop).unwrap_err();
     assert!(d.everything() == before, "{start}");
     assert_eq!(start.kind(), std::io::ErrorKind::InvalidData);
     let said = start.to_string();

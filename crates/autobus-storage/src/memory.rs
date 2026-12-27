@@ -76,6 +76,8 @@ struct Image {
     // Not a byte is left, until a data file goes.
     filled: bool,
     capacity: Option<u64>,
+    // What it can be read in, if that is more than usual.
+    steps: Option<usize>,
     headroom: Option<u64>,
     owner: Weak<()>,
 }
@@ -196,6 +198,11 @@ impl Memory {
     pub fn make_room(&self) {
         self.image().filled = false;
     }
+    /// Has the disk refuse reads in smaller steps than these.
+    #[cfg(test)]
+    pub(crate) fn set_steps(&self, bytes: usize) {
+        self.image().steps = Some(bytes);
+    }
     /// Sets the size of the disk. A new image has no end.
     pub fn set_capacity(&self, bytes: u64) {
         self.image().capacity = Some(bytes);
@@ -248,7 +255,7 @@ impl Memory {
 
 impl Reads for Memory {
     fn alignment(&self) -> usize {
-        PAGE
+        self.image().steps.unwrap_or(PAGE)
     }
     fn partitions(&self) -> io::Result<Vec<u64>> {
         let mut ids: Vec<_> = self
@@ -282,7 +289,8 @@ impl Reads for Memory {
     }
     fn read_at(&self, path: &str, offset: u64, mut buf: AlignedBuf) -> Transfer {
         // Direct IO on a real disk refuses the same.
-        let aligned = |n: usize| n.is_multiple_of(PAGE);
+        let steps = self.alignment();
+        let aligned = |n: usize| n.is_multiple_of(steps);
         if !aligned(offset as usize) || !aligned(buf.len()) || !aligned(buf.as_ptr().addr()) {
             return (buf, Err(invalid("misaligned direct IO")));
         }
