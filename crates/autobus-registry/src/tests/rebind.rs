@@ -9,6 +9,7 @@ use super::admission::{admitted, decide, second};
 use super::cluster::{Cluster, LONG, cluster};
 use super::durable::seat;
 use super::inspect::open_as_seen;
+use super::leaving::demote;
 use super::voters::{change, ids, promote, settle};
 use super::*;
 use crate::engine::{Engine, Seat};
@@ -402,6 +403,46 @@ fn a_process_with_an_old_id_is_told_so_and_ends() {
         network.boot(node, 11);
         network.level();
     }
+}
+
+/// One that had a vote still believes that it has, and nobody takes its frames.
+/// The answer to them is all that it ever hears.
+#[test]
+fn a_former_voter_with_an_old_id_is_told_so_and_ends() {
+    let mut network = cluster(4, 1, 4, 9);
+    network.boot_all();
+    let node = NodeId(4);
+    for other in [1, 2, 3, 5].map(NodeId) {
+        network.cut(node, other);
+        network.cut(other, node);
+    }
+    let is_down = |network: &mut Cluster| !network.view(FIRST).nodes[&node].up;
+    assert!(network.wait(3 * LONG, is_down), "nobody misses it");
+    let elected = network.view(FIRST).cluster.elected;
+    let demoted = network.submit(FIRST, demote(elected.0, node.0));
+    assert!(demoted.is_ok(), "{demoted:?}");
+    settle(&mut network, FIRST);
+    let known = network.view(FIRST).nodes[&node].clone();
+    let last_boot = known.boot.map(|boot_slot| Incarnation {
+        generation: GENERATION,
+        node,
+        boot_slot,
+    });
+    let request = lost(node.0, known.replica.0, 1, last_boot);
+    let Ok(Applied::Rebind { replica }) = network.submit(FIRST, request) else {
+        panic!("no other ID");
+    };
+
+    let voters = network.view(node).cluster.voters.clone();
+    assert!(voters.contains(&known.replica), "it knows better");
+    network.heal();
+    let has_ended = |network: &mut Cluster| !network.is_up(node);
+    assert!(network.wait(3 * LONG, has_ended), "it is told nothing");
+    let events = network.events(node);
+    let Some(RegistryEvent::Halted(reason)) = events.last() else {
+        panic!("{events:?}");
+    };
+    assert_eq!(*reason, HaltReason::Rebound { replica });
 }
 
 /// A node can come by a snapshot that shows it with another ID, or start from
