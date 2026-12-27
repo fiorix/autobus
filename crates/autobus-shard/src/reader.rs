@@ -371,16 +371,12 @@ impl Reader {
 
     // Puts the gap that ends where the read stands now into the batch. A
     // search goes on behind it, however many there are. If there is no room
-    // for all, a loss is worse news than what was only trimmed, and of the
-    // same kind the last ones stay: each says that something in front of it
-    // may be missing.
+    // for all, the last ones stay: each says that something in front of it may
+    // be missing, so whatever the read has passed is told. That goes for a
+    // trim behind a loss as well: what was lost there would be gone by now.
     fn tell_gap(&mut self, kind: GapKind, reason: Option<GapReason>) {
         if self.is_full() {
-            let is_trim = |item: &ReadItem| matches!(item, ReadItem::Gap(gap) if gap.kind == GapKind::Trimmed);
-            match self.items.iter().position(is_trim) {
-                None if kind == GapKind::Trimmed => return,
-                trimmed => self.items.remove(trimmed.unwrap_or(0)),
-            };
+            self.items.remove(0);
         }
         self.items.push(ReadItem::Gap(Gap {
             kind,
@@ -2896,10 +2892,7 @@ mod tests {
                 let max = 1 + dice.below(4) as usize;
                 let mut expected = owed[..due].to_vec();
                 expected.retain(|told| !matches!(told, Told::Record(_)));
-                if expected.len() > max {
-                    full += 1;
-                    expected.retain(|told| !matches!(told, Told::Trimmed(_)));
-                }
+                full += usize::from(expected.len() > max);
                 expected.drain(..expected.len().saturating_sub(max));
                 expected.extend(&owed[due..]);
                 empty += usize::from(expected.is_empty());
@@ -3049,5 +3042,37 @@ mod tests {
         println!(
             "{reads} reads, {passed} entries of a trimmed old generation not told, {unavailable} given up"
         );
+    }
+
+    #[test]
+    fn a_search_that_passes_a_trim_tells_it_however_small_the_batch() {
+        let mut store = booted();
+        fill(&mut store, 1, 20);
+        let mut epoch = epoch_view(1, incarnation(1, 5), &[incarnation(1, 5)], 8, Phase::Open);
+        epoch.floor = offset(10);
+        let mut view = (*view(10, vec![epoch])).clone();
+        // The generation before left nothing but the gap at its end.
+        let before = GenerationId([0x10; 16]);
+        let mut cluster = (*view.cluster).clone();
+        cluster.generations.insert(0, before);
+        cluster.begins.insert(0, Slot(0));
+        view.cluster = Arc::new(cluster);
+        let mut shard = (*view.shards[0]).clone();
+        let trim = Cursor::At {
+            generation: generation(),
+            epoch: Epoch::FIRST,
+            offset: offset(10),
+        };
+        (shard.trim, shard.trim_ms) = (Some(trim), LATE + 10);
+        view.shards[0] = Arc::new(shard);
+
+        let from = request(ReadStart::Time(LATE + 5), 1);
+        let batch = run(&mut store, &view, 20, from).expect("a batch");
+        let told = ReadItem::Gap(Gap {
+            kind: GapKind::Trimmed,
+            next_after: trim,
+            reason: None,
+        });
+        assert_eq!((batch.items, batch.next_after), (vec![told], trim));
     }
 }
