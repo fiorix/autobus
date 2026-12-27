@@ -146,38 +146,6 @@ impl Record {
             + self.payload.len()
     }
 
-    /// Size of the body: the encoding without the leading queue name.
-    pub fn body_len(&self) -> usize {
-        self.encoded_len() - 4 - self.queue.as_str().len()
-    }
-
-    /// Appends the body: everything after the queue name, checksum
-    /// included. A store that groups records by queue writes the name once
-    /// and then one body per record.
-    pub fn encode_body(&self, out: &mut Vec<u8>) {
-        self.position.encode(out);
-        self.timestamp_ms.encode(out);
-        self.msg_id.encode(out);
-        self.headers.encode(out);
-        self.payload.encode(out);
-        self.crc.encode(out);
-    }
-
-    /// Reads one body stored under `queue` and verifies its checksum, which
-    /// covers the queue name as well.
-    pub fn decode_body(queue: &QueueName, reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        let fields = RecordFields {
-            position: Position::decode(reader)?,
-            queue: queue.clone(),
-            timestamp_ms: u64::decode(reader)?,
-            msg_id: Option::decode(reader)?,
-            headers: Bytes::decode(reader)?,
-            payload: Bytes::decode(reader)?,
-        };
-        let crc = u32::decode(reader)?;
-        Self::from_parts(fields, crc).map_err(|_| DecodeError::InvalidValue("record checksum"))
-    }
-
     // Feeds the encoding piece by piece so the payload is never copied.
     fn compute_crc(&self) -> u32 {
         let mut prefix = Vec::with_capacity(FIXED_LEN + self.queue.as_str().len());
@@ -205,21 +173,33 @@ impl Record {
     }
 }
 
-/// Encoded as the queue name followed by the body: generation, packed
-/// sequence, timestamp, optional message ID, headers, payload and a CRC32C
-/// over every preceding byte, queue name included.
+/// Encoded as queue name, generation, packed sequence, timestamp, optional
+/// message ID, headers, payload and a CRC32C over every preceding byte.
 impl Encode for Record {
     fn encode(&self, out: &mut Vec<u8>) {
         out.reserve(self.encoded_len());
         self.queue.encode(out);
-        self.encode_body(out);
+        self.position.encode(out);
+        self.timestamp_ms.encode(out);
+        self.msg_id.encode(out);
+        self.headers.encode(out);
+        self.payload.encode(out);
+        self.crc.encode(out);
     }
 }
 
 impl Decode for Record {
     fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        let queue = QueueName::decode(reader)?;
-        Self::decode_body(&queue, reader)
+        let fields = RecordFields {
+            queue: QueueName::decode(reader)?,
+            position: Position::decode(reader)?,
+            timestamp_ms: u64::decode(reader)?,
+            msg_id: Option::decode(reader)?,
+            headers: Bytes::decode(reader)?,
+            payload: Bytes::decode(reader)?,
+        };
+        let crc = u32::decode(reader)?;
+        Self::from_parts(fields, crc).map_err(|_| DecodeError::InvalidValue("record checksum"))
     }
 }
 
@@ -261,10 +241,9 @@ mod tests {
     }
 
     #[test]
-    fn layout_is_queue_then_body() {
+    fn a_record_is_laid_out_field_by_field() {
         let mut expected = vec![6, 0, 0, 0];
         expected.extend_from_slice(b"orders");
-        let body_start = expected.len();
         expected.extend_from_slice(&[0x11; 16]);
         expected.extend_from_slice(&((7_u64 << 40) | 42).to_le_bytes());
         expected.extend_from_slice(&1_800_000_000_123_u64.to_le_bytes());
@@ -279,31 +258,6 @@ mod tests {
 
         let record = Record::new(fields());
         assert_eq!(record.to_bytes(), expected);
-
-        let mut body = Vec::new();
-        record.encode_body(&mut body);
-        assert_eq!(body, expected[body_start..]);
-        assert_eq!(body.len(), record.body_len());
-    }
-
-    #[test]
-    fn a_body_verifies_only_under_its_own_queue() {
-        let record = Record::new(fields());
-        let mut body = Vec::new();
-        record.encode_body(&mut body);
-
-        let mut reader = Reader::new(&body);
-        assert_eq!(
-            Record::decode_body(record.queue(), &mut reader),
-            Ok(record.clone())
-        );
-        assert_eq!(reader.finish(), Ok(()));
-
-        let other = QueueName::new("orderz").expect("valid");
-        assert_eq!(
-            Record::decode_body(&other, &mut Reader::new(&body)),
-            Err(DecodeError::InvalidValue("record checksum"))
-        );
     }
 
     #[test]
