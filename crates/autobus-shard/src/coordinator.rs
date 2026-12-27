@@ -1914,6 +1914,18 @@ impl Coordinator {
             if !untold.is_empty() {
                 commands.push(told(untold));
             }
+            // The same holds for what a member said it lost. Whoever may later
+            // declare that lost goes by it, and would have to give the member
+            // up instead.
+            let answers = recovery.answers.values();
+            let news = answers.filter(|answer| epoch.would_learn(answer) == Ok(true));
+            let news: Vec<_> = news.cloned().collect();
+            if !news.is_empty() {
+                commands.push(Command::Fenced {
+                    key: epoch.key,
+                    answers: news,
+                });
+            }
             commands.push(Command::Recovered {
                 key: epoch.key,
                 decided_at: decision.decided_at,
@@ -2765,6 +2777,12 @@ mod tests {
                     key: key(0, 1),
                     sequencer: old_sequencer(),
                     evidence: StopEvidence::ProcessExited { attested_by: me() },
+                },
+                // What the member said is not on record yet, and cannot get
+                // there once the epoch is recovered.
+                Command::Fenced {
+                    key: key(0, 1),
+                    answers: vec![answer(1, false, 40)],
                 },
                 Command::Recovered {
                     key: key(0, 1),

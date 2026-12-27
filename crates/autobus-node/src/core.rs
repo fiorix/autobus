@@ -45,6 +45,7 @@ use autobus_shard::reader::{Reader, Step};
 use autobus_shard::replica::{self, Replica};
 use autobus_shard::sequencer::{self, IdReadiness, Limits, Sequencer, Token};
 
+use crate::bundle::Bundle;
 use crate::compare::Compare;
 use crate::count::{About, Counted};
 use crate::disk::Watch;
@@ -525,6 +526,8 @@ pub struct Core<S, R, C> {
     opening: Option<(Option<Ticket>, Incarnation)>,
     process: Option<Process>,
     work: VecDeque<Work>,
+    // What the registry is asked for once all of that is done.
+    proposals: Bundle,
     // What other nodes are to be sent, in order.
     outbound: Vec<Outbound>,
     // Publishes handed to another node, by the name they were sent under.
@@ -771,6 +774,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             ending: None,
             process: None,
             work: VecDeque::new(),
+            proposals: Bundle::default(),
             outbound: Vec::new(),
             forwards: BTreeMap::new(),
             forward_seq: 0,
@@ -2362,6 +2366,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     // A refusal stays true and is delivered.
     fn abandon(&mut self) {
         self.work.clear();
+        self.proposals.take();
         self.id_scans.clear();
         self.id_scans_failed.clear();
         self.down = None;
@@ -2490,6 +2495,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             } else if let Some(work) = self.work.pop_front() {
                 self.tick();
                 self.carry_out(work);
+            } else if let Some(commands) = self.proposals.take() {
+                self.registry.submit(commands);
             } else {
                 break;
             }
@@ -3072,7 +3079,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let now = self.now;
         match work {
             Work::Propose(commands) => {
-                self.registry.submit(commands);
+                if let Some(full) = self.proposals.add(commands) {
+                    self.registry.submit(full);
+                }
             }
             Work::Request(request) => self.request(request),
             Work::ToSequencer(reply) => {
