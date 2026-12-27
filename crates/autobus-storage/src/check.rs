@@ -293,6 +293,11 @@ impl Check {
             Ok(bytes) => bytes.is_some_and(|bytes| self.take(bytes).is_some()),
             Err(e) => return (Checked::Failed(e), 0),
         };
+        // What another version wrote is not damaged. The head is still there if
+        // nothing could be made of it.
+        if !is_known && let Err(e) = block::check_format(&self.head, addr.part, addr.offset) {
+            return (Checked::Failed(e), 0);
+        }
         if is_known && self.read < addr.len as usize {
             return (Checked::More(self), len as u64);
         }

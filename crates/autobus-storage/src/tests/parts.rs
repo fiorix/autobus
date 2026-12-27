@@ -1070,6 +1070,7 @@ fn a_chunk_that_says_anything_has_its_records_or_none() {
     let (key, at, chunk) = damage::chunks(&whole.bytes).swap_remove(1);
     let seed = block::seed(whole.header.address, None, key);
     let bytes = &whole.bytes[at..at + chunk.len as usize];
+    // With the length and the CRC that belong to it.
     let open = |bytes: &[u8]| {
         let mut bytes = bytes.to_vec();
         let len = bytes.len() as u32;
@@ -1082,6 +1083,28 @@ fn a_chunk_that_says_anything_has_its_records_or_none() {
     let (queue, records) = open(bytes).unwrap();
     assert!(records.len() > 1);
     let start = block::FRAME + 4 + queue.as_str().len();
+    // Two that have nothing but an offset. Both cannot have the same.
+    let made = |offsets: [u64; 2]| {
+        use autobus_core::codec::Encode;
+        let mut bytes = bytes[..start].to_vec();
+        let mut before = 0;
+        for n in offsets {
+            let record = Record::new(RecordFields {
+                position: Position::new(key.generation, key.epoch, off(n)).unwrap(),
+                queue: queue.clone(),
+                timestamp_ms: 0,
+                headers: Bytes::new(),
+                payload: Bytes::new(),
+                msg_id: None,
+            });
+            crate::packed::put(&mut bytes, n - before);
+            bytes.extend([0; 4]);
+            record.crc().encode(&mut bytes);
+            before = n;
+        }
+        open(&bytes).map(|(_, records)| records.len())
+    };
+    assert_eq!([made([3, 5]), made([3, 3])], [Some(2), None]);
     let mut dice = Dice(6);
     let (mut same, mut fewer, mut refused) = (0, 0, 0);
     for turn in 0..60_000 {
@@ -1155,6 +1178,15 @@ fn numbers_are_packed_and_nothing_else_is_taken_for_one() {
     let beyond = [&[0xff; 9][..], &[2]].concat();
     assert!(take(&mut Reader::new(&beyond)).is_err());
     assert!(take(&mut Reader::new(&[0x80; 40])).is_err());
+    // The same number again, in more bytes than it needs.
+    for longer in [
+        &[0x80, 0][..],
+        &[0x81, 0],
+        &[0xff, 0x80, 0],
+        &[0x80, 0x80, 0],
+    ] {
+        assert!(take(&mut Reader::new(longer)).is_err());
+    }
     assert_eq!(offsets(3, 4), Ok(range(3, 6)));
     assert!(offsets(3, 0).is_err());
     assert!(offsets(3, u64::MAX).is_err());

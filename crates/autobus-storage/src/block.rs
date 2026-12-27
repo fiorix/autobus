@@ -419,7 +419,8 @@ impl Near {
         queue: &QueueName,
         reader: &mut Reader<'_>,
     ) -> Option<Record> {
-        let offset = self.offset.checked_add(take(reader).ok()?)?;
+        let step = take(reader).ok().filter(|step| *step > 0)?;
+        let offset = self.offset.checked_add(step)?;
         let ms = take_step(reader, self.ms).ok()?;
         *self = Self { offset, ms };
         let id = take(reader).ok()?.checked_sub(1);

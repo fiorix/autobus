@@ -492,6 +492,18 @@ fn a_store_that_runs_takes_a_block_of_another_version_for_no_damage() {
         assert_eq!(call(&mut s, op), failed);
         assert_eq!(numbers::damage(&s), [0.0, 0.0]);
     }
+    // Nor does the one that looks for damage take it for any.
+    let mut now = NOW;
+    let mut looks = 0;
+    while looks < 20 {
+        now = MonoTime::from_millis(now.as_millis() + 60_000);
+        s.advance(now, 0);
+        while s.step(Worker::Checker) {
+            looks += 1;
+            drive(&mut s);
+        }
+    }
+    assert_eq!(numbers::damage(&s), [0.0, 0.0]);
     assert_eq!(removal::parts(&d), [1, 2]);
     assert_eq!(d.bytes(FILE).unwrap().len(), ours.len());
     // What does not need it goes on.

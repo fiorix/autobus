@@ -24,6 +24,10 @@ pub(crate) fn take(reader: &mut Reader<'_>) -> Result<u64, DecodeError> {
             break;
         }
         if byte & 0x80 == 0 {
+            // Each number has one form only, without zeros behind it.
+            if byte == 0 && shift > 0 {
+                break;
+            }
             return Ok(value);
         }
     }
