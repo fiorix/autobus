@@ -121,7 +121,7 @@ fn a_torn_block_counts_for_nothing_at_any_start() {
             let at = blocks[last - 1].at;
             d.corrupt(FILE, at + 8, 0x80).unwrap();
             let s = d.open(cfg.clone()).unwrap();
-            assert_eq!(s.pin_usage().unreadable_bytes > 0, true);
+            assert!(s.pin_usage().unreadable_bytes > 0);
             let is_missed = last as u64 <= through.get();
             assert_eq!(s.startup().epochs[0].unavailable.is_empty(), !is_missed);
             assert_eq!(shown(&s, "damaged_blocks_total") > 0.0, is_missed);

@@ -7,8 +7,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{Fault, Memory};
-#[cfg(test)]
 use crate::block::Home;
+#[cfg(test)]
 use crate::inspect::{Look, Report, inspect};
 use crate::io::{AlignedBuf, Backend, Device, Reads, Transfer};
 use crate::journal::{self, Entry};
