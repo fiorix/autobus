@@ -1020,26 +1020,29 @@ fn page_budgets_saturate_at_the_last_offset_and_the_largest_deadline() {
     assert!(replica.pending.is_empty());
 }
 
+// Room for the largest page, and for many records in one block.
+pub(super) fn roomy(max_payload: u32) -> Config {
+    Config {
+        shards: 1,
+        max_payload,
+        buffer_bytes: 16 << 20,
+        tail_bytes: 0,
+        segment_bytes: 16 << 20,
+        partition_bytes: 16 << 20,
+        index_bytes: 64 << 20,
+        allocation_step: 4096,
+        cold_slots: 1,
+        ..Config::default()
+    }
+}
+
 fn page_source(max_payload: u32, records: Vec<Record>) -> Host {
     let boot = member().replica;
     let mut initial = view(epoch(), 8);
     Arc::make_mut(&mut Arc::make_mut(&mut initial).cluster).max_payload = max_payload;
     let mut host = Host {
         replica: Replica::new(boot, initial),
-        store: Memory::default()
-            .open(Config {
-                shards: 1,
-                max_payload,
-                buffer_bytes: 16 << 20,
-                tail_bytes: 0,
-                segment_bytes: 16 << 20,
-                partition_bytes: 16 << 20,
-                index_bytes: 64 << 20,
-                allocation_step: 4096,
-                cold_slots: 1,
-                ..Config::default()
-            })
-            .unwrap(),
+        store: Memory::default().open(roomy(max_payload)).unwrap(),
         out: Vec::new(),
         now: NOW,
         damage: 0,

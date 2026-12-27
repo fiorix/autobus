@@ -629,7 +629,12 @@ pub(super) fn count_request(count: Count, through: Offset, deadline: MonoTime) -
 pub(super) fn page_request(fetch: Fetch, deadline: MonoTime) -> ReadOp {
     let call = fetch.call;
     let after = before_first(call.range);
-    let through = Offset::new(after.get() + call.range.len().min(SCAN_OFFSETS))
+    let most = match fetch.select {
+        Select::Queue(_) | Select::Ids => SCAN_OFFSETS,
+        // It takes every offset, so its items bound the work. A peer names them.
+        Select::Copy => u64::from(fetch.max_items.min(pull::PAGE_ITEMS)),
+    };
+    let through = Offset::new(after.get() + call.range.len().min(most))
         .expect("the page ends within the requested range");
     ReadOp {
         key: call.key,

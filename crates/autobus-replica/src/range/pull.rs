@@ -23,8 +23,8 @@ const MAX_PULLS: usize = 4;
 const MAX_ALTERNATES: usize = 2;
 // The bytes of a page are bounded as well, and larger records reach that first.
 // With few small ones in a page, the source reads the same part of a block
-// again for each of the next ones.
-const PAGE_ITEMS: u32 = 16_384;
+// again for each of the next ones. A source gives no more than this either.
+pub(super) const PAGE_ITEMS: u32 = 16_384;
 
 #[derive(Debug)]
 pub(crate) struct Pull {
