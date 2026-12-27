@@ -121,6 +121,8 @@ pub struct Began {
     pub trim: Option<Cursor>,
     /// The newest timestamp of it, by the state.
     pub trim_ms: u64,
+    /// How many items its batch has room for.
+    pub room: usize,
 }
 
 impl Began {
@@ -130,6 +132,7 @@ impl Began {
             start,
             trim: shard.trim,
             trim_ms: shard.trim_ms,
+            room: usize::MAX,
         }
     }
 }
@@ -1153,13 +1156,14 @@ impl Oracle {
     // Leaves of what a read is owed what one that starts at `since_ms` is:
     // the first record that is not older and all that follow, whatever their
     // timestamps. A record that is trimmed and was not older has to be told
-    // of.
+    // of. What is in front of `cut` the batch had no room to tell.
     fn since(
         &self,
         shard: &ShardView,
         expected: &mut Vec<Expected>,
         since_ms: u64,
         batch: &ReadBatch,
+        cut: Option<Place>,
     ) -> Result<(), String> {
         let is_due = |entry: &Expected| match &entry.entry {
             Entry::Data(position) => {
@@ -1193,13 +1197,16 @@ impl Oracle {
             .as_ref()
             .map_or((0, 0, 0), |trim| self.place(trim));
         let passed = trim.min(self.place(&batch.next_after));
+        let known = cut.map_or(told, |cut| cut.max(told));
         let missed = expected.iter().find(|entry| {
-            let is_gone = entry.last > told && entry.last <= passed && entry.last < begun;
-            is_gone && is_due(entry)
+            let is_gone = entry.last > known && entry.last <= passed && entry.last < begun;
+            // One that is still there ends the search.
+            let is_passed = entry.last > trim && cut.is_some_and(|cut| entry.last < cut);
+            (is_gone || is_passed) && is_due(entry)
         });
         ensure!(
             missed.is_none(),
-            "read from {since_ms} was not told that {missed:?} is trimmed"
+            "read from {since_ms} was not told that {missed:?} is trimmed, or passed it"
         );
         ensure!(
             told == (0, 0, 0) || since_ms <= shard.trim_ms,
@@ -1241,15 +1248,29 @@ impl Oracle {
             _ => None,
         });
         let told: Vec<Place> = told.collect();
+        // One that looks for a time puts every gap that it passes into its batch.
+        // If there is no room for all of them, the last ones are there, and this
+        // is where the first of those ends.
+        let is_gap = |item: &ReadItem| matches!(item, ReadItem::Gap(_));
+        let is_full = batch.items.len() >= began.room && batch.items.iter().all(is_gap);
+        let cut = match batch.items.first() {
+            Some(ReadItem::Gap(first)) if is_full && matches!(began.start, ReadStart::Time(_)) => {
+                Some(self.place(&first.next_after))
+            }
+            _ => None,
+        };
         if let ReadStart::Time(since_ms) = began.start {
             // Nobody knows what a lost record was of, so the state alone says
             // whether something may be missing.
             ensure!(
-                !told.is_empty() || began.trim.is_none() || since_ms > began.trim_ms,
+                !told.is_empty()
+                    || cut.is_some()
+                    || began.trim.is_none()
+                    || since_ms > began.trim_ms,
                 "read from {since_ms} was not told of a trim of {} at the latest",
                 began.trim_ms
             );
-            self.since(shard, &mut expected, since_ms, batch)?;
+            self.since(shard, &mut expected, since_ms, batch, cut)?;
         }
         let none = BTreeSet::new();
         let trims = self.state.trims.get(&shard.shard).unwrap_or(&none);
@@ -1275,6 +1296,12 @@ impl Oracle {
         let mut at = match began.start {
             ReadStart::Oldest => trim,
             ReadStart::After(cursor) => self.place(&cursor),
+            ReadStart::Time(_) if let Some(first) = cut => {
+                let gaps = expected.iter().map(|entry| entry.last);
+                let start = (first.0, 0, 0);
+                let before = gaps.chain(trims.iter().copied()).chain([start]);
+                before.filter(|at| *at < first).max().unwrap_or((0, 0, 0))
+            }
             ReadStart::Time(_) if !told.is_empty() && !passes_older => (0, 0, 0),
             ReadStart::Time(_) => trim,
             // Nobody says where that was. It delivers all that follows on
@@ -2766,6 +2793,7 @@ mod tests {
                 start,
                 trim,
                 trim_ms,
+                room: usize::MAX,
             };
             oracle.read(&state.shards[0], &orders, began, offset(2), batch, true)
         };
@@ -3176,6 +3204,30 @@ mod tests {
             let error = failure(read(behind, items));
             assert!(error.contains(why), "{missing}: {error}");
         }
+        // A search for a time tells the last of the gaps if it has room for no
+        // more, and the next read goes on behind them.
+        let search = |room, items: &[ReadItem], next_after| {
+            let start = ReadStart::Time(BASE);
+            let began = Began {
+                room,
+                ..Began::under(shard, start)
+            };
+            let batch = marked(items.to_vec(), next_after);
+            oracle.read(shard, &queue("orders"), began, offset(2), &batch, false)
+        };
+        for room in 1..=3 {
+            let last = &all[3 - room..3];
+            assert_eq!(search(room, last, next(1)), Ok(()), "{room}");
+            // With more room it is owed the others too.
+            let judged = search(room + 1, last, next(1));
+            assert_eq!(judged.is_ok(), room == 3, "{room}: {judged:?}");
+        }
+        // It cannot have gone past the last of them without a word, and not past
+        // a record that is there.
+        let error = failure(search(2, &all[..2], next(1)));
+        assert!(error.contains("was not told"), "{error}");
+        let error = failure(search(3, &all[..3], next(2)));
+        assert!(error.contains("which was not delivered"), "{error}");
         // What was gone when it began it cannot have.
         let items = vec![border(), new(1), trimmed(next(1)), new(2)];
         failure(read(from(at(2, 2).cursor()), items));

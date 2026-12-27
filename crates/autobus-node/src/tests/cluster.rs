@@ -1114,6 +1114,7 @@ impl Cluster {
                         start: request.start,
                         trim,
                         trim_ms,
+                        room: request.max_items as usize,
                     };
                     if self.handed.last() != Some(&batch.next_after) {
                         self.handed.push(batch.next_after);
@@ -3530,7 +3531,8 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
             // One asks for the last seconds, or for more than is retained,
             // and one for what is still to come.
             let since = cluster.clock.wall_ms().saturating_sub(dice.roll(15_000));
-            let by_time = request(orders(), ReadStart::Time(since), 100, 0);
+            let room = [100, 1, 2][step as usize % 3];
+            let by_time = request(orders(), ReadStart::Time(since), room, 0);
             cluster.core(reader).read(700 + step, by_time);
             let tail = request(orders(), ReadStart::Tail, 100, step % 5 * 1_000);
             cluster.core(reader).read(800 + step, tail);
