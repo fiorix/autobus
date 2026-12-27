@@ -116,11 +116,14 @@ pub enum IdReadiness {
     Incomplete,
 }
 
-// Whether the record at `position` is in a loss that the registry shows.
-fn is_lost(shard: &ShardView, position: Position) -> bool {
-    let epoch = shard.epoch(position.epoch_key(shard.shard));
-    let decision = epoch.and_then(|epoch| epoch.decision.as_ref());
-    let mut losses = decision.iter().flat_map(|decision| &decision.losses);
+// Whether the record at `position` is in a loss that the registry shows, or
+// may have been. An epoch leaves the registry once all of it is trimmed, and
+// its losses with it. No window for one of its IDs is open by then.
+fn is_gone(shard: &ShardView, position: Position) -> bool {
+    let Some(epoch) = shard.epoch(position.epoch_key(shard.shard)) else {
+        return true;
+    };
+    let mut losses = epoch.decision.iter().flat_map(|decision| &decision.losses);
     losses.any(|loss| loss.contains(position.offset()))
 }
 
@@ -568,7 +571,7 @@ impl Sequencer {
             // One whose record was declared lost after the history was read is
             // free again: nothing is left that this could be a repetition of.
             let known = self.ids.get(&id_key);
-            match known.filter(|entry| !is_lost(shard, entry.position)) {
+            match known.filter(|entry| !is_gone(shard, entry.position)) {
                 Some(entry) if matches!(entry.state, IdState::Pending) => {
                     // The retry joins the append in flight and learns its
                     // outcome with it.
@@ -3355,8 +3358,9 @@ mod tests {
             epoch
         };
         let current = epoch_view(2, n2, &[n2], 12, Phase::Open);
-        let at_time = |applied, epoch, ms, hold| {
-            let mut view = (*view(applied, vec![epoch, current.clone()])).clone();
+        let at_time = |applied, epoch: Option<EpochView>, ms, hold| {
+            let epochs = epoch.into_iter().chain([current.clone()]);
+            let mut view = (*view(applied, epochs.collect())).clone();
             view.time_ms = ms;
             let mut shard = (*view.shards[0]).clone();
             shard.id_hold = hold;
@@ -3364,31 +3368,37 @@ mod tests {
             Arc::new(view)
         };
         let window_ms = 120_000;
-        let begun = at_time(12, ended(0, Vec::new()), 10_000, None);
-        let (limits, ids) = (Limits::default(), IdReadiness::Incomplete);
-        let mut sequencer = Sequencer::new(&current, n2, begun, limits, ids, at(10_000));
-        // The history is read 3 s after the registry has declared one of its
-        // records lost, and before this node hears of that. So the ID is known
-        // for longer than the hold lasts.
         let place = |n| Position::new(generation(), Epoch::FIRST, offset(n)).expect("a position");
-        let known = [("m4", 4), ("m5", 5)];
-        let known = known.map(|(id, n)| (queue("orders"), Bytes::from(id), place(n), window_ms));
-        assert!(sequencer.load_ids(known, at(13_000)));
         let loss = OffsetRange::new(offset(5), offset(5)).expect("a range");
-        let lost = || ended(1, vec![LossRange::bounded(loss)]);
+        let lost = || Some(ended(1, vec![LossRange::bounded(loss)]));
         let hold = Some(IdHold {
             since: Slot(13),
             base_ms: Some(10_000),
             window_ms,
         });
-        let mut out = Vec::new();
-        sequencer.on_view(at(13_000), at_time(13, lost(), 13_000, hold), &mut out);
-        assert!(!sequencer.ids_ready(at(13_000)));
+        // The history is read 3 s after the registry has declared one of its
+        // records lost, and before this node hears of that. So the ID is known
+        // for longer than the hold lasts.
+        let behind = || {
+            let begun = at_time(12, Some(ended(0, Vec::new())), 10_000, None);
+            let (limits, ids) = (Limits::default(), IdReadiness::Incomplete);
+            let mut sequencer = Sequencer::new(&current, n2, begun, limits, ids, at(10_000));
+            let known = [("m4", 4), ("m5", 5)];
+            let known =
+                known.map(|(id, n)| (queue("orders"), Bytes::from(id), place(n), window_ms));
+            assert!(sequencer.load_ids(known, at(13_000)));
+            let told = at_time(13, lost(), 13_000, hold);
+            sequencer.on_view(at(13_000), told, &mut Vec::new());
+            assert!(!sequencer.ids_ready(at(13_000)));
+            sequencer
+        };
         let over = 10_000 + window_over_ms(window_ms);
+        let mut out = Vec::new();
+        let mut sequencer = behind();
         sequencer.on_view(at(over), at_time(14, lost(), over, hold), &mut out);
         assert!(sequencer.ids_ready(at(over)));
 
-        let mut again = |token, id: &'static str| {
+        let again = |sequencer: &mut Sequencer, token, id: &'static str| {
             let publish = Publish {
                 queue: queue("orders"),
                 msg_id: Some(Bytes::from(id)),
@@ -3409,7 +3419,15 @@ mod tests {
             position: place(4),
             duplicate: true,
         };
-        assert_eq!(again(1, "m4"), Some(Ok(kept)));
-        assert_eq!(again(2, "m5"), None, "it is on its way as a new record");
+        assert_eq!(again(&mut sequencer, 1, "m4"), Some(Ok(kept)));
+        let on_its_way = again(&mut sequencer, 2, "m5");
+        assert_eq!(on_its_way, None, "it goes out as a new record");
+
+        // The same if the epoch was trimmed as a whole meanwhile, and nothing
+        // says any more what was lost there.
+        let mut sequencer = behind();
+        sequencer.on_view(at(over), at_time(14, None, over, hold), &mut out);
+        assert!(sequencer.ids_ready(at(over)));
+        assert_eq!(again(&mut sequencer, 1, "m5"), None);
     }
 }
