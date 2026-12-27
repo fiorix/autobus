@@ -12,7 +12,7 @@ use autobus_core::store::{Marker, Survivor};
 use autobus_nats::admin::permissions_to_strings;
 use autobus_nats::nkey::{decode_user_public_key, encode_user_public_key};
 use autobus_node::local::inspect::{Checked, DataFile, EpochOnRecord, Look, Repair, Trouble};
-use autobus_node::local::{self, Inspection, Preparation};
+use autobus_node::local::{self, Inspection, Preparation, Rebound};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
@@ -199,6 +199,17 @@ fn run_grant(global: &GlobalOpts, args: GrantArgs) -> u8 {
     EXIT_OK
 }
 
+fn rebound_json(rebound: &Rebound) -> Value {
+    let path = |dir: &PathBuf| dir.display().to_string();
+    json!({
+        "node": rebound.node.0,
+        "previous_replica": rebound.previous,
+        "replica": rebound.replica,
+        "registry": path(&rebound.registry),
+        "unused": rebound.unused.iter().map(path).collect::<Vec<_>>(),
+    })
+}
+
 async fn run_rebind(global: &GlobalOpts, args: RebindArgs) -> u8 {
     let rebound = local::rebind(&args.data, &args.seed, global.ca.as_deref());
     let rebound = match rebound.await {
@@ -211,17 +222,7 @@ async fn run_rebind(global: &GlobalOpts, args: RebindArgs) -> u8 {
     let registry = rebound.registry.display();
     let mut out = io::stdout().lock();
     let written = match global.json {
-        true => writeln!(
-            out,
-            "{}",
-            json!({
-                "node": rebound.node.0,
-                "previous_replica": rebound.previous,
-                "replica": rebound.replica,
-                "registry": registry.to_string(),
-                "unused": rebound.unused.iter().map(|dir| dir.display().to_string()).collect::<Vec<_>>(),
-            })
-        ),
+        true => writeln!(out, "{}", rebound_json(&rebound)),
         false => writeln!(
             out,
             "node: {}\nprevious_replica: {}\nreplica: {}\nregistry: {registry}",
