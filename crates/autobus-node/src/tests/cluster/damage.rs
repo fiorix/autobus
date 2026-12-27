@@ -289,3 +289,40 @@ fn every_node_says_what_it_has_of_a_stretch() {
     let wanted = vec![(1, all.clone()), (2, None), (3, all)];
     assert_eq!(said(&mut cluster, 30_000), wanted);
 }
+
+// The end of the epoch rests on a record that one node had on its disk, and
+// that is damaged before anybody has a copy. Whoever recovers the epoch asks
+// that node again. The others have their turn only after 15 s.
+#[test]
+fn a_member_that_finds_damage_once_the_end_is_fixed_is_asked_again() {
+    let mut cluster = Cluster::new();
+    for _ in 0..2 {
+        cluster.publish(1, NAME, None).expect("acknowledged");
+        cluster.pass(2_000);
+    }
+    cluster.publish(1, NAME, None).expect("acknowledged");
+    cluster.unsent.insert("Verify");
+    for node in [2, 3] {
+        cluster.crash(node);
+    }
+    for node in [2, 3] {
+        cluster.start(node);
+    }
+    cluster.pass_until(100, 30_000, "an end", |cluster| {
+        cluster.first_epoch().phase == Phase::Decided
+    });
+    let said = |cluster: &Cluster| {
+        let epoch = cluster.first_epoch();
+        let said = epoch.evidence_of(NodeId(1));
+        let tail = said.and_then(|said| said.tail.as_ref()).expect("a tail");
+        (tail.clean, tail.tail.get())
+    };
+    assert_eq!(said(&cluster), (true, 3));
+    let (file, at) = cluster.on_its_disk(1)[2].clone();
+    let disk = &cluster.members[0].disk;
+    disk.corrupt(&file, at, 1).expect("a bit flips");
+    cluster.unsent.remove("Verify");
+    cluster.pass_until(100, 3_000, "a word of the damage", |cluster| {
+        said(cluster) == (false, 2)
+    });
+}

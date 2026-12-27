@@ -326,6 +326,15 @@ impl Recovery {
         }
     }
 
+    // Drops what `holder` answered if it listed some of `found` there, which
+    // it has found damaged or missing since. It is asked again then.
+    fn refute(&mut self, holder: Incarnation, found: &OffsetRange) {
+        self.keep_answers(|answer| {
+            let held = answer.tail.as_ref().map_or_else(Vec::new, TailReport::held);
+            answer.fence.answered_by != holder || !held.iter().any(|held| overlaps(held, found))
+        });
+    }
+
     // Grows whenever new evidence arrives, so a proposal is repeated at
     // once when it can say more and otherwise only after a pause.
     fn evidence(&self) -> usize {
@@ -767,6 +776,7 @@ impl Coordinator {
                                 recovery.lacking.insert(held);
                                 recovery.vouched.remove(&held);
                                 recovery.holes.insert(held, found);
+                                recovery.refute(call.to, &found);
                             }
                             // Its source did not have what it had said it
                             // held. The source verifies again before its
