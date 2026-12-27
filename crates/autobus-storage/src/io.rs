@@ -24,6 +24,7 @@ pub(crate) fn context(operation: &str, path: &str, e: Error) -> Error {
 
 // Keep the original allocation for deallocation. Moving the Vec never
 // changes the address of its interior, aligned slice.
+#[derive(Default)]
 pub(crate) struct AlignedBuf {
     bytes: Vec<u8>,
     start: usize,
@@ -37,15 +38,41 @@ impl AlignedBuf {
     }
 
     pub fn new(len: usize, align: usize) -> io::Result<Self> {
+        let mut buf = Self::default();
+        buf.refill(len, align, |bytes| bytes.resize(bytes.len() + len, 0))?;
+        Ok(buf)
+    }
+
+    /// Makes this as long as `len` and has `write` append as much. That goes to
+    /// the memory that is here already, if there is enough of it.
+    pub fn refill(
+        &mut self,
+        len: usize,
+        align: usize,
+        write: impl FnOnce(&mut Vec<u8>),
+    ) -> io::Result<()> {
         if !align.is_power_of_two() || align < PAGE || len == 0 || !len.is_multiple_of(align) {
             return Err(invalid("invalid direct IO size or alignment"));
         }
         let size = Self::allocated(len, align);
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(size).map_err(Error::other)?;
-        bytes.resize(size, 0u8);
-        let start = bytes.as_ptr().addr().wrapping_neg() & (align - 1);
-        Ok(Self { bytes, start, len })
+        self.len = 0;
+        self.bytes.clear();
+        self.bytes.try_reserve_exact(size).map_err(Error::other)?;
+        let at = self.bytes.as_ptr().addr();
+        self.start = at.wrapping_neg() & (align - 1);
+        self.bytes.resize(self.start, 0);
+        write(&mut self.bytes);
+        // With more than it has room for it would be somewhere else now.
+        if self.bytes.len() != self.start + len || self.bytes.as_ptr().addr() != at {
+            return Err(invalid("not as many bytes as were announced"));
+        }
+        self.len = len;
+        Ok(())
+    }
+
+    /// What it takes, however much of that is in use.
+    pub fn memory(&self) -> usize {
+        self.bytes.capacity()
     }
 }
 
@@ -156,7 +183,7 @@ impl ReadSlot {
 
     /// The memory that it keeps for the next read.
     pub fn bytes(&self) -> usize {
-        self.0.as_ref().map_or(0, |buf| buf.bytes.len())
+        self.0.as_ref().map_or(0, AlignedBuf::memory)
     }
 
     /// Gives the memory back if it is more than `most`.
@@ -198,14 +225,27 @@ impl Device {
     pub fn write(&self, path: &str, offset: u64, bytes: &[u8]) -> io::Result<()> {
         let mut buf = AlignedBuf::new(bytes.len(), self.alignment())?;
         buf.copy_from_slice(bytes);
-        let (_, n) = self.write_at(path, offset, buf);
-        if n.map_err(|e| context("write", path, e))? != bytes.len() {
-            return Err(Error::new(
+        self.write_all(path, offset, buf).1
+    }
+
+    /// Gives the memory back, for the next one.
+    pub fn write_all(
+        &self,
+        path: &str,
+        offset: u64,
+        buf: AlignedBuf,
+    ) -> (AlignedBuf, io::Result<()>) {
+        let len = buf.len();
+        let (buf, n) = self.write_at(path, offset, buf);
+        let written = match n {
+            Ok(n) if n == len => Ok(()),
+            Ok(_) => Err(Error::new(
                 ErrorKind::WriteZero,
                 format!("short write {path} at {offset}"),
-            ));
-        }
-        Ok(())
+            )),
+            Err(e) => Err(context("write", path, e)),
+        };
+        (buf, written)
     }
 }
 

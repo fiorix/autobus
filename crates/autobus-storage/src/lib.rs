@@ -58,6 +58,7 @@
 
 #![warn(missing_docs)]
 
+mod batch;
 mod block;
 mod blocks;
 mod check;

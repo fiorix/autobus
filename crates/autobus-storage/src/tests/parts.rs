@@ -1232,7 +1232,7 @@ fn a_chunk_that_says_anything_has_its_records_or_none() {
 
 #[test]
 fn numbers_are_packed_and_nothing_else_is_taken_for_one() {
-    use crate::packed::{put, put_step, range as offsets, take, take_step, take_u32};
+    use crate::packed::{len, put, put_step, range as offsets, step, take, take_step, take_u32};
     use autobus_core::codec::Reader;
     let numbers = [
         0,
@@ -1248,6 +1248,7 @@ fn numbers_are_packed_and_nothing_else_is_taken_for_one() {
     for value in numbers {
         let mut bytes = Vec::new();
         put(&mut bytes, value);
+        assert_eq!(bytes.len(), len(value));
         assert_eq!(take(&mut Reader::new(&bytes)), Ok(value));
         assert!(take(&mut Reader::new(&bytes[..bytes.len() - 1])).is_err());
         assert_eq!(
@@ -1257,6 +1258,7 @@ fn numbers_are_packed_and_nothing_else_is_taken_for_one() {
         for from in numbers {
             let mut bytes = Vec::new();
             put_step(&mut bytes, from, value);
+            assert_eq!(bytes.len(), len(step(from, value)));
             assert_eq!(take_step(&mut Reader::new(&bytes), from), Ok(value));
         }
     }

@@ -12,12 +12,13 @@ use autobus_core::range::OffsetRange;
 use autobus_core::registry::RepairReceipt;
 use autobus_core::store::{Install, StoreError, Ticket};
 
+use crate::batch::{Batch, Chunk};
 use crate::blocks::{Part, Placed};
 use crate::check::{Check, Checked};
 use crate::count::{self, Count};
 use crate::io::{Device, ReadSlot, poll, step};
 use crate::journal::{Entry, Journal};
-use crate::partition::{self, Batch, Block, Flush, Partitions};
+use crate::partition::{self, Block, Flush, Partitions};
 use crate::pins::{self, Update};
 use crate::read::{self, Broken, By, Scan};
 use autobus_core::time::MonoTime;
@@ -231,6 +232,11 @@ impl Writer {
 pub(crate) trait Driver: Send {
     fn write(&mut self, job: Job);
     fn read(&mut self, ticket: Ticket, look: Look) -> Result<(), StoreError>;
+    /// Frees records that nobody reads any more. Mostly whoever calls this
+    /// does not wait until it is done.
+    fn free(&mut self, chunks: Vec<Chunk>);
+    /// What the records are charged for that are not free yet.
+    fn unfreed(&self) -> usize;
     /// Removes a file, once the last removal has come back.
     fn remove(&mut self, part: u64);
     /// Reads the next piece of a block, once the last one has come back.
@@ -253,6 +259,8 @@ pub(crate) struct Manual {
     removing: Option<Task<Output>>,
     checking: Option<Task<(Output, ReadSlot)>>,
     piece: ReadSlot,
+    // Until the next step of the writer.
+    waste: Vec<Chunk>,
     results: VecDeque<Output>,
 }
 
@@ -269,6 +277,7 @@ impl Manual {
             removing: None,
             checking: None,
             piece: ReadSlot::default(),
+            waste: Vec::new(),
             results: VecDeque::new(),
         }
     }
@@ -296,6 +305,12 @@ impl Driver for Manual {
         }));
         Ok(())
     }
+    fn free(&mut self, chunks: Vec<Chunk>) {
+        self.waste.extend(chunks);
+    }
+    fn unfreed(&self) -> usize {
+        self.waste.iter().map(|chunk| chunk.bytes).sum()
+    }
     fn remove(&mut self, part: u64) {
         assert!(self.removing.is_none(), "one removal at a time");
         let d = self.device.clone();
@@ -322,6 +337,7 @@ impl Driver for Manual {
     fn step(&mut self, worker: Worker) -> bool {
         match worker {
             Worker::Flusher => {
+                self.waste.clear();
                 let Some(task) = &mut self.writing else {
                     return false;
                 };
