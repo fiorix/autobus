@@ -14,6 +14,7 @@ mod dials;
 mod digests;
 mod durable;
 mod files;
+mod format;
 mod generations;
 mod health;
 pub(crate) mod inspect;
