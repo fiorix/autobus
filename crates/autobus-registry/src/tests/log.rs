@@ -847,3 +847,41 @@ fn a_log_of_another_format_is_refused_as_such() {
     refused(disk.with_file("snapshot", log), "the log as a snapshot");
     refused(disk.with_file("log", frame(&[7, 0])), "no format");
 }
+
+#[test]
+fn a_number_that_no_format_had_is_damage() {
+    let frame = |content: &[u8]| {
+        let mut frame = (content.len() as u32).to_bytes();
+        xxh64(content, 0).encode(&mut frame);
+        frame.extend_from_slice(content);
+        frame
+    };
+    // Up to 37 a boundary had no number of its format. It began with a mark,
+    // and that begins with a number as well: its own.
+    let mark = |number: u64| frame(&[number, 1, 64, 9].map(u64::to_le_bytes).concat());
+    let disk = three_records();
+    for number in [0, 2, 36, 38] {
+        let mut boundary = mark(number);
+        boundary.resize(4_096, 0);
+        boundary.extend(mark(number + 1));
+        let beside = disk.with_file("boundary", boundary);
+        let mut alone = beside.clone();
+        alone.names.retain(|name, _| *name == "boundary");
+        refused(beside, &format!("mark {number} beside newer files"));
+        refused(alone, &format!("mark {number} alone"));
+    }
+    // The first with a preamble was 38, and the first of all was 1.
+    for (name, magic) in [
+        ("log", b"ABREGLOG"),
+        ("snapshot", b"ABREGSNP"),
+        ("boundary", b"ABREGBND"),
+    ] {
+        for format in [0, 1, 37] {
+            let file = [&preamble(magic, format)[..], b"whatever"].concat();
+            let what = format!("{name} with a preamble of {format}");
+            refused(disk.with_file(name, file), &what);
+        }
+        let zero = frame(&[&0_u32.to_bytes()[..], &[0; 40]].concat());
+        refused(disk.with_file(name, zero), &format!("{name} of format 0"));
+    }
+}

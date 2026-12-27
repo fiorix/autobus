@@ -957,6 +957,9 @@ fn report_gap_stderr(gap: &VerifiedGap) {
 }
 
 #[cfg(test)]
+mod json_names;
+
+#[cfg(test)]
 mod tests {
     use autobus_core::id::{Epoch, GenerationId, Offset};
 

@@ -926,3 +926,6 @@ fn checked_json(checked: &Checked) -> Value {
         "next_start": checked.repairs.iter().map(repair_text).collect::<Vec<_>>(),
     })
 }
+
+#[cfg(test)]
+mod json_names;
