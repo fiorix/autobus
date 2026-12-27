@@ -12,6 +12,7 @@ use autobus_core::registry::{
 };
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{RegistryMessage, RelayRefusal};
+use bytes::Bytes;
 
 use super::cluster::{Cluster, LONG, cluster};
 use super::moves::set_config;
@@ -20,6 +21,7 @@ use super::*;
 use crate::Weather;
 use crate::engine::Engine;
 use crate::testing::disk::{Memory, aftermaths};
+use crate::transfer::Snapshot;
 
 const SECOND: Duration = Duration::from_secs(1);
 /// The first node without a vote behind three voters.
@@ -229,6 +231,52 @@ fn a_voter_refuses_an_old_binary_and_others_refuse_everything() {
     let answer = Desk::relay(&mut desk.other, &desk.sent, peer, boot.id, boot.to_bytes());
     assert_eq!(answer, Some(Err(RelayRefusal::NotVoter)));
     assert_eq!(desk.voter.registry().applied(), Some(Slot(0)));
+}
+
+#[test]
+fn a_snapshot_names_the_version_that_it_needs_whatever_comes_with_it() {
+    let mut desk = Desk::new();
+    let peer = PeerId {
+        node: NodeId(1),
+        boot: None,
+    };
+    let boot = proposal(1, None, vec![first_boot(1)]);
+    let answer = Desk::relay(&mut desk.voter, &desk.sent, peer, boot.id, boot.to_bytes());
+    assert_eq!(answer, Some(Ok(Slot(1))));
+    let ahead = desk.voter.export();
+    let mut other = desk.other;
+    let old = other.export();
+    let mut bring = |through, state: &Bytes, core: &Bytes| {
+        other.bring(Snapshot {
+            through,
+            state: state.clone(),
+            core: core.clone(),
+        });
+        let result = other.run(MonoTime::ZERO, &mut Vec::new());
+        (result, other.registry().applied())
+    };
+
+    let needed = SCHEMA_VERSION + 1;
+    let later = |state: &Bytes| {
+        let schema = needed.to_bytes();
+        Bytes::from([&schema, &state[schema.len()..]].concat())
+    };
+    // Whoever takes the second for damage asks for it again without end.
+    let unknown = Bytes::from_static(b"of another kind");
+    let halt = (
+        Err(HaltReason::UnsupportedVersion { needed }),
+        Some(Slot(0)),
+    );
+    for core in [&ahead.core, &unknown] {
+        assert_eq!(bring(ahead.through, &later(&ahead.state), core), halt);
+    }
+    // In a version that it knows, that is damage, and somebody else has one.
+    // It has no use for one that does not lead any further.
+    let same = (Ok(()), Some(Slot(0)));
+    assert_eq!(bring(ahead.through, &ahead.state, &unknown), same);
+    assert_eq!(bring(old.through, &later(&old.state), &old.core), same);
+    let whole = bring(ahead.through, &ahead.state, &ahead.core);
+    assert_eq!(whole, (Ok(()), Some(Slot(1))));
 }
 
 #[test]
