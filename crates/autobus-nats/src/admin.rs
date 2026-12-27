@@ -15397,6 +15397,28 @@ mod tests {
                 ..plain_node(2)
             },
         );
+        nodes.insert(
+            NodeId(3),
+            NodeView {
+                replica: ReplicaId(3),
+                key: NodeKey([0x03; 32]),
+                url: "wss://n3.example.com:7422".into(),
+                zone: Some("zone-c".into()),
+                roles: Roles::STORAGE,
+                weight: 1,
+                state: NodeState::Blocked,
+                changed: Slot(18),
+                up: false,
+                boot: Some(Slot(9)),
+                stopped: false,
+                compared: false,
+                binary: Some(BinaryVersion {
+                    name: "0.1.0".into(),
+                    max_cluster: 1,
+                }),
+                ..plain_node(3)
+            },
+        );
 
         let k_s0_e1 = EpochKey {
             generation: gen2,
@@ -15686,8 +15708,26 @@ mod tests {
         );
 
         let settings = Settings {
+            replication: 1,
             retention_ms: 60_000,
-            ..Settings::default()
+            dedup_window_ms: 96_000,
+            liveness_interval_ms: 1_500,
+            tick_interval_ms: 2_000,
+            node_timeout_ms: 9_000,
+            store_timeout_ms: 4_000,
+            reseat_cooldown_ms: 20_000,
+            follow_interval_ms: 350,
+            max_tick_delta_ms: 45_000,
+            placement_holddown_ms: 25_000,
+            trickle_rebalance_rate: 3,
+            recovery_takeover_timeout_ms: 20_000,
+            fresh_dial_interval_ms: 45_000,
+            lag_reply_budget_ms: 12_000,
+            seal_clean_wait_ms: 750,
+            max_planned_moves: 5,
+            max_stalled_moves: 3,
+            unrecovered_write_cap_bytes: 33_554_432,
+            unrecovered_write_cap_age_ms: 300_000,
         };
         let view = RegistryView {
             applied: Slot(50),
@@ -15698,7 +15738,7 @@ mod tests {
                 cluster_version: 1,
                 generations: vec![gen1, gen2],
                 begins: vec![Slot(0), Slot(10)],
-                destroyed: BTreeSet::new(),
+                destroyed: [NodeId(3)].into_iter().collect(),
                 admins_only: true,
                 shard_count: 2,
                 max_payload: 1_048_576,
@@ -15754,26 +15794,26 @@ mod tests {
                     "cancelled": false
                 },
                 "settings": {
-                    "replication": 3,
+                    "replication": 1,
                     "retention_ms": 60000,
-                    "dedup_window_ms": 120000,
-                    "liveness_interval_ms": 1000,
-                    "tick_interval_ms": 1000,
-                    "node_timeout_ms": 5000,
-                    "store_timeout_ms": 3000,
-                    "reseat_cooldown_ms": 30000,
-                    "follow_interval_ms": 200,
-                    "max_tick_delta_ms": 60000,
-                    "placement_holddown_ms": 30000,
-                    "trickle_rebalance_rate": 1,
-                    "recovery_takeover_timeout_ms": 15000,
-                    "fresh_dial_interval_ms": 60000,
-                    "lag_reply_budget_ms": 10000,
-                    "seal_clean_wait_ms": 500,
-                    "max_planned_moves": 8,
-                    "max_stalled_moves": 8,
-                    "unrecovered_write_cap_bytes": 67108864,
-                    "unrecovered_write_cap_age_ms": 600000
+                    "dedup_window_ms": 96000,
+                    "liveness_interval_ms": 1500,
+                    "tick_interval_ms": 2000,
+                    "node_timeout_ms": 9000,
+                    "store_timeout_ms": 4000,
+                    "reseat_cooldown_ms": 20000,
+                    "follow_interval_ms": 350,
+                    "max_tick_delta_ms": 45000,
+                    "placement_holddown_ms": 25000,
+                    "trickle_rebalance_rate": 3,
+                    "recovery_takeover_timeout_ms": 20000,
+                    "fresh_dial_interval_ms": 45000,
+                    "lag_reply_budget_ms": 12000,
+                    "seal_clean_wait_ms": 750,
+                    "max_planned_moves": 5,
+                    "max_stalled_moves": 3,
+                    "unrecovered_write_cap_bytes": 33554432,
+                    "unrecovered_write_cap_age_ms": 300000
                 },
                 "moves": {
                     "waiting": 1,
@@ -15781,7 +15821,7 @@ mod tests {
                     "stalled": 0,
                     "unresolved": 1,
                     "blocked": 0,
-                    "may_start": 7,
+                    "may_start": 4,
                     "has_place": false
                 },
                 "rebalance": {
@@ -15791,7 +15831,7 @@ mod tests {
                     "checked_shards": 1,
                     "total_shards": 2
                 },
-                "node_count": 2,
+                "node_count": 3,
                 "active_tokens": 1,
                 "admins_only": true
             }"#,
@@ -15799,7 +15839,8 @@ mod tests {
         .expect("pinned info json");
         check_json_superset(&info_val, &pinned_info, "INFO").expect("INFO schema mismatch");
 
-        // 2. NODE.LIST ($AB.API.NODE.LIST)
+        // 2. NODE.LIST ($AB.API.NODE.LIST): page 1 pins node 1 (destroyed: false)
+        //    and next_cursor; page after node 2 pins destroyed node 3 (destroyed: true).
         let nl_val = serde_json::to_value(
             build_node_list(
                 &view,
@@ -15855,6 +15896,40 @@ mod tests {
         )
         .expect("pinned node list json");
         check_json_superset(&nl_val, &pinned_nl, "NODE.LIST").expect("NODE.LIST schema mismatch");
+
+        let nl_destroyed_val = serde_json::to_value(
+            build_node_list(
+                &view,
+                &NodeListRequest {
+                    after: Some("2".into()),
+                    limit: None,
+                },
+                1 << 20,
+            )
+            .expect("node list destroyed"),
+        )
+        .expect("node list destroyed json");
+        let pinned_nl_destroyed: Value = serde_json::from_str(
+            r#"{
+                "applied_slot": 50,
+                "nodes": [
+                    {
+                        "node_id": 3,
+                        "replica_id": 3,
+                        "state": "blocked",
+                        "up": false,
+                        "destroyed": true
+                    }
+                ]
+            }"#,
+        )
+        .expect("pinned destroyed node");
+        check_json_superset(
+            &nl_destroyed_val,
+            &pinned_nl_destroyed,
+            "NODE.LIST.destroyed",
+        )
+        .expect("NODE.LIST destroyed schema mismatch");
 
         // 3. SHARD.LIST ($AB.API.SHARD.LIST)
         let sl_val = serde_json::to_value(
@@ -16079,7 +16154,7 @@ mod tests {
                         "phase": "decided",
                         "repair_ranges": [{{"first": 5, "last": 10}}],
                         "unheld_repair_ranges": [{{"first": 5, "last": 6}}],
-                        "unheld_search_remaining_s": 5,
+                        "unheld_search_remaining_s": 10,
                         "unheld_down_nodes": [2],
                         "stop_evidence": {{
                             "kind": "stopped",
