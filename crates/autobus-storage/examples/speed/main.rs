@@ -5,8 +5,9 @@
 //! store does not follow: until it refuses records, or until what is not on
 //! the disk gets older and older. The highest rate at which it follows for a
 //! whole point, each time it is tried, is the answer. At half of that the
-//! store then takes the same records while others read old ones, and while it
-//! looks for damage.
+//! store then takes the same records while others read old ones, while it
+//! looks for damage, and if it is asked for that while it gives a copy of
+//! shards that have few records in each block.
 //!
 //! ```text
 //! cargo run --release -p autobus-storage --example speed -- --plan
@@ -28,7 +29,7 @@ use std::time::Duration;
 use autobus_storage::Config;
 
 use load::Load;
-use run::{Bench, Beside, Old, Outcome, point};
+use run::{Bench, Beside, COPY_ITEMS, COPY_TIME, Copied, Old, Outcome, point};
 
 /// As many as a cluster has if nobody says otherwise.
 const SHARDS: u32 = 256;
@@ -37,6 +38,10 @@ const MIB: f64 = 1_048_576.0;
 
 /// From one rate to the next once the limit is near: four of them double it.
 const STEP: f64 = 1.189;
+
+/// Seconds for the old records of a copy, a flush for each block, and for the
+/// pages at rest.
+const FILL_THIN: f64 = 120.0;
 
 const HELP: &str = "\
 How fast the store is, on real files.
@@ -47,7 +52,10 @@ How fast the store is, on real files.
   --beside none,reader,readers,check
                           what goes on at half of the highest rate: nothing, one
                           reader of old records, as many as are admitted, or the
-                          search for damage. \"\" leaves that out
+                          search for damage. \"\" leaves that out. There is also
+                          copy: shards with one record and with eight in a block
+                          are copied, first at rest and then beside the writes.
+                          That runs once, whatever --times says
   --rate N                take this one as the highest, and do not look for it
   --seconds 60            how long a point counts
   --warm 10               how long it runs before that
@@ -179,6 +187,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, St
             "none" => Beside::Nothing,
             "reader" => Beside::Readers(1),
             "readers" => Beside::Readers(Config::default().cold_slots),
+            "copy" => Beside::Copy,
             "check" => Beside::Check,
             other => return Err(format!("--beside {other} is unknown, see --help")),
         })
@@ -210,7 +219,12 @@ impl Options {
         };
         let times = self.times as f64;
         // Old records are written first, and the store starts again.
-        let beside = self.beside.len() as f64 * (times * point + 30.0);
+        let beside = self.beside.iter().map(|beside| match beside {
+            // Mostly for the flushes of the old records.
+            Beside::Copy => point + FILL_THIN,
+            _ => times * point + 30.0,
+        });
+        let beside = beside.sum::<f64>();
         let each = looks + times * point + beside;
         format!(
             "{} kinds of records, about {:.0} minutes for each and {:.1} hours for all",
@@ -291,7 +305,11 @@ impl Options {
         beside: Option<Beside>,
     ) -> std::io::Result<Vec<Outcome>> {
         let mut runs = Vec::new();
-        for _ in 0..self.times {
+        let times = match beside {
+            Some(Beside::Copy) => 1,
+            _ => self.times,
+        };
+        for _ in 0..times {
             let run = self.one(shape, rate, beside, [self.warm, self.seconds])?;
             let shown = beside.unwrap_or(Beside::Nothing);
             println!("{}", line("run", shape, rate, shown, &run));
@@ -316,7 +334,17 @@ impl Options {
         let scratch = Scratch::new(&self.dir)?;
         let mut bench = Bench::create(&scratch.0, self.config(shape))?;
         let mut old: Option<Old> = None;
-        if beside.is_some() {
+        let mut at_rest = Vec::new();
+        if beside == Some(Beside::Copy) {
+            // With few queues there would not be enough shards.
+            let queues = shape.queues.max(100);
+            let load = Load::new(Shape { queues, ..shape }, 0, bench.boot, true);
+            // A copy is read from the disk without a new start as well. That
+            // would make one index of all, which is less to read.
+            let thin = bench.fill_thin(&load, self.old);
+            at_rest = bench.copy(&thin);
+            old = Some(thin);
+        } else if beside.is_some() {
             let records = (self.old / shape.on_disk()).max(shape.queues as u64);
             // More than a thousand flushes would take too long.
             let load = Load::new(shape, rate.max(records / 1_000), bench.boot, true);
@@ -325,7 +353,7 @@ impl Options {
             bench = bench.restart()?;
         }
         let load = Arc::new(Load::new(shape, rate, bench.boot, false));
-        let run = point(
+        let mut run = point(
             &mut bench,
             &load,
             old.as_ref(),
@@ -337,6 +365,7 @@ impl Options {
             let more = "the disk has no room left, try a lower --old-mib, --keep-mib or --file-mib";
             return Err(std::io::Error::other(more));
         }
+        run.at_rest = at_rest;
         Ok(run)
     }
 }
@@ -402,6 +431,7 @@ fn name(beside: Beside) -> String {
     match beside {
         Beside::Nothing => "-".into(),
         Beside::Readers(count) => format!("{count} reading"),
+        Beside::Copy => "copy".into(),
         Beside::Check => "check".into(),
     }
 }
@@ -506,6 +536,47 @@ fn summary(shape: Shape, rate: u64, beside: Beside, runs: &[Outcome]) -> String 
     let failed = runs.iter().filter(|run| run.gave_way.is_some()).count();
     if failed > 0 {
         let _ = write!(text, ", gave way in {failed} of {}", runs.len());
+    }
+    for run in runs {
+        for (when, pages) in [("at rest", &run.at_rest), ("beside", &run.copied)] {
+            text.push_str(&copies(when, pages));
+        }
+    }
+    text
+}
+
+// The longest page of each shard that was copied, and how few records a block
+// can have for a page to be there in time.
+fn copies(when: &str, pages: &[Copied]) -> String {
+    let mut text = String::new();
+    let mut longest = std::collections::BTreeMap::new();
+    for page in pages {
+        let known = longest.entry(page.blocks).or_insert(*page);
+        if page.seconds > known.seconds {
+            *known = *page;
+        }
+    }
+    for (blocks, page) in longest.iter().rev() {
+        let count = pages.iter().filter(|page| page.blocks == *blocks).count();
+        let of = |value: f64| value / *blocks as f64;
+        let each = COPY_ITEMS / blocks;
+        let _ = write!(
+            text,
+            "\n    copy {when}, {each} in a block, {blocks} blocks: "
+        );
+        if !page.in_time {
+            let _ = write!(text, "NOT THERE after {:.1} s", page.seconds);
+            continue;
+        }
+        let _ = write!(
+            text,
+            "a page {:.2} s, the longest of {count}, {:.2} ms, {:.1} requests and {:.1} KiB for a block, in time from {:.2} records in a block on",
+            page.seconds,
+            of(page.seconds) * 1e3,
+            of(page.asked.requests),
+            of(page.asked.bytes) / 1024.0,
+            of(page.seconds) * COPY_ITEMS as f64 / COPY_TIME.as_secs_f64(),
+        );
     }
     text
 }
