@@ -2773,8 +2773,9 @@ impl Cluster {
     // its records gets one, so that whoever looks at the disk sees that none
     // is there. With `spare` nothing goes that no other disk has.
     fn damage_one(&mut self, node: u64, spare: bool, dice: &mut Dice) -> bool {
-        // What came from the sequencer, and what was copied.
-        const BLOCKS: [&[u8]; 2] = [b"ABDATA02", b"ABCOPY03"];
+        // What came from the sequencer, and what was copied. The number of the
+        // format that follows is up to the store.
+        const BLOCKS: [&[u8]; 2] = [b"ABDATA", b"ABCOPY"];
         assert!(!self.running(node));
         let records = self.on_its_disk(node);
         if records.is_empty() {
