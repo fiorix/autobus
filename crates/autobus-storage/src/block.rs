@@ -37,6 +37,9 @@ const PREFIX: usize = 16;
 const RUN: usize = if cfg!(test) { 600 } else { 1 << 20 };
 const CHUNK: usize = if cfg!(test) { 300 } else { 128 << 10 };
 
+// What a record takes at least, with nothing in it: five numbers and a CRC.
+const SMALLEST: u32 = 5 + 4;
+
 // A chunk begins with its length and a CRC.
 pub(crate) const FRAME: usize = 8;
 
@@ -154,9 +157,11 @@ impl Decode for Own {
             list: take_u32(reader)?,
             crc: u32::decode(reader)?,
         };
-        match own.list <= own.len {
+        // If the list is damaged, all of these offsets are named one by one.
+        let most = own.len.checked_sub(own.list).map(|len| len / SMALLEST);
+        match most.is_some_and(|most| own.span.len() <= most.into()) {
             true => Ok(own),
-            false => Err(DecodeError::InvalidValue("length of a list")),
+            false => Err(DecodeError::InvalidValue("length of an epoch")),
         }
     }
 }

@@ -562,6 +562,24 @@ fn a_block_is_cut_into_runs_and_chunks_of_a_limited_size() {
     assert!(large > 20, "{large}");
 }
 
+// A damaged list costs all offsets that the head has for it, so that cannot be
+// more than there is room for.
+#[test]
+fn a_head_claims_no_more_records_than_there_is_room_for() {
+    use autobus_core::codec::{Decode, Encode};
+    let head = |len: fn(u64) -> u64| {
+        let mut header = encoded(address(), None).header;
+        let own = header.epochs.values_mut().next().unwrap();
+        let first = own.span.first();
+        let most = u64::from((own.len - own.list) / 9);
+        own.span = OffsetRange::new(first, off(first.get() + len(most) - 1)).unwrap();
+        block::Header::from_slice(&header.to_bytes())
+    };
+    assert!(head(|most| most).is_ok());
+    assert!(head(|most| most + 1).is_err());
+    assert!(head(|_| 1 << 39).is_err());
+}
+
 // None of it may run past the end, or make room for what is not there.
 #[test]
 fn a_head_that_says_anything_is_read_or_refused() {
