@@ -6,6 +6,7 @@ use std::io;
 use std::sync::{Arc, OnceLock};
 
 use crate::Config;
+use crate::batch::Batch;
 use crate::block::{self, Address, Bad, Decoded, Header, Keyed, Listed};
 use crate::blocks::{Blocks, Placed};
 use crate::inspect::Trouble;
@@ -60,82 +61,6 @@ impl Block {
             stamp,
             count: h.epochs.values().map(|of| of.span.len() as usize).sum(),
         }
-    }
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct Batch {
-    pub records: Vec<Keyed>,
-    pub bytes: usize,
-    // Where the records of each epoch are, in their order. Every read looks
-    // here, and there can be a great many records.
-    places: BTreeMap<EpochKey, Vec<u32>>,
-}
-
-impl Batch {
-    pub fn new(budget: usize) -> io::Result<Self> {
-        let mut records = Vec::new();
-        // Every accepted record is charged at least this much. Reserve
-        // descriptors up front while the record owns its byte strings.
-        records
-            .try_reserve_exact(budget / block::OVERHEAD)
-            .map_err(io::Error::other)?;
-        Ok(Self {
-            records,
-            ..Self::default()
-        })
-    }
-
-    /// Records that are only written, and that nobody looks for in here.
-    pub fn of_copy(records: Vec<Keyed>) -> Self {
-        Self {
-            records,
-            ..Self::default()
-        }
-    }
-
-    /// Takes further records of an epoch, in their order.
-    pub fn extend(&mut self, key: EpochKey, records: impl IntoIterator<Item = Record>) {
-        let places = self.places.entry(key).or_default();
-        for record in records {
-            places.push(self.records.len() as u32);
-            self.bytes += block::charge(&record);
-            self.records.push((key, record));
-        }
-    }
-
-    /// The epochs of which something is in here.
-    pub fn keys(&self) -> impl Iterator<Item = EpochKey> {
-        self.places.keys().copied()
-    }
-
-    pub fn has(&self, key: EpochKey) -> bool {
-        self.places.contains_key(&key)
-    }
-
-    /// What is here of an epoch, from `first` on.
-    pub fn of(&self, key: EpochKey, first: Offset) -> impl Iterator<Item = &Record> {
-        let record = |at: &u32| &self.records[*at as usize].1;
-        let places = self.places.get(&key).map_or(&[][..], Vec::as_slice);
-        let from = places.partition_point(|at| record(at).position().offset() < first);
-        places[from..].iter().map(record)
-    }
-
-    pub fn retain(&mut self, keeps: impl Fn(EpochKey) -> bool) {
-        // In place: the room for them is set aside once and for all.
-        self.records.retain(|(key, _)| keeps(*key));
-        self.places.clear();
-        self.bytes = 0;
-        for (at, (key, record)) in self.records.iter().enumerate() {
-            self.places.entry(*key).or_default().push(at as u32);
-            self.bytes += block::charge(record);
-        }
-    }
-
-    pub fn clear(&mut self) {
-        self.records.clear();
-        self.places.clear();
-        self.bytes = 0;
     }
 }
 
@@ -288,7 +213,7 @@ impl Partitions {
         flush: &Flush,
         full: &mut bool,
     ) -> io::Result<Vec<Placed>> {
-        if flush.batch.records.is_empty() {
+        if flush.batch.is_empty() {
             let (receipt, required_slot) =
                 flush.copy.as_ref().expect("empty batch is a copy retry");
             // All records were compared on disk. A retry needs no new payload,
@@ -320,21 +245,21 @@ impl Partitions {
                 decided_at: receipt.decided_at,
                 required_slot: *required_slot,
             });
-        let mut rest = &flush.batch.records[..];
+        let mut rest = flush.batch.iter().peekable();
         let is_crowded = flush.commits.len() > block::MAX_EPOCHS;
-        while !rest.is_empty() {
+        while rest.peek().is_some() {
             let mut size = block::ENVELOPE;
-            let mut count = 0;
+            let mut records: Vec<&Keyed> = Vec::new();
             let mut epochs = BTreeSet::new();
-            for (key, r) in rest {
+            while let Some((key, r)) = rest.peek() {
                 if is_crowded && epochs.insert(*key) && epochs.len() > block::MAX_EPOCHS {
                     break;
                 }
                 // Already-held records were removed from a copy. A
                 // logical gap starts a new physical block.
                 if stamp.is_some()
-                    && count > 0
-                    && rest[count - 1].1.position().offset().next() != Some(r.position().offset())
+                    && let Some((_, last)) = records.last()
+                    && last.position().offset().next() != Some(r.position().offset())
                 {
                     break;
                 }
@@ -342,14 +267,12 @@ impl Partitions {
                 if size + growth > self.config.segment_bytes {
                     break;
                 }
-                count += 1;
                 size += growth;
+                records.extend(rest.next());
             }
-            if count == 0 {
+            if records.is_empty() {
                 return Err(invalid("record exceeds block budget"));
             }
-            let (records, next) = rest.split_at(count);
-            rest = next;
             let bound = size.next_multiple_of(d.alignment()) as u64;
             if self.offset != 0
                 && (self.room(d.alignment()) < bound
@@ -426,7 +349,7 @@ impl Partitions {
         d.sync_data(&data_path(self.part))?;
         let ends = ends.into_iter().collect();
         let completion = if let Some((receipt, required_slot)) = &flush.copy {
-            let mut expected = flush.batch.records.iter();
+            let mut expected = flush.batch.iter();
             for (entry, _) in &blocks {
                 let addr = entry.addr;
                 let path = data_path(addr.part);

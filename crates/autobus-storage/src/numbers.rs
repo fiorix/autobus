@@ -245,7 +245,7 @@ impl Numbers {
 
         page.gauges(
             "autobus_store_memory_bytes",
-            "Memory in use. What is in the append pool is not on the disk yet.",
+            "Memory in use. What is in the append pool is not on the disk yet. The recent pool is above its limit for a moment after a flush, until what has to make room is free.",
             "pool",
             at.memory.map(|(pool, used, _)| (pool, used)),
         );

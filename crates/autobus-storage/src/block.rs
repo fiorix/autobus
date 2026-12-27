@@ -510,11 +510,11 @@ fn ranges(records: &[&Record]) -> Vec<OffsetRange> {
     records.chunk_by(follows).filter_map(of).collect()
 }
 
-pub(crate) fn encode(
+pub(crate) fn encode<'a>(
     home: Home,
     mut address: Address,
     estimate: u64,
-    records: &[Keyed],
+    records: impl IntoIterator<Item = &'a Keyed>,
     commits: &BTreeMap<EpochKey, Offset>,
     stamp: Option<Stamp>,
     alignment: usize,
