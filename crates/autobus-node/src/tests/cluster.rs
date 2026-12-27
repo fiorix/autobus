@@ -1450,6 +1450,86 @@ fn a_node_stops_cleanly_and_the_shard_goes_on_when_it_is_back() {
     }
 }
 
+// Lets time go by until the end of the epoch 1 of `name` is fixed, at the
+// second record.
+fn until_the_second_is_the_end(cluster: &mut Cluster, name: &str) {
+    let shard = shard_of(&queue(name), SHARDS);
+    let end_of = |cluster: &Cluster| {
+        let view = cluster.view();
+        let epoch = view.shard(shard)?.unresolved().next()?;
+        Some(epoch.decision.as_ref()?.end.get())
+    };
+    cluster.pass_until(50, 1_000, "an end", |cluster| end_of(cluster).is_some());
+    assert_eq!(end_of(cluster), Some(2));
+}
+
+#[test]
+fn a_node_that_stops_does_not_wait_for_a_copy_that_it_no_longer_takes() {
+    let mut cluster = Cluster::new();
+    let (sequencer, other, late) = others(&cluster, "orders");
+    cluster
+        .publish(sequencer, "orders", None)
+        .expect("acknowledged");
+    // The second record does not reach it before it stops, and its word on
+    // the end comes too late.
+    cluster.cut(sequencer, late);
+    cluster.cut(other, late);
+    cluster.submit(sequencer, "orders", None);
+    cluster.settle();
+    cluster.core(late).store_mut().hold = true;
+    cluster.core(late).stop();
+    cluster.heal(sequencer, late);
+    cluster.heal(other, late);
+    until_the_second_is_the_end(&mut cluster, "orders");
+    cluster.core(late).store_mut().hold = false;
+    // It says what it has. Then there is nothing left that it could do.
+    cluster.pass(1_500);
+    assert_eq!(cluster.core(late).status(), Status::Stopped);
+    // Once it is back it gets the record, and all three serve it.
+    cluster.stop(late);
+    cluster.start(late);
+    cluster.pass(1_500);
+    for node in 1..=3 {
+        assert_eq!(
+            cluster.read(node, "orders"),
+            ["1:1", "1:2"],
+            "from node {node}"
+        );
+    }
+}
+
+#[test]
+fn a_node_that_stops_waits_for_those_that_copy_from_it() {
+    let mut cluster = Cluster::new();
+    let (sequencer, other, third) = others(&cluster, "orders");
+    cluster
+        .publish(sequencer, "orders", None)
+        .expect("acknowledged");
+    // Only the sequencer has the second record, and its word is the first
+    // that counts for the end.
+    for (a, b) in [(sequencer, other), (sequencer, third), (other, third)] {
+        cluster.cut(a, b);
+    }
+    cluster.submit(sequencer, "orders", None);
+    cluster.settle();
+    cluster.core(sequencer).stop();
+    until_the_second_is_the_end(&mut cluster, "orders");
+    assert_eq!(cluster.core(sequencer).status(), Status::Stopping);
+    for (a, b) in [(sequencer, other), (sequencer, third), (other, third)] {
+        cluster.heal(a, b);
+    }
+    cluster.pass(3_000);
+    assert_eq!(cluster.core(sequencer).status(), Status::Stopped);
+    cluster.stop(sequencer);
+    for node in [other, third] {
+        assert_eq!(
+            cluster.read(node, "orders"),
+            ["1:1", "1:2"],
+            "from node {node}"
+        );
+    }
+}
+
 // The link `at` has to `other`, as `at` sees it.
 fn link_of(cluster: &Cluster, at: u64, other: u64, class: LinkClass, dialed: bool) -> Origin {
     let key = if dialed {

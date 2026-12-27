@@ -51,7 +51,7 @@ use crate::disk::Watch;
 use crate::holdings::{self, Holdings};
 use crate::look::{Calls, Look};
 use crate::mend::Mend;
-use crate::remote::{Holder, answers, holders};
+use crate::remote::{Holder, answers, holders, needs};
 use crate::trim::{self, Floors, Reports};
 
 mod counts;
@@ -98,8 +98,8 @@ pub struct Config {
     pub limits: Limits,
     /// How long a publish may wait for admission.
     pub admission_budget_ms: u64,
-    /// How long a stopping node keeps its store open, once its stop is
-    /// applied, to answer the seals that follow.
+    /// How long a stopping node keeps its store open at most, once its stop
+    /// is applied, for the epochs that end with it.
     pub shutdown_seal_grace_ms: u64,
 }
 
@@ -4431,12 +4431,12 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             if down.request.is_some() {
                 return;
             }
-            let sealing = self
-                .view
-                .shards
-                .iter()
-                .any(|shard| shard.unresolved().next().is_some());
-            if sealing && down.until.is_some_and(|until| self.now < until) {
+            let shards = self.view.shards.iter();
+            let mut ending = shards.flat_map(|shard| shard.unresolved());
+            let lacks = |key, ranges: &[OffsetRange]| self.store.lacks(key, ranges);
+            if ending.any(|epoch| needs(&self.view, epoch, self.config.node, &lacks))
+                && down.until.is_some_and(|until| self.now < until)
+            {
                 return;
             }
         }

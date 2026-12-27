@@ -6,8 +6,8 @@
 
 use std::collections::BTreeSet;
 
-use autobus_core::id::{Incarnation, NodeId, Offset};
-use autobus_core::range::{OffsetRange, union};
+use autobus_core::id::{EpochKey, Incarnation, NodeId, Offset};
+use autobus_core::range::{OffsetRange, retained, union, without};
 use autobus_core::registry::{EpochView, NodeState, Phase, RegistryView};
 use autobus_core::store::{ReadItems, ReadOp, ReadPage, Select};
 
@@ -89,6 +89,40 @@ pub(crate) fn holders(
     found.into_iter().map(|(_, holder)| holder).collect()
 }
 
+/// Whether `epoch`, which is being closed, may still need the node `me`
+/// while that one stops. `lacks` says what its store does not have.
+///
+/// A store that is about to close takes no copy any more. Where it lacks
+/// some of what is wanted, its copy cannot count before the node is back,
+/// and the node is back the sooner the less it waits. Then all it can do is
+/// hand over what no other node that is up is known to have.
+pub(crate) fn needs(
+    view: &RegistryView,
+    epoch: &EpochView,
+    me: NodeId,
+    lacks: &dyn Fn(EpochKey, &[OffsetRange]) -> Vec<OffsetRange>,
+) -> bool {
+    let Some(decision) = &epoch.decision else {
+        return epoch.replica(me).is_some() || epoch.sequencer.node == me;
+    };
+    // Nobody is told of a loss before the sequencer said that it stopped.
+    if epoch.sequencer.node == me && !epoch.stopped && !decision.losses.is_empty() {
+        return true;
+    }
+    let wanted = retained(epoch.repair_from(), decision.end, &decision.losses);
+    let mut only_here = without(&wanted, &lacks(epoch.key, &wanted));
+    if only_here == wanted {
+        return true;
+    }
+    for (id, node) in view.nodes.iter() {
+        if *id != me && node.up {
+            let there = without(&epoch.on_record(*id), epoch.lacks(*id));
+            only_here = without(&only_here, &there);
+        }
+    }
+    !only_here.is_empty()
+}
+
 /// Where in `wanted` the next copy begins, if nobody has its first offset.
 /// Those of the nodes in `failed` do not count.
 pub(crate) fn next_copy(
@@ -141,8 +175,9 @@ mod tests {
     };
     use autobus_core::position::Position;
     use autobus_core::queue::QueueName;
+    use autobus_core::range::LossRange;
     use autobus_core::record::{Record, RecordFields};
-    use autobus_core::registry::{ClusterView, Lacking, Location, NodeView, Settings};
+    use autobus_core::registry::{ClusterView, Decision, Lacking, Location, NodeView, Settings};
     use autobus_core::time::MonoTime;
     use bytes::Bytes;
 
@@ -306,6 +341,59 @@ mod tests {
         known.get_mut(&NodeId(3)).expect("node 3").banned = vec![boot(3)];
         nodes.nodes = Arc::new(known);
         assert_eq!(asked(&nodes, &open, &op, 5, None), [(2, 9)]);
+    }
+
+    #[test]
+    fn a_node_that_stops_is_needed_for_its_word_its_copy_and_what_only_it_has() {
+        let nodes = view("aaaaa");
+        let range = |(first, last)| OffsetRange::new(offset(first), offset(last)).expect("range");
+        // Whether `me` is needed, with a store that lacks `gone`.
+        let asks = |nodes: &RegistryView, closed: &EpochView, me: u64, gone: &[(u64, u64)]| {
+            let gone: Vec<OffsetRange> = gone.iter().copied().map(range).collect();
+            let lacks = |_: EpochKey, of: &[OffsetRange]| {
+                let here = without(of, &gone);
+                without(of, &here)
+            };
+            needs(nodes, closed, NodeId(me), &lacks)
+        };
+        // As long as no end is fixed, every member has a word to give.
+        let mut closed = epoch(Phase::Closing, &[]);
+        assert!(asks(&nodes, &closed, 1, &[(1, 9)]));
+        assert!(!asks(&nodes, &closed, 4, &[(1, 9)]));
+        // Nodes 2 and 3 have all nine, node 1 has eight.
+        closed.phase = Phase::Decided;
+        closed.durable = vec![Offset::ZERO, offset(9), offset(9)];
+        closed.decision = Some(Decision {
+            decided_at: Slot(25),
+            version: 0,
+            end: offset(9),
+            losses: Vec::new(),
+            sources: Vec::new(),
+            retained_bytes: None,
+        });
+        assert!(asks(&nodes, &closed, 1, &[]), "its copy counts");
+        assert!(!asks(&nodes, &closed, 1, &[(9, 9)]));
+        assert!(!asks(&nodes, &closed, 4, &[(1, 9)]));
+        // What the others lack, or what is on a node that is down, is only
+        // here.
+        closed.lacking = vec![Lacking {
+            node: NodeId(3),
+            ranges: vec![range((4, 5))],
+            at: Slot(25),
+        }];
+        assert!(!asks(&nodes, &closed, 1, &[(9, 9)]), "node 2 has it");
+        let mut known = (*nodes.nodes).clone();
+        known.get_mut(&NodeId(2)).expect("node 2").up = false;
+        let mut down = view("aaaaa");
+        down.nodes = Arc::new(known);
+        assert!(asks(&down, &closed, 1, &[(9, 9)]));
+        assert!(!asks(&down, &closed, 1, &[(4, 5), (9, 9)]));
+        // Before a loss is told, the sequencer has to say that it stopped.
+        let decision = closed.decision.as_mut().expect("an end");
+        decision.losses = vec![LossRange::bounded(range((9, 9)))];
+        assert!(asks(&nodes, &closed, 2, &[(3, 5)]));
+        closed.stopped = true;
+        assert!(!asks(&nodes, &closed, 2, &[(3, 5)]));
     }
 
     #[test]
