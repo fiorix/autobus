@@ -26,8 +26,22 @@ impl Cluster {
 
     fn end_epoch(&mut self) {
         let count = self.members.len();
-        let member = self.first_epoch().replicas[1].node.0;
-        self.leave(member, &mut BTreeMap::new());
+        let replicas = self.first_epoch().replicas;
+        let member = replicas[1].node.0;
+        if count > replicas.len() {
+            // Another node makes a copy in the place of a member that cannot
+            // answer for its own.
+            self.crash(member);
+            let all: Vec<NodeId> = self.nodes().map(NodeId).collect();
+            let mut log = self.log.borrow_mut();
+            assert!(log.registry.suspect(&all, NodeId(member)));
+            drop(log);
+            self.pass_until(500, 60_000, "a copy in its place", |cluster| {
+                cluster.first_epoch().phase == Phase::Recovered
+            });
+        } else {
+            self.leave(member, &mut BTreeMap::new());
+        }
         self.start(member);
         self.pass_until(500, 30_000, "all copies on record", |cluster| {
             let first = cluster.first_epoch();

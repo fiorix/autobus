@@ -391,12 +391,16 @@ impl Cluster {
     // The same with other settings. No epoch has a longer window for its
     // message IDs than the one they name.
     fn with(count: usize, settings: Settings) -> Self {
+        Self::with_shards(count, settings, SHARDS)
+    }
+
+    fn with_shards(count: usize, settings: Settings, shard_count: u32) -> Self {
         let window_ms = settings.dedup_window_ms;
         let bootstrap = Bootstrap {
             cluster_id: ClusterId([0xc1; 16]),
             generation: GENERATION,
             cluster_version: 1,
-            shard_count: SHARDS,
+            shard_count,
             max_payload: 1 << 20,
             max_dedup_window_ms: window_ms,
             settings,
@@ -5890,6 +5894,26 @@ impl Drop for Named {
 // queues between the loops. What the rig above carries by hand here goes
 // the way it goes in a process: out of the core, through the loop, onto a
 // link, into the other loop and its core, and back.
+/// What a node does about a shard that ended takes it through all of them.
+/// Those that end at once have to share that, or a node with many shards needs
+/// minutes to stop.
+#[test]
+fn a_node_that_stops_does_not_go_through_all_shards_for_each_of_them() {
+    let mut cluster = Cluster::with_shards(3, Settings::default(), 64);
+    cluster.pass(1_000);
+    let open = |cluster: &Cluster| {
+        let view = cluster.view();
+        view.shards.iter().filter(|s| s.current().is_some()).count()
+    };
+    assert_eq!(open(&cluster), 64);
+    let before = cluster.core(1).recovered;
+    cluster.core(1).stop();
+    cluster.pass(5_000);
+    assert_eq!(cluster.core(1).status(), Status::Stopped);
+    let times = cluster.core(1).recovered - before;
+    assert!((1..=4).contains(&times), "{times} times");
+}
+
 mod hosts {
     use std::collections::BTreeMap;
     use std::pin::{Pin, pin};

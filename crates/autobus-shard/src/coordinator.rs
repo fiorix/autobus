@@ -441,6 +441,18 @@ impl Coordinator {
 
     /// Handles a reply from a member or from a superseded sequencer.
     pub fn on_reply(&mut self, now: MonoTime, reply: Reply, out: &mut Vec<Output>) {
+        if self.take(now, reply) {
+            self.drive(now, out);
+        }
+    }
+
+    /// Takes in what such a reply says and does nothing about it. Returns
+    /// whether there may be something to do, which [`on_timeout`] then does.
+    /// That goes through every shard, so whoever has many replies takes all of
+    /// them in first.
+    ///
+    /// [`on_timeout`]: Self::on_timeout
+    pub fn take(&mut self, now: MonoTime, reply: Reply) -> bool {
         // What a boot that is shut out says is not kept, for the reason
         // that what it said before is dropped.
         let said_by = match &reply {
@@ -452,12 +464,12 @@ impl Coordinator {
             _ => None,
         };
         if said_by.is_some_and(|boot| self.view.is_shut_out(boot)) {
-            return;
+            return false;
         }
         match reply {
             Reply::Fenced(fence) => {
                 if !self.is_member(&fence) {
-                    return;
+                    return false;
                 }
                 if let Some(recovery) = self.recoveries.get_mut(&fence.key) {
                     recovery.first_receipt_at.get_or_insert(now);
@@ -469,7 +481,7 @@ impl Coordinator {
             }
             Reply::Sealed(answer) => {
                 if !self.is_member(&answer.fence) {
-                    return;
+                    return false;
                 }
                 let node = answer.fence.member.node;
                 let overruled = Self::overruled(&self.view, &answer);
@@ -536,7 +548,7 @@ impl Coordinator {
                 let made = self.calls * 2 + 1;
                 let RangeReply { call, result } = *reply;
                 let Some(recovery) = self.recoveries.get_mut(&call.key) else {
-                    return;
+                    return false;
                 };
                 let held = (call.to, call.range);
                 let out_now = recovery.verifying.get(&held).copied();
@@ -706,8 +718,7 @@ impl Coordinator {
                                     recovery.verify_again_at.remove(&held);
                                 }
                             }
-                            self.drive(now, out);
-                            return;
+                            return true;
                         }
                         recovery.receipts.retain(|known| *known != receipt);
                         recovery.receipts.push(receipt);
@@ -849,9 +860,9 @@ impl Coordinator {
             }
             // A peer that is behind answers once it has caught up and is
             // asked again.
-            _ => return,
+            _ => return false,
         }
-        self.drive(now, out);
+        true
     }
 
     /// Runs whatever is due at `now`.

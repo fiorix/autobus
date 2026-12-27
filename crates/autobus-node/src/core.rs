@@ -569,6 +569,12 @@ pub struct Core<S, R, C> {
     // the later ones wait for the next.
     fresh: Option<(RequestId, Vec<Question>)>,
     fresh_next: Vec<Question>,
+    // Whether the coordinator has been told anything that it has yet to act
+    // on, and whether more may be committed than the reads that wait know of.
+    recovery_due: bool,
+    reads_due: bool,
+    #[cfg(test)]
+    pub(crate) recovered: u64,
     // Commands proposed for a caller, by their submission.
     proposed: BTreeMap<RequestId, AskId>,
     // Commands that are tried for a caller, and never proposed.
@@ -784,6 +790,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             freshness_at: now,
             fresh: None,
             fresh_next: Vec::new(),
+            recovery_due: false,
+            reads_due: false,
+            #[cfg(test)]
+            recovered: 0,
             proposed: BTreeMap::new(),
             rehearsed: BTreeMap::new(),
             answers: Vec::new(),
@@ -1028,23 +1038,55 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         self.tick();
         self.watch_disks();
         self.id_pages_left = ID_SCAN_PAGES;
-        self.settle();
+        self.follow_up();
         self.timers();
         // The store dates what it finished with the time that it is told next.
         // On a quiet node that would be the time of the next turn.
-        if self.settle() {
+        if self.follow_up() {
             self.tick();
             self.store.advance(self.now, self.view.time_ms);
-            self.settle();
+            self.follow_up();
         }
     }
 
     /// Moves everything the registry and the store have reported, as
     /// [`poll`](Self::poll) does, and leaves what is due by the time to that.
-    /// It does not go through the shards.
+    /// It goes through the shards or the reads only if something arrived that
+    /// may matter to any of them, and then once, however much that was.
     pub fn turn(&mut self) {
         self.tick();
-        self.settle();
+        self.follow_up();
+    }
+
+    // Settles everything, with what it leads to for the recoveries and for the
+    // reads that wait. Returns whether the store had anything to report.
+    fn follow_up(&mut self) -> bool {
+        let mut stored = self.settle();
+        while !self.is_over() && (self.recovery_due || self.reads_due) {
+            if std::mem::take(&mut self.recovery_due) {
+                self.recover();
+            } else {
+                self.reads_due = false;
+                self.wake_reads();
+            }
+            stored |= self.settle();
+        }
+        stored
+    }
+
+    // Has the coordinator do what follows from all that it was told. It goes
+    // through every shard for that, so this is not for each thing it is told:
+    // a node that stops hears of all its shards at once.
+    fn recover(&mut self) {
+        #[cfg(test)]
+        {
+            self.recovered += 1;
+        }
+        let mut out = Vec::new();
+        if let Some(process) = &mut self.process {
+            process.coordinator.on_timeout(self.now, &mut out);
+        }
+        self.route_coordinator(out);
     }
 
     // A disk that hangs gives no error to act on. The node would count as a
@@ -1373,9 +1415,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 self.route_replica(out);
                 // A store or a commit may have moved what this member
                 // knows as committed, which a waiting read goes by.
-                if may_commit {
-                    self.wake_reads();
-                }
+                self.reads_due |= may_commit;
             }
             PeerMessage::Reply(reply) => {
                 // A durability report travels on a link its sender
@@ -3004,7 +3044,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         }
         self.route_replica(out);
         // A store that completed may have carried a commit.
-        self.wake_reads();
+        self.reads_due = true;
     }
 
     fn carry_out(&mut self, work: Work) {
@@ -3044,8 +3084,17 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                             through: *tail,
                         });
                 }
-                self.each_sequencer(|sequencer, out| sequencer.on_reply(now, reply.clone(), out));
-                self.wake_reads();
+                let (Reply::Store { member, .. } | Reply::Durable { member, .. }) = &reply else {
+                    return;
+                };
+                let key = member.key;
+                let mut out = Vec::new();
+                let process = self.process.as_mut();
+                if let Some(sequencer) = process.and_then(|p| p.sequencers.get_mut(&key)) {
+                    sequencer.on_reply(now, reply, &mut out);
+                }
+                self.route_sequencer(key, out);
+                self.reads_due = true;
             }
             Work::ToCoordinator(Reply::Range(reply)) if Holdings::asked(&reply) => {
                 // One that stops asks its store nothing more: the store
@@ -3075,11 +3124,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 }
             }
             Work::ToCoordinator(reply) => {
-                let mut out = Vec::new();
                 if let Some(process) = &mut self.process {
-                    process.coordinator.on_reply(now, reply, &mut out);
+                    self.recovery_due |= process.coordinator.take(now, reply);
                 }
-                self.route_coordinator(out);
             }
         }
     }
@@ -3278,7 +3325,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         self.route_coordinator(recovery);
         self.route_holdings(held);
         self.scan_ids();
-        self.wake_reads();
+        self.reads_due = true;
     }
 
     // Moves every scan that is not waiting for the store.
