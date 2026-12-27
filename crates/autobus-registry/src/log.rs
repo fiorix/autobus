@@ -751,12 +751,17 @@ fn preamble(magic: &[u8; 8]) -> [u8; PREAMBLE] {
 fn format_of(file: &[u8], magic: &[u8; 8]) -> Option<u32> {
     let number = |bytes: &[u8]| u32::decode(&mut Reader::new(bytes)).ok();
     let Some(named) = file.strip_prefix(magic) else {
+        // Before it had a preamble, a boundary did not name its layout. It
+        // began with a mark, whose own number must not pass for that.
+        if magic == BOUNDARY_MAGIC {
+            return None;
+        }
         let (header, _, _) = first_frame(file, 0)?;
-        return number(header).filter(|format| *format < FIRST_WITH_PREAMBLE);
+        return number(header).filter(|format| (1..FIRST_WITH_PREAMBLE).contains(format));
     };
     // Damage to the number must not pass for another layout.
     let (format, inverted) = (number(named)?, number(named.get(4..)?)?);
-    (format == !inverted).then_some(format)
+    (format == !inverted && format >= FIRST_WITH_PREAMBLE).then_some(format)
 }
 
 /// Both marks of the boundary, as far as they verify.
