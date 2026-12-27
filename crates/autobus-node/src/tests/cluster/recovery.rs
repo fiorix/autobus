@@ -1165,8 +1165,11 @@ fn check_ends(seed: u64, history: &History, left: &[u64], last: &Aftermath, tota
                 total.saved += u64::from(has_crashed && Some(at) > heard);
             }
         }
+        // The registry cannot tell a single clean one, which has started again
+        // since, from one with a copy of its disk from before. So it says that
+        // more can have followed, though here none did.
         assert!(
-            !epoch.was_open() || clean == 0 || decision.losses.is_empty(),
+            !epoch.was_open() || clean < 2 || decision.losses.is_empty(),
             "seed {seed}: a loss of {key:?} that nobody had: {epoch:?}"
         );
     }
