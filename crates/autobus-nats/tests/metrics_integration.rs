@@ -752,19 +752,20 @@ async fn edge_metrics_moved_by_each_counted_event() {
     // 9. sub_limit and outbound_limit on raw authenticated WebSocket connections.
     {
         let (mut ws, _) = connect_async(&ws_url).await.expect("raw sub ws");
-        let info_msg = ws.next().await.expect("info").expect("frame");
-        let info_bytes = match info_msg {
-            Message::Binary(b) => b,
-            other => panic!("expected INFO binary, got {other:?}"),
+        let mut parser = autobus_nats::proto::ServerParser::new(64 * 1024, 1 << 20);
+        let nonce = loop {
+            let info_msg = ws.next().await.expect("info").expect("frame");
+            let Message::Binary(b) = info_msg else {
+                continue;
+            };
+            parser.feed(&b);
+            if let Some(autobus_nats::proto::ServerOp::Info(info)) =
+                parser.next_op().expect("parse info")
+            {
+                break info.nonce.expect("nonce");
+            }
         };
-        let info_str = std::str::from_utf8(&info_bytes).expect("utf8");
-        let json_str = info_str
-            .strip_prefix("INFO ")
-            .expect("INFO prefix")
-            .trim_end();
-        let info_val: serde_json::Value = serde_json::from_str(json_str).expect("info json");
-        let nonce = info_val["nonce"].as_str().expect("nonce");
-        let sig = all_seed.sign_nonce(nonce).expect("sign");
+        let sig = all_seed.sign_nonce(&nonce).expect("sign");
         let connect_cmd = format!(
             "CONNECT {{\"verbose\":false,\"pedantic\":false,\"headers\":true,\"nkey\":\"{}\",\"sig\":\"{}\"}}\r\n\
              SUB _INBOX.a 1\r\nSUB _INBOX.b 2\r\nSUB _INBOX.c 3\r\n",
