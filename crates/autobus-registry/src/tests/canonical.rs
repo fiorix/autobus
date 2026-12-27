@@ -7,8 +7,8 @@ use autobus_core::codec::{Decode, DecodeError};
 use autobus_core::id::{Epoch, Paths, Permissions, ShardId, TokenId};
 use autobus_core::position::{Cursor, LogPoint};
 use autobus_core::registry::{
-    Applied, Changed, Command, Concern, ExpectedState, KeyAuthor, MAX_TOKEN_LIFE_MS, NodeChange,
-    Phase, Rebind, SettingsChange, StopEvidence,
+    Applied, Changed, Command, Concern, ExpectedState, KeyAuthor, MAX_PAYLOAD, MAX_TOKEN_LIFE_MS,
+    NodeChange, Phase, Rebind, SettingsChange, StopEvidence,
 };
 
 use sha2::{Digest, Sha256};
@@ -1208,16 +1208,34 @@ fn restore(applied: Slot, state: crate::state::State) -> Result<Registry, Snapsh
     Registry::from_snapshot(&snapshot)
 }
 
+fn stranger_in(named: &mut Incarnation) {
+    named.node = NodeId(1_000);
+}
+
 #[test]
 fn impossible_states_are_refused() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [Edit; 89] = [
+    let edits: [Edit; 95] = [
         |s| s.cluster.shard_count += 1,
+        // Nobody can found a cluster like these.
+        |s| {
+            (s.cluster.shard_count, s.in_place) = (0, 0);
+            (s.cluster.rebalance, s.cold_since_ms) = (None, None);
+            s.shards = std::iter::empty().collect();
+        },
+        |s| s.cluster.max_payload = 0,
+        |s| s.cluster.max_payload = MAX_PAYLOAD + 1,
         |s| s.cluster.settings.liveness_interval_ms = s.cluster.settings.node_timeout_ms,
         |s| s.cluster.generations.clear(),
         |s| s.shards.swap(0, 1),
         |s| s.shards[0].epochs.reverse(),
         |s| s.shards[0].high_water = None,
+        // Somebody whom nobody admitted.
+        |s| stranger_in(&mut Arc::make_mut(&mut s.shards[0].epochs[0]).sequencer),
+        |s| {
+            let members = &mut Arc::make_mut(&mut s.shards[0].epochs[0]).members;
+            stranger_in(&mut members.last_mut().expect("one").replica);
+        },
         |s| Arc::make_mut(&mut s.shards[0].epochs[0]).stop = None,
         |s| Arc::make_mut(&mut s.shards[0].epochs[0]).decision = None,
         // Slots that a snapshot through an earlier one cannot know of.
@@ -1268,6 +1286,7 @@ fn impossible_states_are_refused() {
         |s| token_of(s).expires_ms = s.clock.time_ms,
         |s| token_of(s).expires_ms = s.clock.time_ms + MAX_TOKEN_LIFE_MS + 1,
         |s| s.cluster.voters.clear(),
+        |s| s.cluster.voters.reverse(),
         |s| s.cluster.voters.push(ReplicaId(1)),
         |s| s.cluster.voters.push(ReplicaId(9)),
         |s| change_of(s).voters.push(ReplicaId(9)),

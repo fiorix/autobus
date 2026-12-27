@@ -16,8 +16,8 @@ use autobus_core::id::{
 use autobus_core::position::Cursor;
 use autobus_core::range::{LossRange, OffsetRange, retained};
 use autobus_core::registry::{
-    Applied, KeyAuthor, Mark, NodeState, Phase, Rebind, Rejected, Settings, StopEvidence,
-    TailReport, keeps_seat, window_over_ms,
+    Applied, KeyAuthor, MAX_PAYLOAD, MAX_SHARDS, Mark, NodeState, Phase, Rebind, Rejected,
+    Settings, StopEvidence, TailReport, keeps_seat, window_over_ms,
 };
 
 use crate::moves::counts_still;
@@ -1004,13 +1004,18 @@ impl State {
         ensure(self.cluster.version > 0, "cluster version")?;
         let cluster = &self.cluster;
         ensure(
+            (1..=MAX_SHARDS).contains(&cluster.shard_count)
+                && (1..=MAX_PAYLOAD).contains(&cluster.max_payload),
+            "a cluster beyond the limits",
+        )?;
+        ensure(
             cluster.settings.check(cluster.max_dedup_window_ms).is_ok(),
             "settings",
         )?;
         let known: BTreeSet<_> = self.nodes.values().map(|node| node.replica).collect();
         let are_nodes = |voters: &[ReplicaId]| {
-            let distinct: BTreeSet<_> = voters.iter().copied().collect();
-            !voters.is_empty() && distinct.len() == voters.len() && distinct.is_subset(&known)
+            let is_ascending = voters.is_sorted_by(|a, b| a < b);
+            !voters.is_empty() && is_ascending && voters.iter().all(|voter| known.contains(voter))
         };
         // A command that shuts a voter out leaves a majority of the others.
         let can_decide = |voters: &[ReplicaId]| {
@@ -1244,16 +1249,18 @@ impl State {
                         || !epoch.incarnations().any(|named| self.is_banned(named)),
                     "an open epoch of a banned boot",
                 )?;
-                let mut states = epoch
+                let nodes = epoch
                     .incarnations()
-                    .filter_map(|named| Some(self.nodes.get(&named.node)?.state));
+                    .map(|named| self.nodes.get(&named.node));
+                let nodes = nodes.collect::<Option<Vec<_>>>();
+                let nodes = nodes.ok_or("an epoch of a node that nobody knows")?;
                 ensure(
-                    states.all(|state| match epoch.phase {
+                    nodes.iter().all(|node| match epoch.phase {
                         Phase::Open => {
-                            matches!(state, NodeState::Active | NodeState::Draining)
+                            matches!(node.state, NodeState::Active | NodeState::Draining)
                         }
                         Phase::Recovered => true,
-                        _ => state != NodeState::Removed,
+                        _ => node.state != NodeState::Removed,
                     }),
                     "an epoch that waits for a node that is shut out",
                 )?;
