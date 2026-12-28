@@ -687,7 +687,7 @@ async fn fetch_pub_info_with_retry(
         let client = shared_client.get();
         let mut need_reconnect = false;
         let mut shard_warming = false;
-        match client.publish_info(queue).await {
+        let failure_msg = match client.publish_info(queue).await {
             Ok(info) => {
                 if verbose {
                     eprintln!(
@@ -727,45 +727,38 @@ async fn fetch_pub_info_with_retry(
                         need_reconnect = true;
                     }
                 }
-                last_server_desc = Some(env.error.description.clone());
-                if start.elapsed() >= retry_timeout {
-                    eprintln!(
-                        "autobus pub: timed out fetching pub info: {}",
-                        env.error.description
-                    );
-                    return Err(EXIT_RETRYABLE);
-                }
+                let desc = format!(
+                    "{} ({}): {}",
+                    env.error.code, env.error.reason, env.error.description
+                );
+                let desc = last_server_desc.insert(desc);
+                format!("timed out fetching pub info: {desc}")
             }
             Err(ClientError::Disconnected(msg)) => {
                 need_reconnect = true;
-                if start.elapsed() >= retry_timeout {
-                    if let Some(ref last) = last_server_desc {
-                        eprintln!(
-                            "autobus pub: disconnected fetching pub info ({msg}); last response: {last}"
-                        );
-                    } else {
-                        eprintln!("autobus pub: disconnected fetching pub info: {msg}");
-                    }
-                    return Err(EXIT_RETRYABLE);
+                if let Some(ref last) = last_server_desc {
+                    format!("disconnected fetching pub info ({msg}); last response: {last}")
+                } else {
+                    format!("disconnected fetching pub info: {msg}")
                 }
             }
             Err(ClientError::Timeout) => {
                 need_reconnect = true;
-                if start.elapsed() >= retry_timeout {
-                    if let Some(ref last) = last_server_desc {
-                        eprintln!(
-                            "autobus pub: timed out fetching pub info; last response: {last}"
-                        );
-                    } else {
-                        eprintln!("autobus pub: timed out fetching pub info");
-                    }
-                    return Err(EXIT_RETRYABLE);
+                if let Some(ref last) = last_server_desc {
+                    format!("timed out fetching pub info; last response: {last}")
+                } else {
+                    "timed out fetching pub info".to_owned()
                 }
             }
             Err(err) => {
                 eprintln!("autobus pub: {err}");
                 return Err(EXIT_ERR);
             }
+        };
+
+        if start.elapsed() >= retry_timeout {
+            eprintln!("autobus pub: {failure_msg}");
+            return Err(EXIT_RETRYABLE);
         }
 
         attempt = attempt.saturating_add(1);
@@ -786,6 +779,10 @@ async fn fetch_pub_info_with_retry(
             );
         }
         tokio::time::sleep(Duration::from_millis(delay)).await;
+        if need_reconnect && start.elapsed() >= retry_timeout {
+            eprintln!("autobus pub: {failure_msg}");
+            return Err(EXIT_RETRYABLE);
+        }
         if need_reconnect {
             consecutive_503 = 0;
             if let Err(err) = shared_client
@@ -797,7 +794,11 @@ async fn fetch_pub_info_with_retry(
                     return Err(EXIT_AUTH);
                 }
                 if start.elapsed() >= retry_timeout {
-                    eprintln!("autobus pub: reconnect failed: {err}");
+                    if let Some(ref last) = last_server_desc {
+                        eprintln!("autobus pub: reconnect failed ({err}); last response: {last}");
+                    } else {
+                        eprintln!("autobus pub: reconnect failed: {err}");
+                    }
                     return Err(EXIT_RETRYABLE);
                 }
             }
@@ -866,6 +867,7 @@ async fn publish_one_with_retry(
     let mut retry_state = PublishRetryState::new(policy);
     let start = Instant::now();
     let mut consecutive_503: u32 = 0;
+    let mut last_err_desc: Option<String> = None;
 
     loop {
         // Re-check safe window right before every resend (after sleep, lock
@@ -873,11 +875,10 @@ async fn publish_one_with_retry(
         // past the deduplication window.
         let elapsed_before_send = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         if let Err(stop_action) = retry_state.check_before_resend(elapsed_before_send) {
-            return Err(report_stop_action(
-                stop_action,
-                msg_id.as_deref(),
-                "retry window elapsed during reconnect/backoff",
-            ));
+            let desc = last_err_desc
+                .as_deref()
+                .unwrap_or("retry window elapsed during reconnect/backoff");
+            return Err(report_stop_action(stop_action, msg_id.as_deref(), desc));
         }
 
         let client = shared_client.get();
@@ -905,10 +906,13 @@ async fn publish_one_with_retry(
         let call_timeout = if retry_state.is_uncertain() {
             let rem_ms = retry_state.remaining_budget_ms(elapsed_before_send);
             if rem_ms == 0 {
+                let desc = last_err_desc
+                    .as_deref()
+                    .unwrap_or("deduplication safe window exhausted before resend");
                 return Err(report_stop_action(
                     RetryAction::Ambiguous,
                     msg_id.as_deref(),
-                    "deduplication safe window exhausted before resend",
+                    desc,
                 ));
             }
             shared_client
@@ -991,6 +995,7 @@ async fn publish_one_with_retry(
                 }
             };
 
+        let err_desc = last_err_desc.insert(err_desc);
         let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let action = retry_state.on_failure(&outcome, elapsed_ms, random_permille());
 
@@ -1016,7 +1021,7 @@ async fn publish_one_with_retry(
                         } else {
                             RetryAction::ExhaustedTransient
                         };
-                        return Err(report_stop_action(stop, msg_id.as_deref(), &err_desc));
+                        return Err(report_stop_action(stop, msg_id.as_deref(), err_desc));
                     }
                     let reconnect_deadline = TokioInstant::now() + Duration::from_millis(rem_ms);
                     if let Err(err) = shared_client
@@ -1047,7 +1052,7 @@ async fn publish_one_with_retry(
                 cond = Some(refreshed);
             }
             stop => {
-                return Err(report_stop_action(stop, msg_id.as_deref(), &err_desc));
+                return Err(report_stop_action(stop, msg_id.as_deref(), err_desc));
             }
         }
     }
