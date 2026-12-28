@@ -161,6 +161,7 @@ Without a proxy, nodes can use `ws://` addresses and listen on the network thems
 Description=Autobus node
 After=network-online.target
 Wants=network-online.target
+RequiresMountsFor=/var/lib/autobus
 StartLimitIntervalSec=10min
 StartLimitBurst=3
 
@@ -475,7 +476,7 @@ autobus shard rebalance
 
 ### Take a node out
 
-In good order, for node 3:
+In good order, for node 3. **With three nodes, [add the new node](#add-a-node) first.** It gets a number of its own, which then goes in place of 4.
 
 ```sh
 autobus node promote 4        # only if node 3 votes: another one takes its place. Wait, see below
@@ -513,7 +514,7 @@ Leave the timers as they are unless you know that your network needs others. If 
 
 A node can move to another machine with its disk, if the old machine will certainly not start it again. Let the name of the node lead to the new machine first, set up the proxy there, and give the files to the user `autobus` of that machine (`chown -R`). A directory given with `--meta-dir` has to be at the same path again.
 
-To put a node on a larger disk, stop it, copy the whole directory with `cp -a`, run `sync`, and mount the new disk in the place of the old one. Never start the old copy again, and delete it as soon as the node is ready. In a cluster with one voter nothing would warn you.
+To put a node on a larger disk, stop it, mount the new disk in another place, copy all of `/var/lib/autobus` to it with `cp -a`, and run `sync`. **Rename the old directory, or unmount the old disk,** before you mount the new one at `/var/lib/autobus`. Otherwise the old copy lies hidden below, and the node starts from it if the new disk is missing one day. Never start the old copy again, and delete it as soon as the node is ready. In a cluster with one voter nothing would warn you.
 
 ## Watch a cluster
 
@@ -577,7 +578,7 @@ A node writes to stderr, so with systemd it is in `journalctl -u autobus`. These
 | `node 3 counts as down: ...` | with the nodes that say so, and why |
 | `new connections to node 3 fail: ...` | often a certificate or the proxy |
 | `the disk with the records is full ...` | see [below](#a-disk-is-full) |
-| `storage write failed: ...` | the disk refused a write, and the node ends. See [below](#a-node-is-down) |
+| `storage write failed: ...` or `storage writer stopped: ...` | the disk refused a write, and the node ends, unless it was only copying a record to repair it. See [below](#a-node-is-down) |
 | `run failed: the disk with ... answered nothing for a minute ...` | the disk hangs. Look at it before you start the node again |
 | `run failed: ...` | the node has ended, and this is why |
 
@@ -606,7 +607,7 @@ Begin with `autobus node list` and `autobus shard list --stalled`. If one node d
 
 With a spare node the cluster has already moved on. Look at why it ended (`journalctl -u autobus`), and start it again. It catches up by itself.
 
-**If the log says `storage write failed`, or that the disk answered nothing for a minute, look at the disk first.** Do not start a node on a disk that fails.
+**If the log says `storage write failed` or `storage writer stopped`, or that the disk answered nothing for a minute, look at the disk first.** Do not start a node on a disk that fails. If it says `No space left on device`, see [a disk is full](#a-disk-is-full).
 
 ### A node is gone for good
 
@@ -639,7 +640,7 @@ Look at `autobus shard list --stalled` first. A shard that cannot go on keeps fi
 
 The node takes records again by itself once there is room. **Never delete files in a data directory.**
 
-If the log says `storage write failed: ... No space left on device`, something else has taken the room that the node leaves free, and the node has ended. Remove that, not files of the node, and start it again: `sudo systemctl reset-failed autobus && sudo systemctl start autobus`.
+If the log says `storage write failed` or `storage writer stopped` with `No space left on device`, something else has taken the room that the node leaves free, and the node has ended. Remove that, not files of the node, and start it again: `sudo systemctl reset-failed autobus && sudo systemctl start autobus`.
 
 ### A certificate has expired, or the proxy does not work
 
@@ -649,7 +650,9 @@ The node runs, but `autobus node list` shows it as down, with `fresh_dial` under
 
 Nodes read all their files when they start, each file again a day after it was written, and then once a week. What is damaged they copy from another node that has it. `autobus_store_damaged_blocks_total` counts it. Do not rely on the log, which does not name every find. There is nothing to do if `lacking_epochs` in `autobus node info` goes back to 0. A disk that does it again should be replaced.
 
-If it does not go back within an hour, restart the node: what a shard is still writing to is repaired only after that. If it is still not 0 then, the nodes that have the record are down, or none has it any more, which with one copy is always so. `autobus shard info` shows it under `lacking`. Reads of the queue stop in front of it, with exit code 3, until it has expired. To get past it before that, see [records are lost for good](#records-are-lost-for-good).
+If it does not go back within an hour, restart the node: what a shard is still writing to is repaired only after that. There is no hurry as long as the other nodes have the record, and with three nodes nobody can publish while it starts, so choose the time. If it is still not 0 then, the nodes that have the record are down, or none has it any more, which with one copy is always so. `autobus shard info` shows it under `lacking`. Reads of the queue stop in front of it, with exit code 3, until it has expired.
+
+To get past it before that, give up just this record, with the command in step 3 of [records are lost for good](#records-are-lost-for-good). Take the epoch and the range that all its nodes lack from `lacking`. Nothing else in that section is meant for this case: **do not turn off or remove a node for it, and do not make the list in step 1.** That list gives up all that only this node has, and with one copy that is everything on it. First start all nodes that `autobus shard info` names for that epoch. The command refuses if one that is up still has the record, but it cannot ask one that is down. If it wants a `confirm-stop` for a node that still runs with that start, restart this node first.
 
 To check a node that does not run, reading everything and changing nothing:
 
@@ -657,11 +660,11 @@ To check a node that does not run, reading everything and changing nothing:
 sudo -u autobus autobus local inspect --data /var/lib/autobus/data --verify-crc
 ```
 
-Damage shows as numbers behind `damaged=`. If all is well, there is a `-`.
+All is well if there is a `-` behind `unknown_files`, `missing_files` and every `damaged=`, and no line begins with `missing_copies`. Numbers behind `damaged=` can also be damage that was repaired since: then a line `found_copy` names the same epoch, with these numbers in its range.
 
 ### A read stops
 
-- `autobus read` says `read unavailable` and exits with 3: all nodes that have the next record are down, or it is damaged on all of them. `autobus shard list --stalled` does not show that. Bring one of the nodes back. If they are destroyed, see [records are lost for good](#records-are-lost-for-good).
+- `autobus read` says `read unavailable` and exits with 3: all nodes that have the next record are down, or it is damaged on all of them. `autobus shard list --stalled` does not show that. Bring one of the nodes back. If the record is damaged, see [damaged records](#damaged-records). If the nodes are destroyed, see [records are lost for good](#records-are-lost-for-good).
 - It ends without an error, although more has been published: the shard may be waiting for a node, see the next section.
 
 A queue always belongs to the same shard. The answer to a publish tells which one, as `"stream":"shard-17-..."`: use `--json` with `autobus pub`. A test record that you publish for this stays in the queue like any other.
@@ -672,12 +675,12 @@ A queue always belongs to the same shard. The answer to a publish tells which on
 
 - `id_hold` goes away by itself after one deduplication window. Until then the shard takes only records without a message ID.
 - `unassigned` means that there are not enough nodes to store all the copies. Nodes that are full, draining or blocked do not count.
-- `epoch-2:fence:node-1` and the like: none of the nodes that stored this part of the shard, its epoch 2, has answered. **Bring one of them back, and the shard goes on.** It does not matter which one.
+- `epoch-2:fence:node-1` and the like: none of the nodes that stored this part of the shard, its epoch 2, has answered. **Bring them back.** With three copies, two of them are enough if they were stopped in order. After a crash it takes all three. A node that was only cut off and ran on is enough by itself. Once one has answered, `decision` takes the place of `fence`.
 - `epoch-2:decision`: some have answered, but it is not certain yet what was written last. `autobus shard info 17` shows `tail: none` for the ones that are missing. **Bring them back.**
 - `epoch-2:sequencer_stop`: records were lost, and the cluster has to know that the node after `seq=` in `autobus shard info 17` stopped. Bring it back, or see [records are lost for good](#records-are-lost-for-good).
 - `epoch-2:repair:1:350`: records are being copied. If it lasts, there are not enough nodes to copy to, or a node with these records is away. `autobus shard info 17` names the nodes under `copies`.
 - `write_cap`: the shard waits for one of the things above, and takes only a limited amount meanwhile.
-- `store_gate_closed`, `fence` and `recovery` pass by themselves.
+- `store_gate_closed` stands beside `fence` or `decision` and goes away with them. `fence` without a node and `recovery` pass by themselves.
 
 Until the shard goes on, a read ends in front of the place in question, without an error, as if nothing had come after it. `autobus read` does not show that something is held back, `shard list --stalled` does.
 
@@ -687,11 +690,11 @@ What follows is only for nodes that will never come back, since it gives records
 
 If all nodes that hold a record are destroyed, the cluster waits for them. It does not decide by itself that the record is lost: you have to say so. **This cannot be undone,** not even if the disk is found again. Readers get a `loss` gap at these places.
 
-**Be certain that these nodes are off for good.** One that still runs somewhere, cut off from the others, could go on answering publishers whose records nobody will ever see. And if one of them is only down, bring it back: that is enough, and nothing is lost.
+**Be certain that these nodes are off for good.** One that still runs somewhere, cut off from the others, could go on answering publishers whose records nobody will ever see. And if one of them is only down, bring it back first: what it has is not lost then.
 
 With three copies it takes the loss of all three nodes that have the record. They need not go at the same time, since old records are not copied to other nodes: whoever loses a node for good has two copies of what it held until those records expire. With one copy it happens whenever a node is destroyed.
 
-The commands name a node together with its last start, as `generation:node:start`. A cluster has one generation from its beginning, and gets a new one only if it is [rebuilt after most voters were lost](#most-voters-are-gone-for-good). It is `active_generation` in `autobus info`, and the start is `BOOT` in `autobus node list`. `autobus shard info` shows it in one piece under `replicas`. In the examples it is `7504ecd60cb307b62da376925f233eb7:3:8`.
+The commands name a node together with its last start, as `generation:node:start`. A cluster has one generation from its beginning, and gets a new one only if it is [rebuilt after most voters were lost](#most-voters-are-gone-for-good). It is `active_generation` in `autobus info`, and the start is `BOOT` in `autobus node list`. A node that has not started since such a rebuild still has the generation from before. Under `replicas`, `autobus shard info` shows the start that a node had when that epoch began, which can be an earlier one: only `abandon-epoch` takes that. In the examples it is `7504ecd60cb307b62da376925f233eb7:3:8`.
 
 **1. What only this node had.** Let the cluster make a list:
 
@@ -700,7 +703,14 @@ autobus shard force-end --destroyed-node 7504ecd60cb307b62da376925f233eb7:3:8 \
   --dry-run --plan-out plan.json
 ```
 
-Nothing has changed so far. Read the list. If a note in it says `confirm-stop`, the cluster does not know yet that the process which last wrote to that shard has stopped. Make sure that it does not run any more, and run the command from the note. Then, if you agree with the list:
+Nothing has changed so far. Read the list. If a note in it says `confirm-stop`, the cluster does not know yet that the process which last wrote to that shard has stopped. Make sure that it does not run any more, and tell the cluster so. The generation, the epoch and `seq` are in `autobus shard info 17`:
+
+```sh
+autobus shard confirm-stop 17 --generation 7504ecd60cb307b62da376925f233eb7 --epoch 2 \
+  --sequencer 7504ecd60cb307b62da376925f233eb7:3:8 --confirm-fenced --reason "node 3 burned down"
+```
+
+The same goes for a shard that waits with `sequencer_stop`. Then, if you agree with the list:
 
 ```sh
 autobus shard force-end --plan plan.json --accept-loss --reason "node 3 burned down"
@@ -708,7 +718,7 @@ autobus shard force-end --plan plan.json --accept-loss --reason "node 3 burned d
 
 If entries are `skipped`, something has changed since: make the list again.
 
-**2. What the list leaves out with the reason `no_fence`.** There, none of the nodes that stored the newest records has answered yet. Look at `autobus shard info 17`: the epoch with `phase=closing` names them under `replicas`. **If one of them is only down, bring it back. That is enough, and nothing is lost.** Only if every one of them is destroyed, the shard needs a command of its own. It gives up all that was written to the shard in that epoch, which is from the last move before the loss up to the loss. What was written after that stays. Take the numbers from the same line: `epoch G/E` is `--generation` and `--epoch`, `seq` is the node that wrote it, for `--sequencer`, and every node under `replicas` has to be named. If several epochs are `closing`, look at each by itself.
+**2. What the list leaves out with the reason `no_fence`.** There, none of the nodes that stored the newest records has answered yet. Look at `autobus shard info 17`: the epoch with `phase=closing` names them under `replicas`. **If one of them is only down, bring it back first: what it has is not lost then.** If the shard goes on waiting for the destroyed ones after that, now with `decision`, give those up with step 1 if it is one node, and with step 3 if there are several. Only if every one of them is destroyed, the shard needs a command of its own. It gives up all that was written to the shard in that epoch, which is from the last move before the loss up to the loss. What was written after that stays. Take the numbers from the same line: `epoch G/E` is `--generation` and `--epoch`, `seq` is the node that wrote it, for `--sequencer`, and every node under `replicas` has to be named. If several epochs are `closing`, look at each by itself.
 
 ```sh
 autobus shard abandon-epoch 17 --generation 7504ecd60cb307b62da376925f233eb7 --epoch 2 \
@@ -719,7 +729,7 @@ autobus shard abandon-epoch 17 --generation 7504ecd60cb307b62da376925f233eb7 --e
 
 If the command warns and wants a `--confirm-abandon-risk`, one of the named nodes is up, has started again, or votes. Stop and look: that node may still have the records. Afterwards the shard takes no message IDs for one deduplication window.
 
-**3. What the list leaves out since other nodes may have it,** with the reason `needs_other_holders` or `needs_other_members`. The line names the nodes and the range. If one of these nodes is only down, bring it back instead. If all of them are destroyed, give the range up by itself:
+**3. What the list leaves out since other nodes may have it,** with the reason `needs_other_holders` or `needs_other_members`. The line names the nodes and the range. If one of these nodes is only down, bring it back first. If all of them are destroyed, give the range up by itself:
 
 ```sh
 autobus shard info 17      # the epoch: its phase, and `version` in the line `decision`
@@ -775,7 +785,7 @@ If not more than half of the voters are up, all clients are turned away. **If yo
      --voters 3,4,5 --confirm-destroyed-voters 1,2
    ```
    Name every node that is destroyed, also those that did not vote. Do not name one that is only off: what only that node has would be given up, and it would be kept out for good. The command lists the shards that lose something, and those that may.
-4. Copy `recovery.bundle` to every node that is left, and install the same file on each, also on the one where you made it:
+4. Copy `recovery.bundle` to every node that is left, and install the same file on each, also on the one where you made it. Only the user `autobus` may read it, so give it to that user on the other machines: `sudo chown autobus /var/lib/autobus/recovery.bundle`.
    ```sh
    sudo -u autobus autobus local recover-cluster install --data /var/lib/autobus/data --bundle /var/lib/autobus/recovery.bundle
    ```
@@ -794,6 +804,7 @@ The last line says why. The most common ones:
 | that another process answers with its key, or has run under its identity | the same node runs somewhere else, or this directory is a copy. Find the other one. If this is the copy, delete it and join as a new node |
 | that an operator removed it | delete its data directory and join as a new node |
 | that a newer version is needed | install the version that the others have |
+| `not an initialised data directory: run init first` | is the disk mounted, and is `--data` right? Run `init` only for a new cluster |
 | something about the file system | see [machines](#machines). `--allow-unsafe-fs` is for tests only |
 
 ## Limits
