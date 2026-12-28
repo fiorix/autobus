@@ -2878,6 +2878,9 @@ mod tests {
         // Asks at `now`, and says whom it asked and how long each is given.
         let mut asks = |coordinator: &mut Coordinator, now| {
             coordinator.on_timeout(at(now), &mut out);
+            // Whoever calls again when something is due is not kept busy.
+            let due = coordinator.next_deadline();
+            assert!(due.is_none_or(|due| due > at(now)), "{due:?} at {now}");
             let calls = verifications(&out);
             assert_eq!(calls.len(), out.len(), "{out:?}");
             out.clear();
