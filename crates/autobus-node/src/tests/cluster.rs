@@ -9,6 +9,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::Waker;
@@ -5664,13 +5665,22 @@ fn random_schedules_with_a_bad_disk_lose_nothing_they_acknowledged() {
 // other. What one lost is copied again before the last one that has it loses
 // it too, or that one never does.
 #[test]
-fn random_schedules_with_bad_disks_everywhere_lose_nothing_they_acknowledged() {
+fn random_schedules_of_three_nodes_with_bad_disks_lose_nothing_they_acknowledged() {
     let setting = Setting {
         strict: true,
         all_bad: true,
         ..Setting::default()
     };
     random_schedules(3, 20, setting);
+}
+
+#[test]
+fn random_schedules_of_four_nodes_with_bad_disks_lose_nothing_they_acknowledged() {
+    let setting = Setting {
+        strict: true,
+        all_bad: true,
+        ..Setting::default()
+    };
     random_schedules(4, 20, setting);
 }
 
@@ -5812,20 +5822,29 @@ fn random_schedules_with_an_operator_and_a_short_retention_trim_nothing_too_earl
 // A node that is started on an older copy of its disk says what that has, as if
 // it were all. What it lacks is taken from the others, or told as lost.
 #[test]
-fn random_schedules_with_an_old_disk_lose_nothing_in_silence() {
+fn random_schedules_of_three_nodes_with_an_old_disk_lose_nothing_in_silence() {
     let setting = Setting {
         strict: true,
         old_disk: true,
         ..Setting::default()
     };
     random_schedules(3, 20, setting);
+}
+
+#[test]
+fn random_schedules_of_four_nodes_with_an_old_disk_lose_nothing_in_silence() {
+    let setting = Setting {
+        strict: true,
+        old_disk: true,
+        ..Setting::default()
+    };
     random_schedules(4, 10, setting);
 }
 
 // And the power goes for all of them at once, so that nobody is left who saw
 // what came after the copy.
 #[test]
-fn random_schedules_with_an_old_disk_and_power_cuts_lose_nothing_in_silence() {
+fn random_schedules_of_three_nodes_with_an_old_disk_and_power_cuts_lose_nothing_in_silence() {
     let setting = Setting {
         strict: true,
         power: true,
@@ -5834,7 +5853,56 @@ fn random_schedules_with_an_old_disk_and_power_cuts_lose_nothing_in_silence() {
     };
     // Few of these come to a copy.
     random_schedules(3, 60, setting);
+}
+
+#[test]
+fn random_schedules_of_four_nodes_with_an_old_disk_and_power_cuts_lose_nothing_in_silence() {
+    let setting = Setting {
+        strict: true,
+        power: true,
+        old_disk: true,
+        ..Setting::default()
+    };
     random_schedules(4, 10, setting);
+}
+
+// How many of the schedules that failed are named in the end.
+const MAX_NAMED: usize = 100;
+
+// Runs `one` for each of these seeds, also after one that fails. Returns those
+// that did.
+fn run_all(seeds: impl IntoIterator<Item = u64>, mut one: impl FnMut(u64)) -> Vec<u64> {
+    let mut failed = Vec::new();
+    for seed in seeds {
+        // What one that fails has counted by then is not judged any more, since
+        // the test fails in the end.
+        if catch_unwind(AssertUnwindSafe(|| one(seed))).is_err() {
+            eprintln!("the schedule of seed {seed} failed");
+            failed.push(seed);
+        }
+    }
+    failed
+}
+
+fn none_failed(failed: &[u64], runs: u64) {
+    let named = &failed[..failed.len().min(MAX_NAMED)];
+    assert!(
+        failed.is_empty(),
+        "{} of {runs} schedules failed. AUTOBUS_RANDOM_SEED runs one of them again, as one of \
+         {named:?}",
+        failed.len()
+    );
+}
+
+#[test]
+fn a_schedule_that_fails_keeps_no_other_from_running() {
+    let mut ran = Vec::new();
+    let failed = run_all(10..16, |seed| {
+        ran.push(seed);
+        assert!(![11, 12, 15].contains(&seed), "this one fails");
+    });
+    assert_eq!(failed, [11, 12, 15]);
+    assert_eq!(ran, [10, 11, 12, 13, 14, 15]);
 }
 
 fn random_schedules(count: usize, runs: u64, setting: Setting) {
@@ -5859,9 +5927,7 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
     };
     let runs = seeds.len() as u64;
     let mut total = Covered::default();
-    for seed in seeds {
-        // A schedule that fails says which it was.
-        let _named = Named(seed);
+    let failed = run_all(seeds, |seed| {
         let (covered, _) = run_schedule_of(count, seed, setting);
         total.acked += covered.acked;
         total.duplicates += covered.duplicates;
@@ -5894,8 +5960,9 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
         for (total, covered) in total.by_time.iter_mut().zip(covered.by_time) {
             *total += covered;
         }
-    }
+    });
     println!("{runs} schedules: {total:?}, {count} nodes, {setting:?}");
+    none_failed(&failed, runs);
     if only.is_some() {
         return;
     }
@@ -6041,17 +6108,6 @@ fn what_waits_for_a_node_that_answers_no_call_is_not_taken_for_waiting_here() {
     assert!(unresolved(&cluster) > 0);
     cluster.lost.clear();
     cluster.pass_until(100, 30_000, "all recovered", |it| unresolved(it) == 0);
-}
-
-// Names the seed of a schedule that panics, so that it can be run alone.
-struct Named(u64);
-
-impl Drop for Named {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            eprintln!("the schedule of seed {} failed", self.0);
-        }
-    }
 }
 
 /// What a node does about a shard that ended takes it through all of them.

@@ -3,7 +3,10 @@
 use std::collections::BTreeSet;
 
 use autobus_core::position::LogPoint;
-use autobus_core::registry::{Genesis, NodeView, Phase, Rebind, RegistryClient, VoterChange};
+use autobus_core::registry::{
+    Genesis, NodeView, Phase, Rebind, RegistryClient, RegistryEvent, VoterChange,
+};
+use autobus_core::time::MonoTime;
 use bytes::Bytes;
 
 use super::admission::{interrupted, whole};
@@ -636,6 +639,54 @@ fn a_blocked_node_waits_in_the_new_generation() {
     let boot = network.boot(blocked, 3);
     assert_eq!((boot.node, boot.generation), (blocked, NEXT));
     network.level();
+}
+
+/// The links of two generations refuse each other, so no snapshot of a later
+/// one gets this far. If one does, consensus refuses it. The registry in it
+/// goes on from the one here, and nobody may be told of another history.
+#[test]
+fn a_snapshot_of_a_later_generation_is_not_taken_and_is_no_other_history() {
+    let rig = Rig::new(3, 1, 3);
+    let (snapshot, genesis) = export(&rig);
+    let seat = Seat::new(genesis.clone(), ReplicaId(1), [1; 32], Box::new(()));
+    let old = Checkpoint::from_bytes(&snapshot).expect("decodes");
+    let mut engine = Engine::adopt(
+        Memory::default(),
+        seat,
+        Snapshot {
+            through: rig.applied(),
+            state: old.state,
+            core: old.core,
+        },
+    )
+    .expect("adopts");
+
+    let made = rewrite(&snapshot, &genesis, &plan(&[1, 2, 3], &[])).expect("made");
+    let mut network = around(Network::recovered(&made, 5));
+    network.boot_all();
+    network.crash(NodeId(1));
+    let disk = network.disk(NodeId(1));
+    let seen = crate::inspect::look(disk, &made.genesis, ReplicaId(1), BTreeSet::new());
+    let export = seen.export().expect("exported");
+    let later = Checkpoint::from_bytes(&export.bytes).expect("decodes");
+    let through = export.state.through;
+    assert!(through > rig.applied());
+
+    let fits = decided_through(&genesis, through).expect("decided");
+    for core in [later.core, fits] {
+        let state = later.state.clone();
+        let snapshot = Snapshot {
+            through,
+            state,
+            core,
+        };
+        engine.bring(NodeId(2), snapshot);
+        let mut events = Vec::new();
+        engine.run(MonoTime::ZERO, &mut events).expect("goes on");
+        let told = |event: &RegistryEvent| matches!(event, RegistryEvent::OtherHistory { .. });
+        assert!(!events.iter().any(told), "{events:?}");
+        assert_eq!(engine.registry().applied(), Some(rig.applied()));
+    }
 }
 
 /// A node that was killed between its start here and in its store knows by
