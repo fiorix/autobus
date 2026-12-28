@@ -268,6 +268,7 @@ cargo run --release --locked --offline -- check 100000
 
 ## Documentation
 
+- [guide.md](guide.md): user guide. How to plan and set up a cluster, publish and read, look after it, and what to do when something goes wrong.
 - [design.md](design.md): full v8 architecture, protocol guarantees, storage layout, platform IO abstraction, CLI specification, validation plan and upstream references.
 - [sim/README.md](sim/README.md): simulator architecture, oracle checks, model boundaries and replay instructions.
 - [LICENSE](LICENSE): Apache License 2.0.
