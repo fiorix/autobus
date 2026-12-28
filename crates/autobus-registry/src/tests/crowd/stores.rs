@@ -1758,6 +1758,7 @@ fn two_branches_are_told_apart_once_a_node_has_started() {
         let mut other = one.clone();
         other.crowd.random = Random::new(!seed);
         for (stores, generation) in [(&mut one, 0x33), (&mut other, 0x44)] {
+            stores.crowd.rig.part(generation);
             (0..stores.below(40)).for_each(|_| stores.step());
             if stores.below(3) == 0 {
                 stores.saved = None;
