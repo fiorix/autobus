@@ -1246,11 +1246,9 @@ fn random_schedules_through_a_disaster_lose_nothing_in_silence() {
     let runs = number("AUTOBUS_RANDOM_RUNS", 20);
     let from = number("AUTOBUS_RANDOM_FROM", 1);
     let mut total = Struck::default();
-    for seed in from..from + runs {
-        let _named = Named(seed);
-        run_disaster(seed, &mut total);
-    }
+    let failed = run_all(from..from + runs, |seed| run_disaster(seed, &mut total));
     println!("{total:?}");
+    none_failed(&failed, runs);
     assert!(total.acked >= 5 * runs, "{total:?}");
     assert!(total.behind >= runs / 4, "{total:?}");
     assert!(total.forgotten >= runs / 150, "{total:?}");

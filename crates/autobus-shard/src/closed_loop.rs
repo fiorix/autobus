@@ -8,6 +8,7 @@
 //! time, graceful stops and crashes, which the oracle alone judges.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use autobus_core::hash::shard_of;
@@ -1250,15 +1251,33 @@ fn shard_settled(phase: Phase) -> bool {
     matches!(phase, Phase::Open | Phase::Recovered)
 }
 
-// Says which run it was if a test ends in the middle of it.
-struct Named(u64);
+// How many of the schedules that failed are named in the end.
+const MAX_NAMED: usize = 100;
 
-impl Drop for Named {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            eprintln!("AUTOBUS_RANDOM_FROM={} AUTOBUS_RANDOM_RUNS=1", self.0);
+// Calls `one` for each of these runs, also after one that fails. Returns those
+// that did.
+fn run_all(runs: impl IntoIterator<Item = u64>, mut one: impl FnMut(u64)) -> Vec<u64> {
+    let mut failed = Vec::new();
+    for run in runs {
+        // What one that fails has counted by then is not judged any more, since
+        // the test fails in the end.
+        if catch_unwind(AssertUnwindSafe(|| one(run))).is_err() {
+            eprintln!("AUTOBUS_RANDOM_FROM={run} AUTOBUS_RANDOM_RUNS=1");
+            failed.push(run);
         }
     }
+    failed
+}
+
+#[test]
+fn a_schedule_that_fails_keeps_no_other_from_running() {
+    let mut ran = Vec::new();
+    let failed = run_all(10..16, |run| {
+        ran.push(run);
+        assert!(![11, 12, 15].contains(&run), "this one fails");
+    });
+    assert_eq!(failed, [11, 12, 15]);
+    assert_eq!(ran, [10, 11, 12, 13, 14, 15]);
 }
 
 // `AUTOBUS_RANDOM_RUNS` asks for a longer soak than the default, which is
@@ -1274,8 +1293,7 @@ fn random_runs(runs: u64, steps: u32, store: impl Fn() -> Disk) -> Coverage {
         .and_then(|value| value.parse().ok())
         .unwrap_or(1);
     let mut total = Coverage::default();
-    for run in first..first + runs {
-        let _named = Named(run);
+    let failed = run_all(first..first + runs, |run| {
         let seed = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(run);
         let one = random_run(seed, steps, store());
         total.acked += one.acked;
@@ -1288,7 +1306,14 @@ fn random_runs(runs: u64, steps: u32, store: impl Fn() -> Disk) -> Coverage {
         total.resumed_reads += one.resumed_reads;
         total.dropped_in_flight += one.dropped_in_flight;
         total.losses_forced += one.losses_forced;
-    }
+    });
+    let named = &failed[..failed.len().min(MAX_NAMED)];
+    assert!(
+        failed.is_empty(),
+        "{} of {runs} schedules failed. AUTOBUS_RANDOM_RUNS=1 runs one of them again, with \
+         AUTOBUS_RANDOM_FROM as one of {named:?}",
+        failed.len()
+    );
     total
 }
 
