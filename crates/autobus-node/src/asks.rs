@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use autobus_core::id::{EpochKey, NodeId};
 use autobus_core::time::MonoTime;
-use autobus_core::wire::{Reply, Request};
+use autobus_core::wire::{RangeCall, Repair, Reply, Request};
 
 /// How many may be out at one node. The queue of a link takes several times as
 /// many, but whatever is ahead of the voters' messages there holds them up, and
@@ -27,10 +27,6 @@ const OUT: Duration = Duration::from_secs(5);
 
 /// How long a node is asked nothing more after a request did not leave.
 const UNSENT_PAUSE: Duration = Duration::from_millis(500);
-
-/// How long one may wait here. An answer to a call is waited for from when it
-/// was made, so one that leaves late might as well not leave.
-const LATE: Duration = Duration::from_secs(3);
 
 /// What the answer to a request is known by.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -51,7 +47,8 @@ impl Ask {
         }
     }
 
-    // A fence is only the first half of what a seal is answered with.
+    // A fence is only the first half of what a seal is answered with. It frees
+    // no place.
     fn answered_by(reply: &Reply) -> Option<Self> {
         match reply {
             Reply::Sealed(answer) => Some(Self::Seal(answer.fence.key)),
@@ -65,16 +62,28 @@ impl Ask {
     }
 }
 
+/// The call in `request`, if it is one.
+pub(crate) fn call_in(request: &Request) -> Option<&RangeCall> {
+    match request {
+        Request::Verify(call) | Request::Repair(Repair { call, .. }) => Some(call),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Default)]
 struct Asked {
     // With the time at which each left.
     out: BTreeMap<Ask, MonoTime>,
-    // In the order in which they came, with the time of that.
-    waiting: VecDeque<(MonoTime, Ask)>,
+    // In the order in which they came.
+    waiting: VecDeque<Ask>,
     // What those ask, as it was put last.
     listed: BTreeMap<Ask, Request>,
     // Nothing leaves before this.
     paused: Option<MonoTime>,
+    // Since when it was asked and has answered nothing, and whether it was said
+    // that those which wait are to be counted as asked.
+    owes: Option<MonoTime>,
+    is_told: bool,
 }
 
 impl Asked {
@@ -87,6 +96,16 @@ impl Asked {
             self.out.retain(|_, left| now.saturating_since(*left) < OUT);
         }
         self.out.len() < most
+    }
+
+    fn leaves(&mut self, now: MonoTime, ask: Ask) {
+        self.out.insert(ask, now);
+        self.owes.get_or_insert(now);
+    }
+
+    fn is_deaf(&self, now: MonoTime) -> bool {
+        let owes = self.owes;
+        owes.is_some_and(|since| now.saturating_since(since) >= OUT)
     }
 }
 
@@ -120,11 +139,11 @@ impl Asks {
         };
         let asked = self.nodes.entry(to).or_default();
         if asked.waiting.is_empty() && asked.has_room(now, self.most) {
-            asked.out.insert(ask, now);
+            asked.leaves(now, ask);
             return Some(request);
         }
         if !asked.out.contains_key(&ask) && asked.listed.insert(ask, request).is_none() {
-            asked.waiting.push_back((now, ask));
+            asked.waiting.push_back(ask);
         }
         None
     }
@@ -148,47 +167,72 @@ impl Asks {
     }
 
     /// `node` said something that may be an answer.
-    pub(crate) fn answered(&mut self, node: NodeId, reply: &Reply) {
-        if let Some(ask) = Ask::answered_by(reply)
-            && let Some(asked) = self.nodes.get_mut(&node)
-        {
+    pub(crate) fn answered(&mut self, now: MonoTime, node: NodeId, reply: &Reply) {
+        let Some(asked) = self.nodes.get_mut(&node) else {
+            return;
+        };
+        let ask = Ask::answered_by(reply);
+        if let Some(ask) = ask {
             asked.out.remove(&ask);
+        }
+        if ask.is_some() || matches!(reply, Reply::Fenced(_)) {
+            asked.owes = (!asked.out.is_empty()).then_some(now);
+            asked.is_told = false;
         }
     }
 
-    /// Takes the next one that may leave, with whether it still should: it may
-    /// have waited too long. Those that are not `wanted` any more are dropped.
-    /// Their epoch may be over, and then nobody would answer them.
+    /// Whether `node` answers nothing of what it is asked. What waits for it
+    /// then waits for its answers just as well as what left.
+    pub(crate) fn is_deaf(&self, now: MonoTime, node: NodeId) -> bool {
+        let asked = self.nodes.get(&node);
+        asked.is_some_and(|asked| asked.is_deaf(now))
+    }
+
+    /// The calls that wait for nodes which have become deaf since this was
+    /// asked last.
+    pub(crate) fn unheard(&mut self, now: MonoTime) -> Vec<RangeCall> {
+        let mut calls = Vec::new();
+        for asked in self.nodes.values_mut() {
+            if !asked.is_told && !asked.waiting.is_empty() && asked.is_deaf(now) {
+                asked.is_told = true;
+                calls.extend(asked.listed.values().filter_map(call_in).copied());
+            }
+        }
+        calls
+    }
+
+    /// Takes the next one that may leave. Those that are not `wanted` any more
+    /// are dropped. Their epoch may be over, and then nobody would answer them.
     pub(crate) fn next(
         &mut self,
         now: MonoTime,
         wanted: impl Fn(&Request) -> bool,
-    ) -> Option<(NodeId, Request, bool)> {
+    ) -> Option<(NodeId, Request)> {
         self.nodes.iter_mut().find_map(|(node, asked)| {
             while !asked.waiting.is_empty() && asked.has_room(now, self.most) {
-                let (since, ask) = asked.waiting.pop_front()?;
+                let ask = asked.waiting.pop_front()?;
                 let request = asked.listed.remove(&ask)?;
                 if !wanted(&request) {
                     continue;
                 }
-                let is_late = matches!(ask, Ask::Call(_)) && now.saturating_since(since) >= LATE;
-                if !is_late {
-                    asked.out.insert(ask, now);
-                }
-                return Some((*node, request, !is_late));
+                asked.leaves(now, ask);
+                return Some((*node, request));
             }
             None
         })
     }
 
-    /// When there is room for one that waits even if nobody answers.
+    /// When there is room for one that waits, or its node counts as deaf, even
+    /// if nobody answers.
     pub(crate) fn next_deadline(&self) -> Option<MonoTime> {
         let held_up = self.nodes.values();
         let held_up = held_up.filter(|asked| !asked.waiting.is_empty());
         held_up
             .filter_map(|asked| {
                 let first = asked.out.values().min().map(|left| *left + OUT);
-                asked.paused.or(first)
+                let deaf = asked.owes.filter(|_| !asked.is_told);
+                let deaf = deaf.map(|since| since + OUT);
+                [asked.paused.or(first), deaf].into_iter().flatten().min()
             })
             .min()
     }
@@ -275,7 +319,7 @@ mod tests {
     }
 
     // All that leaves at `now`.
-    fn leaving(asks: &mut Asks, now: MonoTime) -> Vec<(NodeId, Request, bool)> {
+    fn leaving(asks: &mut Asks, now: MonoTime) -> Vec<(NodeId, Request)> {
         std::iter::from_fn(|| asks.next(now, |_| true)).collect()
     }
 
@@ -308,20 +352,20 @@ mod tests {
         assert_eq!(asks.ask(at(2), FIRST, seal(first + 1, 9)), None);
         // Neither the first half of an answer makes room, nor what another
         // node says, nor what nobody asked.
-        asks.answered(FIRST, &Reply::Fenced(fence(1)));
-        asks.answered(SECOND, &sealed(1));
-        asks.answered(FIRST, &sealed(first + 5));
+        asks.answered(at(0), FIRST, &Reply::Fenced(fence(1)));
+        asks.answered(at(0), SECOND, &sealed(1));
+        asks.answered(at(0), FIRST, &sealed(first + 5));
         assert_eq!(leaving(&mut asks, at(3)), []);
-        asks.answered(FIRST, &sealed(7));
-        assert_eq!(leaving(&mut asks, at(4)), [(FIRST, seal(first, 1), true)]);
+        asks.answered(at(0), FIRST, &sealed(7));
+        assert_eq!(leaving(&mut asks, at(4)), [(FIRST, seal(first, 1))]);
         // Whoever comes now is behind those that wait, room or not.
-        asks.answered(FIRST, &sealed(8));
+        asks.answered(at(0), FIRST, &sealed(8));
         assert_eq!(asks.ask(at(5), FIRST, seal(first + 3, 1)), None);
         for epoch in 9..12 {
-            asks.answered(FIRST, &sealed(epoch));
+            asks.answered(at(0), FIRST, &sealed(epoch));
         }
         let rest = [(first + 1, 9), (first + 2, 1), (first + 3, 1)];
-        let rest = rest.map(|(epoch, slot)| (FIRST, seal(epoch, slot), true));
+        let rest = rest.map(|(epoch, slot)| (FIRST, seal(epoch, slot)));
         assert_eq!(leaving(&mut asks, at(6)), rest);
     }
 
@@ -332,21 +376,21 @@ mod tests {
         for epoch in first..first + 5 {
             assert_eq!(asks.ask(at(1), FIRST, seal(epoch, 1)), None);
         }
-        asks.answered(FIRST, &sealed(1));
+        asks.answered(at(0), FIRST, &sealed(1));
         let wanted = |request: &Request| {
             [first + 2, first + 4]
                 .map(|it| seal(it, 1))
                 .contains(request)
         };
         let next = asks.next(at(2), wanted);
-        assert_eq!(next, Some((FIRST, seal(first + 2, 1), true)));
+        assert_eq!(next, Some((FIRST, seal(first + 2, 1))));
         assert_eq!(asks.next(at(2), wanted), None);
         assert_eq!(asks.count(), (2, MOST));
-        asks.answered(FIRST, &sealed(2));
+        asks.answered(at(0), FIRST, &sealed(2));
         let next = asks.next(at(2), wanted);
-        assert_eq!(next, Some((FIRST, seal(first + 4, 1), true)));
+        assert_eq!(next, Some((FIRST, seal(first + 4, 1))));
         // One that was dropped can be asked again.
-        asks.answered(FIRST, &sealed(3));
+        asks.answered(at(0), FIRST, &sealed(3));
         assert_eq!(asks.ask(at(3), FIRST, seal(first, 1)), Some(seal(first, 1)));
     }
 
@@ -376,7 +420,7 @@ mod tests {
             for asked in [request, other.clone()] {
                 assert!(asks.ask(at(0), FIRST, asked).is_some());
             }
-            asks.answered(FIRST, &reply);
+            asks.answered(at(0), FIRST, &reply);
             let left: Vec<_> = asks.nodes[&FIRST].out.keys().copied().collect();
             assert_eq!(left, Vec::from_iter(Ask::of(&other)));
         }
@@ -389,7 +433,7 @@ mod tests {
         assert_eq!(asks.ask(at(10), FIRST, seal(1_000, 1)), None);
         assert_eq!(asks.next_deadline(), Some(at(5_000)));
         assert_eq!(leaving(&mut asks, at(4_999)), []);
-        let left = [(FIRST, seal(1_000, 1), true)];
+        let left = [(FIRST, seal(1_000, 1))];
         assert_eq!(leaving(&mut asks, at(5_000)), left);
         assert_eq!(asks.next_deadline(), None);
     }
@@ -420,18 +464,38 @@ mod tests {
     }
 
     #[test]
-    fn a_call_that_waited_too_long_takes_no_room() {
+    fn what_waits_for_a_node_that_answers_nothing_is_told_once() {
+        let calls = |ids: &[u64]| -> Vec<RangeCall> {
+            let calls = ids.iter().map(|id| call(*id));
+            calls.filter_map(|it| call_in(&it).copied()).collect()
+        };
         let mut asks = full(at(0));
-        for (id, since) in [(1, 0), (2, 1)] {
-            assert_eq!(asks.ask(at(since), FIRST, call(id)), None);
+        assert_eq!(asks.ask(at(10), SECOND, seal(1, 1)), Some(seal(1, 1)));
+        for request in [seal(1_000, 1), call(1), call(2)] {
+            assert_eq!(asks.ask(at(10), FIRST, request), None);
         }
-        assert_eq!(asks.ask(at(0), FIRST, seal(1_000, 1)), None);
-        asks.answered(FIRST, &sealed(1));
-        let left = leaving(&mut asks, at(0) + LATE);
-        assert_eq!(left, [(FIRST, call(1), false), (FIRST, call(2), true)]);
-        asks.answered(FIRST, &sealed(2));
-        // How long a seal waits makes no difference to its answer.
-        let left = leaving(&mut asks, at(10) + LATE);
-        assert_eq!(left, [(FIRST, seal(1_000, 1), true)]);
+        assert_eq!(asks.unheard(at(4_999)), []);
+        assert!(!asks.is_deaf(at(4_999), FIRST));
+        assert_eq!(asks.next_deadline(), Some(at(5_000)));
+        assert_eq!(asks.unheard(at(5_000)), calls(&[1, 2]));
+        assert!(asks.is_deaf(at(5_000), FIRST));
+        assert_eq!(asks.unheard(at(5_001)), []);
+        // It answers after all, if only a part.
+        asks.answered(at(6_000), FIRST, &Reply::Fenced(fence(1)));
+        assert!(!asks.is_deaf(at(10_999), FIRST));
+        assert_eq!(asks.unheard(at(10_999)), []);
+        assert_eq!(asks.unheard(at(11_000)), calls(&[1, 2]));
+        // What did not leave is no sign of life either.
+        let mut asks = full(at(0));
+        assert_eq!(asks.ask(at(10), FIRST, call(1)), None);
+        for epoch in 1..=MOST as u32 {
+            asks.unsent(at(20), FIRST, &seal(epoch, 1));
+        }
+        assert_eq!(asks.unheard(at(5_000)), calls(&[1]));
+        // And whoever has answered everything owes nothing.
+        let mut asks = Asks::default();
+        assert_eq!(asks.ask(at(0), FIRST, seal(1, 1)), Some(seal(1, 1)));
+        asks.answered(at(1), FIRST, &sealed(1));
+        assert!(!asks.is_deaf(at(60_000), FIRST));
     }
 }

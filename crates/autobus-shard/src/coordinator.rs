@@ -84,6 +84,11 @@ const LOOK_AGAIN: Duration = Duration::from_secs(5);
 /// nothing is due. Whether this node steps in for another is found out then.
 const LOOK_AT_ALL: Duration = Duration::from_secs(1);
 
+/// How long an epoch is passed over at most because nothing is due by what is
+/// noted of it. Nothing should ever be missing there, but if it were, that
+/// epoch would wait for ever.
+const TRUSTED: Duration = Duration::from_secs(60);
+
 /// How many steps are taken for an epoch at once, while each changes something.
 const STEPS: usize = 4;
 /// The longest a holder is ever given for one call, whatever it has
@@ -115,7 +120,11 @@ struct Asked {
     call: RangeCall,
     // The holder to copy from, for a copy.
     source: Option<Incarnation>,
+    // When it left, or was made.
     at: MonoTime,
+    // While it waits at this node, how long its holder had said nothing when it
+    // was made.
+    waits: Option<Duration>,
     // How long the holder was given.
     allowed: Duration,
     // The connection the call left on, once the transport has said. Its
@@ -261,8 +270,10 @@ struct Recovery {
     proposed: Option<(MonoTime, &'static str, usize)>,
     // Whether a member may have said something that is not on record yet.
     has_news: bool,
-    // When this is to be looked at, as the agenda has it.
+    // When this is to be looked at, as the agenda has it, and when that was
+    // done last.
     due: Option<MonoTime>,
+    looked_at: MonoTime,
 }
 
 impl Recovery {
@@ -291,6 +302,8 @@ impl Recovery {
             }
             let later = verifying.get(&(*holder, *of));
             let later = later.filter(|asked| asked.call != *call);
+            // Nobody says nothing to what has not left yet.
+            let later = later.filter(|asked| asked.waits.is_none());
             if let Some(asked) = later {
                 (*since, *copy) = (asked.at, asked.source.is_some());
             }
@@ -965,28 +978,64 @@ impl Coordinator {
         self.drive(now, out);
     }
 
+    /// `call` has to wait at this node until its holder has answered others.
+    /// That says nothing about the holder, and is not held against it.
+    pub fn on_held(&mut self, call: &RangeCall) {
+        if let Some(recovery) = self.recoveries.get_mut(&call.key)
+            && let Some(asked) = recovery.verifying.get_mut(&(call.to, call.range))
+            && asked.call == *call
+        {
+            let silent = recovery.silent.remove(&(call.to, call.range));
+            let silent = silent.map(|(since, _)| asked.at.saturating_since(since));
+            asked.waits = Some(silent.unwrap_or_default());
+        }
+    }
+
+    /// `call`, which had to wait at this node, leaves. Or its holder answers
+    /// nobody, and it might as well have left.
+    pub fn on_left(&mut self, now: MonoTime, call: &RangeCall) {
+        let Some(recovery) = self.recoveries.get_mut(&call.key) else {
+            return;
+        };
+        let held = (call.to, call.range);
+        let Some(asked) = recovery.verifying.get_mut(&held) else {
+            return;
+        };
+        if asked.call != *call {
+            return;
+        }
+        asked.at = now;
+        if let Some(silent) = asked.waits.take() {
+            let since = u64::try_from(silent.as_nanos()).unwrap_or(u64::MAX);
+            let since = MonoTime::from_nanos(now.as_nanos().saturating_sub(since));
+            let copy = asked.source.is_some();
+            let (since, _) = *recovery.silent.entry(held).or_insert((since, copy));
+            let look = look_at_silence(now, since);
+            recovery.stuck_at = Some(recovery.stuck_at.map_or(look, |at| at.min(look)));
+        }
+        self.look_when_due(call.key, now);
+    }
+
     /// A request that never left this node. A verification or a copy
     /// among them told its holder nothing: it is asked again after a
     /// pause, and the holder is given no longer for it, since nothing
     /// was learned about how long it takes.
+    /// A seal or a stop is repeated after the same pause.
     pub fn on_unsent(&mut self, now: MonoTime, request: &Request) {
-        self.make_again(now, now + self.ask_again(), request);
+        match request {
+            Request::Verify(call) => self.make_again(now, call, None),
+            Request::Repair(repair) => self.make_again(now, &repair.call, Some(repair.source)),
+            Request::Seal(seal) => {
+                self.repeat_soon(now, seal.member.key, |known| &mut known.seal_again_at);
+            }
+            Request::Stop(stop) => {
+                self.repeat_soon(now, stop.key, |known| &mut known.stop_again_at);
+            }
+            _ => {}
+        }
     }
 
-    /// The same for one that had to wait here for so long that its answer would
-    /// come too late. Nothing is wrong with its holder, which is asked again
-    /// at once unless very many wait.
-    pub fn on_late(&mut self, now: MonoTime, request: &Request) {
-        let pause = self.ask_again().saturating_sub(ASK_AGAIN);
-        self.make_again(now, now + pause, request);
-    }
-
-    fn make_again(&mut self, now: MonoTime, at: MonoTime, request: &Request) {
-        let (call, source) = match request {
-            Request::Verify(call) => (*call, None),
-            Request::Repair(repair) => (repair.call, Some(repair.source)),
-            _ => return,
-        };
+    fn make_again(&mut self, now: MonoTime, call: &RangeCall, source: Option<Incarnation>) {
         let Some(recovery) = self.recoveries.get_mut(&call.key) else {
             return;
         };
@@ -994,17 +1043,33 @@ impl Coordinator {
         if recovery
             .verifying
             .get(&held)
-            .is_none_or(|asked| asked.call != call)
+            .is_none_or(|asked| asked.call != *call)
         {
             return;
         }
         recovery.verifying.remove(&held);
-        recovery.verify_again_at.insert(held, at);
+        recovery.verify_again_at.insert(held, now + ASK_AGAIN);
         // The source was not tried, and nothing speaks against it.
         if let Some(source) = source {
             recovery.same_source.insert(held, source.node);
         }
         self.look_when_due(call.key, now);
+    }
+
+    fn repeat_soon(
+        &mut self,
+        now: MonoTime,
+        key: EpochKey,
+        again: fn(&mut Recovery) -> &mut Option<MonoTime>,
+    ) {
+        if let Some(at) = self
+            .recoveries
+            .get_mut(&key)
+            .and_then(|recovery| again(recovery).as_mut())
+        {
+            *at = (now + ASK_AGAIN).min(*at);
+            self.look_when_due(key, now);
+        }
     }
 
     /// Whether the answer to `request`, which this coordinator made and which
@@ -1118,6 +1183,7 @@ impl Coordinator {
         let verifying = recovery
             .verifying
             .values()
+            .filter(|asked| asked.waits.is_none())
             .map(|asked| asked.at + asked.allowed + ASK_AGAIN)
             .chain(recovery.verify_again_at.values().copied())
             .chain(recovery.look_again_at.values().copied())
@@ -1261,7 +1327,10 @@ impl Coordinator {
                 let made = recovery.receipts.iter().any(|made| made.holder == boot)
                     || recovery.vouched.iter().any(|(holder, _)| *holder == boot);
                 let mut silent = recovery.silent.iter();
-                let at_it = silent.any(|((holder, _), (_, copy))| *holder == boot && *copy);
+                let at_it = silent.any(|((holder, _), (_, copy))| *holder == boot && *copy)
+                    || recovery.verifying.iter().any(|((holder, _), asked)| {
+                        *holder == boot && asked.waits.is_some() && asked.source.is_some()
+                    });
                 let far = current.is_none_or(|current| current.replica(boot.node).is_none());
                 // A node on its way out keeps what it has and is given
                 // nothing new.
@@ -1409,7 +1478,8 @@ impl Coordinator {
         self.check_passed_over(now);
     }
 
-    // Everything that was passed over had nothing to do.
+    // Everything that was passed over has nothing to do, and will have nothing
+    // before it is looked at.
     #[cfg(debug_assertions)]
     fn check_passed_over(&mut self, now: MonoTime) {
         let view = Arc::clone(&self.view);
@@ -1422,11 +1492,18 @@ impl Coordinator {
             }
             let (calls, known) = (self.calls, known.clone());
             let (mut out, mut recovery) = (Vec::new(), known.clone());
-            self.step(now, epoch, &mut recovery, &mut out);
+            for _ in 0..STEPS {
+                self.step(now, epoch, &mut recovery, &mut out);
+            }
             self.calls = calls;
             assert!(
                 out.is_empty(),
                 "at {now:?} passed over {known:?}, with {out:?} to do"
+            );
+            let due = self.due(now, &recovery);
+            assert!(
+                due.is_none_or(|due| known.due.is_some_and(|noted| noted <= due)),
+                "at {now:?} passed over {known:?}, with {recovery:?} due before that"
             );
         }
     }
@@ -1445,6 +1522,7 @@ impl Coordinator {
         // What there is to do depends on what is noted, and a step notes what
         // it found and whom it asked. Only one that leaves everything as it
         // was shows that there is no more to do until something happens.
+        recovery.looked_at = now;
         let mut is_settled = false;
         for _ in 0..STEPS {
             let before = recovery.clone();
@@ -1482,7 +1560,8 @@ impl Coordinator {
             (None, None) => true,
             (Some(known), Some(part)) => {
                 let is_same = known.own_move.is_some() == (part == Part::GoesOn);
-                is_same && known.due.is_none_or(|due| now < due)
+                let is_due = known.due.is_some_and(|due| due <= now);
+                is_same && !is_due && now.saturating_since(known.looked_at) < TRUSTED
             }
             _ => false,
         }
@@ -2009,6 +2088,7 @@ impl Coordinator {
         let overdue: Vec<Held> = recovery
             .verifying
             .iter()
+            .filter(|(_, asked)| asked.waits.is_none())
             .filter(|(_, asked)| now.saturating_since(asked.at) >= asked.allowed + ASK_AGAIN)
             .map(|(held, _)| *held)
             .collect();
@@ -2144,6 +2224,7 @@ impl Coordinator {
                         call,
                         source,
                         at: now,
+                        waits: None,
                         allowed,
                         link: None,
                     },
@@ -2157,10 +2238,8 @@ impl Coordinator {
                 });
             }
         }
-        let silences = recovery.silent.values().map(|(since, _)| {
-            let times = now.saturating_since(*since).as_secs() / STUCK.as_secs();
-            *since + STUCK * times.checked_ilog2().map_or(1, |power| 2 << power)
-        });
+        let silences = recovery.silent.values();
+        let silences = silences.map(|(since, _)| look_at_silence(now, *since));
         recovery.stuck_at = silences.min();
         // A look is due only at a holder that waits for one now. A timer left
         // behind by any other would stay due for ever.
@@ -2311,8 +2390,18 @@ fn has_same_nodes(before: &RegistryView, now: &RegistryView) -> bool {
     Arc::ptr_eq(&before.nodes, &now.nodes) && Arc::ptr_eq(&before.cluster, &now.cluster)
 }
 
+// When a holder that has said nothing since then is looked at next: once it is
+// stuck, and after twice the time each time from then on.
+fn look_at_silence(now: MonoTime, since: MonoTime) -> MonoTime {
+    let times = now.saturating_since(since).as_secs() / STUCK.as_secs();
+    since + STUCK * times.checked_ilog2().map_or(1, |power| 2 << power)
+}
+
 // The shards on which `now` says something that `before` does not.
 fn changed_shards(before: &RegistryView, now: &RegistryView) -> BTreeSet<ShardId> {
+    if std::ptr::eq(before, now) {
+        return BTreeSet::new();
+    }
     let is_same = |at: usize, shard| {
         before
             .shards
@@ -2764,9 +2853,10 @@ mod tests {
         assert!(!seals.iter().any(|it| coordinator.waits_for(it)));
         assert!(calls.iter().all(|it| coordinator.waits_for(it)));
         // A call that was made again is not the one that waited.
-        coordinator.on_late(at(20), calls.iter().find(is_call).expect("a call"));
-        coordinator.on_timeout(at(20), &mut out);
-        let again = requests(&mut out);
+        coordinator.on_unsent(at(20), calls.iter().find(is_call).expect("a call"));
+        coordinator.on_timeout(at(520), &mut out);
+        let mut again = requests(&mut out);
+        again.retain(|it| is_call(&it));
         assert_eq!(again.len(), 1);
         assert!(coordinator.waits_for(&again[0]));
         assert_eq!(
@@ -2778,6 +2868,115 @@ mod tests {
         coordinator.on_view(at(30), view, &mut out);
         let asked = seals.iter().chain(&calls).chain(&again);
         assert_eq!(asked.filter(|it| coordinator.waits_for(it)).count(), 0);
+    }
+
+    #[test]
+    fn a_call_that_waits_here_says_nothing_about_its_holder() {
+        let view = || among(23, 2, &[], |_, _| {});
+        let mut coordinator = Coordinator::new(me(), view());
+        let mut out = Vec::new();
+        // Asks at `now`, and says whom it asked and how long each is given.
+        let mut asks = |coordinator: &mut Coordinator, now| {
+            coordinator.on_timeout(at(now), &mut out);
+            let calls = verifications(&out);
+            assert_eq!(calls.len(), out.len(), "{out:?}");
+            out.clear();
+            calls
+        };
+        let given = |calls: &[RangeCall]| -> Vec<(u64, u64)> {
+            let given = calls.iter().map(|it| (it.to.node.0, it.timeout_ms));
+            given.collect()
+        };
+        let first = asks(&mut coordinator, 0);
+        assert_eq!(given(&first), [(1, 10_000), (2, 10_000), (3, 10_000)]);
+        for call in &first {
+            coordinator.on_held(call);
+        }
+        // However long that takes.
+        for now in [10_500, 60_000, 61_000, 200_000] {
+            assert_eq!(asks(&mut coordinator, now), []);
+        }
+        // They leave, and from then on the answers are waited for.
+        for call in &first {
+            coordinator.on_left(at(200_000), call);
+        }
+        assert_eq!(asks(&mut coordinator, 210_499), []);
+        let second = asks(&mut coordinator, 210_500);
+        assert_eq!(given(&second), [(1, 20_000), (2, 20_000), (3, 20_000)]);
+        // These wait as well. Their holders were silent before that for 10.5 s,
+        // and are for another 49.5 s after it.
+        for call in &second {
+            coordinator.on_held(call);
+        }
+        assert_eq!(asks(&mut coordinator, 300_000), []);
+        for call in &second {
+            coordinator.on_left(at(300_000), call);
+        }
+        let third = asks(&mut coordinator, 320_500);
+        assert_eq!(given(&third), [(1, 40_000), (2, 40_000), (3, 40_000)]);
+        assert_eq!(asks(&mut coordinator, 349_499), []);
+        let others = asks(&mut coordinator, 349_500);
+        assert_eq!(given(&others), [(4, 10_000)]);
+        // What is said of a call that was made again concerns nobody.
+        for call in &first {
+            coordinator.on_held(call);
+            coordinator.on_left(at(350_000), call);
+        }
+        let last = asks(&mut coordinator, 361_000);
+        assert_eq!(
+            given(&last),
+            [(1, 80_000), (2, 80_000), (3, 80_000), (4, 20_000)]
+        );
+    }
+
+    #[test]
+    fn what_did_not_leave_is_asked_again_soon_also_among_many() {
+        let count = 4_096;
+        let view = wide(&handoff(3, Phase::Closing, 22, |_| {}), count);
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), Arc::clone(&view), &mut out);
+        let Some(Output::Send { request: seal, .. }) = out.pop() else {
+            panic!("no seal in {:?}", out.last());
+        };
+        let Request::Seal(Seal { member, .. }) = &seal else {
+            panic!("{seal:?}");
+        };
+        let key = member.key;
+        assert_eq!(coordinator.recoveries[&key].due, Some(at(2_000)));
+        coordinator.on_unsent(at(10), &seal);
+        assert_eq!(coordinator.recoveries[&key].due, Some(at(510)));
+        // It is never put off by that, and nothing is asked that was not.
+        let stop = Request::Stop(Stop {
+            key,
+            sequencer: me(),
+            required_slot: Slot(1),
+        });
+        for (before, after) in [
+            (Some(700), Some(700)),
+            (Some(9_000), Some(1_100)),
+            (None, None),
+        ] {
+            let known = coordinator.recoveries.get_mut(&key).expect("known");
+            known.stop_again_at = before.map(at);
+            coordinator.on_unsent(at(600), &stop);
+            assert_eq!(coordinator.recoveries[&key].stop_again_at, after.map(at));
+        }
+    }
+
+    // Nothing is known to be missing among what is due. If something were, the
+    // epoch would not have to wait for ever.
+    #[test]
+    fn an_epoch_for_which_nothing_is_due_is_looked_at_all_the_same() {
+        let view = handoff(3, Phase::Closing, 22, |_| {});
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        coordinator.on_view(at(1_000), Arc::clone(&view), &mut Vec::new());
+        let shard = view.shard(key(0, 1).shard).expect("the shard");
+        let epoch = shard.unresolved().next().expect("one that ends");
+        let recovery = coordinator.recoveries.get_mut(&epoch.key).expect("known");
+        recovery.due = None;
+        assert!(coordinator.only_waits(at(60_999), shard, epoch));
+        assert!(!coordinator.only_waits(at(61_000), shard, epoch));
     }
 
     // The more epochs there are the longer it takes until each has its answers,

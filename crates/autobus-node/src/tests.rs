@@ -86,6 +86,8 @@ struct Durable {
     log: Vec<(Command, Outcome)>,
     // While set, submissions wait instead of applying.
     hold: bool,
+    // While set, only so many still apply, and the others wait.
+    let_apply: Option<u32>,
     // While set, barriers wait instead of being proved.
     hold_barriers: bool,
     // How many barriers are proved all the same while they are held.
@@ -114,6 +116,21 @@ struct Durable {
     barriers: u32,
     // What the disk with the registry's log has done.
     disk: DiskWork,
+}
+
+impl Durable {
+    // Whether one more submission applies now.
+    fn lets_apply(&mut self) -> bool {
+        match &mut self.let_apply {
+            _ if self.hold => false,
+            None => true,
+            Some(0) => false,
+            Some(left) => {
+                *left -= 1;
+                true
+            }
+        }
+    }
 }
 
 // A registry handle that applies each submission when it is next polled,
@@ -253,8 +270,8 @@ impl RegistryClient for Handle {
                 changed: entry.changed,
             });
         }
-        if !self.durable.borrow().hold {
-            while let Some((request, commands)) = self.pending.pop_front() {
+        while !self.pending.is_empty() && self.durable.borrow_mut().lets_apply() {
+            if let Some((request, commands)) = self.pending.pop_front() {
                 self.apply(request, commands);
             }
         }
@@ -2658,6 +2675,40 @@ fn views_that_take_long_do_not_keep_a_node_from_everything_else() {
     machine.core().turn();
     assert_eq!(machine.core().view().applied.0, before + 20);
     assert!(!machine.core().is_behind());
+}
+
+/// A node that ran before reads the message IDs of its shards back as soon as the
+/// epochs before are recovered. That is part of the time which a view takes.
+#[test]
+fn views_with_message_ids_to_read_back_take_long_as_well() {
+    // How often one view alone is as much as a turn takes in, where every
+    // reading of the clock is 40 ms after the one before.
+    let long = |machine: &mut Machine| {
+        machine.clock.0.1.set(40);
+        let mut long = 0;
+        for _ in 0..40 {
+            machine.durable.borrow_mut().let_apply = Some(1);
+            let before = machine.core().view().applied.0;
+            machine.poll();
+            let taken = machine.core().view().applied.0 - before;
+            assert!(taken <= 1, "{taken}");
+            long += u64::from(taken == 1 && machine.core().is_behind());
+        }
+        machine.clock.0.1.set(0);
+        machine.durable.borrow_mut().let_apply = None;
+        machine.poll();
+        long
+    };
+    let mut machine = Machine::created();
+    machine.make();
+    assert_eq!(long(&mut machine), 0);
+    machine
+        .publish(1, "orders", Some("m"))
+        .expect("acknowledged");
+    machine.flush();
+    machine.crash();
+    machine.make();
+    assert!(long(&mut machine) >= 1);
 }
 
 #[test]

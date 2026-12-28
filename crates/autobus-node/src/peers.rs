@@ -60,7 +60,7 @@ const EVENTS: usize = 64;
 /// not wait for the loop: with many shards a round can take seconds, and a node
 /// that is not heard for that long counts as down. All that the others ask at
 /// once has room here.
-const CONTROL_AHEAD: usize = 4_096;
+const CONTROL_AHEAD: usize = 16_384;
 
 /// The same for the other links, whose messages can be large.
 const AHEAD: usize = 64;
