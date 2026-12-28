@@ -1020,8 +1020,8 @@ impl Coordinator {
         }
     }
 
-    /// The calls that wait at this node, as far as this was told.
-    #[cfg(debug_assertions)]
+    /// The calls that wait at this node, as far as this was told. For whoever
+    /// checks that against what does wait there.
     pub fn held(&self) -> impl Iterator<Item = &RangeCall> {
         let asked = self
             .recoveries
