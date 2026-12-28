@@ -1136,7 +1136,7 @@ fn ids_are_taken_again_after_a_window_though_history_cannot_be_read() {
         cluster.seconds(10);
         let ended = cluster.core(node).take_reads();
         cluster.observe();
-        assert_eq!(ended, [(2, Err(ReadError::Unavailable))], "at {node}");
+        assert_eq!(ended, [(2, Err(missed(1, 1)))], "at {node}");
         // Whoever has it already reads on.
         cluster
             .core(node)
@@ -1375,7 +1375,7 @@ fn a_repaired_copy_outside_the_members_outlives_the_loss_of_all_of_theirs() {
     cluster.core(2).read(1, orders_from(ReadStart::Oldest, 0));
     cluster.settle();
     let reads = cluster.core(2).take_reads();
-    assert_eq!(reads, [(1, Err(ReadError::Unavailable))]);
+    assert_eq!(reads, [(1, Err(missed(1, 1)))]);
     cluster.observe();
     let first = Offset::new(1).expect("an offset");
     let range = OffsetRange::new(first, first).expect("a range");
@@ -2260,7 +2260,7 @@ fn history_is_read_from_members_that_never_answered_the_seal() {
             .read(1, orders_from(ReadStart::Oldest, 0));
         cluster.settle();
         let reads = cluster.core(node).take_reads();
-        assert_eq!(reads, [(1, Err(ReadError::Unavailable))], "at {node}");
+        assert_eq!(reads, [(1, Err(missed(1, 1)))], "at {node}");
         cluster.observe();
     }
 }
