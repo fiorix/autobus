@@ -2711,6 +2711,33 @@ fn views_with_message_ids_to_read_back_take_long_as_well() {
     assert!(long(&mut machine) >= 1);
 }
 
+/// A registry that is slow to answer gets no more to do for that.
+#[test]
+fn what_ends_an_epoch_is_proposed_once_however_long_the_answer_takes() {
+    let mut machine = Machine::init();
+    machine.publish(1, "orders", None).expect("acknowledged");
+    machine.flush();
+    let before = machine.durable.borrow().log.len();
+    machine.crash();
+    // The process is let in, and after that nothing is answered for a while.
+    machine.durable.borrow_mut().let_apply = Some(1);
+    machine.start();
+    for _ in 0..30 {
+        machine.pass(1_000);
+    }
+    assert_eq!(machine.durable.borrow().log.len(), before + 1);
+    machine.durable.borrow_mut().let_apply = None;
+    machine.poll();
+    let mut ended = BTreeMap::new();
+    for (command, _) in &machine.durable.borrow().log[before..] {
+        if let Command::Decided { key, .. } | Command::SealClean { key, .. } = command {
+            *ended.entry(*key).or_insert(0) += 1;
+        }
+    }
+    assert_eq!(ended.len(), SHARDS as usize);
+    assert!(ended.values().all(|times| *times == 1), "{ended:?}");
+}
+
 #[test]
 fn a_success_nobody_took_is_not_handed_over_after_a_halt() {
     let mut machine = Machine::init();
