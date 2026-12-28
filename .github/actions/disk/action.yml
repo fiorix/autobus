@@ -1,0 +1,18 @@
+name: disk
+description: >-
+  Puts a file system under target/ that nodes accept. The one of the runner is
+  ext4 with data=writeback, which can lose a record in a crash, so a node
+  refuses it. Everything that tests and scripts write for a node is in target/.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        image=$RUNNER_TEMP/target.ext4
+        truncate -s 10G "$image"
+        mkfs.ext4 -q "$image"
+        mkdir -p target
+        sudo mount -o loop,data=ordered "$image" target
+        sudo chown "$(id -u):$(id -g)" target
+        sudo rmdir target/lost+found
+        df -hT / target

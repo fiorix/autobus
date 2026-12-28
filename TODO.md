@@ -12,17 +12,16 @@ Where the code stands on 28 December 2026, at `4a339d1`, and what is left. Corre
 
 ## Next: CI, releases and an installer for Linux
 
-The program is built for Linux only, x86_64 and aarch64. On every other system a NATS client library publishes and reads, as the guide shows for JavaScript and Go. The repository becomes public, so that the installer can download a release without a token.
+The program is built for Linux only, x86_64 and aarch64. On every other system a NATS client library publishes and reads, as the guide shows for JavaScript and Go. The repository is private for now. So a build comes from GitHub with `gh run download` or, once there is a release, `gh release download`. `install.sh` works only once the repository is public.
 
 - [x] The toolchain is pinned in `rust-toolchain.toml`.
 - [x] `.github/workflows/checks.yml`: format, lints, all tests, the simulator, the restarts of real nodes, the static builds against musl for both processors, the installer, and all scripts with real nodes on both processors. The scripts run the very program that a release has.
 - [x] `ci.yml` runs that for `main`, for the branch `ci` and for pull requests, `release.yml` for a tag before it publishes anything.
-- [x] `nightly.yml`: random schedules with new seeds each night.
+- [x] `schedules.yml`: random schedules with new seeds each week. Each night would be better, but a private repository pays for the minutes.
 - [x] `install.sh`, with a test of its own in `scripts/test-install.sh`.
 - [ ] All of it green at GitHub.
-- [ ] Make the repository public.
 - [ ] The first release: a tag `v0.1.0`, the version in `Cargo.toml`. The version 1 of this text is the one of the files and messages.
-- [ ] Describe the install and the update in `README.md` and `guide.md` once there is a release.
+- [ ] Make the repository public, some day. Then describe the install and the update with `install.sh` in `README.md` and `guide.md`.
 - [ ] From the second release on, run `scripts/e2e-upgrade.sh` with the last release as the old program (`AUTOBUS_OLD`) and the new one as the new program (`AUTOBUS_NEW`). Data of every released version has to stay readable.
 
 Not planned: a node or the command line for macOS, Windows and FreeBSD. Each would need a storage backend first. The [design](design.md#platform-io-abstraction-and-linux-filesystems) has a table of what these would use.
