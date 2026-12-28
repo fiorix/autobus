@@ -19,7 +19,7 @@ The program is built for Linux only, x86_64 and aarch64. On every other system a
 - [x] `ci.yml` runs that for `main`, for the branch `ci` and for pull requests, `release.yml` for a tag before it publishes anything.
 - [x] `schedules.yml`: random schedules with new seeds each week. Each night would be better, but a private repository pays for the minutes.
 - [x] `install.sh`, with a test of its own in `scripts/test-install.sh`.
-- [ ] All of it green at GitHub.
+- [x] All of it green at GitHub, on 28 December 2026. `release.yml` and `schedules.yml` have not run yet.
 - [ ] The first release: a tag `v0.1.0`, the version in `Cargo.toml`. The version 1 of this text is the one of the files and messages.
 - [ ] Make the repository public, some day. Then describe the install and the update with `install.sh` in `README.md` and `guide.md`.
 - [ ] From the second release on, run `scripts/e2e-upgrade.sh` with the last release as the old program (`AUTOBUS_OLD`) and the new one as the new program (`AUTOBUS_NEW`). Data of every released version has to stay readable.
