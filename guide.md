@@ -649,7 +649,7 @@ The node runs, but `autobus node list` shows it as down, with `fresh_dial` under
 
 ### Damaged records
 
-Nodes read all their files when they start, each file again a day after it was written, and then once a week. What is damaged they copy from another node that has it. The log says `records of epoch 2 of shard 17 are damaged or gone on this node`, and `this node lacks no records any more` once all is copied, each at most once a minute. There is nothing to do then, and `lacking_epochs` in `autobus node info` is 0 again. `autobus_store_damaged_blocks_total` counts what was found. A disk that does it again should be replaced.
+Nodes read all their files when they start, each file again a day after it was written, and then once a week. What is damaged they copy from another node that has it. The log says `records of epoch 2 of shard 17 are damaged or gone on this node`, and `this node lacks no records any more` once all is copied or has expired, each at most once a minute. There is nothing to do then, and `lacking_epochs` in `autobus node info` is 0 again. `autobus_store_damaged_blocks_total` counts what was found. A disk that does it again should be replaced.
 
 If it does not go back within an hour, restart the node: what a shard is still writing to is repaired only after that. There is no hurry as long as the other nodes have the record, and with three nodes nobody can publish while it starts, so choose the time. If it is still not 0 then, the nodes that have the record are down, or none has it any more, which with one copy is always so. `autobus shard info` shows it under `lacking`. Reads of the queue stop in front of it, with exit code 3, until it has expired.
 
@@ -661,7 +661,7 @@ To check a node that does not run, reading everything and changing nothing:
 sudo -u autobus autobus local inspect --data /var/lib/autobus/data --verify-crc
 ```
 
-If records are damaged or gone, the command says so and ends with 1. They are behind `unknown_files`, `missing_files` and `damaged=`, and in lines that begin with `missing_copies`. Numbers behind `damaged=` can also be damage that was repaired since: then a line `found_copy` names the same epoch, with these numbers in its range.
+If records are damaged or gone, the command says so and ends with 1. They are behind `damaged=` and in lines that begin with `missing_copies`. `unknown_files` and `missing_files` name the files that they were in, also after everything has been copied again. Numbers behind `damaged=` can also be damage that was repaired since: then a line `found_copy` names the same epoch, with these numbers in its range.
 
 ### A read stops
 

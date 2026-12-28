@@ -2,9 +2,10 @@
 //!
 //! A bad disk can lose block after block, and a word on each would bury the
 //! first. So it is told how much is missed by then, once a minute at the most,
-//! and only if that is more than was known. Once nothing is missed any more,
-//! that is told too.
+//! and only if something is missed that was not before. Once nothing is missed
+//! any more, that is told too.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use autobus_core::id::EpochKey;
@@ -21,16 +22,16 @@ const REST: Duration = Duration::from_secs(1);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Lacks {
     /// Of how many epochs it lacks something.
-    pub epochs: u64,
-    /// The first of them.
-    pub first: EpochKey,
+    pub epochs: usize,
+    /// One of them that it did not lack anything of before.
+    pub one: EpochKey,
 }
 
 #[derive(Debug)]
 pub(crate) struct Lookout {
-    // How many epochs were told, or fewer if some are whole again.
-    known: u64,
-    // The store said something since the last look, or there was none yet.
+    // What the last look found.
+    known: BTreeSet<EpochKey>,
+    // Something changed since the last look, or there was none yet.
     is_news: bool,
     // No look before that.
     from: MonoTime,
@@ -40,31 +41,36 @@ impl Lookout {
     /// For a node that starts. What its store found by then is news.
     pub fn new(now: MonoTime) -> Self {
         Self {
-            known: 0,
+            known: BTreeSet::new(),
             is_news: true,
             from: now,
         }
     }
 
-    /// The store lacks something else than before.
-    pub fn on_store(&mut self) {
+    /// The store may lack something else than before.
+    pub fn on_news(&mut self) {
         self.is_news = true;
     }
 
     /// When to look at all that the store lacks, if at all.
     pub fn next_deadline(&self) -> Option<MonoTime> {
-        (self.is_news || self.known > 0).then_some(self.from)
+        (self.is_news || !self.known.is_empty()).then_some(self.from)
     }
 
-    /// Takes what a look at `now` found. Returns it if it is to be told.
-    pub fn on_look(&mut self, now: MonoTime, found: Option<Lacks>) -> Option<Option<Lacks>> {
-        let epochs = found.map_or(0, |lacks| lacks.epochs);
-        let is_told = epochs > self.known || (epochs == 0 && self.known > 0);
-        self.known = epochs;
-        self.is_news = false;
-        let is_quiet = epochs == 0 && !is_told;
+    /// Takes the epochs that lack something at `now`. Returns what is to be
+    /// told of that, if anything is: `None` in it says that nothing is missed.
+    pub fn on_look(&mut self, now: MonoTime, found: BTreeSet<EpochKey>) -> Option<Option<Lacks>> {
+        let epochs = found.len();
+        let one = found.difference(&self.known).next().copied();
+        let told = match one {
+            Some(one) => Some(Some(Lacks { epochs, one })),
+            None => (found.is_empty() && !self.known.is_empty()).then_some(None),
+        };
+        let is_quiet = found.is_empty() && told.is_none();
         self.from = now + if is_quiet { REST } else { LOOK_AGAIN };
-        is_told.then_some(found)
+        self.known = found;
+        self.is_news = false;
+        told
     }
 }
 
@@ -74,13 +80,12 @@ mod tests {
 
     use super::*;
 
-    fn lacks(epochs: u64) -> Option<Lacks> {
-        let first = EpochKey {
+    fn key(shard: u32) -> EpochKey {
+        EpochKey {
             generation: GenerationId([1; 16]),
-            shard: ShardId(3),
+            shard: ShardId(shard),
             epoch: Epoch::FIRST,
-        };
-        (epochs > 0).then_some(Lacks { epochs, first })
+        }
     }
 
     fn at(seconds: u64) -> MonoTime {
@@ -91,32 +96,43 @@ mod tests {
     fn a_store_that_lacks_nothing_is_looked_at_once() {
         let mut lookout = Lookout::new(at(5));
         assert_eq!(lookout.next_deadline(), Some(at(5)));
-        assert_eq!(lookout.on_look(at(5), None), None);
+        assert_eq!(lookout.on_look(at(5), BTreeSet::new()), None);
         assert_eq!(lookout.next_deadline(), None);
     }
 
     #[test]
-    fn more_is_told_after_a_minute_and_the_end_as_well() {
+    fn what_was_not_missed_before_is_told_after_a_minute_and_the_end_as_well() {
         let mut lookout = Lookout::new(at(0));
-        assert_eq!(lookout.on_look(at(0), None), None);
-        lookout.on_store();
+        assert_eq!(lookout.on_look(at(0), BTreeSet::new()), None);
+        lookout.on_news();
         // Nothing was told so far, so this does not wait.
         assert_eq!(lookout.next_deadline(), Some(at(1)));
-        assert_eq!(lookout.on_look(at(60), lacks(2)), Some(lacks(2)));
-        for (after, epochs, is_told) in [
-            (120, 2, false),
-            (180, 5, true),
+        let lacks = |epochs, shard| {
+            Some(Some(Lacks {
+                epochs,
+                one: key(shard),
+            }))
+        };
+        let looks: [(&[u32], _); 7] = [
+            (&[1, 2], lacks(2, 1)),
+            (&[1, 2], None),
+            (&[1, 2, 3, 4, 5], lacks(5, 3)),
             // Some are whole again, which is no news before all are.
-            (240, 3, false),
-            (300, 4, true),
-            (360, 0, true),
-        ] {
-            assert_eq!(lookout.next_deadline(), Some(at(after)));
-            let told = lookout.on_look(at(after), lacks(epochs));
-            assert_eq!(told, is_told.then_some(lacks(epochs)), "{after}");
+            (&[1, 2, 3], None),
+            // As many as before, but not the same ones.
+            (&[2, 3, 4], lacks(3, 4)),
+            (&[7], lacks(1, 7)),
+            (&[], Some(None)),
+        ];
+        let mut now = at(60);
+        for (shards, told) in looks {
+            let found = shards.iter().copied().map(key).collect();
+            assert_eq!(lookout.on_look(now, found), told, "{shards:?}");
+            now = now + Duration::from_secs(60);
+            let again = (!shards.is_empty()).then_some(now);
+            assert_eq!(lookout.next_deadline(), again, "{shards:?}");
         }
-        assert_eq!(lookout.next_deadline(), None);
-        lookout.on_store();
-        assert_eq!(lookout.next_deadline(), Some(at(420)));
+        lookout.on_news();
+        assert_eq!(lookout.next_deadline(), Some(now));
     }
 }

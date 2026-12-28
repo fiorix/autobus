@@ -411,12 +411,12 @@ fn down_line(node: NodeId, is_own: bool, why: &Downtime) -> String {
 // What a log says of a store that lacks records. Where they are is on record,
 // and the command names all of it.
 fn lacking_line(lacks: &Lacks) -> String {
-    let EpochKey { shard, epoch, .. } = lacks.first;
+    let EpochKey { shard, epoch, .. } = lacks.one;
     let which = match lacks.epochs {
         1 => format!("records of epoch {epoch} of shard {shard} are damaged or gone on this node"),
         epochs => format!(
-            "records of {epochs} epochs are damaged or gone on this node, the first of them epoch \
-             {epoch} of shard {shard}"
+            "records of {epochs} epochs are damaged or gone on this node, among them epoch {epoch} \
+             of shard {shard}"
         ),
     };
     format!(
@@ -615,7 +615,7 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
             eprintln!("autobus: {}", lacking_line(&lacks));
         }
         Notice::Alert(Alert::Lacking(None)) => {
-            eprintln!("autobus: this node lacks no records any more");
+            eprintln!("autobus: this node lacks no records any more that somebody could ask for");
         }
         Notice::KeyTaken { key, error } => {
             let key = encode_user_public_key(key);
@@ -706,16 +706,16 @@ mod tests {
 
     #[test]
     fn a_store_that_lacks_records_says_of_which_shard() {
-        let first = EpochKey {
+        let one = EpochKey {
             generation: autobus_core::id::GenerationId([1; 16]),
             shard: autobus_core::id::ShardId(17),
             epoch: autobus_core::id::Epoch::new(2).expect("an epoch"),
         };
-        let line = |epochs| lacking_line(&Lacks { epochs, first });
-        let one = "records of epoch 2 of shard 17 are damaged or gone on this node. It copies";
-        assert!(line(1).starts_with(one), "{}", line(1));
-        let some = "records of 3 epochs are damaged or gone on this node, the first of them epoch \
-                    2 of shard 17. It copies";
+        let line = |epochs| lacking_line(&Lacks { epochs, one });
+        let single = "records of epoch 2 of shard 17 are damaged or gone on this node. It copies";
+        assert!(line(1).starts_with(single), "{}", line(1));
+        let some = "records of 3 epochs are damaged or gone on this node, among them epoch 2 of \
+                    shard 17. It copies";
         assert!(line(3).starts_with(some), "{}", line(3));
     }
 

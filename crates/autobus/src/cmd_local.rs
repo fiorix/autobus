@@ -5,7 +5,7 @@
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use autobus_core::id::{ClientKey, NodeId, Permissions, ReplicaId, Roles, ShardId};
+use autobus_core::id::{ClientKey, EpochKey, NodeId, Permissions, ReplicaId, Roles, ShardId};
 use autobus_core::range::{OffsetRange, union, without};
 use autobus_core::registry::{KeyView, NodeState, RegistryView, Trimmed, keeps_seat};
 use autobus_core::store::{Marker, Survivor};
@@ -66,9 +66,9 @@ struct InspectArgs {
     #[arg(long, value_name = "DIR")]
     data: PathBuf,
     /// Read every record and check it, as a start does. Without this only
-    /// the journal and the headers of the blocks are read. If something is
-    /// damaged or gone that the node holds nowhere else, the command says so
-    /// on stderr and ends with 1.
+    /// the journal and the headers of the blocks are read. If records are
+    /// damaged or gone that somebody can still ask for, and the node has no
+    /// other copy of them, the command says so on stderr and ends with 1.
     #[arg(long)]
     verify_crc: bool,
 }
@@ -483,11 +483,15 @@ fn run_inspect(global: &GlobalOpts, args: InspectArgs) -> u8 {
         eprintln!("autobus: local inspect: cannot write: {error}");
         return EXIT_ERR;
     }
-    let lacking = found.store.as_ref().is_ok_and(lacks_records);
+    // The registry of another cluster or node says nothing of this store.
+    let known = found.registry.as_ref().filter(|_| !found.is_strange);
+    let view = known.and_then(|registry| registry.view.as_deref());
+    let store = found.store.as_ref();
+    let lacking = store.is_ok_and(|report| lacks_records(report, view));
     if lacking {
         eprintln!(
-            "autobus: local inspect: records are damaged or gone: see missing_files, \
-             unknown_files, damaged and missing_copies"
+            "autobus: local inspect: records are damaged or gone, and this node has no other \
+             copy of them: see damaged and missing_copies"
         );
     }
     // What nobody could look at is no answer, and neither is a registry that
@@ -499,22 +503,34 @@ fn run_inspect(global: &GlobalOpts, args: InspectArgs) -> u8 {
     }
 }
 
-// Whether the store misses anything of what it had, once every record is read.
-// A damaged stretch that was copied again is whole.
-fn lacks_records(report: &Report) -> bool {
+// Whether the store misses anything of what it had that somebody can still ask
+// for, once every record is read. A damaged stretch that was copied again is
+// whole. The files that lost something say nothing of that by themselves: they
+// stay on record after everything in them was copied or has expired.
+fn lacks_records(report: &Report, view: Option<&RegistryView>) -> bool {
     let Some(checked) = &report.checked else {
         return false;
     };
-    let is_damaged = |epoch: &Survivor| {
+    let damaged = checked.startup.epochs.iter().map(|epoch| {
         let copies = checked.startup.copies.iter();
         let copies = copies.filter(|copy| copy.key == epoch.key);
         let copied: Vec<OffsetRange> = copies.map(|copy| copy.range).collect();
-        !without(&epoch.unavailable, &union(copied)).is_empty()
-    };
-    !report.missing_files.is_empty()
-        || !checked.unknown_files.is_empty()
-        || !checked.missing_copies.is_empty()
-        || checked.startup.epochs.iter().any(is_damaged)
+        (epoch.key, without(&epoch.unavailable, &union(copied)))
+    });
+    let mut missing = damaged.chain(checked.missing_copies.iter().cloned());
+    missing.any(|(key, ranges)| is_missed(view, key, ranges))
+}
+
+// An epoch that this state of the registry does not know can have come after
+// it, and counts.
+fn is_missed(view: Option<&RegistryView>, key: EpochKey, ranges: Vec<OffsetRange>) -> bool {
+    match view.and_then(|view| view.epoch(key)) {
+        Some(epoch) => !epoch.kept(ranges).is_empty(),
+        None => {
+            let trimmed = view.and_then(|view| view.trimmed(key));
+            trimmed != Some(Trimmed::Whole) && !ranges.is_empty()
+        }
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {

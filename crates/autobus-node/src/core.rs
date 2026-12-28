@@ -312,8 +312,8 @@ pub enum Alert {
     /// Whether the disk is full, down to what the store leaves free. The
     /// node stores no new records then.
     DiskFull(bool),
-    /// What the store lacks of the records that it had, if that is more than
-    /// was told before, or `None` once it lacks nothing any more.
+    /// What the store lacks of the records that it had, if some of it is new,
+    /// or `None` once it lacks nothing any more.
     Lacking(Option<Lacks>),
 }
 
@@ -3196,7 +3196,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             StoreEvent::Fault { .. } => self.fail(),
             StoreEvent::Damage { key } => {
                 if let Some(process) = &mut self.process {
-                    process.lookout.on_store();
+                    process.lookout.on_news();
                 }
                 self.compare(key);
             }
@@ -3464,6 +3464,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             process.holdings.on_view(now, &view, &mut held);
             let lacks = |key, ranges: &[OffsetRange]| self.store.lacks(key, ranges);
             let told = process.compare.on_view(now, &view, &lacks);
+            // The registry can have more on record for this node than its
+            // store ever knew of. No event of the store tells that.
+            if told.is_some() {
+                process.lookout.on_news();
+            }
             self.work.extend(told.map(|told| Work::Propose(vec![told])));
             let copy = process.mend.on_view(now, &view, &lacks);
             self.work.extend(copy.map(Work::copy));
@@ -4044,13 +4049,16 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 process.holdings.on_timeout(now, &self.view, &mut held);
                 let lacks = |key, ranges: &[OffsetRange]| self.store.lacks(key, ranges);
                 let told = process.compare.on_timeout(now, &self.view, &lacks);
+                if told.is_some() {
+                    process.lookout.on_news();
+                }
                 self.work.extend(told.map(|told| Work::Propose(vec![told])));
                 let copy = process.mend.on_timeout(now, &self.view, &lacks);
                 self.work.extend(copy.map(Work::copy));
                 let looks = process.lookout.next_deadline();
                 if looks.is_some_and(|from| from <= now) {
-                    let found = mend::lacks_of(&self.view, self.config.node, &lacks);
-                    let news = process.lookout.on_look(now, found);
+                    let found = mend::epochs_lacking(&self.view, self.config.node, &lacks);
+                    let news = process.lookout.on_look(now, found.collect());
                     self.alerts.extend(news.map(Alert::Lacking));
                 }
                 let boot = process.boot;

@@ -133,8 +133,8 @@ fn a_record_that_a_start_finds_damaged_is_told_and_copied_again() {
 #[test]
 fn a_node_says_that_it_lacks_records_and_when_it_has_them_again() {
     let mut cluster = Cluster::with_an_epoch_that_ended();
-    let first = cluster.first_epoch().key;
-    let lacks = Lacks { epochs: 1, first };
+    let one = cluster.first_epoch().key;
+    let lacks = Lacks { epochs: 1, one };
     cluster.stop(1);
     assert!(cluster.damage_nth(1, 1));
     cluster.start(1);

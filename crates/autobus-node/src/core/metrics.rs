@@ -324,8 +324,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let lacks = |key, ranges: &[OffsetRange]| self.store.lacks(key, ranges);
         let (mut epochs, mut copied) = (0, 0);
         if let Some(process) = process {
-            epochs = crate::mend::lacks_of(&self.view, self.config.node, &lacks)
-                .map_or(0, |lacks| lacks.epochs);
+            let lacking = crate::mend::epochs_lacking(&self.view, self.config.node, &lacks);
+            epochs = lacking.count() as u64;
             copied = process.mend.copied();
         }
         page.gauge(

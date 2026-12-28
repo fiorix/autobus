@@ -225,6 +225,22 @@ mended 1 0
 says_so 1 yes
 all_there
 
+echo "== nobody can tell what was in a block of a node that is down"
+stop 1
+file=$(grep -l "record-2-" "$DIR"/n1/log/p-*.data | head -n 1)
+printf '#' | dd of="$file" bs=1 conv=notrunc,fsync 2> /dev/null || fail "cannot write to $file"
+inspected 1 1
+start 1
+shards_open
+mended 1 0
+says_so 1 yes
+all_there
+stop 1
+inspected 1 0
+start 1
+shards_open
+says_so 1 no
+
 echo "== the others lose the same one while they run"
 before=$(number 2 autobus_node_copied_records_total)
 before3=$(number 3 autobus_node_copied_records_total)
@@ -330,7 +346,9 @@ for n in 1 2 3; do
         || fail "node $n serves something else: $(diff "$DIR/rest" "$DIR/read" | head -5)"
     expect "$(grep -c "gap (loss)" "$DIR/client.err")" 1 "gaps that node $n tells of"
 done
+# It is still damaged in the files, and nobody asks for it any more.
 for n in 1 2 3; do
     stop "$n"
+    inspected "$n" 0
 done
 echo "e2e: ok"
