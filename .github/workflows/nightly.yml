@@ -1,0 +1,50 @@
+# Random schedules where none has been yet. The seeds come from the number of
+# the run, so running a failed one again takes the same ones.
+name: nightly
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: How many of each kind
+        default: "2000"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_DEV_OPT_LEVEL: 2
+
+jobs:
+  schedules:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - crate: autobus-node
+            runs: 2000
+          - crate: autobus-shard
+            runs: 2000
+          - crate: autobus-registry
+            runs: 2000
+    name: schedules (${{ matrix.crate }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: cargo test --locked -p ${{ matrix.crate }} --lib --no-run
+      - name: Schedules
+        env:
+          AUTOBUS_RANDOM_RUNS: ${{ inputs.runs || matrix.runs }}
+        run: |
+          export AUTOBUS_RANDOM_FROM=$((1000000000 + GITHUB_RUN_NUMBER * 1000000))
+          echo "seeds from $AUTOBUS_RANDOM_FROM"
+          cargo test --locked -p ${{ matrix.crate }} --lib

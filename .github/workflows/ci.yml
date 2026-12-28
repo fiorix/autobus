@@ -1,0 +1,20 @@
+name: ci
+
+on:
+  push:
+    # `ci` is for changes to the workflows themselves.
+    branches: [main, ci]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Only the newest state of a branch matters, but each one of `main` is checked.
+concurrency:
+  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    uses: ./.github/workflows/checks.yml
