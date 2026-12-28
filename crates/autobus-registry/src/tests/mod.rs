@@ -149,6 +149,10 @@ pub(crate) struct Rig {
     /// Some of the states that it was in, the first one and the present one
     /// among them.
     past: Vec<Registry>,
+    /// The slot after which this log parted from that of another rig, and what
+    /// the nonces of all later boots bear here. A process draws its nonce at
+    /// random, so no two that start on two branches have the same one.
+    branch: Option<(Slot, u8)>,
 }
 
 /// Every one of so many states is compared with all that follow.
@@ -184,6 +188,7 @@ impl Rig {
         Self {
             restored: registry.clone(),
             past: Vec::new(),
+            branch: None,
             registry,
         }
     }
@@ -203,11 +208,28 @@ impl Rig {
     /// Goes on with `registry`, which a recovery made out of this one.
     pub fn followed_by(&self, registry: Registry) -> Self {
         let mut next = Self::of(registry);
+        next.branch = self.branch;
         next.past.clone_from(&self.past);
         next.past.push(self.registry.clone());
         next.compare_past();
         next.past.push(next.registry.clone());
         next
+    }
+
+    /// Parts from every clone of this rig that has another `mark`.
+    pub fn part(&mut self, mark: u8) {
+        self.branch = Some((self.applied(), mark));
+    }
+
+    /// The nonce of the boot of `node` in `slot`.
+    fn nonce_at(&self, node: u64, slot: Slot) -> [u8; 16] {
+        let mut nonce = nonce_at(node, slot);
+        if let Some((parted, mark)) = self.branch
+            && slot > parted
+        {
+            nonce[9] = mark;
+        }
+        nonce
     }
 
     /// Leaves out what came before a test has changed the state behind the
@@ -322,7 +344,7 @@ impl Rig {
     }
 
     pub fn boot_command(&self, node: u64) -> Command {
-        let nonce = nonce_at(node, self.registry.next_slot());
+        let nonce = self.nonce_at(node, self.registry.next_slot());
         Command::Boot {
             generation: self.view().active_generation().expect("bootstrapped"),
             node: NodeId(node),
@@ -336,7 +358,7 @@ impl Rig {
     /// The refusal of whoever takes another boot of `node` for the last one.
     pub fn stale_boot(&self, node: u64) -> Rejected {
         let current = self.view().nodes[&NodeId(node)].boot;
-        let nonce = current.map(|slot| nonce_at(node, slot));
+        let nonce = current.map(|slot| self.nonce_at(node, slot));
         Rejected::StaleBoot { current, nonce }
     }
 

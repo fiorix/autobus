@@ -2,6 +2,7 @@
 //! follow and some cannot. The later versions here have nothing new in them.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use autobus_core::registry::{BinaryVersion, HaltReason, RegistryEvent};
@@ -16,6 +17,9 @@ use crate::{ApplyError, OpenError, SnapshotError};
 
 /// The latest version that anybody here can follow.
 const LATEST: u32 = 3;
+
+/// The voters of a cluster of several processes.
+const VOTERS: RangeInclusive<u64> = 1..=3;
 
 pub(super) fn upgrade(target: u32) -> Command {
     Command::UpgradeFinalize { by: ADMIN, target }
@@ -525,6 +529,26 @@ impl Update {
 
     /// Starts `node` in a binary that can follow up to the version `latest`.
     fn replace(&mut self, node: u64, latest: u32) {
+        self.restart(node, latest);
+        if !self.nodes[&node].takes_part {
+            return;
+        }
+        // If it does not know of the switch yet, it hears of it now.
+        if self.cluster.binary(NodeId(node)) < self.version {
+            self.expect_stop(node);
+            return self.replace(node, LATEST);
+        }
+        self.boot_perhaps(node);
+    }
+
+    /// A process can end before it has booted.
+    fn boot_perhaps(&mut self, node: u64) {
+        if self.random.below(3) > 0 {
+            self.boot(node);
+        }
+    }
+
+    fn restart(&mut self, node: u64, latest: u32) {
         let id = NodeId(node);
         self.cluster.crash(id);
         self.cluster.set_binary(id, latest);
@@ -538,17 +562,6 @@ impl Update {
                 self.cluster.restart(id).expect("a newer one does");
             }
             Err(other) => panic!("{node}: {other}"),
-        }
-        if !self.nodes[&node].takes_part {
-            return;
-        }
-        // If it does not know of the switch yet, it hears of it now.
-        if self.cluster.binary(id) < self.version {
-            self.expect_stop(node);
-            return self.replace(node, LATEST);
-        }
-        if self.random.below(3) > 0 {
-            self.boot(node);
         }
     }
 
@@ -578,9 +591,25 @@ impl Update {
             return;
         }
         let is_new = version > self.version;
-        assert_eq!(self.cluster.submit(NodeId(by), upgrade(target)), answer);
+        let request = self.cluster.send(NodeId(by), upgrade(target));
+        let told = self.cluster.answer(NodeId(by), request);
         self.version = version;
+        let is_old = |node: &u64| self.cluster.binary(NodeId(*node)) < version;
+        let is_told = match told {
+            Some(RegistryEvent::Completed { outcomes, .. }) => {
+                assert_eq!(outcomes, std::slice::from_ref(&answer));
+                true
+            }
+            // Whoever cannot follow stops on the switch. If those are most of
+            // the voters, nobody may be left who can tell that it was decided.
+            Some(RegistryEvent::Unknown { .. }) => {
+                assert!(is_new && VOTERS.filter(is_old).count() > 1, "{answer:?}");
+                false
+            }
+            other => panic!("{by}: {other:?}"),
+        };
         self.note(match answer {
+            Ok(_) if !is_told => "a switch that nobody can tell of",
             Ok(_) if is_new => "a switch",
             Ok(_) => "it is there",
             Err(Rejected::VersionOver { .. }) => "it is over",
@@ -589,12 +618,31 @@ impl Update {
         if !is_new {
             return;
         }
-        for node in self.nodes.keys().copied().collect::<Vec<_>>() {
-            let is_old = self.cluster.binary(NodeId(node)) < version;
-            if is_old && self.nodes[&node].takes_part {
+        let mut old: Vec<u64> = self.nodes.keys().copied().collect();
+        old.retain(|node| self.nodes[node].takes_part);
+        old.retain(|node| self.cluster.binary(NodeId(*node)) < version);
+        let mut replaced = Vec::new();
+        while !old.is_empty() {
+            // The others may hear of the switch only from those that stopped on
+            // it, once these are back.
+            let has_stopped = |cluster: &Cluster, node: u64| !cluster.is_up(NodeId(node));
+            let stops = self.cluster.wait(LONG, |cluster| {
+                old.iter().any(|node| has_stopped(cluster, *node))
+            });
+            assert!(stops, "{old:?} go on in a version that they do not know");
+            let stopped = old.extract_if(.., |node| has_stopped(&self.cluster, *node));
+            for node in stopped.collect::<Vec<_>>() {
                 self.expect_stop(node);
-                self.replace(node, LATEST);
+                self.restart(node, LATEST);
+                replaced.push(node);
             }
+        }
+        if !is_told {
+            let again = self.cluster.submit(NodeId(by), upgrade(target));
+            assert_eq!(again, done(false), "it was decided");
+        }
+        for node in replaced {
+            self.boot_perhaps(node);
         }
     }
 
@@ -607,6 +655,47 @@ impl Update {
             }
         }
     }
+}
+
+/// Nodes that have booted in a later binary run an older one again, which has
+/// not booted yet. Nothing on record is in the way of a switch then.
+#[test]
+fn a_switch_that_stops_the_voters_is_decided_although_nobody_can_tell() {
+    let mut cluster = cluster(3, 2, 2, 1);
+    let restart = |cluster: &mut Cluster, nodes: RangeInclusive<u64>, latest| {
+        for id in nodes.map(NodeId) {
+            cluster.crash(id);
+            cluster.set_binary(id, latest);
+            cluster.restart(id).expect("it knows the version");
+        }
+    };
+    restart(&mut cluster, 1..=5, LATEST);
+    cluster.boot_all();
+    restart(&mut cluster, VOTERS, FIRST_VERSION);
+
+    let asks = NodeId(5);
+    let request = cluster.send(asks, upgrade(LATEST));
+    let told = cluster.answer(asks, request);
+    assert!(
+        matches!(told, Some(RegistryEvent::Unknown { .. })),
+        "{told:?}"
+    );
+    for voter in VOTERS.map(NodeId) {
+        assert!(!cluster.is_up(voter));
+        let events = cluster.events(voter);
+        let is_why = |event: &RegistryEvent| {
+            let RegistryEvent::Halted(reason) = event else {
+                return false;
+            };
+            *reason == HaltReason::UnsupportedVersion { needed: LATEST }
+        };
+        assert!(events.iter().any(is_why), "{voter}: {events:?}");
+    }
+
+    restart(&mut cluster, VOTERS, LATEST);
+    assert_eq!(cluster.submit(asks, upgrade(LATEST)), done(false));
+    cluster.level();
+    assert_eq!(cluster.view(asks).cluster.cluster_version, LATEST);
 }
 
 fn one_update(seed: u64) -> BTreeMap<&'static str, u32> {

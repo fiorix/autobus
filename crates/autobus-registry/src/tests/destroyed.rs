@@ -2,11 +2,12 @@
 //! up everywhere and for good, and only admins are served to begin with.
 
 use autobus_core::id::Permissions;
-use autobus_core::registry::{Decision, Phase, TailReport};
+use autobus_core::registry::{Decision, Location, Phase, TailReport};
 
 use super::moves::undrain;
 use super::retention::{hand_over, members};
 use super::rewrite::{plan, recovered};
+use super::shut_out::unblock;
 use super::voters::promote;
 use super::*;
 use crate::{Plan, SnapshotError};
@@ -183,6 +184,55 @@ fn copies_that_go_one_disaster_after_another_are_lost_with_the_last() {
     let after = decision(&begun(&first, &again), key);
     let lost = vec![LossRange::bounded(range(6, 9)), lost_after(9)];
     assert_eq!((after.version, after.losses), (1, lost));
+}
+
+/// One member was shut out before it could say how far it had the epoch, and
+/// the others made their copies without it. Once these are destroyed, only that
+/// one can still have the records.
+#[test]
+fn what_a_blocked_member_may_still_have_is_not_given_up_for_it() {
+    let mut rig = Rig::new(3, 1, 7);
+    let key = rig.current();
+    let nodes = members(&rig, key);
+    let (blocked, left) = (nodes[2], &nodes[..2]);
+    rig.reseat(&[], 0).expect("reseat");
+    let durable = vec![rig.durable(key, blocked, 5)];
+    rig.run(Command::AdvanceProven {
+        key,
+        commits: Vec::new(),
+        durable,
+    })
+    .expect("it had them");
+    rig.block(blocked, true).expect("the operator insists");
+    let clean = |node| (node, tail(true, 5, 4));
+    let answers = rig.answers(key, &[clean(left[0]), clean(left[1])]);
+    rig.run(Command::Fenced { key, answers }).expect("fenced");
+    let command = rig.without(key, &[blocked], Vec::new());
+    rig.run(command).expect("forced");
+    let copies = [range(1, 5)];
+    let spare = others(&rig, &nodes)[0];
+    let holders = [left[0], left[1], spare];
+    let command = rig.recovered(key, &holders.map(|node| (node, &copies[..])));
+    rig.run(command).expect("copied");
+    let before = decision(&rig, key);
+
+    let voters = others(&rig, &[&holders[..], &[blocked]].concat());
+    let mut rig = begun(&rig, &plan(&voters, &holders));
+    let epoch = rig.epoch(key);
+    assert_eq!(epoch.phase, Phase::Recovered);
+    assert_eq!(epoch.decision, Some(before));
+    // Those that are destroyed stay on record.
+    let mut may_hold = epoch.may_hold(range(1, 5));
+    may_hold.retain(|node| !holders.contains(&node.0));
+    assert_eq!(Vec::from_iter(may_hold), [NodeId(blocked)]);
+    let changed = rig.view().nodes[&NodeId(blocked)].changed;
+    rig.by(voters[0], unblock(blocked, changed))
+        .expect("let in");
+    rig.boot(blocked);
+    let command = rig.repaired(key, &[(blocked, &copies)]);
+    rig.by(voters[0], command).expect("it has them");
+    let listed = |copy: &Location| (copy.node.0, copy.range) == (blocked, range(1, 5));
+    assert!(rig.epoch(key).locations.iter().any(listed));
 }
 
 #[test]
