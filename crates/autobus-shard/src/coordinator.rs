@@ -42,6 +42,8 @@ const ASK_AGAIN: Duration = Duration::from_millis(500);
 /// For how many epochs it does so at that pace. With more it waits longer in
 /// proportion: the members answer for so many at a time, most requests have yet
 /// to leave this node, and to make all of them again would take all its time.
+/// The same goes for how long it waits for the other clean answers after the
+/// first.
 const ASKED_FOR: usize = 1_024;
 
 /// The longest that it waits then.
@@ -192,7 +194,9 @@ struct Recovery {
     // the first offset of a piece.
     holes: BTreeMap<Held, OffsetRange>,
     cuts: BTreeSet<u64>,
-    first_receipt_at: Option<MonoTime>,
+    // Until when the other members have time to answer clean, from the first
+    // answer on.
+    wait_until: Option<MonoTime>,
     // The wait for clean answers has run out or was skipped.
     waited: bool,
     // When a holder that could not verify or copy a stretch is asked
@@ -376,7 +380,7 @@ impl Recovery {
         // its own, and nothing is proposed on the strength of answers that
         // are gone.
         if held > 0 && self.answers.is_empty() {
-            self.first_receipt_at = None;
+            self.wait_until = None;
             self.waited = false;
         }
     }
@@ -593,6 +597,7 @@ impl Coordinator {
         if said_by.is_some_and(|boot| self.view.is_shut_out(boot)) {
             return false;
         }
+        let wait = self.clean_wait();
         match reply {
             Reply::Fenced(fence) => {
                 if !self.is_member(&fence) {
@@ -601,7 +606,7 @@ impl Coordinator {
                 let Some(recovery) = self.recoveries.get_mut(&fence.key) else {
                     return false;
                 };
-                recovery.first_receipt_at.get_or_insert(now);
+                recovery.wait_until.get_or_insert(now + wait);
                 recovery.has_news = true;
                 recovery
                     .answers
@@ -632,7 +637,7 @@ impl Coordinator {
                 if overruled || earlier {
                     return false;
                 }
-                recovery.first_receipt_at.get_or_insert(now);
+                recovery.wait_until.get_or_insert(now + wait);
                 recovery.has_news = true;
                 recovery.answers.insert(node, answer);
             }
@@ -1196,14 +1201,25 @@ impl Coordinator {
 
     // How long to wait for an answer before the request is made again.
     fn ask_again(&self) -> Duration {
+        self.longer(ASK_AGAIN)
+    }
+
+    // How long to wait for the other members after the first has answered. If
+    // all are clean, one command ends the epoch, and it takes several if not.
+    fn clean_wait(&self) -> Duration {
+        let setting = self.view.cluster.settings.seal_clean_wait_ms;
+        self.longer(Duration::from_millis(setting))
+    }
+
+    // As many times `wait` as there are epochs to recover for that.
+    fn longer(&self, wait: Duration) -> Duration {
         let times = u32::try_from(self.recoveries.len() / ASKED_FOR).unwrap_or(u32::MAX);
-        let longer = ASK_AGAIN.saturating_mul(times.saturating_add(1));
-        longer.min(ASK_AGAIN_MAX)
+        let longer = wait.saturating_mul(times.saturating_add(1));
+        longer.min(ASK_AGAIN_MAX.max(wait))
     }
 
     // When there is something to do for this epoch without any news of it.
     fn due(&self, now: MonoTime, recovery: &Recovery) -> Option<MonoTime> {
-        let seal_wait = Duration::from_millis(self.view.cluster.settings.seal_clean_wait_ms);
         let verifying = recovery
             .verifying
             .values()
@@ -1225,10 +1241,7 @@ impl Coordinator {
             recovery.tell_at,
             recovery.stuck_at,
             verifying,
-            recovery
-                .first_receipt_at
-                .filter(|_| !recovery.waited)
-                .map(|at| at + seal_wait),
+            recovery.wait_until.filter(|_| !recovery.waited),
         ]
         .into_iter()
         .flatten()
@@ -1511,7 +1524,12 @@ impl Coordinator {
             if known.due.is_some_and(|at| at <= now) {
                 continue;
             }
-            let (calls, known) = (self.calls, known.clone());
+            let (calls, mut known) = (self.calls, known.clone());
+            // Nobody says when a proposal has its answer. The next look finds
+            // that, within the time after which it would be made again.
+            if let Some((at, ..)) = &mut known.proposed {
+                *at = now;
+            }
             let (mut out, mut recovery) = (Vec::new(), known.clone());
             for _ in 0..STEPS {
                 self.step(now, epoch, &mut recovery, &mut out);
@@ -1800,15 +1818,9 @@ impl Coordinator {
                 known.is_some_and(|node| !node.state.is_member() || (!node.up && !node.stopped))
                     && !recovery.answers.contains_key(&member.node)
             });
-            if !any_dirty && !all_answered && !silent {
-                let Some(first) = recovery.first_receipt_at else {
-                    return;
-                };
-                let seal_wait =
-                    Duration::from_millis(self.view.cluster.settings.seal_clean_wait_ms);
-                if now.saturating_since(first) < seal_wait {
-                    return;
-                }
+            let has_time = recovery.wait_until.is_none_or(|until| now < until);
+            if !any_dirty && !all_answered && !silent && has_time {
+                return;
             }
             recovery.waited = true;
             if end.is_some() {
@@ -2267,7 +2279,6 @@ impl Coordinator {
             }
         }
         let silences = recovery.silent.values();
-        let silences = silences.filter(|silence| silence.held.is_none());
         let silences = silences.map(|silence| look_at_silence(now, silence.since));
         recovery.stuck_at = silences.min();
         // A look is due only at a holder that waits for one now. A timer left
@@ -3109,8 +3120,10 @@ mod tests {
                 "{due:?}"
             );
         }
-        // It has its answer, and nothing came of it.
+        // It has its answer, and nothing came of it. The next look finds that.
         coordinator.set_open(Some(at(11)));
+        coordinator.on_timeout(at(60_500), &mut out);
+        assert_eq!(proposals(&out), [[]; 0]);
         coordinator.on_timeout(at(61_000), &mut out);
         assert_eq!(proposals(&out), first);
     }
@@ -3139,6 +3152,37 @@ mod tests {
         // The silent members were asked again meanwhile, the clean one was
         // not.
         assert_eq!(seals(&out), [(2, 9), (3, 9)]);
+    }
+
+    #[test]
+    fn with_very_many_epochs_the_others_have_longer_to_answer_clean() {
+        let first = |count| {
+            let view = wide(&handoff(3, Phase::Closing, 22, |_| {}), count);
+            let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+            let mut out = Vec::new();
+            coordinator.on_view(at(0), view, &mut out);
+            coordinator.on_reply(at(10), Reply::Sealed(answer(1, true, 100)), &mut out);
+            (coordinator, Vec::new())
+        };
+        for (count, until) in [(1_000, 510), (4_096, 2_510)] {
+            let (mut coordinator, mut out) = first(count);
+            coordinator.on_timeout(at(until - 1), &mut out);
+            assert_eq!(proposals(&out), [[]; 0], "{count}");
+            coordinator.on_timeout(at(until), &mut out);
+            assert!(
+                matches!(&proposals(&out)[..], [it] if matches!(it[..], [Command::Decided { .. }])),
+                "{count}: {out:?}"
+            );
+        }
+        // Then one command is all that it takes.
+        let (mut coordinator, mut out) = first(4_096);
+        for node in [2, 3] {
+            coordinator.on_reply(at(2_000), Reply::Sealed(answer(node, true, 100)), &mut out);
+        }
+        assert!(
+            matches!(&proposals(&out)[..], [it] if matches!(it[..], [Command::SealClean { .. }])),
+            "{out:?}"
+        );
     }
 
     // `answer` from a process that the node started after the epoch.
