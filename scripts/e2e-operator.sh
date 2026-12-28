@@ -70,8 +70,11 @@ command -v python3 > /dev/null || {
     exit 0
 }
 
-cargo build --locked -p autobus
-BIN=$PWD/target/debug/autobus
+BIN=${AUTOBUS_BIN:-}
+if [ -z "$BIN" ]; then
+    cargo build --locked -p autobus
+    BIN=$PWD/target/debug/autobus
+fi
 DIR=$(mktemp -d "$PWD/target/e2e-ops.XXXXXX")
 BASE=${AUTOBUS_E2E_PORT:-17510}
 PIDS=""

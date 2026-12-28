@@ -9,8 +9,11 @@
 set -eu
 
 cd "$(dirname "$0")/.."
-cargo build --locked -p autobus
-BIN=$PWD/target/debug/autobus
+BIN=${AUTOBUS_BIN:-}
+if [ -z "$BIN" ]; then
+    cargo build --locked -p autobus
+    BIN=$PWD/target/debug/autobus
+fi
 DIR=$(mktemp -d "$PWD/target/e2e.XXXXXX")
 PORT=${AUTOBUS_E2E_PORT:-17431}
 METRICS=127.0.0.1:$((PORT + 1))

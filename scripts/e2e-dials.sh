@@ -42,8 +42,11 @@ for tool in nginx openssl curl; do
     }
 done
 
-cargo build --locked -p autobus
-BIN=$PWD/target/debug/autobus
+BIN=${AUTOBUS_BIN:-}
+if [ -z "$BIN" ]; then
+    cargo build --locked -p autobus
+    BIN=$PWD/target/debug/autobus
+fi
 DIR=$(mktemp -d "$PWD/target/e2edials.XXXXXX")
 BASE=${AUTOBUS_E2E_PORT:-17630}
 PIDS=""
