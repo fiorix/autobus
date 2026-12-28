@@ -2907,7 +2907,7 @@ mod tests {
         let second = asks(&mut coordinator, 210_500);
         assert_eq!(given(&second), [(1, 20_000), (2, 20_000), (3, 20_000)]);
         // These wait as well. Their holders were silent before that for 10.5 s,
-        // and are for another 49.5 s after it.
+        // and are for another 20.5 s after it.
         for call in &second {
             coordinator.on_held(call);
         }
@@ -2917,15 +2917,24 @@ mod tests {
         }
         let third = asks(&mut coordinator, 320_500);
         assert_eq!(given(&third), [(1, 40_000), (2, 40_000), (3, 40_000)]);
-        assert_eq!(asks(&mut coordinator, 349_499), []);
-        let others = asks(&mut coordinator, 349_500);
+        // So another 29 s make a minute, which ends before the time that these
+        // are given.
+        for call in &third {
+            coordinator.on_held(call);
+        }
+        assert_eq!(asks(&mut coordinator, 400_000), []);
+        for call in &third {
+            coordinator.on_left(at(400_000), call);
+        }
+        assert_eq!(asks(&mut coordinator, 428_999), []);
+        let others = asks(&mut coordinator, 429_000);
         assert_eq!(given(&others), [(4, 10_000)]);
         // What is said of a call that was made again concerns nobody.
         for call in &first {
             coordinator.on_held(call);
-            coordinator.on_left(at(350_000), call);
+            coordinator.on_left(at(430_000), call);
         }
-        let last = asks(&mut coordinator, 361_000);
+        let last = asks(&mut coordinator, 440_500);
         assert_eq!(
             given(&last),
             [(1, 80_000), (2, 80_000), (3, 80_000), (4, 20_000)]
