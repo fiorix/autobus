@@ -617,3 +617,26 @@ fn with_all_disks_full_records_are_read_and_an_operator_makes_room() {
     assert!(is_ready(&mut cluster, other));
     assert_eq!(cluster.publish(other, "orders", None), Ok((1, 4, false)));
 }
+
+// A disk that fills up is no secret to the node itself, although the record
+// does not have it yet. It counts itself out for whoever asks it.
+#[test]
+fn a_full_node_that_could_not_tell_anybody_yet_knows_that_there_is_no_room() {
+    for spare in [false, true] {
+        for member in 0..3 {
+            let mut cluster = Cluster::strict(3 + usize::from(spare));
+            cluster.publish(1, "orders", None).expect("acknowledged");
+            let epoch = cluster.epochs("orders").pop().expect("an epoch");
+            let node = epoch.replicas[member].node.0;
+            for other in cluster.nodes().filter(|other| *other != node) {
+                cluster.cut(node, other);
+            }
+            cluster.members[node as usize - 1].disk.set_full(true);
+            cluster.pass(1_500);
+            assert!(!cluster.view().nodes[&NodeId(node)].full);
+            assert!(cluster.core(node).is_ready());
+            let info = cluster.core(node).publish_info(&queue("orders"));
+            assert_eq!(info.expect("info").ready, spare, "node {node}");
+        }
+    }
+}

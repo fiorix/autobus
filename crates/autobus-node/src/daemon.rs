@@ -1903,7 +1903,7 @@ pub enum Admits {
     /// let the clients in again.
     Admins,
     /// Nobody: the node cannot show, or no longer, that it is in contact with
-    /// a majority of the voters, is full, or is on its way down.
+    /// a majority of the voters, or is on its way down.
     Nobody,
 }
 

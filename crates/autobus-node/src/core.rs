@@ -2214,12 +2214,18 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             });
         // A full disk stops a shard only if it cannot go elsewhere. If it can,
         // the next publish is what makes it go, so nobody may wait for that.
+        // This node knows of its own disk before the record does.
+        let me = self.config.node;
         let is_full = |node: NodeId| {
             let known = self.view.nodes.get(&node);
-            known.is_some_and(|node| node.full) || (self.full && node == self.config.node)
+            known.is_some_and(|node| node.full) || (self.full && node == me)
+        };
+        let has_place = match self.full {
+            true => self.view.has_place_besides(me),
+            false => self.view.has_place(),
         };
         let mut members = current.iter().flat_map(|epoch| &epoch.replicas);
-        let is_stuck = members.any(|member| is_full(member.node)) && !self.view.has_place();
+        let is_stuck = !has_place && members.any(|member| is_full(member.node));
         // A sequencer that has asked for its own replacement issues no more
         // positions, though its epoch is still the current one.
         let ready = self.is_ready()
