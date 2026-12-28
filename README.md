@@ -116,9 +116,12 @@ flowchart TB
     Clients --> P2
     Clients --> P3
 
-    N1 <-->|"WS peer links: control / data / bulk"| N2
-    N2 <-->|"WS peer links: control / data / bulk"| N3
-    N1 <-->|"WS peer links: control / data / bulk"| N3
+    N1 -->|"Peer links: control / data / bulk"| P2
+    N1 --> P3
+    N2 --> P1
+    N2 --> P3
+    N3 --> P1
+    N3 --> P2
 ```
 
 ### Replicated write path (R = 3)
@@ -144,7 +147,7 @@ sequenceDiagram
     N2->>N2: All R = 3 confirmed -> committed = 42
     N2-->>N1: Ack (cursor g1:7:42)
     N1-->>C: {"stream":"shard-17-g1","seq":...,"cursor":"g1:7:42"}
-    Note over N1,N3: Background direct-IO flush + piggybacked COMMIT / durability reports
+    Note over N1,N3: Background direct-IO flush, COMMIT with the next STORE, durability report after each flush
 ```
 
 ### Forming a 3-node cluster
@@ -227,20 +230,21 @@ Because every shard is independent, failover is a deterministic per-shard state 
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Writing: Assign epoch e (1 sequencer + R replicas)
-    Writing --> Closing: Failure, Reseat, Drain, Boot or Rebalance
+    [*] --> Open: Assign epoch e (1 sequencer + R replicas)
+    Open --> Closing: Failure, Shutdown, Reseat, Drain, Block, Boot or Rebalance
     Closing --> Recovered: SealClean (all R clean, 1 round)
     Closing --> Fenced: First original member durably syncs Fence
+    Closing --> Decided: Fence and end in one command (enough clean tails or all answered)
     Closing --> Recovered: AbandonEpoch (break-glass if all R destroyed)
     Fenced --> Recovered: SealClean (all R clean before Decided)
     Fenced --> Decided: Enough clean tails, all answered, or ForceEnd
     Decided --> Recovered: Verify R copies of required data and prove sequencer stop for loss
-    Recovered --> [*]: Release crosses boundary and IDs rebuild
+    Recovered --> [*]: All records trimmed by retention
 ```
 
 ## Building and testing
 
-Autobus needs Rust 1.95 or later and runs on Linux. Data directories on `tmpfs`, `overlayfs`, NFS and FUSE are refused.
+Autobus needs Rust 1.95 or later and runs on Linux. Data directories on `tmpfs`, `overlayfs`, NFS, FUSE and `ext4` with `data=writeback` are refused.
 
 ```sh
 cargo build --release --locked      # target/release/autobus
