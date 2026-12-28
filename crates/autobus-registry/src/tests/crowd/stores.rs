@@ -705,6 +705,9 @@ impl Stores {
 
     /// Does what may come next for `key`, or `all` that can be done.
     fn go_on(&mut self, key: EpochKey, all: bool) {
+        // Whoever has to start for that does so before somebody looks at what
+        // there is.
+        self.speaker();
         let epoch = self.crowd.rig.epoch(key);
         let members: Vec<u64> = epoch.replicas.iter().map(|m| m.node.0).collect();
         let heard: Vec<u64> = members
@@ -1546,6 +1549,7 @@ impl Stores {
     }
 
     /// A member that runs says what it has of epochs that recovered without it.
+    /// Its store reads that back, also if nobody ever asked it to close them.
     fn tell_copies(&mut self) {
         let view = self.view();
         for epoch in view.shards.iter().flat_map(|shard| &shard.epochs) {
@@ -1557,11 +1561,7 @@ impl Stores {
             let members = epoch.replicas.iter().map(|member| member.node.0);
             let news = members.filter(|id| self.speaks(*id)).filter_map(|id| {
                 let held = held?;
-                let word = held.words.get(&id)?.held();
-                let kept = offsets(&retained).filter(|at| {
-                    let is_told = word.iter().any(|range| range.contains(*at));
-                    is_told && held.is_good(id, *at)
-                });
+                let kept = offsets(&retained).filter(|at| held.is_good(id, *at));
                 let kept = union(kept.map(one).collect());
                 let listed = epoch.locations.iter().filter(|copy| copy.node.0 == id);
                 let listed: Vec<_> = listed.map(|copy| copy.range).collect();
@@ -1606,7 +1606,17 @@ impl Stores {
             for at in (epoch.floor.get() + 1..=decision.end.get()).map(offset) {
                 let is_told = decision.losses.iter().any(|loss| loss.contains(at));
                 let is_there = there.clone().any(|copy| copy.range.contains(at));
-                assert!(is_there || is_told, "no copy of {at:?} of {epoch:?}");
+                // One that is shut out cannot say what it has. It does once it
+                // is let in, or an operator names it as gone.
+                let can_come_back = |node: &NodeId| {
+                    let is_blocked = view.nodes[node].state == NodeState::Blocked;
+                    is_blocked && !self.destroyed.contains(&node.0)
+                };
+                let is_open = epoch.may_hold(one(at)).iter().any(can_come_back);
+                assert!(
+                    is_there || is_told || is_open,
+                    "no copy of {at:?} of {epoch:?}"
+                );
                 // And it is where somebody still has it, unless some of those
                 // are gone that had.
                 let is_left = self.destroyed.is_empty() && epoch.evidence.forced.is_empty();
