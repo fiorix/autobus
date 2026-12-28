@@ -19,7 +19,7 @@ use crate::client::build_tls_config;
 use crate::metrics::PeerMetrics;
 use crate::peer::link::{
     HandshakeError, LinkOutbound, PeerViewReject, ProbeError, ProbeResult, is_incarnation_banned,
-    run_outbound_connection, run_probe, validate_peer_in_view,
+    other_history, run_outbound_connection, run_probe, validate_peer_in_view,
 };
 use crate::peer::proto::{HandshakeReject, peer_endpoint_url};
 use crate::peer::signer::NodeSigner;
@@ -878,11 +878,9 @@ impl PeerState {
                                 Some(cur) if cur > claimed_boot => {
                                     DisconnectReason::Superseded { by: cur }
                                 }
-                                _ => DisconnectReason::ProtocolError(format!(
-                                    "node {peer_node} says that it started in slot \
-                                     {claimed_boot} of the registry, and the one here, at slot \
-                                     {}, does not have that: the two have different histories",
-                                    new_view.applied
+                                _ => DisconnectReason::ProtocolError(other_history(
+                                    peer_node,
+                                    claimed_boot,
                                 )),
                             };
                             let _ = reg.close_tx.send(Some(reason));
@@ -1435,6 +1433,32 @@ mod tests {
                 assert!(d <= Duration::from_millis(expected_cap));
             }
         }
+    }
+
+    /// The registry goes on every second, and each change of the words would be
+    /// one more line in the log.
+    #[test]
+    fn a_peer_of_another_history_is_refused_with_the_same_words_as_time_goes_on() {
+        let (s1, s2) = (NodeSigner::generate(), NodeSigner::generate());
+        let local = PeerId {
+            node: NodeId(1),
+            boot: Some(Slot(5)),
+        };
+        // Node 2 is on record with a start in slot 6.
+        let refused = |applied| {
+            let state = NodeState::Active;
+            let view = test_view(applied, &s1, String::new(), &s2, String::new(), state);
+            let claimed = Some(Slot(8));
+            match validate_peer_in_view(&view, local, NodeId(2), claimed, LinkClass::Control) {
+                Err(PeerViewReject::Other(reject)) => Some(reject),
+                Err(_) => panic!("refused for another reason"),
+                Ok(_) => None,
+            }
+        };
+        assert_eq!(refused(Slot(7)), None);
+        let words = HandshakeReject::Protocol(other_history(NodeId(2), Slot(8)));
+        assert_eq!(refused(Slot(8)), Some(words.clone()));
+        assert_eq!(refused(Slot(9)), Some(words));
     }
 
     /// Deterministically reproduces the parked-dialer schedule: a dialer parks

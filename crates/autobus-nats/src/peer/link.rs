@@ -561,6 +561,16 @@ impl PeerViewReject {
     }
 }
 
+/// Why a peer is refused whose start this registry has gone past without it.
+/// It stays the same while the registry goes on, since a failure is told again
+/// as soon as its words change.
+pub(crate) fn other_history(peer: NodeId, claimed: Slot) -> String {
+    format!(
+        "node {peer} says that it started in slot {claimed} of the registry, and the one here has \
+         something else in that slot: the two have different histories"
+    )
+}
+
 pub(crate) fn validate_peer_in_view(
     view: &RegistryView,
     local: PeerId,
@@ -607,11 +617,9 @@ pub(crate) fn validate_peer_in_view(
         // Reject a claimed boot slot that the local applied view already
         // covers without recording that boot for this node.
         if view.applied >= claimed && node_view.boot != Some(claimed) {
-            return Err(PeerViewReject::Other(HandshakeReject::Protocol(format!(
-                "node {remote_node} says that it started in slot {claimed} of the registry, and the \
-                 one here, at slot {}, does not have that: the two have different histories",
-                view.applied
-            ))));
+            return Err(PeerViewReject::Other(HandshakeReject::Protocol(
+                other_history(remote_node, claimed),
+            )));
         }
     }
     Ok(node_view.key)
