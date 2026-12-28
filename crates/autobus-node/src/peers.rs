@@ -59,11 +59,11 @@ const EVENTS: usize = 64;
 /// loop is busy. What the registries say to each other is among them, and must
 /// not wait for the loop: with many shards a round can take seconds, and a node
 /// that is not heard for that long counts as down. All that the others ask at
-/// once has room here.
+/// once has room here, and none of it is large.
 const CONTROL_AHEAD: usize = 16_384;
 
-/// The same for the other links, whose messages can be large.
-const AHEAD: usize = 64;
+/// The same for the other links, whose messages can be large and may wait.
+const AHEAD: usize = 1;
 
 /// How long the host loop may take for a round before the registry is cut off
 /// from the other nodes. A node whose loop hangs does nothing for its shards,
@@ -152,10 +152,15 @@ pub(crate) struct NodeLinks {
 }
 
 /// When the host loop last began a round, in nanoseconds on its clock.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Pulse(AtomicU64);
 
 impl Pulse {
+    // The loop is about to begin.
+    fn new(now: MonoTime) -> Self {
+        Self(AtomicU64::new(now.as_nanos()))
+    }
+
     fn beat(&self, now: MonoTime) {
         self.0.store(now.as_nanos(), Ordering::Relaxed);
     }
@@ -226,8 +231,8 @@ impl Links for NodeLinks {
     }
 }
 
-// How long to try for a voter that waits for `patience`. Half of it leaves
-// time for the answer to reach the voter, which a full queue can delay.
+// How long to try, where a node that is not heard for `patience` counts as
+// down. A boot waits for the answer, and goes on as soon as there is none.
 fn probe_wait(patience: Duration) -> Duration {
     PROBE_WAIT.min(patience / 2)
 }
@@ -841,7 +846,7 @@ pub(crate) fn fit(
     let (control, control_events) = mpsc::channel(EVENTS);
     let (data, data_events) = mpsc::channel(EVENTS);
     let (bulk, bulk_events) = mpsc::channel(EVENTS);
-    let pulse = Arc::new(Pulse::default());
+    let pulse = Arc::new(Pulse::new(clock.now()));
     let direct = Direct {
         hand: {
             let inbox = inbox.clone();
@@ -903,16 +908,38 @@ struct Direct<F> {
 }
 
 impl<F: Fn(Origin, RegistryMessage)> Direct<F> {
-    // Hands `message` over, or gives it back if it has to go through the loop.
+    // Hands `message` over, or gives it back if it is for the loop. While that
+    // hangs, what is for the registry is lost, as it may be on any link.
     fn take(&self, now: MonoTime, origin: Origin, message: PeerMessage) -> Option<PeerMessage> {
         match message {
-            PeerMessage::Registry(message) if self.pulse.is_alive(now) => {
-                (self.hand)(origin, message);
+            PeerMessage::Registry(message) => {
+                if self.pulse.is_alive(now) {
+                    (self.hand)(origin, message);
+                }
                 None
             }
             message => Some(message),
         }
     }
+}
+
+// Whether `message` may come on a link of `class` at all. The loop knows better
+// and looks again. But so many may wait for it on a control link that none of
+// them can be one that carries records.
+fn may_come_on(class: LinkClass, message: &PeerMessage) -> bool {
+    class != LinkClass::Control
+        || match message {
+            PeerMessage::Request(request) => request.class() == class,
+            PeerMessage::Reply(Reply::Range(answer)) => !matches!(
+                answer.result,
+                Ok(RangeDone::Page(_) | RangeDone::Counted(_))
+            ),
+            PeerMessage::Reply(_) | PeerMessage::Registry(_) => true,
+            PeerMessage::Forward(_)
+            | PeerMessage::Forwarded(_)
+            | PeerMessage::AskCommit(_)
+            | PeerMessage::Commits(_) => false,
+        }
 }
 
 // The queue to the host loop, and what waits for room in it.
@@ -998,6 +1025,9 @@ async fn pump(
                 let Some(message) = direct.take(now, origin, message) else {
                     continue;
                 };
+                if !may_come_on(origin.class, &message) {
+                    continue;
+                }
                 let waited = u64::try_from(arrived.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 let at = MonoTime::from_nanos(now.as_nanos().saturating_sub(waited));
                 LinkEvent::Message(origin, message, at)
@@ -1027,6 +1057,7 @@ mod tests {
     use autobus_core::id::{
         ClientKey, Epoch, EpochKey, GenerationId, Offset, ReplicaId, ShardId, Slot,
     };
+    use autobus_core::peer::AskCommit;
     use autobus_core::range::OffsetRange;
     use autobus_core::registry::{Bootstrap, Settings, Suspicion};
     use autobus_core::store::{ReadItems, ReadPage};
@@ -1457,32 +1488,54 @@ mod tests {
     #[test]
     fn registries_talk_past_a_loop_that_is_busy_but_not_past_one_that_hangs() {
         let handed = RefCell::new(0);
-        let pulse = Arc::new(Pulse::default());
+        let at = MonoTime::from_millis;
+        let pulse = Arc::new(Pulse::new(at(4_000)));
         let direct = Direct {
             hand: |_, _| *handed.borrow_mut() += 1,
             pulse: Arc::clone(&pulse),
         };
-        let at = MonoTime::from_millis;
         let said = PeerMessage::Registry(RegistryMessage::Rebound {
             replica: ReplicaId(3),
         });
-        pulse.beat(at(5_000));
-        for now in [4_000, 5_000, 14_999] {
+        // Before the first round begins, too.
+        for (now, count) in [(13_999, 1), (14_000, 1)] {
             assert_eq!(direct.take(at(now), from_two(), said.clone()), None);
+            assert_eq!(*handed.borrow(), count);
         }
-        assert_eq!(*handed.borrow(), 3);
-        assert_eq!(
-            direct.take(at(15_000), from_two(), said.clone()),
-            Some(said)
-        );
-        // What is for the loop goes there in any case.
         pulse.beat(at(15_000));
+        for (now, count) in [(14_000, 2), (15_000, 3), (24_999, 4), (25_000, 4)] {
+            assert_eq!(direct.take(at(now), from_two(), said.clone()), None);
+            assert_eq!(*handed.borrow(), count);
+        }
+        // What is for the loop goes there in any case.
         let other = answer(Err(RangeError::Busy));
         assert_eq!(
             direct.take(at(15_000), from_two(), other.clone()),
             Some(other)
         );
-        assert_eq!(*handed.borrow(), 3);
+        assert_eq!(*handed.borrow(), 4);
+    }
+
+    #[test]
+    fn nothing_with_records_waits_on_a_control_link() {
+        let ask = AskCommit {
+            id: 1,
+            key: EpochKey {
+                generation: GenerationId([1; 16]),
+                shard: ShardId(0),
+                epoch: Epoch::FIRST,
+            },
+        };
+        for (message, on_control) in [
+            (page(), false),
+            (PeerMessage::AskCommit(ask), false),
+            (answer(Err(RangeError::Busy)), true),
+        ] {
+            assert_eq!(may_come_on(Control, &message), on_control);
+            for class in [Data, Bulk] {
+                assert!(may_come_on(class, &message));
+            }
+        }
     }
 
     #[tokio::test]

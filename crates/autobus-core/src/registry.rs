@@ -2868,8 +2868,8 @@ pub enum RegistryEvent {
         /// Where to look.
         changed: Changed,
     },
-    /// A submission applied. It always follows the `Applied` event of its
-    /// slot.
+    /// A submission applied. It always follows an `Applied` event of its slot
+    /// or of a later one.
     Completed {
         /// The submission.
         request: RequestId,
@@ -2927,9 +2927,10 @@ pub enum RegistryEvent {
     /// The handle needs to know who answers at `url`. It asks before it
     /// lets a boot of `node` through, which a live original refuses, and
     /// from time to time to see that new connections to `node` still work.
-    /// The consumer opens a new one there and answers with
-    /// [`RegistryClient::probed`]. An answer that takes longer than
-    /// `node_timeout` counts as none.
+    /// The consumer opens a new one there and always answers with
+    /// [`RegistryClient::probed`], also if nobody answered there in time. How
+    /// long that takes says nothing about the other node: without an answer the
+    /// question is put again, and a boot goes back to its sender.
     ProbeNode {
         /// Names the question.
         probe: u64,

@@ -70,10 +70,22 @@ pub(crate) fn call_in(request: &Request) -> Option<&RangeCall> {
     }
 }
 
+// When a request left, and on which connection, once the transport has said.
+#[derive(Clone, Copy, Debug)]
+struct Left {
+    at: MonoTime,
+    link: Option<u64>,
+}
+
+impl Left {
+    fn is_over(&self, now: MonoTime) -> bool {
+        now.saturating_since(self.at) >= OUT
+    }
+}
+
 #[derive(Debug, Default)]
 struct Asked {
-    // With the time at which each left.
-    out: BTreeMap<Ask, MonoTime>,
+    out: BTreeMap<Ask, Left>,
     // In the order in which they came.
     waiting: VecDeque<Ask>,
     // What those ask, as it was put last.
@@ -93,13 +105,19 @@ impl Asked {
         }
         self.paused = None;
         if self.out.len() >= most {
-            self.out.retain(|_, left| now.saturating_since(*left) < OUT);
+            self.out.retain(|_, left| !left.is_over(now));
         }
         self.out.len() < most
     }
 
     fn leaves(&mut self, now: MonoTime, ask: Ask) {
-        self.out.insert(ask, now);
+        self.out.insert(
+            ask,
+            Left {
+                at: now,
+                link: None,
+            },
+        );
         self.owes.get_or_insert(now);
     }
 
@@ -138,6 +156,10 @@ impl Asks {
             return Some(request);
         };
         let asked = self.nodes.entry(to).or_default();
+        // One that had no answer in time is asked for once more.
+        if asked.out.get(&ask).is_some_and(|left| left.is_over(now)) {
+            asked.out.remove(&ask);
+        }
         if asked.waiting.is_empty() && asked.has_room(now, self.most) {
             asked.leaves(now, ask);
             return Some(request);
@@ -159,10 +181,21 @@ impl Asks {
         }
     }
 
-    /// A connection with `node` is gone, and answers with it.
-    pub(crate) fn link_down(&mut self, node: NodeId) {
+    /// `request` left for `to` on connection `link`.
+    pub(crate) fn sent(&mut self, to: NodeId, request: &Request, link: u64) {
+        if let Some(ask) = Ask::of(request)
+            && let Some(asked) = self.nodes.get_mut(&to)
+            && let Some(left) = asked.out.get_mut(&ask)
+        {
+            left.link = Some(link);
+        }
+    }
+
+    /// Connection `link` with `node` is gone, and with it the answers to what
+    /// left on it.
+    pub(crate) fn link_down(&mut self, node: NodeId, link: u64) {
         if let Some(asked) = self.nodes.get_mut(&node) {
-            asked.out.clear();
+            asked.out.retain(|_, left| left.link != Some(link));
         }
     }
 
@@ -229,7 +262,7 @@ impl Asks {
         let held_up = held_up.filter(|asked| !asked.waiting.is_empty());
         held_up
             .filter_map(|asked| {
-                let first = asked.out.values().min().map(|left| *left + OUT);
+                let first = asked.out.values().map(|left| left.at + OUT).min();
                 let deaf = asked.owes.filter(|_| !asked.is_told);
                 let deaf = deaf.map(|since| since + OUT);
                 [asked.paused.or(first), deaf].into_iter().flatten().min()
@@ -454,13 +487,39 @@ mod tests {
     #[test]
     fn answers_do_not_come_over_a_link_that_is_gone() {
         let mut asks = full(at(0));
+        for epoch in 1..=MOST as u32 {
+            let link = if epoch <= 7 { 11 } else { 12 };
+            asks.sent(FIRST, &seal(epoch, 1), link);
+        }
         for epoch in 1_000..1_010 {
             assert_eq!(asks.ask(at(0), FIRST, seal(epoch, 1)), None);
         }
-        asks.link_down(SECOND);
+        // Neither another node's, nor another one with this node.
+        asks.link_down(SECOND, 11);
+        asks.link_down(FIRST, 10);
         assert_eq!(leaving(&mut asks, at(1)), []);
-        asks.link_down(FIRST);
-        assert_eq!(leaving(&mut asks, at(1)).len(), 10);
+        asks.link_down(FIRST, 11);
+        assert_eq!(leaving(&mut asks, at(1)).len(), 7);
+        asks.link_down(FIRST, 12);
+        assert_eq!(leaving(&mut asks, at(1)).len(), 3);
+        assert_eq!(asks.count(), (0, 10));
+    }
+
+    #[test]
+    fn one_without_an_answer_is_not_taken_for_one_that_is_out() {
+        let mut asks = full(at(0));
+        assert_eq!(asks.ask(at(10), FIRST, seal(1_000, 1)), None);
+        // While others wait it does so as well, and leaves after them.
+        assert_eq!(asks.ask(at(4_999), FIRST, seal(1, 2)), None);
+        assert_eq!(asks.ask(at(5_000), FIRST, seal(1, 3)), None);
+        let left = [(FIRST, seal(1_000, 1)), (FIRST, seal(1, 3))];
+        assert_eq!(leaving(&mut asks, at(5_000)), left);
+        // Without others too, however much room there is.
+        let mut asks = Asks::default();
+        assert_eq!(asks.ask(at(0), FIRST, seal(1, 1)), Some(seal(1, 1)));
+        asks.unsent(at(4_800), FIRST, &seal(2, 1));
+        assert_eq!(asks.ask(at(5_000), FIRST, seal(1, 1)), None);
+        assert_eq!(leaving(&mut asks, at(5_300)), [(FIRST, seal(1, 1))]);
     }
 
     #[test]

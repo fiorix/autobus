@@ -1611,8 +1611,16 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             forward.link = Some(origin.link);
         }
         // An answer to what this node asks to close an epoch comes back
-        // on the connection the call left on. The coordinator notes
-        // which, so that it knows when none can come any more.
+        // on the connection the call left on. It is noted which, so that it
+        // is known when none can come any more.
+        if let Outbound::To {
+            to,
+            message: PeerMessage::Request(request),
+            ..
+        } = message
+        {
+            self.asks.sent(*to, request, origin.link);
+        }
         if let Outbound::To {
             message: PeerMessage::Request(request @ (Request::Verify(_) | Request::Repair(_))),
             ..
@@ -1676,7 +1684,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         // A publish taken over that link has nobody waiting any more. It
         // runs to its end here all the same.
         self.taken.retain(|_, (from, _)| from.link != origin.link);
-        self.asks.link_down(origin.peer.node);
+        self.asks.link_down(origin.peer.node, origin.link);
         // What this node asked over that connection to close an epoch
         // is answered there or not at all, so not any more. The
         // coordinator asks again soon instead of waiting out the time it
