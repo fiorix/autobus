@@ -426,6 +426,8 @@ fn reports_that_come_together_are_handed_out_in_one_go() {
     assert_eq!(step(&mut s), others);
     // Once at each that waited.
     assert_eq!(crate::engine::looks(), SHARDS as usize);
+    // And nobody is told twice.
+    assert_eq!(drive(&mut s), []);
 }
 
 #[test]
