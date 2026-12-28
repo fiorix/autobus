@@ -412,6 +412,15 @@ pub enum ReadError {
     /// established, every copy of a range is unreachable, or read capacity
     /// is exhausted. Retry.
     Unavailable,
+    /// The same, where it is known which record is missed: no node gave it.
+    /// Those that have it are down or slow, or theirs is damaged. Whoever
+    /// looks for the reason needs the shard, which no queue shows. Retry.
+    OutOfReach {
+        /// The shard of the queue.
+        shard: ShardId,
+        /// The first record that nobody gave, of whatever queue.
+        from: Position,
+    },
     /// The next record alone exceeds the byte limit of the request.
     TooLarge {
         /// The limit that would fit it. A backend counts the record's
@@ -425,7 +434,7 @@ pub enum ReadError {
 impl ReadError {
     /// Whether the same read can be sent again and may succeed.
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::Unavailable)
+        matches!(self, Self::Unavailable | Self::OutOfReach { .. })
     }
 
     /// A stable token naming the failure, for the reason field of an
@@ -435,7 +444,7 @@ impl ReadError {
             Self::InvalidRequest => "invalid_request",
             Self::InvalidCursor => "invalid_cursor",
             Self::HistoryUnavailable => "history_unavailable",
-            Self::Unavailable => "unavailable",
+            Self::Unavailable | Self::OutOfReach { .. } => "unavailable",
             Self::TooLarge { .. } => "too_large",
         }
     }
@@ -448,6 +457,9 @@ impl fmt::Display for ReadError {
             Self::InvalidCursor => f.write_str("invalid cursor"),
             Self::HistoryUnavailable => f.write_str("history unavailable"),
             Self::Unavailable => f.write_str("read unavailable"),
+            Self::OutOfReach { shard, from } => {
+                write!(f, "read unavailable: no node gave {from} of shard {shard}")
+            }
             Self::TooLarge { required } => {
                 write!(f, "next record needs a limit of {required} bytes")
             }
@@ -738,6 +750,7 @@ mod tests {
             ReadError::InvalidCursor,
             ReadError::HistoryUnavailable,
             ReadError::Unavailable,
+            out_of_reach(),
             ReadError::TooLarge { required: 2_048 },
         ];
         let retryable: Vec<&str> = errors
@@ -745,6 +758,25 @@ mod tests {
             .filter(|error| error.is_retryable())
             .map(ReadError::reason)
             .collect();
-        assert_eq!(retryable, ["unavailable"]);
+        assert_eq!(retryable, ["unavailable"; 2]);
+    }
+
+    fn out_of_reach() -> ReadError {
+        let generation = GenerationId([0x7d; 16]);
+        let (epoch, offset) = (Epoch::new(7), Offset::new(42));
+        let from = Position::new(generation, epoch.expect("epoch"), offset.expect("offset"));
+        ReadError::OutOfReach {
+            shard: ShardId(17),
+            from: from.expect("record position"),
+        }
+    }
+
+    // It is the only place where whoever reads a queue learns of its shard.
+    #[test]
+    fn a_record_that_no_node_gave_is_named_with_its_shard() {
+        assert_eq!(
+            out_of_reach().to_string(),
+            "read unavailable: no node gave 7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d:7:42 of shard 17"
+        );
     }
 }

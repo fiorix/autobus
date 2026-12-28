@@ -151,7 +151,7 @@ impl ReadResult {
         match err {
             ReadError::InvalidRequest | ReadError::InvalidCursor => Self::Invalid,
             ReadError::HistoryUnavailable => Self::HistoryUnavailable,
-            ReadError::Unavailable => Self::Unavailable,
+            ReadError::Unavailable | ReadError::OutOfReach { .. } => Self::Unavailable,
             ReadError::TooLarge { .. } => Self::TooLarge,
         }
     }

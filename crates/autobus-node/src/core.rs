@@ -4344,7 +4344,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                         // Nobody serves it now. That is no end of the
                         // queue: what is owed is owed, and the client
                         // asks again.
-                        read.reader.on_error(StoreError::Io);
+                        read.reader.on_nobody(&op);
                         #[cfg(test)]
                         {
                             read.short = true;

@@ -219,7 +219,9 @@ impl ErrorEnvelope {
             ReadError::InvalidRequest => (400, ERR_CODE_INVALID_REQUEST, None),
             ReadError::InvalidCursor => (400, ERR_CODE_INVALID_CURSOR, None),
             ReadError::HistoryUnavailable => (410, ERR_CODE_HISTORY_UNAVAILABLE, None),
-            ReadError::Unavailable => (503, ERR_CODE_TEMPORARY_UNAVAILABLE, None),
+            ReadError::Unavailable | ReadError::OutOfReach { .. } => {
+                (503, ERR_CODE_TEMPORARY_UNAVAILABLE, None)
+            }
             ReadError::TooLarge { required } => (413, ERR_CODE_TOO_LARGE, Some(required)),
         };
         let mut error = ErrorBody::new(

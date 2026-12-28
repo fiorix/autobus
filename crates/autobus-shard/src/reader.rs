@@ -20,7 +20,7 @@ use autobus_core::id::{Epoch, EpochKey, GenerationId, Offset, Slot};
 use autobus_core::ingress::{
     Gap, GapKind, GapReason, ReadBatch, ReadError, ReadItem, ReadRequest, ReadStart,
 };
-use autobus_core::position::Cursor;
+use autobus_core::position::{Cursor, Position};
 use autobus_core::range::LossRange;
 use autobus_core::registry::{EpochView, Phase, RegistryView, ShardView};
 use autobus_core::store::{ReadItems, ReadOp, ReadPage, Select, StoreError};
@@ -560,11 +560,33 @@ impl Reader {
         }
     }
 
+    /// Takes that no node serves the stretch `op` of the last
+    /// [`Step::Read`].
+    pub fn on_nobody(&mut self, op: &ReadOp) {
+        let EpochKey {
+            shard,
+            generation,
+            epoch,
+        } = op.key;
+        let next = op.after.next();
+        let from = next.and_then(|next| Position::new(generation, epoch, next));
+        match from {
+            Some(from) if self.has_nothing() => {
+                self.failed = Some(ReadError::OutOfReach { shard, from });
+            }
+            _ => self.on_error(StoreError::Io),
+        }
+    }
+
+    // A search that is cut short has nothing to hand over, whatever gaps it
+    // met.
+    fn has_nothing(&self) -> bool {
+        self.items.is_empty() || self.since_ms.is_some()
+    }
+
     /// Takes the failure the store returned for the last [`Step::Read`].
     pub fn on_error(&mut self, error: StoreError) {
-        // A search that is cut short has nothing to hand over, whatever gaps
-        // it met.
-        let nothing = self.items.is_empty() || self.since_ms.is_some();
+        let nothing = self.has_nothing();
         match error {
             // The first record alone does not fit the byte limit. With
             // something already in the batch, the batch simply ends here.
@@ -2454,6 +2476,46 @@ mod tests {
                 LATE + 5,
                 record.timestamp_ms()
             );
+        }
+    }
+
+    // What is in the batch by then is a correct prefix, and the next read says
+    // what is missing behind it.
+    #[test]
+    fn a_stretch_that_no_node_serves_is_named_unless_something_came_before_it() {
+        let view = taken_over(vec![old_epoch(Phase::Recovered, Vec::new())], true);
+        let shard = view.shard(autobus_core::id::ShardId(0)).expect("shard");
+        for served in [0, 1] {
+            let mut store = filled_across();
+            let request = request(ReadStart::Oldest, 100);
+            let mut reader = Reader::new(request, &view, shard, offset(4)).expect("read");
+            let mut asked = 0;
+            let mut missed = None;
+            let result = loop {
+                match reader.step(shard, offset(4), MonoTime::ZERO) {
+                    Step::Read(op) if asked == served => {
+                        missed = Position::new(
+                            op.key.generation,
+                            op.key.epoch,
+                            op.after.next().expect("a record"),
+                        );
+                        reader.on_nobody(&op);
+                    }
+                    Step::Read(op) => {
+                        asked += 1;
+                        let (op, page) = page_for(&mut store, Step::Read(op));
+                        reader.on_page(shard, offset(4), &op, page);
+                    }
+                    Step::Idle => break reader.finish(),
+                    Step::Done(result) => break result,
+                }
+            };
+            let from = missed.expect("a stretch that is missed");
+            let shard = autobus_core::id::ShardId(0);
+            match served {
+                0 => assert_eq!(result, Err(ReadError::OutOfReach { shard, from })),
+                _ => assert!(!result.expect("a prefix").items.is_empty()),
+            }
         }
     }
 

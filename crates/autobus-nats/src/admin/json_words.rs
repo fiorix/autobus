@@ -10,7 +10,7 @@ use std::sync::Arc;
 use autobus_core::codec::{Decode, DecodeError, Reader};
 use autobus_core::id::{ClusterId, Incarnation, ReplicaId, Slot};
 use autobus_core::ingress::{AdminError, Gap, GapKind, GapReason, PublishError, ReadError};
-use autobus_core::position::{Cursor, LogPoint};
+use autobus_core::position::{Cursor, LogPoint, Position};
 use autobus_core::registry::{ClusterView, EpochEvidence, IdHold, Mark, MemberEvidence, WriteCap};
 
 use super::*;
@@ -181,7 +181,7 @@ unknown_outcome 504 40007\n"
         ReadError::InvalidRequest => "invalid_request 400 10003\n",
         ReadError::InvalidCursor => "invalid_cursor 400 40003\n",
         ReadError::HistoryUnavailable => "history_unavailable 410 40004\n",
-        ReadError::Unavailable => "unavailable 503 10008 again\n",
+        ReadError::Unavailable | ReadError::OutOfReach { .. } => "unavailable 503 10008 again\n",
         ReadError::TooLarge { .. } => "too_large 413 40005\n",
     };
     for refused in [
@@ -189,6 +189,10 @@ unknown_outcome 504 40007\n"
         ReadError::InvalidCursor,
         ReadError::HistoryUnavailable,
         ReadError::Unavailable,
+        ReadError::OutOfReach {
+            shard: ShardId(1),
+            from: Position::new(GENERATION, Epoch::new(1).expect("valid"), at(1)).expect("valid"),
+        },
         ReadError::TooLarge { required: 1 },
     ] {
         let known = read(&refused);
