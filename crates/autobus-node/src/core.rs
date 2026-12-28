@@ -3211,6 +3211,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         {
             let lacks = |key, ranges: &[OffsetRange]| self.store.lacks(key, ranges);
             let told = process.compare.on_store(self.now, &self.view, key, &lacks);
+            if told.is_some() {
+                process.lookout.on_news();
+            }
             self.work.extend(told.map(|told| Work::Propose(vec![told])));
             let copy = process.mend.on_store(self.now, &self.view, key, &lacks);
             self.work.extend(copy.map(Work::copy));
