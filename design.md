@@ -1,6 +1,6 @@
 # Autobus design
 
-V8 prototype specification for a persistent, replicated message log. The [sequencer stop rule](#sequencer-stop-before-loss) amends the frozen v8 loss protocol. The [validation plan](#validation) distinguishes protocol simulation from storage, client and cluster testing. Defaults are starting values for measurement. Report counterexamples against this version and record proposed changes separately. See [References](#references) for source revisions and implementation constraints.
+V8 prototype specification for a persistent, replicated message log. The [sequencer stop rule](#sequencer-stop-before-loss) amends the frozen v8 loss protocol. The [validation plan](#validation) distinguishes protocol simulation from storage, client and cluster testing. Defaults are starting values for measurement. Version 1 of the daemon follows this specification, and [Not in version 1](#not-in-version-1) lists what it leaves out. Report counterexamples against this version and record proposed changes separately. See [References](#references) for source revisions and implementation constraints.
 
 ## Goals
 
@@ -96,10 +96,10 @@ Memory acknowledgements expose unflushed data to loss if every copy disappears. 
 - Decouple permanent `NodeId` (used for storage, shard assignments, epoch history and fences) from `quepaxa_replica_id` (used for consensus membership) via a registry mapping. A pre-1.0 `quepaxa` record format change, or a lost or corrupt `registry/` directory, requires rejoining consensus under a fresh `quepaxa_replica_id`. [Replica rebind](#replica-rebind) does that while the node keeps its `NodeId`, key, journal and stored partitions.
 - Each node embeds one replica. Target 1, 3 or 5 voters. Other nodes follow decided slots using `follow_interval` and can request a linearizable registry read through `read_barrier`. A majority of current voters is needed for registry progress. Effective voters at slot s are exactly the consensus members authorized to vote for s, including any change whose activation slot has arrived. Count suspicion reports only from that set. Ignore retired reporters and stale target incarnations.
 - At join, each replica receives the original `Config` for the current generation. Init or cluster recovery fixes the genesis voters, leader order and message limits.
-- Use `propose_reconfiguration` one voter at a time. Account for the 64-slot activation delay and intermediate voter sets. Keep a departing replica running through `Retired` where possible. Track pending reconfiguration in registry state and reject overlapping voter changes.
-- A reconfiguration decided at slot s activates at s + 64. Keep proposing ticks on an otherwise idle cluster and measure actual progress, including hedge activity. This is a slot distance. A partition can postpone activation indefinitely.
+- Use `propose_reconfiguration` one voter at a time. The one exception is a cluster with a single voter, which goes to three in one change. With two voters, one that is dead when the change takes effect stops the registry for good. Account for the 64-slot activation delay and intermediate voter sets. Keep a departing replica running through `Retired` where possible. Track pending reconfiguration in registry state and reject overlapping voter changes. A recorded change that is not decided yet can be called off with `CancelVoters`, for example because a node it names is lost. The leader then puts the voters in force to consensus instead, and whichever of the two is decided holds.
+- A reconfiguration decided at slot s activates at s + 64. The consensus crate fills that distance with empty slots by itself, so activation does not wait for ticks. Measure actual progress, including hedge activity. This is a slot distance. A partition can postpone activation indefinitely.
 - For dead-voter replacement, start with `3 -> 2 -> 3`. Both remaining voters must stay available through the two-member interval. Verify progress through activation with a dead old member. Also test `3 -> 4 -> 3` after catching up the replacement observer.
-- Designate the QuePaxa replica's current leader hint (with fallback on silence, since `quepaxa` rotates leaders automatically) to propose periodic `Tick`, `TrimThrough` and planned-move commands so voters do not submit redundant slots. A redundant `Tick` is harmless because apply accepts only one per base tick.
+- Designate the QuePaxa replica's current leader hint (with fallback on silence, since `quepaxa` rotates leaders automatically) to propose the periodic `Tick` so voters do not submit redundant slots. Apply of a tick also trims and starts planned moves, so neither needs a command of its own. A redundant `Tick` is harmless because apply accepts only one per base tick.
 - Prefer the voter with the fastest path to a majority first in the WAN leader order. The transport authenticates senders.
 - The crash model assumes a single live owner and continuous, non-rolled-back storage for each node identity. A node that loses its durable identity rejoins as a new node. See [Store identity and copies](#store-identity-and-copies).
 
@@ -109,15 +109,16 @@ Memory acknowledgements expose unflushed data to loss if every copy disappears. 
 |---|---|
 | cluster | id, `cluster_version`, active `recovery_generation`, ordered generation history, shard count, queue hash, payload limit, maximum dedup window and mutable placement and timing settings |
 | clock | registry time in ms and a tick sequence number, advanced by bounded `Tick` deltas |
-| nodes | `NodeId`, `quepaxa_replica_id`, key, advertised URL, zone, roles, weight, `binary_version`, `max_cluster_version`, state, boot slot, last boot and rebind operations, banned incarnations, capacity and per-voter liveness reports (heartbeat, probe, fresh dial) |
+| access | whether only admins are admitted, as after an offline recovery |
+| nodes | `NodeId`, `quepaxa_replica_id`, key, advertised URL, zone, roles, weight, `binary_version`, `max_cluster_version`, state, boot slot, last boot and rebind operations, banned incarnations, capacity, whether the current boot has compared its copies with the record, and per-voter liveness reports (heartbeat, probe, fresh dial) |
 | client keys | key, permissions (`publish`, `read`, `admin`) and state |
 | node grants | consumed `(NodeId, grant_id)` identifiers from `NodeGrant` so each local grant applies at most once |
 | tokens | id, secret hash, expiry, uses left and allowed roles |
-| admin dedup | bounded ring of recent admin `request_id` results for idempotent relay retries |
+| admin dedup | the last 128 results of `ForceEnd` and `AbandonEpoch` by admin key and `request_id`, for idempotent relay retries |
 | reconfig | pending voter reconfiguration and effective activation slot |
-| planned moves | ordered queue of move intents with independent active and stalled sets |
-| shard | epoch high-water mark per generation, current assignment, trim position, recovery boundaries, unreleased byte usage and start time, reseat backoff and retained history |
-| epoch | generation, sequencer and replica incarnations, R, dedup window, closure state, `committed_prefix`, each member's verified durable progress, range locations, repair receipts and sequencer stop evidence |
+| planned moves | the last rebalance and how far it got. Which shards have to move follows from the nodes, the settings and the open epochs, so no move is on record |
+| shard | epoch high-water mark per generation, current assignment, trim position, release checkpoints, recovery boundaries, unreleased byte usage and start time, reseat backoff and retained history |
+| epoch | generation, sequencer and replica incarnations, R, dedup window, closure state, `committed_prefix`, each member's verified durable progress, range locations, what their holders say they lack, repair receipts and sequencer stop evidence |
 
 Snapshots preserve the format and cluster versions, generation order and discontinuities, unresolved epochs, decisions, loss and trim information, banned incarnations, verified locations and outstanding dedup waits. Keep enough history to interpret old cursors after data expires. Epoch high-water marks survive pruning.
 
@@ -126,52 +127,58 @@ Snapshots preserve the format and cluster versions, generation order and discont
 | Command | Requested by | Effect |
 |---|---|---|
 | `Bootstrap` | init | create cluster settings, initial `cluster_version`, first node and first admin key |
-| `Tick` | current leader voter | advance registry time by a bounded delta since applying the base tick and expire tokens and reseat exclusions |
+| `Tick` | current leader voter | advance registry time by a bounded delta since applying the base tick, expire tokens and reseat exclusions, trim what is old enough and start planned moves |
 | `Admit` | seed | check token policy, consume a use, allocate `NodeId` and `quepaxa_replica_id`, pin the key and initial metadata |
 | `Boot` | starting process | check expected prior boot slot, record a new incarnation and supported versions and supersede its previous assignments once |
 | `Suspect`, `Unsuspect` | voter | update the set of voters that report a node unreachable in either direction |
 | `Down`, `Capacity` | node | report graceful shutdown or storage eligibility transitions (with hysteresis) |
-| `Block`, `Unblock`, `Drain`, `Undrain`, `Remove`, `SetRoles`, `NodeUpdate` | admin | update membership, placement eligibility and mutable node metadata (`URL`, `zone`, `weight`) |
+| `Block`, `Unblock`, `Drain`, `Undrain`, `Remove`, `UpdateNode` | admin | update membership, placement eligibility and mutable node metadata (`URL`, `zone`, `weight`, `roles`) |
+| `Promote`, `Demote`, `CancelVoters` | admin | record a change of the voters or call off one that is not decided yet |
 | `Reseat` | current sequencer | request a new epoch, naming timed-out members, commit progress, available durability reports and unreleased byte usage |
 | `Fenced` | recovery coordinator | record a durable refusal of further writes by an original replica |
 | `StopSequencer` | recovery coordinator or admin | record proof that the superseded sequencer can no longer advance commit for this epoch |
 | `Decided` | recovery coordinator | fix the end, commit evidence, per-member durable evidence, sources, retained byte size and any loss boundary |
 | `AdvanceProven` | recovery coordinator | merge additional commit and durability reports independently for the same decision |
 | `Recovered` | recovery coordinator | validate required copy counts and publish the verified locations and gaps |
+| `Repaired` | recovery coordinator or holder | add verified copies of an epoch whose end is fixed to its locations, before or after its recovery |
+| `Compared` | storage node | say what the node lacks of what is on record for it, as a whole answer for each epoch that replaces its last one |
 | `SealClean` | recovery coordinator | complete a clean handoff at the lowest of all R verified clean tails, preserving commit evidence for ID reconstruction |
 | `ForceEnd` | admin | explicitly abandon unrecoverable data under a verified fence |
 | `AbandonEpoch` | admin | break-glass abandonment of an unfencable dead epoch, permanently banning its incarnations |
-| `TrimThrough` | current leader voter | advance the trim position from evidence of release and elapsed registry time, then prune eligible history |
+| `Released` | sequencer of an open epoch | note how far the epoch is committed as a [release checkpoint](#release-checkpoints) of the shard. A later tick that finds it old enough moves the trim position there and prunes eligible history |
 | `UpgradeFinalize` | admin | advance `cluster_version` after verifying every non-removed, non-blocked node, up or down, advertises `max_cluster_version >= target` |
 | `Rebind` | seed for an active observer | conditionally replace the expected consensus replica ID and retain the store and `NodeId` |
 | `NodeGrant` | voter node, from `local add-admin-key` | add an admin key at most once per unique `grant_id` on the authority of an active voter's node key and record the granting `NodeId` |
-| `TokenCreate`, `TokenRevoke`, `KeyAdd`, `KeyRevoke`, `SetConfig`, `Rebalance` | admin or leader (trickle) | manage credentials, bounded configuration and paced placement changes |
+| `AdmitClients` | admin | let clients without admin permission in again after an offline recovery |
+| `TokenCreate`, `RevokeToken`, `SetKey`, `SetConfig`, `Rebalance` | admin | manage credentials, bounded configuration and paced placement changes. `SetKey` states all permissions of a key, and none revokes it |
 
 - Apply is deterministic. A `Tick` carries the latest applied tick's `base_seq` and the proposer's whole elapsed monotonic milliseconds since local application of that base. After a restart without that instant, measure from catch-up. Reject zero or negative deltas and stale bases. Cap a positive delta at `max_tick_delta_ms`. A base can advance once. Each subsequent interval starts only after its predecessor is applied, so time can lag during outages and cannot run ahead beyond monotonic clock drift. [Retention and capacity](#retention-and-capacity) defines which ticks can start an expiry interval.
 - The preferred proposer waits `tick_interval` after applying each accepted base. Another effective voter can propose from the same base after two intervals without progress. Check elapsed time locally on a monotonic clock. At 1 s plus 50 ms for commit and apply, ticks advance at about 95.24% of elapsed time. A 72 h retention interval then takes about 75.6 h before sampling and partition overhead. Export this ratio and size disks against measured lag.
 - Only voters propose. Other nodes relay requests over control links.
 - Apply computes assignment changes when eligibility changes. One failure report can supersede many assignments. Superseding an epoch starts closure. It cannot prove that the old sequencer has stopped.
-- Check the expected generation, epoch, incarnation and state for every transition where applicable. Reject stale or conflicting transitions. Non-idempotent admin operations such as `TokenCreate` and `Rebalance` carry a client-generated `request_id`. Return the cached result on relay retries while it remains in the bounded dedup ring. Batch independent transitions within the registry message limit.
+- Check the expected generation, epoch, incarnation and state for every transition where applicable. Reject stale or conflicting transitions. An admin command names the last change of its node, key, settings, voters or rebalance that the admin saw, and is refused if another came in between. `TokenCreate` is idempotent by token ID. `ForceEnd` and `AbandonEpoch` carry a client-generated `request_id`. Return the cached result on relay retries while it remains in the bounded dedup ring, and refuse other content under the same ID. Batch independent transitions within the registry message limit.
 - The registry checks reported evidence against the recorded assignment, state and range. Authenticated nodes are trusted to report completed storage operations accurately. Apply never contacts a replica.
 
 ### Deterministic apply
 
 - Apply is a pure function of the prior registry, slot, effective consensus configuration and ordered input. Supply external observations as command fields. Never branch on local time, reachability, leader hints, map iteration order or floating-point results. Process multiple affected shards in ascending numeric order and candidates in ascending `NodeId` order before scoring.
 - Use fixed-width unsigned arithmetic with checked overflow except where the specified hash wraps. Canonical encoding uses little-endian integers, single-byte enum tags in schema order, booleans 0 or 1, raw fixed-width IDs and u32 byte or element counts for variable data. Preserve log and queue order. Sort map and set entries by typed key, lexicographically for tuples and byte strings. Reject duplicate keys. Serialize the schema version and all replicated fields in schema order. Exclude local timers, metrics, caches, pending IO and consensus internals.
-- Every 1,024 applied slots compute SHA-256 of the canonical registry snapshot including generation, through-slot, effective configuration and pending operations. Retain the last four digests and advertise them on control heartbeats. Compare only identical generation, slot and schema. A mismatch stops local serving and proposals, preserves both observations and raises an operator alert. Missing overlap calls for catch-up. Check cross-platform golden snapshots and placements before upgrades.
+- Every 1,024 applied slots compute SHA-256 of the canonical registry snapshot including generation, through-slot, effective configuration and pending operations. Retain the last four digests and advertise them on control heartbeats. Compare only identical generation, slot and schema. A mismatch preserves both observations and raises an operator alert. A node stops serving and proposing once more than half of the effective voters hold a digest for one slot that differs from its own, or at any mismatch with a voter if there are at most two voters. Otherwise it keeps serving, since a single voter with damaged state would stop every node that talks to it. Missing overlap calls for catch-up. Check cross-platform golden snapshots and placements before upgrades.
 - Compact the registry after 10,000 applied slots or 64 MiB of WAL since the last snapshot, whichever comes first. This is local maintenance. Pair application state and consensus state at the same slot. Sync and install the snapshot before retiring covered log entries.
 
 ### Liveness and placement
 
 - Each node heartbeats every voter over a node-dialed link. Each voter probes active and draining nodes over voter-dialed links. Independently open a new TLS session and handshake every `fresh_dial_interval`. Suspect after missing heartbeats or failed probes for `node_timeout`, or two consecutive failed fresh dials. On suspicion redial immediately and retry every second with jitter. Clear only after all three paths succeed for the same incarnation. Accept only the latest sequenced report per reporter and target incarnation. Require a majority of effective voters to mark a node down.
+- Two failed fresh dials in a row count against a node only if the same voter began a dial between them that somebody answered. A voter that lacks this proof looks for it with one more dial per second. The second dial to a node comes a twentieth of `fresh_dial_interval` after the first, at most 3 s, so that one short disturbance does not fail both.
+- Fresh dials stop counting altogether once more than half of the other nodes whose persistent links live have failed twice in a row. The voter then takes back what it reported for that reason alone and warns the operator. They count again only after it reached at least half of those nodes for a whole `fresh_dial_interval`, and then for each node only after one more failed dial. The fault is then the voter's own, or one that many share, such as certificates that expire one after the other. A node whose own certificate has expired still reaches the others, so its word would take down all but the last. Whether the two persistent paths work counts as before.
 - A sequencer missing a storage reply for `store_timeout` (explicit `behind` and `busy` replies do not count until `lag_reply_budget` is spent) proposes `Reseat` carrying its latest `committed` offset and the timed-out replica set. Timeouts trigger action but provide no fencing evidence.
-- If a sequencer proposes `Reseat` excluding two or more replicas at once, or triggers consecutive reseats on a shard within `reseat_cooldown`, placement moves the sequencer off that node immediately. Record a soft per-shard exclusion (`reseat_cooldown`, expired by `Tick`) for reseated replicas and cap reseat frequency per shard. If applying exclusions would leave fewer than R eligible storage nodes, ignore exclusions (preferring non-excluded nodes first, then oldest-excluded).
+- If a sequencer proposes `Reseat` excluding two or more replicas at once, or triggers consecutive reseats on a shard within `reseat_cooldown`, placement moves the sequencer off that node immediately. Record a soft per-shard exclusion (`reseat_cooldown`, expired by `Tick`) for reseated replicas. A shard has at most two reseats per `reseat_cooldown`, the second of which moves the sequencer, and later ones wait. If applying exclusions would leave fewer than R eligible storage nodes, ignore exclusions (preferring non-excluded nodes first, then oldest-excluded).
 - Eligible storage nodes are active, up, assigned storage, have free capacity and weight 1 through 64. Zero weight excludes a node. Keep eligible existing members except on a move explicitly recomputing placement. For each vacant seat prefer unused zones, then the highest rendezvous score, then the lowest numeric `NodeId`. Choose distinct nodes.
 - Score a candidate by the maximum unsigned XXH64 (seed 0) over tickets `0 .. weight`, upper bound excluded. Each input is exactly 16 bytes, shard u32, NodeId u64 and ticket u32, all little-endian with no padding. An extra ticket gives weight without logarithms or platform-dependent rounding. Default weight is 1. For sequencers use the same ranking among eligible sequencers preferring selected storage members. For takeover use the group order below, then descending XXH64 of shard u32, generation bytes, epoch u32 and node u64, then ascending NodeId.
 - Spread initial assignments and pace later moves to avoid concentrating load.
-  - On cold start when shards have no current assignment, wait for `placement_holddown` (default 30 s, cleared early once all registered active storage nodes have booted) before placing unassigned shards so the first R nodes to boot do not absorb the entire cluster.
-  - Run a rate-limited background trickle rebalance (`trickle_rebalance_rate`, default 1 shard/minute, driven by the leader voter only when no recoveries are stalled and cluster capacity is healthy) that gradually moves off-target shards back toward weighted rendezvous placement after node blips or additions. Operators can tune or set it to `0` via `config set`.
-  - Order planned moves by request slot and shard. Coalesce reasons per shard, validate eligibility again on dequeue and never start two moves for one shard. `max_planned_moves` bounds active handoffs. Zero pauses starts while continuing recovery. Failure-driven changes bypass this queue.
+  - On cold start when shards have no current assignment, wait for `placement_holddown` (default 30 s, cleared early once all registered active storage nodes have booted) before placing unassigned shards so the first R nodes to boot do not absorb the entire cluster. A shard goes back at once, without this wait, when every node of its last epoch is up again and may have its seat, which puts no more on any of them than they had. A node that timed out on the shard does not count as back while the same process runs.
+  - Run a rate-limited background trickle rebalance (`trickle_rebalance_rate`, default 1 shard/minute, driven by the leader voter only when no recoveries are stalled and cluster capacity is healthy) that gradually moves off-target shards back toward weighted rendezvous placement after node blips or additions. Operators can tune or set it to `0` via `config set`. For an hour after a reseat gave up on a node, that node gets a seat that it does not have only if too few other nodes can take it. This holds for the trickle and for every replacement, but not for an explicit rebalance. It ends early if the process of the node was about to stop when the reseat gave up on it, with its next start.
+  - Keep no queue of planned moves. Each tick finds the shards whose open epoch has a seat that has to move, or another number of members than new epochs have, and starts as many as may start, in shard order. A rebalance comes after those and the trickle last. `max_planned_moves` bounds active handoffs. Zero pauses starts while continuing recovery. Failure-driven changes bypass this limit.
   - After 60 s of registry time without a recovery transition, move a blocked handoff to a separate stalled set if capacity remains. Default `max_stalled_moves` is 8. The active slot becomes available to the next runnable shard. Stalled handoffs keep recovering in that set until completion and never reset write limits. When both sets are full, stop new starts and alert. Decreasing a limit never cancels a handoff.
 - Choose an active, up sequencer with the sequencer role, preferably a storage member. Without a sequencer or R distinct storage nodes the shard has no writable successor. Recovery can still run.
 - With R = 3 and three storage nodes, one failed node stops new writes. Four eligible storage nodes provide room to replace one failed member. Voter availability, fencing and recovering old data are separate requirements.
@@ -188,7 +195,7 @@ Snapshots preserve the format and cluster versions, generation order and discont
 
 ### Join
 
-1. An admin CLI generates a random secret locally, computes its hash and proposes `TokenCreate` with `<token id>`, secret hash, expiry, use count, allowed roles and `request_id`. The plaintext token `<cluster id>.<token id>.<secret>` is printed once locally and never enters the registry log. Retrying `TokenCreate` with the same `request_id` is idempotent while its result is cached.
+1. An admin CLI generates a random secret locally, computes its hash and proposes `TokenCreate` with `<token id>`, secret hash, expiry, use count and allowed roles. The plaintext token `<cluster id>.<token id>.<secret>` is printed once locally and never enters the registry log. Retrying `TokenCreate` with the same fields changes nothing for as long as the token exists.
 2. The new node starts with the seed URL, token and advertised URL. It generates and persists its key and checks the seed's cluster id against the token.
 3. It opens a join link to the seed and sends the token, public key, URL, zone and requested roles, with proof of key ownership.
 4. If the seed does not recognize the token locally, it performs a registry catch-up (`read_barrier`) before rejecting so an immediate join after token creation does not race `follow_interval`. The seed checks the secret against the hash and dials the advertised URL back to confirm the same key answers there.
@@ -203,7 +210,7 @@ Any active node can be a seed. Admission is idempotent per public key. An interr
 A node whose `registry/` directory is unusable (a `quepaxa` record format change, corruption or loss) keeps its `NodeId`, key, `meta.journal` and stored partitions and rejoins consensus under a new replica id.
 
 1. Only observers can rebind. Demote a voter first, wait for the membership change to take effect and stop the node.
-2. Run `autobus local rebind-registry --seed URL`. It moves the old `registry/` aside and opens a join link to the seed, authenticated by the pinned node key. No token is needed.
+2. Run `autobus local rebind-registry --seed URL`. It opens a join link to the seed, authenticated by the pinned node key, and puts the new registry into a directory of its own beside the old one. `node.json` names the directory in use, so the rename of that file is the one step that changes the node over. The old directory stays until an operator removes it. No token is needed.
 3. Persist one operation ID and expected old replica ID in the local store before sending `Rebind`. Reuse both across retries, including after a crash. Apply requires the expected generation and an active observer with that prior ID. Allocate once, permanently retire the old ID and retain the result with the operation ID. Return the same result for an exact replay, even via another voter. Reject mismatches or superseded requests.
 4. The seed returns the new replica id, the original QuePaxa `Config` and a registry snapshot. The node persists them.
 5. The next `run` starts an observer from the snapshot and requests `Boot` as on any start.
@@ -213,10 +220,11 @@ Rebind requires the original, continuous store, its key, journal and checkpoints
 ### Store identity and copies
 
 - Lock the data and metadata directories locally. Matching store IDs establish the pairing. Neither a lock nor an ID distinguishes a byte-for-byte copy on another host.
-- A voter probes the registered URL before proposing `Boot`. A live original causes refusal. A timeout, a different route or a booting process gives no proof that the original is dead. Probes are diagnostics outside registry apply. A new boot slot cannot fence an isolated process.
-- Generate a fresh nonce per process start. Retry the identical `Boot(generation, NodeId, expected_previous_slot, nonce, versions)` across voters. Apply checks the expected prior slot, membership and version compatibility. Return the original result on an exact replay of the current boot. Reject stale expectations, conflicting nonce reuse and delayed older requests. A process restart always uses a new nonce and catches up first. Never resume a prior incarnation.
+- A voter probes the registered URL before proposing `Boot`. A live original causes refusal. Every node asks at its own registered URL as well, before it listens or talks to anybody, and ends if another process answers with its key. A timeout, a different route or a booting process gives no proof that the original is dead. Probes are diagnostics outside registry apply. A new boot slot cannot fence an isolated process.
+- Generate a fresh nonce per process start. Retry the identical `Boot(generation, NodeId, expected_previous_slot, nonce, versions)` across voters. Apply checks the expected prior slot, membership and version compatibility. Return the original result on an exact replay of the current boot. The expected prior slot is that of the last boot that the store began. Reject stale expectations, conflicting nonce reuse and delayed older requests, and name the boot on record and its nonce. A process restart always uses a new nonce and catches up first. Never resume a prior incarnation.
+- A process writes its nonce and the last boot of its store into the metadata directory before it requests `Boot`. It may expect the boot on record instead if that directory has the nonce of it beside the last boot that the store has. An earlier process then ended before its store began the boot. Otherwise another process has run under this identity since, and the node refuses to start. Remove the nonces once the store has begun a boot, before the node answers or serves anybody.
 - Normal restarts reuse the same exclusive store. Moving the original intact store between hosts requires out-of-band fencing of the old host and exclusive access to both devices before starting peers or voting. If ownership is uncertain, stop. A duplicate identity running across a partition is outside the supported fault model.
-- Never boot a clone or restored backup under its copied identity. Provision a new node with a fresh key, store, `NodeId` and consensus replica ID. A backup cannot vote, produce a fence, attest to a clean tail or supply a repair receipt for the original. Use the normal recovery or explicit loss procedure for the original assignment.
+- Never boot a clone or restored backup under its copied identity. A copy from before the last boot of the original is refused when it starts. One that starts first cannot be told from the original. Never resume a snapshot of a machine that includes the memory of a running node. It goes on as the same process, and nothing on it can tell. Provision a new node with a fresh key, store, `NodeId` and consensus replica ID. A backup cannot vote, produce a fence, attest to a clean tail or supply a repair receipt for the original. Use the normal recovery or explicit loss procedure for the original assignment.
 
 ### Peer handshake
 
@@ -230,13 +238,14 @@ Within a generation a later `Boot` supersedes the prior slot. A process that app
 
 ### Block, update and remove
 
-- On applying `Block` a node closes links to the blocked peer, refuses new ones and stops advertising it. Placement supersedes affected assignments. Historical locations remain recorded. Blocking cannot retract stored data or stand in for a durable fence.
+- On applying `Block` a node closes links to the blocked peer, refuses new ones and stops advertising it. Placement supersedes affected assignments. Historical locations remain recorded. Blocking cannot retract stored data or stand in for a durable fence. The voters close the links of a blocked node before it can learn of the block from the registry. A node that is refused as blocked therefore asks for a new proof of contact at once, and its last proof counts for at most 500 ms more. A node that is refused only by a peer that is behind gets its proof and goes on.
 - A voter must also leave the voter set through reconfiguration. Account for the current majority before cutting links. Replacement restores fault tolerance once the change takes effect.
-- `NodeUpdate` updates a node's `URL`, `zone` or `weight` in the registry without requiring a drain and rejoin. Any `URL` change must be verified by dial-back from the handling voter/seed confirming the same `NodeId` and key answer at the new URL before committing. Peers redial the updated URL on apply. Placement applies new weights or zones on subsequent epoch changes or rebalance.
+- `UpdateNode` updates a node's `URL`, `zone`, `weight` or `roles` in the registry without requiring a drain and rejoin. Any `URL` change must be verified by dial-back from the handling voter/seed confirming the same `NodeId` and key answer at the new URL before committing. Peers redial the updated URL on apply. Placement applies new weights or zones on subsequent epoch changes or rebalance.
 - A banned key stays banned until `Unblock`. A new join token cannot readmit it. Incarnations banned by `AbandonEpoch` stay rejected permanently.
-- `Drain` prevents new assignments and starts paced moves. Serve existing assignments until superseded and keep serving peer recovery and historical reads. `Undrain` restores active status, removes only queued drain reasons and rechecks eligibility. It never reverses an applied epoch, cancels an in-flight move or unblocks a banned node. `Remove` waits for retirement from voting and expiry or replacement of required data and recovery references.
-- `Drain`, `Block`, `Demote`, `Remove`, `SetRoles` and `NodeUpdate` (weight = 0 or zone collapse) run preflight checks in the registry. Reject actions that would drop eligible storage nodes below R or drop live voters below majority unless `--force` is explicitly provided. Never overlap a pending voter reconfiguration, even with `--force`. Warn (and require `--force` on `Block`/`Remove`) when the target node holds the sole surviving durable copy of any retained shard range.
-- `KeyRevoke` always refuses to revoke the last active admin key, even with `--force`. If every admin key file is lost, an operator on a stopped voter runs `autobus local add-admin-key`. The tool stores a grant with a unique `grant_id`, signed by the node key, in the metadata directory. On its next start the voter proposes `NodeGrant`. Apply requires an active voter at that slot, rejects any already-consumed `(NodeId, grant_id)`, records the granting `NodeId` and `grant_id` with the new admin key, and the voter unlinks the local grant file on apply so a crash or restart can never re-add a key revoked later.
+- `Drain` prevents new assignments and starts paced moves. Serve existing assignments until superseded and keep serving peer recovery and historical reads. `Undrain` restores active status, removes only queued drain reasons and rechecks eligibility. It never reverses an applied epoch, cancels an in-flight move or unblocks a banned node. A drain copies nothing to other nodes, so a drained node keeps running until its records expire.
+- `Remove` requires that the node is drained or blocked, is no voter and is named by no epoch that is open or not recovered. It refuses while the node holds records that are still retained, and says for how many shards and for how long. `--force` passes over that when other nodes that are up have the same records. A copy counts as surely there only on a node that is up and has compared its store with the record since its last start. A removed node is told so in the refusal of its next handshake, signed by the voter, and stops.
+- `Drain`, `Block`, `Demote`, `Remove` and `UpdateNode` (weight = 0, changed roles or zone collapse) run preflight checks in the registry. Reject actions that would drop eligible storage nodes below R unless `--force` is explicitly provided. Never drop live voters below a majority and never overlap a pending voter reconfiguration, even with `--force`. Require `--force` on `Block` when no other node that is up has a copy of a retained shard range, because a block can be undone. Never take the last such copy with `Remove`, even with `--force`. An operator who gives those records up declares them lost with `ForceEnd` first.
+- Never revoke the last active admin key, even with `--force`. A key that loses its admin permission takes all join tokens that it made with it. If every admin key file is lost, an operator on a stopped voter runs `autobus local add-admin-key`. The tool stores a grant with a unique `grant_id`, signed by the node key, in the metadata directory. On its next start the voter proposes `NodeGrant`. Apply requires an active voter at that slot, rejects any already-consumed `(NodeId, grant_id)` and any key that was changed after the grant was written, records the granting `NodeId` and `grant_id` with the new admin key, and the voter unlinks the local grant file on apply so a crash or restart can never re-add a key revoked later.
 - Key revocation closes client connections as nodes apply the change. Heartbeats advertise the latest registry slot. `follow_interval` is a polling interval. Partitions and backlog can delay enforcement.
 
 ## Transport
@@ -273,7 +282,7 @@ Each node dials the peers it needs in a full mesh. Requests travel over links it
 | data | forwarded publishes, `STORE`, `STORED`, `behind`/`busy` lag replies, commit and durability reports |
 | bulk | read streams, tail repair, ID rebuild reads, QuePaxa bulk frames and snapshots |
 
-- Peer messages are binary WebSocket messages up to 1 MiB. Chunk larger transfers and bound reassembly. Run keepalives more frequently than the shortest idle timeout on the path.
+- Peer messages are binary WebSocket messages up to 1 MiB. Chunk larger transfers and bound reassembly. Consensus messages are never chunked. Init fixes the consensus limits so that each fits, which bounds one registry entry at 523,264 bytes. Run keepalives more frequently than the shortest idle timeout on the path.
 - Redial dropped links with backoff and jitter. Resume replication only after checking the epoch, both incarnations, fence state and contiguous tail.
 - Bound each send queue in bytes. Use credits for bulk transfers. Reserve bulk capacity for recovery and registry snapshots. Client backfill yields first. The connections still share the proxy, processor and network.
 
@@ -295,7 +304,7 @@ node1.example.com {
 - Prefer local-zone replicas for reads. Spread storage and voters over failure domains. Timeouts are cluster settings.
 - Ordering, fencing and recovery use positions and registry decisions. Retention uses registry time. Record timestamps come from local wall clocks. Use local monotonic elapsed time for durations and restart a wait conservatively when elapsed time is unknown.
 - Keep rolling upgrades compatible across successive versions.
-  1. Upgrade observer/storage binaries one at a time using graceful shutdown, then upgrade voters one at a time while preserving majority. Upgraded binaries advertise `binary_version` and `max_cluster_version` in `Boot` and heartbeats, but continue emitting only commands and formats valid for the active `cluster_version`.
+  1. Upgrade observer/storage binaries one at a time using graceful shutdown, then upgrade voters one at a time while preserving majority. Upgraded binaries advertise `binary_version` and `max_cluster_version` in `Boot` and heartbeats, but continue emitting only commands and formats valid for the active `cluster_version`. That covers every file and every message, not only the registry and the store: `node.json`, `rebind.json`, `recovery.json`, `starts`, the grants and what operators carry between nodes. Each of them names its format before anything else, and a binary that finds a format it does not know says so and changes nothing. What goes over a link follows the version that both ends agreed for that link, so a changed message needs its old and its new form side by side for as long as both versions can meet. A type that is in a message, in the registry and in the store at once counts up the numbers of all three when it changes.
   2. Once every non-removed, non-blocked node, up or down, advertises `max_cluster_version >= target`, an admin runs `autobus cluster upgrade-finalize` (`UpgradeFinalize`) to activate new registry commands and on-disk features cluster-wide. Blocked nodes are excluded because peer handshakes already refuse them and they cannot rejoin without `Unblock` and a compatible binary; block or remove a permanently dead node first if it will not return before retention expires. Maintain N and N+1 compatibility across wire protocol, journal, partition and snapshot formats.
   3. A binary that meets a registry entry, snapshot or `cluster_version` newer than it supports stops applying and exits with an error naming the version it needs. It never skips an entry. A voter does not propose `Boot` for a binary whose `max_cluster_version` is below the active `cluster_version`.
 - Pin the QuePaxa crate version per cluster. Mixed-version rolling upgrades require demonstrated wire, snapshot and persisted-state compatibility, or compatible wire and snapshot formats with one-at-a-time observer rebinds after demotion. If the [compatibility spike](#risks-and-pre-implementation-verifications) fails, there is no supported in-place crate upgrade. Keep the pinned crate until an explicit migration is tested. Disaster recovery is not an upgrade tool.
@@ -304,7 +313,7 @@ node1.example.com {
 
 ### Queues and shards
 
-- A queue name is a literal NATS subject without wildcards (`*`, `>`), whitespace, empty tokens or control characters, bounded to a fixed maximum byte length. Reserve names starting with `$` or `_INBOX.`.
+- A queue name is a literal NATS subject without wildcards (`*`, `>`), whitespace, empty tokens or control characters, of printable ASCII, at most 255 bytes. Reserve names starting with `$` or `_INBOX.` and the name `_INBOX`.
 - Compute `XXH64(name, seed = 0) mod shard_count` over the subject bytes. Hash and shard count are fixed at init.
 - A queue exists while its shard holds retained records for it. No per-queue registry entry or unbounded per-queue RAM directory is needed.
 - Queues on a shard share a sequencer, replica set and failure behavior. One hot queue is bounded by one sequencer and R storage nodes.
@@ -357,16 +366,16 @@ Consider A fenced at 100 while B can still hear the previous sequencer. If the s
 
 1. Send `SEAL(shard, epoch, required_registry_slot)` to the original storage members. If a member's applied slot is behind `required_registry_slot`, it triggers immediate registry catch-up and answers `behind(current_slot)` so the coordinator retries without mistaking lag for unavailability. Once caught up, the member checks the superseding registry decision, serializes the operation with stores, closes admission, syncs a `Fence` in its journal and returns a fence receipt. Even a member that never received a record (or restarted into a newer incarnation) must persist this refusal.
 2. Flush the accepted tail and report exact durable ranges, retained bytes, the highest commit evidence and clean or dirty status separately. Sync `Sealed` before claiming a clean tail. Require verified coverage of the retained prefix and continuity of the original store. An interrupted `Open`, missing evidence of the tail or a failed seal flush leaves it dirty. A fence receipt proves refusal of new stores only.
-3. If all R original members report clean, propose `SealClean` with all receipts, the lowest tail, its retained byte size and independent commit evidence. Every offset through that minimum is durable on all R. Hide and exclude any excess from reads and ID reconstruction. The epoch goes directly to `Recovered`. Preserve the difference between the last proven commit and the chosen end for [deduplication](#deduplication).
+3. If all R original members report clean and the lowest tail is the end that [the rule below](#decide-the-end) gives, propose `SealClean` with all receipts, the lowest tail, its retained byte size and independent commit evidence. Every offset through that minimum is durable on all R. Hide and exclude any excess from reads and ID reconstruction. The epoch goes directly to `Recovered`. Preserve the difference between the last proven commit and the chosen end for [deduplication](#deduplication).
 4. Wait at most `seal_clean_wait` after the first receipt to collect all clean answers before proposing `Fenced`. Skip that wait if any reply is dirty or a member is down by suspicion. A graceful `Down` can still answer during shutdown. Registry commit latency is additional. `SealClean` remains valid from `Fenced` until `Decided` wins. Repeated requests return persisted evidence.
 
 An isolated sequencer can still finish writes accepted by all members before the first fence. Delayed storage replies can advance commit until the sequencer stops. A [lossy handoff](#sequencer-stop-before-loss) must account for this even when the end is already fixed. Neither suspicion nor elapsed time authorizes cutover. With no fence, ordinary handoff waits. With a fence and no end, new stores still wait.
 
 ### Decide the end
 
-- A clean answer covers every record accepted by all R in the retained range. The first such answer can supply the end. All copies come from one sequencer incarnation, so overlapping records agree. The clean tail may extend beyond the last successful publish.
+- A clean answer of the process that was the member covers every record accepted by all R in the retained range. The first such answer can supply the end, and of several the lowest does. A process that its node started later answers for what is on the disk, and that can be a copy from before the last records. Of such answers it takes two, or one if the epoch had no other member, and the lowest but one supplies the end. One that ends below what is proven committed, or durable on that member, is known to be such a copy and does not count at all. Of two reports of one process the dirty one stays. All copies come from one sequencer incarnation, so overlapping records agree. The clean tail may extend beyond the last successful publish.
 - The first valid `Decided` fixes `decided_end`, exact source ranges, retained bytes and any loss. Hide any longer local tail. Preserve selected records through that end even if their publishers timed out. The last commit notification may have been lost.
-- Record `committed_prefix` from the highest valid sequencer commit report for this assignment, supplied by `Reseat` or an original member. Cap it at the chosen end. This proves in-memory acceptance on all R. A local tail alone cannot advance it.
+- Record `committed_prefix` from the highest valid sequencer commit report for this assignment, supplied by `Reseat` or an original member. A clean tail that the member's own process reports below a proven commit is a contradiction. Reject the command and leave the epoch to an operator instead of capping the commit. This proves in-memory acceptance on all R. A local tail alone cannot advance it.
 - For each original member i, record `d[i]`, its last verified contiguous durable offset for this assignment, capped at the end. Use a sealed report or a previously recorded sync receipt. A missing member contributes its last proven offset, never the sequencer's commit pointer. Without evidence use the trim floor for that epoch, or zero. Apply the same floor to commit progress.
 - Define `durable_prefix = min(d[i])` over the original R members. Above the trim floor this proves historical sync on every member through that offset. Availability today is tracked separately. If corruption or loss invalidates a current location, withdraw it from the read plan.
 - `AdvanceProven` can merge later valid reports before `Recovered`. A commit report advances only `committed_prefix`. Only sync evidence for the named member advances `d[i]`. Keep the end immutable and recompute both the repair range and the required receipts on apply.
@@ -378,8 +387,8 @@ Define `repair_from = min(committed_prefix, durable_prefix)`. Require R verified
 1. Pin and verify the sources for each required range. Use position, continuity and chunk checksums. Reuse verified matching stretches, including those already synced on clean members.
 2. Restore short members or use eligible spares if a member is unavailable. A replacement can hold just the repaired stretch. Preserve original positions and bind every repair to its decision. Repair cannot reopen the epoch for `STORE`.
 3. Each target syncs the data, required metadata and a completion record naming the decision, range and store. Obtain receipts from distinct verified stores for the required range. Revalidate earlier seal reports against the selected decision and the reachable store before counting the matching bytes. A missing member's earlier report can establish historical progress but cannot stand in for a current repair receipt. Resume interrupted transfers from verified ranges.
-4. Registry apply checks coverage per disjoint range against the original epoch's R. Wait if there are too few targets, even when the successor uses a lower R. An empty repair range needs no transfer. Record only verified locations, including any surviving copies of earlier history. Restoring redundancy of previously committed and fully synced history remains deferred.
-5. Apply `Recovered` before crossing the boundary. Until then serve at most the known committed prefix of the old epoch and withhold later epochs. Release the repaired log in order, including gaps. Rebuild IDs before admitting ID-bearing writes.
+4. Registry apply checks coverage per disjoint range against the original epoch's R. Wait if there are too few targets, even when the successor uses a lower R. After a disaster fewer nodes can be left than an old epoch had members. Its shard then stops accepting records at the [write limits](#write-limits-during-recovery) until enough nodes have joined. An empty repair range needs no transfer. Record only verified locations, including any surviving copies of earlier history. Restoring redundancy of previously committed and fully synced history remains deferred.
+5. Apply `Recovered` before crossing the boundary. Until then serve at most the known committed prefix of the old epoch and withhold later epochs. Release the repaired log in order, including gaps. Rebuild IDs before admitting ID-bearing writes. A verified copy that turns up later joins the locations with `Repaired`.
 
 If A reports a clean tail and commit of 100 and B and C last proved durable through 50, offsets 51 through 100 need three durable copies. The same rule holds whether B and C report dirty at 50 or stay silent. With no reports for B and C the repair range starts at the trim floor. Losing progress reports can cost an entire retained epoch of verification or copying.
 
@@ -407,7 +416,7 @@ A storage fence prevents new write-all operations. An old sequencer can still re
 
 ### Loss, forced recovery and break-glass abandonment
 
-- With no clean reply and some original members missing, wait. When all R answer dirty, choose the longest verified durable prefix and mark the unknown remainder as possible loss. Apply the normal repair rule to every retained range.
+- Without the clean replies that this takes and with some original members missing, wait. When all R answer without them, join their verified copies. The end is the last offset that any of them holds, what none of them holds below it is a bounded loss, and the unknown remainder after it is marked as possible loss. Apply the normal repair rule to every retained range.
 - A loss gap covers the unknown remainder through the epoch boundary, even when the exact number of lost records is unknowable. A reader already beyond the surviving tail still receives the boundary gap. Empty queues can receive conservative shard-wide gaps.
 - `ForceEnd` is a destructive admin operation. Require an applied fence, the exact shard, generation, epoch, expected recovery state and explicit acceptance of loss. With missing members it can select a verified surviving prefix and declare the remainder lost. Without a fence it fails. For multiple losses the CLI can generate a bounded plan scoped to a destroyed node incarnation. Include only unresolved epochs naming that member, with a fence and no ordinary path to completion. List generation, shard, epoch, expected decision version, surviving ranges and proposed loss per entry. Require review of this fixed list and explicit acceptance. Send one conditional `ForceEnd` per entry, skip changed or recovered items and report individual outcomes. Retries cannot expand the list or imply `AbandonEpoch`.
 - If the last source disappears after `Decided`, keep the decided end. An explicit `ForceEnd` can mark only the reviewed unavailable ranges as lost within that decision. Preserve the operator identity, evidence and loss range. Complete normal recovery for what remains. A late copy cannot fill a declared gap.
@@ -419,13 +428,13 @@ A storage fence prevents new write-all operations. An old sequencer can still re
 Use `(queue, Nats-Msg-Id)` as the key. A sequencer reserves an entry before assigning an offset. A repeat joins the pending request or returns the original position with `duplicate: true`. Never reuse a pending ID while its outcome is unknown.
 
 - Measure a minimum window from commit on the sequencer's monotonic clock. An in-flight record first accepted by recovery starts its window at `Recovered` or `SealClean`. Preserve its original epoch's window. Conservative expiry can suppress retries longer than the configured window.
-- Keep active and pending IDs in bounded RAM and include a compact ID summary in every flush block. A summary locates candidates. Validate its coverage against verified data before using it. The block's flush timestamp says nothing about when the record became committed.
-- During handoff hold ID-bearing publishes until all predecessors are recovered. Rebuild from retained summaries, verified repair ranges and any live buffers. Exclude records above the canonical end, below or at the trim position or inside a loss range, but never discard surviving IDs reconstructed from healthy ranges in other epochs just because one epoch had a loss. Keep the latest surviving position per key.
+- Keep active and pending IDs in bounded RAM. The store writes no list of them beside the records. After a takeover they come from the verified records of the window, since only a record proves that its ID was used. The block's flush timestamp says nothing about when the record became committed.
+- During handoff hold ID-bearing publishes until all predecessors are recovered. Rebuild from retained records, verified repair ranges and any live buffers. Exclude records above the canonical end, below or at the trim position or inside a loss range, but never discard surviving IDs reconstructed from healthy ranges in other epochs just because one epoch had a loss. Keep the latest surviving position per key.
 - On recovery, inspect the entire previously uncertain suffix through the selected end, even on `SealClean` and even when its blocks are older than the window. For later handoffs and entries in the committed prefix, skip an ID only with positive evidence that the window elapsed after commit. A [release checkpoint](#release-checkpoints) old enough for the applicable window suffices. Aged blocks without expiry evidence still require examination.
 - Restart included entries' timers conservatively. If coverage is incomplete, rebuilding exceeds budget or any predecessor epoch in the unresolved chain had a loss making history uncertain, withhold ID-bearing publishes for a full applicable window from the later of full predecessor recovery (when all predecessors of the active epoch are `Recovered` and the shard becomes ID-rebuild eligible) and any later post-recovery loss declaration. After `AbandonEpoch` apply the same rule. After offline cluster recovery wait the immutable cluster maximum window because the missing history can include a configuration change. Restart waits after a sequencer change unless elapsed time is proved.
 - A loss added to a recovered epoch while another predecessor is unresolved extends the hold through a full window after the last predecessor recovers. After the wait, incomplete historical coverage no longer blocks ID admission. Keep current live and pending IDs. Historical reads still stall at missing data.
 - Window changes apply to new epochs. Honor older windows, use the longest applicable one for a wait and reject settings above the maximum fixed at init or incompatible with retention. Preserve the current epoch's live and pending entries. On exhaustion reject new IDs with a retryable error.
-- For example, all members flush X at time 0 and the sequencer dies before commit. `SealClean` selects X at 180 seconds. With a 120-second window a retry at 181 seconds must return X's original position or wait. Its summary is three minutes old.
+- For example, all members flush X at time 0 and the sequencer dies before commit. `SealClean` selects X at 180 seconds. With a 120-second window a retry at 181 seconds must return X's original position or wait. Its record is three minutes old.
 
 The guarantee covers acceptance within the window. A timed-out operation may have committed. Retrying without an ID or after expiry can append again.
 
@@ -444,7 +453,9 @@ The watermark lets a reader step over records for other queues. It cannot skip a
 
 A `trimmed` gap advances to the trim position within a generation. A bounded `loss` gap advances to its last lost offset. An exclusive `after` at that offset resumes with the next position. For an unknown tail use the special cursor `generation:epoch:end`, valid only after that lossy epoch is recovered. It resumes after the gap even when no successor exists. A cursor inside a gap receives the remainder even if no records follow. A generation discontinuity is a loss gap with reason `cluster_recovery` and cursor `new_generation:0:0`. The boundary stays readable after ordinary data trimming. Split trim gaps at every generation boundary. If a trim crosses generations, report the trimmed old prefix, the recovery boundary and any trimmed new prefix in that order, even across single-message batches. Retain the old terminal cursor for this purpose.
 
-For a time cursor (`start_time`), search retained epoch and partition time ranges in position order. If `start_time` precedes the oldest retained record of a trimmed shard, deliver a `trimmed` gap first so time-seeking consumers have gap visibility. If `start_time` is newer than every released record, return an empty batch with the watermark at the current released tip (or wait in follow mode for records at or after `start_time`). Otherwise start at the first released record of the queue with a timestamp at or after the requested time, then follow position order. Do not assume timestamps increase across epochs.
+For a time cursor (`start_time`), search retained epoch and partition time ranges in position order. If a trimmed record can have had a timestamp at or after `start_time`, deliver a `trimmed` gap first so time-seeking consumers have gap visibility. The registry keeps the newest timestamp among what is trimmed for this. Timestamps come from the clocks of the sequencers, so after a change of sequencer the answer is as exact as those clocks agree, and a gap can be delivered when nothing was missed. If `start_time` is newer than every released record, return an empty batch with the watermark at the current released tip (or wait in follow mode for records at or after `start_time`). Otherwise start at the first released record of the queue with a timestamp at or after the requested time, then follow position order. Do not assume timestamps increase across epochs.
+
+Deliver a loss that the search passes as well, because the time of what was lost is not known. A search does not end at a gap: the batch ends with the first matching record, right in front of it, or at the released tip. If there are more gaps than the batch has room for, a `trimmed` gap gives way to a loss, and of the losses the last ones stay. A search that cannot reach its end is an error and returns no gap by itself, since a reader that goes on from there no longer has the time. It can be tried again, except when the first matching record is larger than the reader takes. A tip in front of an epoch that is not recovered counts as the released tip, so a reader that goes on from it can be given records older than its `start_time` once that epoch is recovered.
 
 ## Storage
 
@@ -455,18 +466,22 @@ META/ (the same directory as DATA/ unless --meta-dir is set)
   lock                  exclusive flock held by the live process
   node.key              Ed25519 private key (0600)
   node.json             format version, NodeId, quepaxa_replica_id, cluster id, recovery generation, store id, original QuePaxa Config
-  registry/             QuePaxa write-ahead log and versioned snapshots
-  meta.journal          boots, Open, Quiesced, Fence, Sealed, Clean, repair receipts, tail and release checkpoints
+  registry/             QuePaxa write-ahead log and versioned snapshots, or registry-<first 8 digits of the generation>-<replica>/
+                        after a rebind or a recovery. node.json names the one in use
+  meta.journal          boots, Open, Quiesced, Fence, Sealed, Clean, repair receipts, tails, torn stretches of files, the write step of the disk
   meta.checkpoint       atomic compacted snapshot of live meta.journal state
   grants/               pending node grants written by local add-admin-key
+  starts                nonces of starts that the store may not know of yet
+  rebind.json           operation of a rebind that is not finished
+  recovery.json         generation that recover-cluster made here, and where its bundle is
 
 DATA/
   lock                  exclusive flock, held together with META/lock
   store.id              store id and NodeId matching node.json
   meta.ref              path of the metadata directory, when it is separate
   log/
-    p-00000123.data     versioned flush blocks, all shards interleaved (includes embedded per-shard ID summary section)
-    p-00000123.index    versioned index segments, appended as the partition fills, and a footer once it closes
+    p-00000123.data     versioned flush blocks, all shards interleaved
+    p-00000123.index    versioned index segments, appended as the partition fills, and one of the whole file once it closes
 ```
 
 `--meta-dir` keeps `registry/`, `meta.journal` and `meta.checkpoint` syncs off an HDD payload spindle. At `init` and `join` pair the directories using the same random store ID in `node.json` and `DATA/store.id`. Lock both and refuse mismatched IDs, a missing ID or a `--meta-dir` inconsistent with `DATA/meta.ref`. Later starts need only `--data`. Reserve free space separately on the metadata device.
@@ -474,10 +489,11 @@ DATA/
 ### Write side
 
 - Preallocate two write buffers. One accepts records as the other flushes. Swap on `flush_interval` or earlier when full. Skip flushing empty buffers on idle nodes. A seal can request an early flush. Batch journal syncs across shards without replying before the required sync.
-- Split a swapped buffer into whole, independently verifiable blocks. Bound the encoded size of each block by the segment byte limit and reserve index space for its chunks. Split before a record would exceed either limit. Validate at startup that the largest legal record, headers, ID summary, index entry and alignment padding fit. Flush the resulting blocks sequentially. Several blocks may share a sync.
-  - The header contains magic, format version, partition ID, sequence number, file offset, total length, estimated registry time, generation-qualified ranges, commit coverage, recovery decision metadata, chunk directory and ID summary bounds. A header CRC32C covers the directory.
-  - Payload chunks group records by generation, shard, epoch and queue. Store the queue name once per chunk and use a separate CRC32C for each chunk.
-  - A checksummed ID summary maps generation, shard, epoch, offset, queue and ID to the payload chunks in the same block. Persist both in the same flush. Ordinary direct IO and sync do not imply [torn-write protection](https://man7.org/linux/man-pages/man2/pwritev2.2.html). A valid summary alone can never prove a record exists.
+- Split a swapped buffer into whole, independently verifiable blocks. Bound the encoded size of each block by the segment byte limit and reserve index space for its chunks. Split before a record would exceed either limit. Validate at startup that the largest legal record, headers, index entry and alignment padding fit. Flush the resulting blocks sequentially. Several blocks may share a sync.
+  - The header contains magic with the format version, partition ID, sequence number, file offset, total length, estimated registry time and, for each shard epoch, its range, its commit coverage and where it lies in the block. A header is at most 4 MiB, which is room for 65,536 epochs. A flush with more writes several blocks.
+  - The records of an epoch come in runs of about 1 MiB in the order of their offsets, and each run has chunks of about 128 KiB for each queue. Store the queue name once per chunk and use a separate CRC32C for each chunk. The list of an epoch's chunks lies in front of them with a checksum of its own, so whoever asks for one shard does not read the lists of all.
+  - The CRC of a header and of each chunk goes on from the random ID of the store. So neither the payload of a client nor a data file of another node can pass for a block of this store. This is no protection against somebody who can read the files. The ID is in no message to a client or a peer. It stands in `store.id` and in `node.json`, and without it the data files cannot be read.
+  - Ordinary direct IO and sync do not imply [torn-write protection](https://man7.org/linux/man-pages/man2/pwritev2.2.html). A valid header alone can never prove a record exists.
 - Write `Quiesced(tail)` for an epoch only after `quiesce_after` without stores and with nothing unflushed, batched with other journal writes (see [Clean and dirty replicas](#clean-and-dirty-replicas)).
 - Allocate in 64 MiB steps up to the partition size, ahead of the next encoded write. Extend only on demand and align writes to the device. At close, sync the final data and index, then release unused allocation where supported. With [Linux KEEP_SIZE](https://man7.org/linux/man-pages/man2/fallocate.2.html) space beyond EOF can still be allocated. Measure allocated blocks and handle unsupported tail reclamation by retaining bounded extent slack. Sync parent directories after creation or rename. Advance durable progress only after successful completion of data and required metadata syncs. On error report the last verified position.
 - If both buffers are occupied, stop accepting stores. Backpressure reaches the sequencer and then publishers. Track the oldest unflushed record age, buffered bytes, flush duration and distance between committed and durable offsets.
@@ -487,9 +503,9 @@ DATA/
 ### Indexes and memory
 
 - Append index segments to the partition's `.index` file as blocks become available. Close a segment after 10 seconds, before adding a whole block would exceed 64 MiB of encoded blocks or when the index window budget requires an earlier cut. A 256 MiB buffer therefore yields at least four blocks when full. A block belongs to exactly one segment.
-- Each segment stores per-block ranges by generation, shard and epoch, a sorted directory keyed by shard and queue, and a Bloom filter sized to the observed distinct keys. Store each key once with its position and time ranges and a delta-coded list of chunks. Sync segments lazily and rebuild them from verified blocks when needed.
-- Close the partition with a footer listing segments, per-shard position ranges and a partition-wide filter. Size the filter by merging sorted segment keys within a bounded workspace. Publish after syncing the file and parent directory.
-- Keep the bounded open index window, per-partition segment lists and per-shard position summaries in RAM. Budget the temporary block index and footer merge workspace too. Search both open and closed partitions via the range summaries, filters and directories. Search the unsegmented tail via the open index. An invalid or missing filter never proves absence.
+- Each segment is a directory of rows, sorted by generation, shard and epoch: one for the whole epoch and then one for each of its queues by name. A row lists the blocks that have something of it, each with first and last offset, number of records, latest timestamp and where it lies, delta-coded. Cut the rows into parts of about 32 KiB with a checksum each, and let the table of contents say with which epoch and name each part begins. A lookup reads the contents and one part, which costs no more than a Bloom filter would and is exact. Sync segments lazily and rebuild them from verified blocks when needed.
+- Close the partition with a directory of the same form for the whole file, with one entry per epoch and queue. Merge it in memory and leave it out if its names take more than 64 MiB. Readers then go by the segments. Publish after syncing the file and parent directory.
+- Keep the bounded open index window, per-partition segment lists and per-shard position summaries in RAM. Budget the temporary block index and the merge of a file's directory too. Search both open and closed partitions via the range summaries and directories. Search the unsegmented tail via the open index. A directory that is missing or does not read never proves absence.
 - Close a partition on age, size or index bytes, whichever comes first.
 - Budget each write buffer, tail cache, read pool, index window, ID table, sequencer windows and link queues explicitly. Account for per-connection state, recovery, allocator overhead and registry snapshots separately. Validate the total against the node memory budget at startup.
 - Charge variable-size keys, headers and payloads by bytes as well as counts. Reserve before acceptance. A full index window cuts a segment early without refusing a store. Reject or backpressure other work when its budget is exhausted.
@@ -505,22 +521,34 @@ DATA/
 
 The objective is a measured bound on write degradation under a specified workload. Disk scheduling, CPU and network contention remain shared. Set the thresholds from [storage benchmarks](#storage-benchmarks) on each supported medium.
 
+### Damaged records
+
+Damage is found while other nodes still have the record, and not only when somebody wants to read it.
+
+- A start reads every block. A running node reads each file a day after something was written to it and then once a week, in pieces of 1 MiB with a pause after each, so that this takes at most `--disk-check-percent` of the time of the disk. Zero turns it off. Export the age of the oldest file that is not read yet.
+- After its boot, and whenever its store reports damage, a node holds what the registry lists for it against what its store knows, and proposes `Compared` where the answer is new. It names what it lacks of an epoch as a whole, and only the node itself can take that back. It joins stretches beyond eight per epoch, which says too much and never too little.
+- What a node lacks on record is a reason to read from others first, to copy, and to refuse a removal. It never gives a record up, never changes an end and never stands for a loss.
+- A node that lacks something of an epoch whose end is fixed copies it from a node that surely has it and compares again. In an open epoch a member with damage reports a dirty tail that names the hole.
+- A record that is damaged on every node stays on record with all its holders until it is trimmed or an operator gives it up with `ForceEnd`. The command has every holder read the range first and offers only what none of them serves.
+
 ### Retention and capacity
 
 #### Release checkpoints
 
 - Stamp flush blocks for diagnostics with a non-decreasing registry time estimate. At a tick update, take the maximum of the old extrapolated estimate and the newly applied registry time, then extrapolate from that value with local monotonic time. Restore the highest persisted estimate on restart. Delayed ticks cannot move it backwards. Estimates never authorize expiry or deletion.
-- Every `min(5 s, shortest outstanding dedup window / 4)` sample a contiguous released prefix per shard, including resolved gaps. Use a positive whole-millisecond interval. Batch across shards and share the next freshness barrier initiated after the sample. After the sample, complete one registry read barrier, apply through it and observe the first accepted `Tick` strictly beyond the barrier slot. Save the sampled position and the registry time after that tick as a release checkpoint. A tick already in flight may include earlier time. Every subsequent accepted tick measures from a base applied after the sample.
-- Persist checkpoints with their generation and tick sequence in the journal and compact them with the corresponding retained ranges. Keep conservative checkpoints for merged ranges using the latest applicable time. If a checkpoint is missing or its history was rolled back, resample and start the wait again. The registry stays off the per-record path.
-- The leader batches `TrimThrough` from checkpoint reports. Apply checks the assignment, generation, release coverage and elapsed registry time since the checkpoint. Require the retention interval and all applicable ID windows to have elapsed. A range held behind an unresolved boundary cannot start aging until released. During loss of registry progress, trimming waits.
-- Trim an old released prefix of a long-running epoch without expiring the epoch itself. Never prune an unresolved assignment, its fence, decision, repair source or unaccounted suffix on age alone. A trim report cannot cross an unresolved boundary.
+- The sequencer of an open epoch reports how far the epoch is committed and the newest timestamp up to there (`Released`), batched across the shards of a node with a pause of up to 5 s between batches. Apply notes it as a release checkpoint of the shard, if no earlier epoch is unresolved and the last checkpoint is at least a sixteenth of the trim age old, or one `tick_interval` where that is longer. The registry stays off the per-record path.
+- The trim age is the retention, or the longest deduplication window plus a margin of 1/64 for the clocks of sequencers where that is longer.
+- The first tick applied after a checkpoint gives it its base time. That tick can include time from before the checkpoint. Every later one measures from a base applied after it. No other clock has a part in it.
+- A tick that finds a checkpoint as old as the trim age moves the trim position through it. Epochs before it are dropped as a whole. In an epoch that is closed and not recovered yet the position stops in front of what may have to be repaired, at the last offset that is known as committed and as synced by all original members, and the checkpoint waits there. A range held behind an unresolved boundary cannot start aging until released. During loss of registry progress, trimming waits.
+- A shard has at most seventeen checkpoints, and more for a while after the retention was raised. Records therefore outlive the retention by up to a sixteenth of it, and by what else is in their file.
+- Trim an old released prefix of a long-running epoch without expiring the epoch itself. Never prune an unresolved assignment, its fence, decision, repair source or unaccounted suffix on age alone. The trim position cannot cross an unresolved boundary.
 - Before unlinking the last partition covering an open epoch's tail, persist a `(durable_tail, known_committed)` checkpoint for that epoch in `meta.journal` so a subsequent restart or `SEAL` preserves the contiguous offset floor.
 - Retire a recovered epoch's locations and gaps only after the trim position covers them and no recovery or ID lookup needs them. Preserve the shard trim position and highest allocated epoch.
 - Unlink a payload partition (and its `.index`) only when every range in it is trimmed or safely discarded by an applied decision, with no readers or repairs using it.
 
 #### Physical disk limits
 
-- Estimate payload capacity from ingest rate, retention and R. Add headers, summaries, indexes, padding, open partitions, repair copies and headroom for delayed release or trimming.
+- Estimate payload capacity from ingest rate, retention and R. Add headers, indexes, padding, open partitions, repair copies and headroom for delayed release or trimming.
 - Track `pinned_partition_bytes` per node and affected shard. Count actual allocated payload and index bytes of a pinned file once per node. Report all contributing shards. A single stalled range can pin a file full of healthy traffic.
 - Charge reservations separately. Before a capped store pins a shared file, reserve the remaining possible growth up to the payload and index limits against `max_pinned_partition_bytes`. This bounds future exposure while physical allocation grows by extent. Account for rotation. Share a reservation for one file. At close replace the growth allowance with actual held bytes. A refusal returns `recovery_stalled` and pauses that shard. It does not spend `lag_reply_budget` or trigger a reseat.
 - Rebuild charges on restart. Release a pin only when all unresolved ranges in that file clear. Keep counting disk allocation until actual reclamation. Recovery can pin existing files involuntarily. If over budget, alert and disable additional capped writes while preserving repair resources.
@@ -530,10 +558,10 @@ The objective is a measured bound on write degradation under a specified workloa
 
 #### Startup
 
-1. Check filesystem types for data and metadata (`statfs` on Linux). Reject `tmpfs`, `overlayfs`, `NFS` and `FUSE` by default. Reserve `--allow-unsafe-fs` for development and tests.
+1. Check filesystem types for data and metadata (`statfs` on Linux). Reject `tmpfs`, `overlayfs`, `NFS` and `FUSE` by default, and `ext4` mounted with `data=writeback` or with a data mode that cannot be read from the kernel. Reserve `--allow-unsafe-fs` for development and tests.
 2. Acquire exclusive locks on both store directories, once if they coincide. Check `node.json` and `DATA/store.id`. Refuse conflicting locks, missing identity or mismatches. Enforce [store ownership](#store-identity-and-copies) before opening the registry.
-3. Recover the registry log, `meta.checkpoint` and `meta.journal`. Restore fences, banned incarnations and checkpoints before handling stores. Treat interrupted `Open` epochs as dirty. Verify the journal evidence for clean or quiesced epochs against the data before trusting their tails.
-4. Validate block identity, sequence, offsets, lengths, header, payload CRCs and ID summary coverage before rebuilding indexes or reporting a tail. On a torn, unconfirmed final write discard the incomplete block and all its ID entries together. If a verified payload survives a damaged summary, reconstruct IDs from its records. Never use IDs for failed chunks. A synced checkpoint or receipt extending beyond verified data requires an unavailable range and recovery, never a shorter clean tail. Isolate older chunk damage without silently truncating later records.
+3. Recover the registry log, `meta.checkpoint` and `meta.journal`. Restore fences and tail checkpoints before handling stores. Treat interrupted `Open` epochs as dirty. Verify the journal evidence for clean or quiesced epochs against the data before trusting their tails.
+4. Validate block identity, sequence, offsets, lengths, header and payload CRCs before rebuilding indexes or reporting a tail. On a torn, unconfirmed final write discard the incomplete block as a whole. One flush can write several blocks. Whole blocks of the same flush that follow the torn one stay, and the journal records which stretch of the file was discarded, together with the new durable end, so that every later start tells the same as the first. Never use IDs for failed chunks. A synced checkpoint or receipt extending beyond verified data requires an unavailable range and recovery, never a shorter clean tail. Isolate older chunk damage without silently truncating later records. The journal also has the steps in which the disk is written. On a disk that can only be read in larger steps the node does not start, and says so. Nothing of the store is damaged then, but not all of it could be read there.
 5. Load closed partition indexes and restore durable ranges and repair receipts. A suffix-only repair cannot establish a contiguous prefix starting at offset 1.
 6. Once the process can serve authenticated peer traffic, return 200 on `/_autobus/health` so the proxy can route quorum traffic during simultaneous restarts. Permit peer catch-up and boot operations while keeping client readiness at 503. Catch up to the registry, request `Boot` with supported versions and wait for apply. The handling voter probes the registered address and declines a duplicate while the original answers. A normal restart presents no live incarnation during boot. Only an original continuous store can report historical evidence. Accept new stores exclusively for assignments under the new incarnation.
 7. Resume outstanding recovery work and obtain fresh quorum proof before advertising client readiness on `/_autobus/ready`. Complete the ID rebuild or the conservative wait before accepting IDs.
@@ -551,12 +579,17 @@ The highest surviving registry snapshot can be arbitrarily far behind the lost m
 
 1. Stop all surviving processes. Externally fence or confirm destruction of every inaccessible old voter, writer and storage owner before bringing up the replacement cluster. Account for powered-off nodes and prevent them from restarting with the old configuration. A generation check protects contact with the new cluster only.
 2. Run `autobus local inspect` on the original stores of every available survivor, including observers. Choose the highest verified applied slot on the same history and export one snapshot with `local snapshot-export`. Investigate conflicting histories before proceeding.
-3. Run `local recover-cluster prepare` once with the snapshot, new voter set and destroyed voters. Generate a fresh 16-byte generation ID once and supply it as the new QuePaxa `Config.cluster_id`. Leave the derived wire ID to the crate. Keep the logical Autobus cluster ID stable. Write one immutable bundle with those inputs, the source generation and slot, snapshot and consensus state, replacement `Config` and rewritten registry. Never start two replacement clusters from competing bundles.
+3. Run `local recover-cluster prepare` once with the snapshot, new voter set and destroyed voters. Generate a fresh 16-byte generation ID once and supply it as the new QuePaxa `Config.cluster_id`. Leave the derived wire ID to the crate. Keep the logical Autobus cluster ID stable. Write one immutable bundle with those inputs, the source generation and slot, snapshot and consensus state, replacement `Config` and rewritten registry. Never start two replacement clusters from competing bundles. `prepare` records in the metadata directory of its node which generation it made and where the bundle is, and refuses to make a second one from the same source without `--force`. It names every old voter and every other node that is neither destroyed nor to vote, because each of them could begin another cluster. A bundle made on another machine is beyond its sight.
 4. The rewrite retains historical generation links, known ranges, trims, fences, recovery decisions and loss evidence. Supersede every open old assignment. Retire destroyed voters, ban their prior incarnations, set the new voter set and clear pending reconfiguration and planned moves. Give each new shard namespace its own epoch counter starting at zero. Insert an ordered `cluster_recovery` loss boundary after the old history of every shard, including apparently idle ones. Set the full ID hold for the new generation.
-5. Install the identical bundle on every participating survivor using `local recover-cluster install`. Verify its source lineage and reject any store ahead of the source snapshot or on a conflicting branch. Use `recover_new_cluster` to install the new consensus cluster and persist the registry, configuration and generation together. A partial install must finish or roll back before starting. Repeating the same completed install is a no-op.
-6. Restart with fresh boots. Verify old ranges against the bundle and original stores. Finish known decisions under their historical keys. For an assignment whose final decision could be missing, preserve only the prefix justified by surviving commit or decision evidence. A longer local tail may have been discarded by a lost decision. Record the unknown suffix as possible loss. Require the normal fence and repair rules or explicit `ForceEnd` or `AbandonEpoch` where applicable.
-7. Release verified history first, then the recovery gap, then new records. The gap resumes at `new_generation:0:0` even if no record was lost. New traffic obeys the normal predecessor gates. Start the full maximum dedup window wait on each shard after its old recovery finishes. Recheck acknowledged administrative changes, including tokens, keys and blocks, before admitting clients.
-8. Retain the bundle. Refuse peers with a mismatched generation. An original, previously offline store on the source history can install the same bundle if its slot is no higher and it has no conflicting state. An ahead or divergent node cannot merge its history. Isolate it and provision a fresh identity. Never let a late data copy fill a declared gap.
+5. Install the identical bundle on every participating survivor using `local recover-cluster install`. Verify its source lineage and reject any store ahead of the source snapshot or on a conflicting branch. The highest slot of a store comes from its records as well as from its journal, since a copy can be there before the journal names it. A node whose registry cannot be read to its end is refused without `--force`, because nobody knows what followed. The node has to be in the generation that the snapshot is of. One that missed an earlier recovery installs that bundle first. Use `recover_new_cluster` to install the new consensus cluster and persist the registry, configuration and generation together. A partial install must finish or roll back before starting. Repeating the same completed install is a no-op.
+6. Restart with fresh boots. Verify old ranges against the bundle and original stores. Finish known decisions under their historical keys. An assignment without a decision on record ends as follows.
+   - If it was still open in the snapshot and every original member is left and answers, it ends by the [normal rules](#decide-the-end), as after any crash. No end can have been fixed for it, since a member that had answered a lost decision knows a later slot than the snapshot and cannot install the bundle.
+   - If it was superseded already and every original member is left and reports a clean tail, it ends at the lowest of them, and the unknown suffix is recorded as possible loss.
+   - In every other case preserve only the prefix justified by surviving commit evidence and record the rest as possible loss. A longer local tail may have been discarded by a lost decision.
+   - Records that an operator gave up shortly before the disaster come back if the decision about them was lost with the voters. After a second disaster records that were reported as lost can come back, if no member was stopped in order and a disk reads more than it did before.
+   - A node named as destroyed is given up for every shard at once, also as a member and as a holder of copies, and no `ForceEnd` is required for it. Ranges of which only destroyed nodes had a copy on record are lost in the rewritten registry. `prepare` lists the shards that lose something and those that may.
+7. Release verified history first, then the recovery gap, then new records. The gap resumes at `new_generation:0:0` even if no record was lost. New traffic obeys the normal predecessor gates. Start the full maximum dedup window wait on each shard after its old recovery finishes. The rewrite drops all join tokens. `prepare` lists the client keys with their permissions and the blocked nodes as of the snapshot. A key revoked or a node blocked after it is not so any more. The new generation admits only admins until one of them runs `autobus cluster admit-clients --yes` (`AdmitClients`). Without `--yes` the command shows what there is to check. Until then the connection of a client without admin permission is closed, and the client tries again.
+8. Retain the bundle. Refuse peers with a mismatched generation. An original, previously offline store on the source history can install the same bundle if its slot is no higher and it has no conflicting state. An ahead or divergent node cannot merge its history. Isolate it and provision a fresh identity. The same holds for a node that was named as destroyed, and `Unblock` refuses it. Never let a late data copy fill a declared gap. This covers gaps on record in the snapshot. If a loss was declared after the snapshot and a survivor holds the record with proof of its commit, the new generation keeps the record. Nobody that is left can know of the declaration.
 
 The new generation protects position uniqueness independently of voter lag. A snapshot ending at epoch 10 may miss epoch 267 or many more. The original stream and positions remain tied to their generation even if the same numeric sequence is allocated in the new one.
 
@@ -599,7 +632,7 @@ Many low-rate queues on HDD create small, widely separated chunks. Backfill beco
 - Include `max_payload`, `headers`, `auth_required`, `nonce` and `connect_urls` in `INFO`. Advertise reachable client addresses as `host:port`, including the port for HTTPS proxies. The [NATS server](https://github.com/nats-io/nats-server/blob/0045630c9d65e23d6173642b071d4c5d78d0de87/server/client.go#L2640-L2656) puts WebSocket addresses into `connect_urls` for this connection. [nats.go](https://github.com/nats-io/nats.go/blob/d18c9e7a4d9fb75371669402abaf0c1ca38e0f5a/nats.go#L4182-L4253) supplies the scheme.
 - Accept literal reply inboxes and a single trailing `*` in `_INBOX.<token>.*`. Match subscriptions only for replies on the originating connection. This supports the [Go request multiplexer](https://github.com/nats-io/nats.go/blob/d18c9e7a4d9fb75371669402abaf0c1ca38e0f5a/nats.go#L4886-L4893) and [asynchronous publish replies](https://github.com/nats-io/nats.go/blob/d18c9e7a4d9fb75371669402abaf0c1ca38e0f5a/jetstream/publish.go#L407-L418).
 - For rejected subscriptions and unauthorized or reserved publishes without a reply, use `-ERR 'Permissions Violation for Subscription to "<subject>"'` or `-ERR 'Permissions Violation for Publish to "<subject>"'`. Verify that `nats.go` and `nats.js` keep the connection open on these exact errors.
-- Use [NATS user NKeys](https://docs.nats.io/learn/security/authentication-basics). `INFO` supplies a fresh nonce. `CONNECT` carries the encoded user public key in `nkey` and the signature of the nonce in `sig`, using [unpadded URL-safe base64](https://github.com/nats-io/nats.go/blob/d18c9e7a4d9fb75371669402abaf0c1ca38e0f5a/nats.go#L3053-L3065). Use a compatible NKey library. Init creates the first admin key.
+- Use [NATS user NKeys](https://docs.nats.io/learn/security/authentication-basics). `INFO` supplies a fresh nonce. `CONNECT` carries the encoded user public key in `nkey` and the signature of the nonce in `sig`, using [unpadded URL-safe base64](https://github.com/nats-io/nats.go/blob/d18c9e7a4d9fb75371669402abaf0c1ca38e0f5a/nats.go#L3053-L3065). Accept standard padded base64 as well, which `nats.js` sends. Use a compatible NKey library. Init creates the first admin key.
 
 ### Publish
 
@@ -645,7 +678,7 @@ The server owns the delivery metadata. Deliver gaps in order, including a gap at
 
 ### Admin API
 
-Requests use JSON bodies and a reply subject. Mutations accept `request_id` for retries, `dry_run` for supported preflight checks and `force` for permitted overrides. Paginate `.LIST` replies with `after`, `limit` and `next_cursor` to fit within the message limit. Pagination tokens are separate from record cursors.
+Requests use JSON bodies and a reply subject. Mutations accept `dry_run` for supported preflight checks and `force` for permitted overrides. Most take `expect`, the slot of the last change that the caller saw, and are refused as a conflict if another came after it. The ingress fills it in from its own state when it is missing. `SHARD.FORCE_END` and `SHARD.ABANDON_EPOCH` take a `request_id` for retries instead. Paginate `.LIST` replies with `after`, `limit` and `next_cursor` to fit within the message limit. Pagination tokens are separate from record cursors.
 
 | Subject | Permission | Purpose |
 |---|---|---|
@@ -653,6 +686,8 @@ Requests use JSON bodies and a reply subject. Mutations accept `request_id` for 
 | `$AB.API.PUB.INFO.<queue>` | publish | generation, effective shard epoch and dedup window, readiness, payload and admission limits only |
 | `$AB.API.CONFIG.SET` | admin | update mutable cluster settings with bounds and impact guards |
 | `$AB.API.CLUSTER.UPGRADE_FINALIZE` | admin | advance `cluster_version` once every non-removed, non-blocked node supports the target version |
+| `$AB.API.CLUSTER.CANCEL_VOTERS` | admin | call off a recorded change of the voters that is not decided yet |
+| `$AB.API.CLUSTER.ADMIT_CLIENTS` | admin | let clients without admin permission in again after an offline recovery |
 | `$AB.API.NODE.LIST` | read | paginated peers with ids, addresses, zones, roles, weight, versions, state, voter and probe liveness |
 | `$AB.API.NODE.{UPDATE,BLOCK,UNBLOCK,DRAIN,UNDRAIN,REMOVE,PROMOTE,DEMOTE,ROLES}` | admin | node lifecycle and dial-back-verified metadata updates |
 | `$AB.API.TOKEN.{CREATE,LIST,REVOKE}` | admin | join tokens (`CREATE` takes client-computed secret hash + `token_id`) |
@@ -664,7 +699,7 @@ Requests use JSON bodies and a reply subject. Mutations accept `request_id` for 
 
 `$AB.API.CONFIG.SET` enforces `store_timeout < node_timeout`, a positive sampling interval, a dedup window between 4 ms and the immutable maximum, retention strictly above that maximum and R within storage eligibility. Release evidence governs actual deletion. Require `--force` and support `--dry-run` for replication changes and retention reductions. Pace replication changes through `max_planned_moves`.
 
-Joining and replica rebind run on the peer endpoint. For queue statistics consult one authoritative replica per disjoint range, using index counts and inspecting partial chunks as needed. Return incomplete coverage explicitly. Subtracting two cursors cannot give queue lag.
+Joining and replica rebind run on the peer endpoint. For queue statistics consult one authoritative replica per disjoint range, using index counts and inspecting partial chunks as needed. Return incomplete coverage explicitly. The answer names in `uncounted` how many offsets could not be counted. 0 promises that every acknowledged record is counted. Whenever one may be missing the number is above 0: exact where the registry or the sequencer tells how many offsets it is about, and 1 for each epoch whose end is not decided and for each open epoch whose sequencer does not answer. That includes what is committed in front of the recovery of an epoch, which no read delivers yet. A long list of queues comes in pages, and each page is counted at its own moment. Subtracting two cursors cannot give queue lag.
 
 ## Single static binary and command line
 
@@ -714,13 +749,13 @@ autobus join --data DIR [--meta-dir META_DIR] --seed wss://n1.example.com --adve
 
 # Run an initialized node (also accepts --init or --join on an empty DIR for one-shot dev/container use)
 autobus run --data DIR [--meta-dir META_DIR] [--listen ADDR] [--metrics-listen ADDR] \
-  [--max-pinned-partition-bytes SIZE] \
-  [--ca FILE] [--allow-unsafe-fs] [-v]
+  [--max-pinned-partition-bytes SIZE] [--partition-size SIZE] [--partition-span DUR] \
+  [--disk-check-percent PERCENT] [--ca FILE] [--allow-unsafe-fs] [-v]
 ```
 
 - `init` refuses a non-empty `DATA/` directory. It checks filesystem support, writes the store id to both directories, generates `node.key` (`0600`), writes the initial admin user NKey seed to `--admin-key-out` (`0600`, printing a one-time path notice on `stderr`), bootstraps the QuePaxa log with `Bootstrap`, and exits `0` (or starts serving with `--run`).
 - `join` refuses an already-joined `DATA/` directory, but automatically resumes an interrupted join if `node.key` exists without a completed `node.json` / snapshot (idempotent admission without consuming another token use). It persists `node.json`, the store id and the registry snapshot, verifies the local files, and exits `0` (or starts serving with `--run`).
-- `run` checks filesystem support, finds the metadata directory through `DATA/meta.ref`, acquires both locks, verifies the store id, loads local bindings from `node.json` (while reading cluster-authoritative advertised `URL`, `zone`, `weight` and `roles` from the registry), boots, and serves until `SIGTERM` or `SIGINT`, which runs the [graceful shutdown sequence](#restart-and-graceful-shutdown).
+- `run` checks filesystem support, finds the metadata directory through `DATA/meta.ref`, acquires both locks, verifies the store id, loads local bindings from `node.json` (while reading cluster-authoritative advertised `URL`, `zone`, `weight` and `roles` from the registry), boots, and serves until `SIGTERM` or `SIGINT`, which runs the [graceful shutdown sequence](#restart-and-graceful-shutdown). `--partition-size` (64 MiB at least) and `--partition-span` say when a file of records is closed. A file is deleted as a whole, so smaller ones give space back sooner and take more memory for their indexes.
 
 ### Publishing with `autobus pub`
 
@@ -748,7 +783,7 @@ autobus read QUEUE \
   [--batch N] [--max-bytes SIZE] [--wait DUR] \
   [--follow | -f] [--limit N] \
   [--cursor-file PATH] [--format raw|jsonl|pretty] \
-  [--show-headers] [--fail-on-gap] [--skip-gap]
+  [--no-newline] [--show-headers] [--fail-on-gap] [--skip-gap]
 ```
 
 - Start with the oldest retained record, an exact `--after CURSOR`, an absolute or relative `--since` or the released tip with `--tail`. Accept full record, gap and generation boundary cursors as opaque strings. When none is specified, prefer an existing `--cursor-file` scoped to this queue and cluster.
@@ -759,17 +794,22 @@ autobus read QUEUE \
 
 ### Administration and cluster operations
 
-All admin commands are ordinary authenticated NATS clients speaking `$AB.API.*`, automatically attaching a fresh `request_id` on mutating requests and following pagination automatically on `.LIST` endpoints (or exposing `--limit`/`--after`).
+All admin commands are ordinary authenticated NATS clients speaking `$AB.API.*`. They follow pagination automatically on `.LIST` endpoints, and those of nodes, shards, tokens and keys expose `--limit` and `--after`. NODE is the numeric node ID that `node list` shows.
 
 ```
 # Cluster overview, upgrades and mutable config
 autobus info [--json]
 autobus cluster upgrade-finalize [--dry-run] [--json]
+autobus cluster cancel-voters [--dry-run]
+autobus cluster admit-clients [--generation G] [--yes] [--dry-run]
 autobus config get [--json]
 autobus config set [--replication R] [--retention DUR] [--dedup-window DUR] \
   [--node-timeout DUR] [--store-timeout DUR] [--follow-interval DUR] \
   [--unrecovered-write-cap-bytes SIZE] [--unrecovered-write-cap-age DUR] \
-  [--trickle-rebalance-rate N] [--max-planned-moves N] [--max-stalled-moves N] [--dry-run] [--force]
+  [--trickle-rebalance-rate N] [--max-planned-moves N] [--max-stalled-moves N] \
+  [--liveness-interval DUR] [--tick-interval DUR] [--max-tick-delta DUR] [--reseat-cooldown DUR] \
+  [--placement-holddown DUR] [--recovery-takeover-timeout DUR] [--fresh-dial-interval DUR] \
+  [--lag-reply-budget DUR] [--seal-clean-wait DUR] [--dry-run] [--force]
 
 # Node management (supports --dry-run and --force where safety checks apply)
 autobus node list [--json]
@@ -781,15 +821,15 @@ autobus node undrain NODE [--dry-run]
 autobus node block NODE [--dry-run] [--force]
 autobus node unblock NODE
 autobus node remove NODE [--dry-run] [--force]
-autobus node promote NODE [--dry-run]
-autobus node demote NODE [--dry-run] [--force]
+autobus node promote NODE... [--dry-run]
+autobus node demote NODE [--dry-run]
 
 # Join tokens (secret generated client-side and only hash sent to registry) and client NKeys
 autobus token create [--ttl 1h] [--uses 1] [--roles storage,sequencer] [--json]
 autobus token list [--json]
 autobus token revoke TOKEN_ID
 autobus key gen --out PATH [--json]
-autobus key add PUBKEY --perms publish,read,admin [--name LABEL]
+autobus key add PUBKEY --perms publish,read,admin [--name LABEL] [--dry-run]
 autobus key list [--json]
 autobus key revoke PUBKEY
 
@@ -801,14 +841,15 @@ autobus shard info SHARD [--json]
 autobus shard rebalance [--dry-run]
 autobus shard confirm-stop SHARD --generation G --epoch E --sequencer GEN:NODE:SLOT --confirm-fenced --reason TEXT
 autobus shard force-end SHARD --generation G --epoch E --expected-state STATE --accept-loss [--reason TEXT] \
-  [--decision-version V --loss-range FIRST:LAST]
+  [--decision-version V --loss-range FIRST:LAST] [--gone GEN:NODE:SLOT,...] [--confirm-force-end TOKEN]
 autobus shard abandon-epoch SHARD --generation G --epoch E --sequencer GEN:NODE:SLOT \
-  --confirm-destroyed-incarnations GEN:NODE:SLOT,... --waive-linearizability --accept-loss [--reason TEXT]
+  --confirm-destroyed-incarnations GEN:NODE:SLOT,... --waive-linearizability --accept-loss [--reason TEXT] \
+  [--confirm-abandon-risk TOKEN]
 autobus queue list [--json]
 autobus queue info QUEUE [--after CURSOR] [--json]
 ```
 
-For `force-end` against a decided or recovered epoch, supply both the decision version and the exact range. Obtain them from `shard info`. Reject a changed decision, a range containing a surviving authoritative copy or an overlapping declaration. `confirm-stop` records operator evidence only after external fencing. It cannot itself stop a process.
+For `force-end` against a decided or recovered epoch, supply both the decision version and the exact range. Obtain them from `shard info`. Reject a changed decision, a range containing a surviving authoritative copy or an overlapping declaration. `--gone` names the holders that the operator gives up, and without `--confirm-force-end` the command only shows what would be lost and prints the token that confirms exactly that. `abandon-epoch` asks for a token in the same way if a named incarnation is still up, has started again since or votes. `confirm-stop` records operator evidence only after external fencing. It cannot itself stop a process.
 
 ### Offline local diagnostics and recovery
 
@@ -816,23 +857,24 @@ Offline commands run against `--data DIR` while the daemon is stopped. Acquire s
 
 ```
 autobus local inspect --data DIR [--verify-crc] [--json]
-autobus local snapshot-export --data DIR --out FILE
+autobus local snapshot-export --data DIR --out FILE [--force]
 autobus local recover-cluster prepare --data DIR --snapshot FILE --out BUNDLE \
-  --voters NODE_ID[,NODE_ID...] --confirm-destroyed-voters NODE_ID[,NODE_ID...]
-autobus local recover-cluster install --data DIR --bundle BUNDLE
+  --voters NODE_ID[,NODE_ID...] --confirm-destroyed-voters NODE_ID[,NODE_ID...] [--force]
+autobus local recover-cluster install --data DIR --bundle BUNDLE [--force]
 autobus local rebind-registry --data DIR --seed URL [--ca FILE]
 autobus local add-admin-key --data DIR --pubkey PUBKEY
 ```
 
+- `inspect` changes nothing. Without `--verify-crc` it reads the journal and the headers of the blocks and says that the records were not verified. With it, it reads everything a start reads and reports what a start would find.
 - Follow [disaster recovery](#disaster-recovery-for-voter-majority-loss) by running `prepare` once and `install` on each survivor with the same bundle.
 - `rebind-registry` is the one `local` command that opens a connection, to the seed. See [Replica rebind](#replica-rebind).
-- `add-admin-key` runs on a voter. It writes a pending grant carrying a unique `grant_id`, signed by the node key. The key becomes active once when that voter next starts and its `NodeGrant` applies, after which the voter unlinks the grant file so a later restart can never resurrect a revoked key.
+- `add-admin-key` runs on a voter. It writes a pending grant carrying a unique `grant_id`, signed by the node key. The key becomes active once when that voter next starts and its `NodeGrant` applies, after which the voter unlinks the grant file so a later restart can never resurrect a revoked key. The grant names the last registry slot that the voter had applied when the operator left the key. Apply refuses it if the key was changed later, so a grant on another voter or in a copy of the directory does not bring a revoked key back either. A refused grant is removed as well. It counts for one start.
 
 ## Configuration
 
 | Setting | Scope | Starting value |
 |---|---|---|
-| shard count | cluster, fixed at init | 256 |
+| shard count | cluster, fixed at init | 256, at most 65,536 |
 | max payload | cluster, fixed at init | 1 MiB |
 | replication (R) | cluster, new epochs, existing shards move at the planned-move pace | 3 |
 | retention | cluster (registry time) | 72 h |
@@ -840,7 +882,7 @@ autobus local add-admin-key --data DIR --pubkey PUBKEY
 | `max_dedup_window` | cluster, fixed at init | defaults to the initial window, raise at init to allow longer future windows |
 | heartbeat, reverse probe and ingress barrier intervals | cluster, local monotonic timers | 1 s each |
 | `tick_interval` | cluster, local elapsed time since applying the base | 1 s |
-| release checkpoint sampling | cluster, local periodic timer | smaller of 5 s and one quarter of shortest outstanding window |
+| release checkpoints | cluster, per shard, registry time | one per sixteenth of the trim age, at least one `tick_interval` apart |
 | registry snapshot | node | 10,000 applied slots or 64 MiB of WAL |
 | registry digest | cluster, applied slots | every 1,024 slots, keep four |
 | `admission_budget` | node, per admission attempt | 100 ms |
@@ -870,10 +912,13 @@ autobus local add-admin-key --data DIR --pubkey PUBKEY
 | index segment span | node | 10 s or 64 MiB, also cap encoded block size to fit one segment |
 | cold read IO slots, cold read streams | node | 2, 64 |
 | cold read admission thresholds | node | calibrate per medium |
-| partition span, partition size, index bytes | node | 1 h, 8 GiB, 1 GiB |
+| partition span, partition size, index bytes | node | 1 h; 1/64 of the disk, from 64 MiB to 8 GiB; an eighth of the partition size, from 256 MiB to 1 GiB |
+| `disk_check_percent` | node, share of the time of the disk, zero disables | 10 percent |
 | allocation step | node | 64 MiB |
 | `disk_reserve_pct` | node, subject to growth floor and hysteresis | 5 percent |
 | `meta_reserve` | node, separate metadata device | 1 GiB |
+
+The cluster refuses timers that it could not work with: less than 1 s for `node_timeout`, `lag_reply_budget`, `recovery_takeover_timeout` and `fresh_dial_interval`, less than 100 ms for `store_timeout`, the heartbeat interval, `tick_interval` and `follow_interval`, a `max_tick_delta_ms` below the `tick_interval`, a heartbeat interval above a third of `node_timeout`, a `store_timeout` that is not below `node_timeout`, and any timer above 24 hours. `--force` does not pass over this. The retention, the deduplication window and the age of the write cap are not timers in this sense. A change of `follow_interval` counts for a node from its next start.
 
 A single node can run with `--replication 1` and one voter. For a fault-tolerant prototype start with three voters and four storage nodes, with roles overlapping. Verify placement has capacity for both normal operation and a failed member.
 
@@ -886,7 +931,7 @@ A single node can run with `--replication 1` and one voter. For a fault-tolerant
 | graceful shutdown, drain or rebalance | members may flush different tails | use `SealClean` at the minimum if all R are clean, otherwise use normal recovery |
 | idle epoch after a crash | the last synced journal state determines clean status | verify persisted `Quiesced(tail)`, otherwise treat an interrupted `Open` as dirty even after 30 s idle |
 | dead inbound path (stopped proxy / wrong URL) | voter-dialed probes fail even if outbound heartbeats work | node marked down after `node_timeout`, shards move |
-| expired proxy certificate | established links keep working, new dials fail | two failed fresh dials mark the node down |
+| expired proxy certificate | established links keep working, new dials fail | two failed fresh dials mark the node down, as long as each voter reaches at least half of the others |
 | dead outbound path | node cannot reach voters or follow the registry | missing heartbeats mark it down after `node_timeout` |
 | registry lag during mass failover | replica slot behind `required_registry_slot` | immediate catch-up + explicit `behind` reply avoids false `Reseat` storms |
 | asymmetric link / gray failure | sequencer times out to one or more replicas while voters probe them up | soft reseat exclusion with cooldown (relaxed if < R eligible), move sequencer immediately if >= 2 replicas fail or reseats repeat |
@@ -900,21 +945,22 @@ A single node can run with `--replication 1` and one voter. For a fault-tolerant
 | predecessor decided, repair incomplete | allow capped non-ID writes | hold crossing reads and ID-bearing writes until recovery and ID readiness |
 | stalled writes pin interleaved files | physical allocation can dwarf logical usage | stop additional capped writes at the node budget and keep recovery resources available |
 | dirty or missing members last durable at 50, commit 100 | offsets 51 through 100 lack all-member durability evidence | obtain R durable copies before `Recovered`, regardless of response order |
-| all replicas dirty | unflushed acknowledged records may be lost | choose longest verified prefix, repair, confirm sequencer stop before releasing loss and wait out ID window |
+| all replicas dirty | unflushed acknowledged records may be lost | join the verified copies, repair, confirm sequencer stop before releasing loss and wait out ID window |
 | repair source missing | no release of affected suffix | find another verified source or run `ForceEnd` |
 | entire replica set permanently destroyed (unfencable) | shard cannot fence or advance | after out-of-band confirmation, admin runs `AbandonEpoch` to ban incarnations and resume with full-epoch loss gap |
-| copied or rolled-back store | identity continuity is lost, even if the original is unreachable | isolate the copy and provision a fresh identity, never accept it as the original's fence |
+| copied or rolled-back store | identity continuity is lost, even if the original is unreachable. The start is refused once the original has booted again | isolate the copy and provision a fresh identity, never accept it as the original's fence |
 | node was offline during disaster recovery | peer handshake rejects a different generation | install the same bundle on an eligible original store or provision a new identity |
 | `registry/` unusable on a node | node cannot follow the registry | `local rebind-registry` keeps its `NodeId` and data under a new replica id |
 | old binary meets a newer `cluster_version` | it stops applying and exits | upgrade the binary |
 | sequencer crashes while a predecessor is unrecovered | its write-cap usage is unknown | successor accepts no capped writes until that epoch's end is decided |
 | proxy reload | many links close together | reconnect with jitter, reseat if timeouts are exceeded |
 | read storm | cold reads slow down or receive `busy` | resume gradually as write pressure falls |
-| disk reserve reached or `ENOSPC` | node leaves storage placement | reseat, preserve data, re-enter only above `reserve_high` hysteresis |
-| local chunk CRC corruption on read | corrupt replica refuses affected chunk and alerts | ingress fails over to another authoritative replica, other chunks in block remain readable |
+| disk reserve reached or `ENOSPC` | node leaves storage placement | reseat, preserve data, re-enter only above `reserve_high` hysteresis. While no other nodes have room for all copies, the epoch stays: publishes are refused with exhausted capacity before they get a position, what already has one waits for room, and reads go on |
+| disk completes nothing for 60 s while something waits for it | node ends its process and names the disk | reseat as after a crash, start again once the disk works |
+| local chunk CRC corruption on read | corrupt replica refuses affected chunk and alerts | ingress fails over to another authoritative replica, other chunks in block remain readable. The node copies the records from a node that has them |
 | valid cursor newer than the local registry | local high-water mark is inconclusive | catch up through a read barrier or return a retryable error |
 | message missing from a read batch | EOB count disagrees or EOB never arrives | discard the unverified batch and retry from its saved input cursor |
-| old in-flight ID selected at recovery | summary may predate the window | reconstruct from the selected suffix or complete a conservative wait |
+| old in-flight ID selected at recovery | its record may predate the window | reconstruct from the selected suffix or complete a conservative wait |
 
 ## Build
 
@@ -932,21 +978,32 @@ A single node can run with `--replication 1` and one voter. For a fault-tolerant
 - Sorting a closed partition by queue for HDD backfill, multiple disks per node, cold storage and peer compression.
 - Per-queue retention and dense counters.
 
+### Not in version 1
+
+These are specified above and not built.
+
+- The client profile (`--profile NAME` and `$XDG_CONFIG_HOME/autobus/config.toml`). Flags and environment variables do the job.
+- `run --init` and `run --join`. `init --run` and `join --run` do the same.
+- The storage backends for FreeBSD, macOS and Windows. A node runs on Linux.
+- The static build against musl has not been tried. The daemon is built and tested against glibc.
+
+Speed and behavior on spinning disks, XFS and btrfs are not measured yet. Neither is a cluster whose nodes are on separate machines.
+
 ## Risks and pre-implementation verifications
 
-Start with [deterministic simulation](#deterministic-protocol-simulation). Then verify these five `quepaxa 1.0.0-rc.3` contracts in an integration spike before writing the host loop.
+Start with [deterministic simulation](#deterministic-protocol-simulation). Then verify these five `quepaxa 1.0.0-rc.3` contracts in an integration spike before writing the host loop. The tests in `spikes/quepaxa` do that, and a later version of the crate has to pass them first.
 
 1. Verify progress through `3 -> 2 -> 3` with one dead voter. Two-member configuration acceptance alone does not establish liveness. Test `3 -> 4 -> 3` with a caught-up observer as well.
-2. Measure the 64-slot activation delay with idle ticks, leader rotation and WAN latency. With only one successful slot per 1 s tick plus 50 ms of apply latency, expect approximately 67.2 seconds in healthy conditions.
+2. Measure the 64-slot activation delay with idle ticks, leader rotation and WAN latency. The crate fills the window with empty slots by itself. In virtual time and with its default timers that took 176 ms on links of 1 ms, and at most 6.4 s on links of 50 ms with a dead leader.
 3. That an observer started under a fresh replica id from a snapshot follows the log and can later be promoted (the rebind path).
 4. Drive `recover_new_cluster` from an observer snapshot using a fresh `Config.cluster_id`. Verify an outside observer actually follows new commits and can restart. Construction alone is insufficient.
-5. Whether two crate versions interoperate on the wire when their record formats differ. Until shown, run one crate version per cluster.
+5. Whether two crate versions interoperate on the wire when their record formats differ. The previous release shares neither the wire version nor the record format, so run one crate version per cluster.
 
 ### Remaining risks
 
 - Evaluate recovery after overlapping failures and delayed reports. Missing durable evidence can force a large repair even when the surviving copy is intact. Measure proof traffic, bytes read and copied and time to resume ID-bearing publishes.
-- Validate the age of release checkpoints through partitions, concurrent tick proposals, leadership changes and restart. Measure the registry work for batched barriers and the effect of missing checkpoints on retained disk space.
-- Measure index and filter overhead under high queue cardinality, the peak working set while splitting a full buffer and physical space pinned by sparse unreleased writes.
+- Validate the age of release checkpoints through partitions, concurrent tick proposals, leadership changes and restart. Measure the registry work that they cost and the effect of a registry outage on retained disk space.
+- Measure index overhead under high queue cardinality, the peak working set while splitting a full buffer and physical space pinned by sparse unreleased writes.
 - The publish and read APIs target a subset of stock NATS client behavior. Exact `-ERR` handling (`Permissions Violation`), cursor handling and nested error parsing must be verified directly against `nats.go`, `nats.js` and the `nats` CLI.
 - Direct IO, unwritten-extent sync latency, btrfs `NODATACOW`/`ENOSPC` and read interference depend on filesystem and device. Measure before setting production admission thresholds.
 - A full mesh through proxies can reconnect at once. Measure registry traffic, `behind` catch-up latency, recovery bandwidth and time to restore ID-bearing writes separately.
@@ -996,7 +1053,7 @@ Start with one shard, four storage nodes, R = 3 and a deterministic registry. Ad
 | lagging observer receiving `STORE`/`SEAL` with higher `required_registry_slot` | immediate catch-up + `behind` reply prevents false `Reseat` storm |
 | replica answers `behind` or `busy` past `lag_reply_budget` | sequencer reseats |
 | node cannot dial out or inbound proxy certificate expires | detect missing outbound heartbeats or consecutive failed fresh dials respectively |
-| rolling restart and wall-clock jumps | persisted release checkpoints retain age, missing evidence delays deletion |
+| rolling restart and wall-clock jumps | release checkpoints in the registry retain age, missing progress delays deletion |
 | concurrent ticks on one base and repeated leader rotation | one accepted delta per base, time advances within monotonic drift |
 | a delayed tick of 1 s arrives after 60 s of extrapolation | block estimate cannot regress, neither estimate authorizes trimming |
 | unreleased data sits longer than retention | expiry waits for release and its subsequent checkpoint, including through a registry outage |
@@ -1018,7 +1075,7 @@ Check liveness separately once communication and adequate capacity return. After
 
 Compare identical sustained publish workloads with no readers, live tailers, cold random backfill and concurrent recovery. Run on HDD (including `--meta-dir` on SSD) and SSD across ext4, XFS and btrfs (including default CoW and NODATACOW on btrfs) with varying queue cardinality (up to 100k queues), payload size and message ID rate, and with readers a few minutes behind the tail inside the open partition. Record index segment and chunk directory bytes per payload byte at each cardinality and flush interval. Include buffer saturation, slow sync, torn writes, single-sector chunk corruption, `meta.journal` checkpointing, `ENOSPC` handling and reserve hysteresis.
 
-Fill a 256 MiB write buffer with high-cardinality records. Verify every encoded block fits the 64 MiB segment limit and record peak index memory. Interrupt the write between header, payload and ID summary, then during sync. An intact summary must never resurrect a missing record. Damage only the summary and verify reconstruction from intact payloads.
+Fill a 256 MiB write buffer with high-cardinality records. Verify every encoded block fits the 64 MiB segment limit and record peak index memory. Interrupt the write between header and payload, then during sync. An intact header must never resurrect a missing record.
 
 Run a low-rate trickle through 73 hourly rotations. Compare allocated blocks with useful data and extent rounding, including a filesystem without tail reclamation. A full 8 GiB per file would cost 584 GiB. Require demand allocation and measure peak headroom while extending.
 
@@ -1038,7 +1095,7 @@ Exercise `autobus init`, `join` (interrupted resume and immediate post-token joi
 
 Use the verified QuePaxa adapter in place of the deterministic registry. Exercise join retry, snapshots, voter replacement, storage-node rebind, positive duplicate probes, external fencing of a relocated original, asymmetric faults, expired certificates, admin revocation, idempotent relay, partitions, zone failures, disk stalls and Caddy reloads. Compare traces against simulation. Measure time to resume ordinary writes, released reads and ID-bearing publishes separately. Restart every node behind proxies that have marked all backends unhealthy. Verify peer catch-up before client readiness. Isolate the old sequencer during lossy recovery and delay its final storage reply across the stop handshake.
 
-Once ordinary recovery passes, exercise majority destruction with an observer ahead of a surviving voter, repeat installation after an interrupted bundle install, and bring back an offline node on both compatible and divergent histories. Test rolling upgrades including `UpgradeFinalize` (with and without a blocked dead node) and refusal by an old binary, plus `NodeGrant` crash-before-unlink replay protection after `KeyRevoke`.
+Once ordinary recovery passes, exercise majority destruction with an observer ahead of a surviving voter, repeat installation after an interrupted bundle install, and bring back an offline node on both compatible and divergent histories. Test rolling upgrades including `UpgradeFinalize` (with and without a blocked dead node) and refusal by an old binary, plus `NodeGrant` crash-before-unlink replay protection after the key is revoked.
 
 ## References
 
@@ -1050,7 +1107,7 @@ Autobus uses consensus to order registry changes. The proposed adapter targets [
 
 - [Driving the replica](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/crates/quepaxa/docs/driving.md) describes the host loop. The host owns storage, clocks and networking and must persist dependent state before sending messages.
 - [Membership](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/crates/quepaxa/docs/membership.md) covers observers, promotion, delayed activation and retirement. Compare the voter set effective at a slot with the [registry rules](#quepaxa).
-- [Read barriers](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/crates/quepaxa/docs/reads.md) inform the freshness requirement for ingress and release checkpoints. The [transport boundary](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/docs/transport.md) explains the frame classes mapped onto peer links.
+- [Read barriers](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/crates/quepaxa/docs/reads.md) inform the freshness requirement for ingress. The [transport boundary](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/docs/transport.md) explains the frame classes mapped onto peer links.
 - [Configuration](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/crates/quepaxa/src/api/config.rs), [initialization](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/crates/quepaxa/src/replica/init.rs) and [snapshots](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/crates/quepaxa/src/replica/snapshot.rs) are the starting points for testing observer rebind and offline recovery. The [adapter checks](#risks-and-pre-implementation-verifications) require progress under failure as well as successful construction.
 
 ### LogDevice sources

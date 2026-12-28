@@ -2,14 +2,15 @@
 
 Autobus is a persistent, replicated, ordered message queue designed to ship as a single static binary. Clients connect over WebSocket using a NATS-compatible protocol, any node can accept publishes and reads, HTTPS reverse proxies own TLS, and consensus stays strictly off the data path.
 
-Status: [v8 specification](design.md) with a [loss recovery amendment](design.md#sequencer-stop-before-loss) and deterministic protocol simulator ([sim/README.md](sim/README.md)). The daemon implementation has not started yet.
+Status: version 1 is code complete on Linux and follows the [v8 specification](design.md). Its files, messages and JSON names are frozen: a change needs a new format number and a way for clusters of version 1 to go on. It has been tested with up to eight real nodes on one machine, and not yet in production, on separate machines or on spinning disks. [What the specification has and version 1 leaves out](design.md#not-in-version-1) is a short list.
 
 ## Why Autobus
 
 - **One binary, every role:** `autobus` runs the node daemon, bootstraps or joins clusters, publishes and reads queues, administers nodes/keys/tokens and performs offline disaster recovery.
 - **No consensus per record:** a small voter quorum (1, 3 or 5 nodes using QuePaxa) replicates only cluster metadata (nodes, keys, tokens, shard epochs and recovery decisions). Queue data replicates directly from a shard's sequencer to its R storage nodes (R is 1 or 3).
-- **Predictable writes under read storms:** storage uses one sequential append-only direct-IO write stream per node with fixed, preallocated memory pools (no embedded LSM/RocksDB and no background compaction). Under load, cold disk reads shed before hot writes degrade.
+- **Predictable writes under read storms:** storage uses one sequential append-only direct-IO write stream per node with bounded memory pools (no embedded LSM/RocksDB and no background compaction). Under load, cold disk reads shed before hot writes degrade.
 - **Explicit durability and loss semantics:** the sequencer acknowledges a publish after every replica reports storing it in memory. Replicas flush asynchronously. Unflushed data lost in a correlated crash is never silently skipped; readers receive an explicit `loss` gap, and expired data produces a `trimmed` gap.
+- **Damage is found early:** nodes read their files through in the background, and a node copies a damaged record from another one that still has it.
 - **WAN and proxy friendly:** nodes speak binary WebSocket behind standard HTTPS proxies (such as Caddy) and authenticate peers with pinned Ed25519 keys.
 
 ## Single-node cluster (R = 1)
@@ -153,19 +154,25 @@ sequenceDiagram
 autobus init --data /var/lib/autobus --advertise wss://n1.example.com \
   --admin-key-out /etc/autobus/admin.nk --zone zone-a --replication 3 --run
 
-# Mint join tokens (secret generated client-side; only hash enters the registry)
-autobus token create --ttl 1h --uses 2
+# In a second shell on Node 1: mint a join token (secret generated client-side; only its hash enters the registry)
+export AUTOBUS_SERVER=wss://n1.example.com
+export AUTOBUS_KEY=/etc/autobus/admin.nk
+(umask 077 && autobus token create --ttl 1h --uses 2 > join.tok)
 
-# On Node 2 and Node 3: join via Node 1 as seed (token passed via file or env)
+# On Node 2, and likewise on Node 3 with its own URL and zone: join via Node 1 as seed (copy join.tok there first)
 autobus join --data /var/lib/autobus --seed wss://n1.example.com \
   --advertise wss://n2.example.com --token-file /run/join.tok --zone zone-b --run
 
-# Promote Node 2 and Node 3 to voters (one at a time)
-autobus node promote n2
-autobus node promote n3
+# On Node 1: look up the numeric node IDs, then make both voters in one change
+autobus node list
+autobus node promote 2 3
 ```
 
+A cluster with one voter goes to three in a single change, because with two voters the loss of either stops the registry. From three voters on, change one at a time.
+
 ## Scaling to ~100 nodes
+
+This section describes what the design aims at. No cluster of this size has been run yet.
 
 Autobus scales without putting data traffic through consensus or growing the voter quorum. A ~100-node cluster keeps a **5-voter QuePaxa control plane** (tolerating 2 lost voters) while the remaining **~95 nodes run as observers**. Observers follow decided registry slots over control links, validate client ingress freshness via read barriers, and share sequencing, storage and read traffic across hundreds or thousands of shards (for example, 1,024 or 4,096 shards).
 
@@ -226,14 +233,27 @@ stateDiagram-v2
     Closing --> Fenced: First original member durably syncs Fence
     Closing --> Recovered: AbandonEpoch (break-glass if all R destroyed)
     Fenced --> Recovered: SealClean (all R clean before Decided)
-    Fenced --> Decided: First clean tail, all dirty, or ForceEnd
+    Fenced --> Decided: Enough clean tails, all answered, or ForceEnd
     Decided --> Recovered: Verify R copies of required data and prove sequencer stop for loss
     Recovered --> [*]: Release crosses boundary and IDs rebuild
 ```
 
+## Building and testing
+
+Autobus needs Rust 1.95 or later and runs on Linux. Data directories on `tmpfs`, `overlayfs`, NFS and FUSE are refused.
+
+```sh
+cargo build --release --locked      # target/release/autobus
+scripts/gate.sh                     # formatting, lints, all tests and those of the simulator
+scripts/e2e-single-node.sh          # one real node
+scripts/e2e-three-nodes.sh          # three real nodes: join, vote, kill, recover
+```
+
+The other `scripts/e2e-*.sh` run real nodes through operator commands, updates, expired certificates, damaged records, restored copies, old records that are deleted and the loss of most voters. What each of them needs stands at its top.
+
 ## Protocol simulator
 
-Before building the daemon and storage engine, the repository includes a zero-dependency deterministic simulator in [sim/](sim/) that checks epoch, fencing, repair, deduplication, release-checkpoint and disaster-recovery rules across a bounded set of handoff interleavings and seeded fault runs.
+Beside the daemon, the repository has a zero-dependency deterministic simulator in [sim/](sim/) that checks epoch, fencing, repair, deduplication, release-checkpoint and disaster-recovery rules across a bounded set of handoff interleavings and seeded fault runs.
 
 ```sh
 cd sim
