@@ -2862,7 +2862,12 @@ impl Cluster {
             // others can be sent again: nothing they asked for is wrong.
             for (id, result) in self.core(node).take_reads() {
                 if let Err(error) = result {
-                    assert_eq!(error, ReadError::Unavailable, "read {id} at node {node}");
+                    let shard = shard_of(&queue("orders"), SHARDS);
+                    let is_named = match error {
+                        ReadError::OutOfReach { shard: named, .. } => named == shard,
+                        _ => error == ReadError::Unavailable,
+                    };
+                    assert!(is_named, "read {id} at node {node}: {error:?}");
                     self.failed_reads += 1;
                 }
             }
@@ -4507,7 +4512,11 @@ fn a_read_ends_early_only_in_front_of_what_no_disk_has() {
                 match end {
                     Ok(batch) => assert!(whole == RECORDS && batch.items.is_empty()),
                     Err(error) => {
-                        assert_eq!((whole < RECORDS, error), (true, &ReadError::Unavailable));
+                        // It names the first one that no disk has.
+                        assert_eq!(
+                            (whole < RECORDS, error),
+                            (true, &missed(1, whole as u64 + 1))
+                        );
                     }
                 }
             }
@@ -4528,6 +4537,17 @@ fn with_an_outsider() -> (Cluster, Vec<u64>, u64) {
     members.sort_by_key(|node| *node != epoch.sequencer.node.0);
     let outsider = (1..=4).find(|node| !members.contains(node));
     (cluster, members, outsider.expect("a node without a copy"))
+}
+
+// Why a read of `orders` has nothing, if this is the first record of it that
+// no node gave.
+fn missed(epoch: u32, offset: u64) -> ReadError {
+    let epoch = autobus_core::id::Epoch::new(epoch).expect("an epoch");
+    let offset = Offset::new(offset).expect("an offset");
+    ReadError::OutOfReach {
+        shard: shard_of(&queue("orders"), SHARDS),
+        from: Position::new(GENERATION, epoch, offset).expect("a record"),
+    }
 }
 
 fn orders_from(start: ReadStart, wait_ms: u64) -> ReadRequest {
@@ -5093,7 +5113,7 @@ fn the_first_one_asked_has_that_time_too_if_all_are_known_to_be_slow() {
         cluster.pass(1_000);
     }
     let (_, result) = cluster.core(outsider).take_reads().remove(0);
-    assert_eq!(result, Err(ReadError::Unavailable));
+    assert_eq!(result, Err(missed(1, 1)));
     // Now nobody is better than another, and whoever is asked first gets on
     // with it. If the read went elsewhere, each of them would do it over.
     ask(&mut cluster);
@@ -5132,7 +5152,7 @@ fn a_link_that_goes_down_says_nothing_about_the_disk_behind_it() {
     cluster.cut(outsider, last.0);
     cluster.settle();
     let (_, result) = cluster.core(outsider).take_reads().remove(0);
-    assert_eq!(result, Err(ReadError::Unavailable));
+    assert_eq!(result, Err(missed(1, 1)));
     // It is the first to be asked once it is back.
     cluster.heal(outsider, last.0);
     cluster.pass(100);
@@ -5236,7 +5256,7 @@ fn a_read_that_nobody_can_serve_is_unavailable_and_not_empty() {
         cluster.pass(1_000);
     }
     let reads = cluster.core(outsider).take_reads();
-    assert_eq!(reads, [(8, Err(ReadError::Unavailable))]);
+    assert_eq!(reads, [(8, Err(missed(1, 1)))]);
     // Nor does the sequencer say what is committed.
     cluster.lost.clear();
     for member in &members {

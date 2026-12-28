@@ -19,6 +19,7 @@ pub mod host;
 mod identity;
 pub mod local;
 mod look;
+mod lookout;
 mod mend;
 mod peers;
 mod piece;
@@ -31,6 +32,7 @@ mod starts;
 mod trim;
 
 pub use crate::core::{Alert, Answer, AskId, Clock, Config, Core, Outbound, Probe, ReadId, Status};
+pub use crate::lookout::Lacks;
 
 #[cfg(test)]
 mod tests;

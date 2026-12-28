@@ -6,13 +6,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use autobus_core::id::{JoinToken, NodeId, Paths};
+use autobus_core::id::{EpochKey, JoinToken, NodeId, Paths};
 use autobus_core::peer::LinkClass;
 use autobus_core::registry::{Reached, Rejected};
 use autobus_nats::nkey::encode_user_public_key;
 use autobus_nats::parse_roles;
-use autobus_node::Alert;
 use autobus_node::daemon::{self, Admits, Downtime, InitOptions, JoinOptions, Notice, RunOptions};
+use autobus_node::{Alert, Lacks};
 use clap::Args;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::Notify;
@@ -408,6 +408,23 @@ fn down_line(node: NodeId, is_own: bool, why: &Downtime) -> String {
     }
 }
 
+// What a log says of a store that lacks records. Where they are is on record,
+// and the command names all of it.
+fn lacking_line(lacks: &Lacks) -> String {
+    let EpochKey { shard, epoch, .. } = lacks.first;
+    let which = match lacks.epochs {
+        1 => format!("records of epoch {epoch} of shard {shard} are damaged or gone on this node"),
+        epochs => format!(
+            "records of {epochs} epochs are damaged or gone on this node, the first of them epoch \
+             {epoch} of shard {shard}"
+        ),
+    };
+    format!(
+        "{which}. It copies them from other nodes that have them, or, as long as an epoch is \
+         written to, once that is over. `autobus shard info {shard}` shows more"
+    )
+}
+
 // What a log says of a voter whose new connections reach so few nodes that
 // it holds nobody for down because of them. It goes on for a while after
 // they reach enough, and that is no reason for an alert any more.
@@ -594,6 +611,12 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
         Notice::Alert(Alert::DiskFull(false)) => {
             eprintln!("autobus: there is room on the disk with the records again");
         }
+        Notice::Alert(Alert::Lacking(Some(lacks))) => {
+            eprintln!("autobus: {}", lacking_line(&lacks));
+        }
+        Notice::Alert(Alert::Lacking(None)) => {
+            eprintln!("autobus: this node lacks no records any more");
+        }
         Notice::KeyTaken { key, error } => {
             let key = encode_user_public_key(key);
             eprintln!("autobus: the admin key {key} that was left with this node is on record");
@@ -679,6 +702,21 @@ mod tests {
             "this node counts as down: node 1 cannot reach it, or hear nothing of it"
         );
         assert_eq!(line(false, why(&[], Paths::NONE)), "node 4 counts as down");
+    }
+
+    #[test]
+    fn a_store_that_lacks_records_says_of_which_shard() {
+        let first = EpochKey {
+            generation: autobus_core::id::GenerationId([1; 16]),
+            shard: autobus_core::id::ShardId(17),
+            epoch: autobus_core::id::Epoch::new(2).expect("an epoch"),
+        };
+        let line = |epochs| lacking_line(&Lacks { epochs, first });
+        let one = "records of epoch 2 of shard 17 are damaged or gone on this node. It copies";
+        assert!(line(1).starts_with(one), "{}", line(1));
+        let some = "records of 3 epochs are damaged or gone on this node, the first of them epoch \
+                    2 of shard 17. It copies";
+        assert!(line(3).starts_with(some), "{}", line(3));
     }
 
     #[test]

@@ -52,7 +52,8 @@ use crate::count::{About, Counted};
 use crate::disk::Watch;
 use crate::holdings::{self, Holdings};
 use crate::look::{Calls, Look};
-use crate::mend::Mend;
+use crate::lookout::{Lacks, Lookout};
+use crate::mend::{self, Mend};
 use crate::remote::{Holder, answers, holders, needs};
 use crate::trim::{self, Floors, Reports};
 
@@ -311,6 +312,9 @@ pub enum Alert {
     /// Whether the disk is full, down to what the store leaves free. The
     /// node stores no new records then.
     DiskFull(bool),
+    /// What the store lacks of the records that it had, if that is more than
+    /// was told before, or `None` once it lacks nothing any more.
+    Lacking(Option<Lacks>),
 }
 
 /// A question the registry has, before it lets a boot through or to see
@@ -384,6 +388,7 @@ struct Process {
     holdings: Holdings,
     compare: Compare,
     mend: Mend,
+    lookout: Lookout,
     reports: Reports,
     // Before when the registry is not told again whether the disk is full.
     full_told: Option<MonoTime>,
@@ -1222,6 +1227,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                         .filter(|_| self.status == Status::Running),
                     process
                         .mend
+                        .next_deadline()
+                        .filter(|_| self.status == Status::Running),
+                    process
+                        .lookout
                         .next_deadline()
                         .filter(|_| self.status == Status::Running),
                     process
@@ -3111,6 +3120,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             holdings: Holdings::new(boot, copied),
             compare: Compare::new(boot),
             mend: Mend::new(boot),
+            lookout: Lookout::new(self.now),
             reports: Reports::default(),
             full_told: None,
             replica: Replica::new(boot, Arc::clone(&self.view)),
@@ -3184,7 +3194,12 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             // The store takes no further work, so neither does the node.
             StoreEvent::Halted => self.halt(HaltReason::Storage),
             StoreEvent::Fault { .. } => self.fail(),
-            StoreEvent::Damage { key } => self.compare(key),
+            StoreEvent::Damage { key } => {
+                if let Some(process) = &mut self.process {
+                    process.lookout.on_store();
+                }
+                self.compare(key);
+            }
             other @ StoreEvent::Durable { .. } => self.replica_event(other),
         }
     }
@@ -4032,6 +4047,12 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 self.work.extend(told.map(|told| Work::Propose(vec![told])));
                 let copy = process.mend.on_timeout(now, &self.view, &lacks);
                 self.work.extend(copy.map(Work::copy));
+                let looks = process.lookout.next_deadline();
+                if looks.is_some_and(|from| from <= now) {
+                    let found = mend::lacks_of(&self.view, self.config.node, &lacks);
+                    let news = process.lookout.on_look(now, found);
+                    self.alerts.extend(news.map(Alert::Lacking));
+                }
                 let boot = process.boot;
                 let commits = process.sequencers.values().map(|run| Release {
                     commit: CommitReport {

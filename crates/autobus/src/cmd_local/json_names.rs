@@ -337,3 +337,51 @@ fn a_node_with_a_new_registry() {
         })
     );
 }
+
+// Each of them alone is enough, and whoever has a script looks at the exit
+// code only.
+#[test]
+fn what_is_damaged_or_gone_is_told_apart_from_what_was_copied_again() {
+    let whole = || {
+        let mut report = store();
+        report.missing_files.clear();
+        let checked = report.checked.as_mut().expect("every record is read");
+        checked.unknown_files.clear();
+        checked.missing_copies.clear();
+        checked.startup.epochs[0].unavailable.clear();
+        report
+    };
+    let damaged = |report: &mut Report, ranges: &[OffsetRange]| {
+        let checked = report.checked.as_mut().expect("every record is read");
+        checked.startup.epochs[0].unavailable = ranges.to_vec();
+    };
+    assert!(!lacks_records(&whole()));
+
+    let mut report = whole();
+    report.missing_files = vec![16];
+    assert!(lacks_records(&report));
+    // The quick look reads no records, and promises nothing about them.
+    report.checked = None;
+    assert!(!lacks_records(&report));
+
+    let mut report = whole();
+    let checked = report.checked.as_mut().expect("every record is read");
+    checked.unknown_files = vec![29];
+    assert!(lacks_records(&report));
+
+    let mut report = whole();
+    let checked = report.checked.as_mut().expect("every record is read");
+    checked.missing_copies = store().checked.expect("read").missing_copies;
+    assert!(lacks_records(&report));
+
+    // The copy has 25 and 26.
+    let mut report = whole();
+    damaged(&mut report, &[range(25, 26)]);
+    assert!(!lacks_records(&report));
+    damaged(&mut report, &[range(24, 26)]);
+    assert!(lacks_records(&report));
+    damaged(&mut report, &[range(25, 26)]);
+    let checked = report.checked.as_mut().expect("every record is read");
+    checked.startup.copies[0].key.shard = ShardId(1);
+    assert!(lacks_records(&report));
+}

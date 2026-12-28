@@ -225,9 +225,9 @@ impl Numbers {
         match alert {
             Alert::DigestDiffers { .. } => self.alerts.count("digest_differs"),
             Alert::DialsFew(Some(_)) => self.alerts.count("dials_few"),
-            // That it is over is no alert, and a full disk has a number of
-            // its own.
-            Alert::DialsFew(None) | Alert::DiskFull(_) => {}
+            // That it is over is no alert, and a full disk and what the store
+            // lacks have numbers of their own.
+            Alert::DialsFew(None) | Alert::DiskFull(_) | Alert::Lacking(_) => {}
         }
     }
 }
@@ -324,7 +324,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let lacks = |key, ranges: &[OffsetRange]| self.store.lacks(key, ranges);
         let (mut epochs, mut copied) = (0, 0);
         if let Some(process) = process {
-            epochs = crate::mend::epochs_lacking(&self.view, self.config.node, &lacks);
+            epochs = crate::mend::lacks_of(&self.view, self.config.node, &lacks)
+                .map_or(0, |lacks| lacks.epochs);
             copied = process.mend.copied();
         }
         page.gauge(

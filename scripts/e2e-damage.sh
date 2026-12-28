@@ -13,6 +13,9 @@
 # and nobody passes over it either, until an operator gives it up. What a node
 # still has cannot be given up.
 #
+# A node that lacks something says so in its log, a look at its files ends with
+# 1, and a read that gets no further names the record and its shard.
+#
 # The data directories must be on a filesystem the store accepts, so they are
 # created under target/ and not under /tmp. Needs curl, for the numbers that
 # the nodes keep.
@@ -150,6 +153,21 @@ mended() {
     fail "node $1 lacks something of $lacks epochs, with $copied records copied, $2 of them before"
 }
 
+# Checks that node $1, which does not run, has the exit code $2 when it is
+# looked at.
+inspected() {
+    code=0
+    "$BIN" local inspect --verify-crc --data "$DIR/n$1" > "$DIR/look" 2>&1 || code=$?
+    expect "$code" "$2" "a look at the files of node $1 ($(cat "$DIR/look"))"
+}
+
+# Checks whether node $1 has said since its start that it lacks records.
+says_so() {
+    said=no
+    grep -q "are damaged or gone on this node" "$DIR/run$1.log" && said=yes
+    expect "$said" "$2" "whether node $1 says that it lacks records"
+}
+
 # Checks that every node serves all records, once and in order.
 all_there() {
     for n in 1 2 3; do
@@ -193,14 +211,18 @@ done
 all_there
 for n in 1 2 3; do
     expect "$(number "$n" autobus_node_lacking_epochs)" 0 "epochs that node $n lacks something of"
+    says_so "$n" no
 done
 
 echo "== a node that is down loses a record, and has it again once it runs"
 stop 1
+inspected 1 0
 damage 1 2
+inspected 1 1
 start 1
 shards_open
 mended 1 0
+says_so 1 yes
 all_there
 
 echo "== the others lose the same one while they run"
@@ -211,17 +233,21 @@ damage 3 2
 all_there
 mended 2 "$before"
 mended 3 "$before3"
+says_so 2 yes
+says_so 3 yes
 all_there
 
 echo "== nothing of it is left after a restart"
 for n in 1 2 3; do
     stop "$n"
+    inspected "$n" 0
     start "$n"
     shards_open
 done
 all_there
 for n in 1 2 3; do
     expect "$(number "$n" autobus_node_lacking_epochs)" 0 "epochs that node $n lacks something of"
+    says_so "$n" no
 done
 
 echo "== every node loses the same one, and nobody passes over it"
@@ -251,6 +277,9 @@ for n in 1 2 3; do
     code=0
     "$BIN" --server "$(url "$n")" read orders > "$DIR/read" 2> "$DIR/read.err" || code=$?
     expect "$code" 3 "read in front of a lost record at node $n ($(cat "$DIR/read.err"))"
+    grep -q "no node gave $at of shard [0-3]" "$DIR/read.err" \
+        || fail "node $n does not name the lost record $at: $(cat "$DIR/read.err")"
+    says_so "$n" yes
     cmp -s "$DIR/read" "$DIR/before" \
         || fail "node $n serves something else: $(diff "$DIR/before" "$DIR/read" | head -5)"
     expect "$(number "$n" autobus_node_lacking_epochs)" 1 "epochs that node $n lacks something of"

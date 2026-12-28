@@ -6,12 +6,14 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 use autobus_core::id::{ClientKey, NodeId, Permissions, ReplicaId, Roles, ShardId};
-use autobus_core::range::OffsetRange;
+use autobus_core::range::{OffsetRange, union, without};
 use autobus_core::registry::{KeyView, NodeState, RegistryView, Trimmed, keeps_seat};
 use autobus_core::store::{Marker, Survivor};
 use autobus_nats::admin::permissions_to_strings;
 use autobus_nats::nkey::{decode_user_public_key, encode_user_public_key};
-use autobus_node::local::inspect::{Checked, DataFile, EpochOnRecord, Look, Repair, Trouble};
+use autobus_node::local::inspect::{
+    Checked, DataFile, EpochOnRecord, Look, Repair, Report, Trouble,
+};
 use autobus_node::local::{self, Inspection, Preparation, Rebound};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
@@ -64,7 +66,9 @@ struct InspectArgs {
     #[arg(long, value_name = "DIR")]
     data: PathBuf,
     /// Read every record and check it, as a start does. Without this only
-    /// the journal and the headers of the blocks are read.
+    /// the journal and the headers of the blocks are read. If something is
+    /// damaged or gone that the node holds nowhere else, the command says so
+    /// on stderr and ends with 1.
     #[arg(long)]
     verify_crc: bool,
 }
@@ -479,13 +483,38 @@ fn run_inspect(global: &GlobalOpts, args: InspectArgs) -> u8 {
         eprintln!("autobus: local inspect: cannot write: {error}");
         return EXIT_ERR;
     }
-    // Damaged records that were looked at are an answer. What nobody could
-    // look at is none, and neither is a registry that ends too early.
+    let lacking = found.store.as_ref().is_ok_and(lacks_records);
+    if lacking {
+        eprintln!(
+            "autobus: local inspect: records are damaged or gone: see missing_files, \
+             unknown_files, damaged and missing_copies"
+        );
+    }
+    // What nobody could look at is no answer, and neither is a registry that
+    // ends too early.
     let registry = found.registry.is_some() && found.registry_refusal().is_none();
-    match found.identity.is_ok() && registry && found.store.is_ok() {
+    match found.identity.is_ok() && registry && found.store.is_ok() && !lacking {
         true => EXIT_OK,
         false => EXIT_ERR,
     }
+}
+
+// Whether the store misses anything of what it had, once every record is read.
+// A damaged stretch that was copied again is whole.
+fn lacks_records(report: &Report) -> bool {
+    let Some(checked) = &report.checked else {
+        return false;
+    };
+    let is_damaged = |epoch: &Survivor| {
+        let copies = checked.startup.copies.iter();
+        let copies = copies.filter(|copy| copy.key == epoch.key);
+        let copied: Vec<OffsetRange> = copies.map(|copy| copy.range).collect();
+        !without(&epoch.unavailable, &union(copied)).is_empty()
+    };
+    !report.missing_files.is_empty()
+        || !checked.unknown_files.is_empty()
+        || !checked.missing_copies.is_empty()
+        || checked.startup.epochs.iter().any(is_damaged)
 }
 
 fn hex(bytes: &[u8]) -> String {

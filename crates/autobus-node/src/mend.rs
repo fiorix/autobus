@@ -17,6 +17,7 @@ use autobus_core::time::MonoTime;
 use autobus_core::wire::{DecisionRef, RangeCall, RangeDone, RangeError, RangeReply, Repair};
 
 use crate::compare::StoreLacks;
+use crate::lookout::Lacks;
 use crate::piece::Piece;
 
 /// The calls made here are numbered from this one up to those of
@@ -278,11 +279,15 @@ impl Mend {
     }
 }
 
-/// Of how many epochs the store of `node` lacks something.
-pub(crate) fn epochs_lacking(view: &RegistryView, node: NodeId, store: StoreLacks<'_>) -> u64 {
+/// Of which epochs the store of `node` lacks something.
+pub(crate) fn lacks_of(view: &RegistryView, node: NodeId, store: StoreLacks<'_>) -> Option<Lacks> {
     let epochs = view.shards.iter().flat_map(|shard| &shard.epochs);
-    let lacking = epochs.filter(|epoch| !lacking(epoch, node, store).is_empty());
-    lacking.count() as u64
+    let mut lacking = epochs.filter(|epoch| !lacking(epoch, node, store).is_empty());
+    let first = lacking.next()?.key;
+    Some(Lacks {
+        epochs: 1 + lacking.count() as u64,
+        first,
+    })
 }
 
 // What the store lacks of `epoch` that somebody may still ask for.

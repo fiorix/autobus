@@ -3,6 +3,7 @@
 use autobus_core::registry::{Concern, EpochView, Rejected};
 
 use super::*;
+use crate::{Alert, Lacks};
 
 const NAME: &str = "orders";
 
@@ -125,6 +126,43 @@ fn a_record_that_a_start_finds_damaged_is_told_and_copied_again() {
     assert!(cluster.damage_nth(1, 1));
     cluster.start(1);
     cluster.is_mended(1, 1);
+}
+
+/// Whoever runs the node hears of it, whether a start found it or a read, and
+/// that it is over.
+#[test]
+fn a_node_says_that_it_lacks_records_and_when_it_has_them_again() {
+    let mut cluster = Cluster::with_an_epoch_that_ended();
+    let first = cluster.first_epoch().key;
+    let lacks = Lacks { epochs: 1, first };
+    cluster.stop(1);
+    assert!(cluster.damage_nth(1, 1));
+    cluster.start(1);
+    cluster.pass(1_000);
+    let told = [Alert::Lacking(Some(lacks))];
+    assert_eq!(cluster.core(1).take_alerts(), told);
+    for _ in 0..30 {
+        cluster.pass(1_000);
+    }
+    assert_eq!(cluster.copied(1), 1);
+    assert_eq!(cluster.core(1).take_alerts(), [], "a minute has not passed");
+    for _ in 0..120 {
+        cluster.pass(1_000);
+    }
+    assert_eq!(cluster.core(1).take_alerts(), [Alert::Lacking(None)]);
+
+    let (file, at) = cluster.on_its_disk(1)[2].clone();
+    let disk = &cluster.members[0].disk;
+    disk.corrupt(&file, at, 1).expect("a bit flips");
+    assert_eq!(cluster.read(1, NAME), ["1:1", "1:2", "1:3"]);
+    for _ in 0..60 {
+        cluster.pass(1_000);
+    }
+    let heard = cluster.core(1).take_alerts();
+    assert_eq!(heard, [told[0], Alert::Lacking(None)]);
+    for node in 2..=3 {
+        assert_eq!(cluster.core(node).take_alerts(), [], "node {node} is well");
+    }
 }
 
 /// It got damaged while the node ran, and nobody knew until it was read.

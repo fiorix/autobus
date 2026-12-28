@@ -672,12 +672,14 @@ fn a_stopped_node_can_be_looked_at_and_a_running_one_cannot() {
     assert!(why.contains("a node is running on"), "{why}");
     node.stop_gracefully();
 
-    let look = || -> serde_json::Value {
+    let look = |code| -> serde_json::Value {
         let output = inspect();
-        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        let why = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(why.contains("damaged or gone"), code == 1, "{why}");
         serde_json::from_slice(&output.stdout).expect("one object")
     };
-    let whole = look();
+    let whole = look(0);
     assert_eq!(whole["store"]["stopped_cleanly"], true);
     // The store has one epoch for each shard, and one of them the records.
     let found = |json: &serde_json::Value| {
@@ -697,7 +699,7 @@ fn a_stopped_node_can_be_looked_at_and_a_running_one_cannot() {
         .position(|part| part == b"a record to look at");
     bytes[at.expect("the first record")] ^= 1;
     std::fs::write(&file, bytes).expect("written");
-    let damaged = look();
+    let damaged = look(1);
     assert!(found(&damaged)["whole_through"].as_u64() < Some(20));
     assert_ne!(found(&damaged)["damaged"], serde_json::json!([]));
     // The quick look goes by the headers, and says so.
@@ -708,6 +710,7 @@ fn a_stopped_node_can_be_looked_at_and_a_running_one_cannot() {
         .expect("inspect runs");
     let text = String::from_utf8_lossy(&quick.stdout).into_owned();
     assert!(text.contains("records: not read"), "{text}");
+    assert!(quick.status.success(), "{quick:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
