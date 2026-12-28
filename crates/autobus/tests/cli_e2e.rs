@@ -10749,6 +10749,192 @@ async fn pub_recovery_and_id_not_ready_cap_backoff_without_rotating_nodes() {
 }
 
 #[tokio::test]
+async fn pub_exhausted_retry_names_last_error_reason() {
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x86; 16]);
+    let gen_id = GenerationId([0x87; 16]);
+    let seed = NKeySeed::generate_user();
+    let key_path = write_seed_file(dir.path(), "rw.nk", &seed);
+    let key = key_path.to_str().expect("utf8");
+
+    let backend = StubBackend::new(cluster, gen_id);
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    backend.set_sticky_publish_error(Some(PublishError::CapacityExhausted));
+
+    // 1. Short retry timeout ending during backoff wait (before resend) must
+    //    name capacity_exhausted instead of a generic backoff message.
+    for timeout in ["20ms", "0s", "150ms"] {
+        let out = run_cli(
+            &[
+                "--server",
+                &url,
+                "--key",
+                key,
+                "pub",
+                "orders",
+                "one more",
+                "--retry-timeout",
+                timeout,
+            ],
+            None,
+        )
+        .await;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "timeout={timeout} stderr={stderr}"
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "timeout={timeout} stdout={:?}",
+            out.stdout
+        );
+        assert!(
+            stderr.contains("capacity_exhausted"),
+            "timeout={timeout} stderr must name capacity_exhausted: {stderr}"
+        );
+    }
+
+    // 2. Streaming line mode must report capacity_exhausted the same way.
+    let lines_out = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            key,
+            "pub",
+            "orders",
+            "--lines",
+            "--retry-timeout",
+            "20ms",
+        ],
+        Some(b"line one\n"),
+    )
+    .await;
+    let lines_err = String::from_utf8_lossy(&lines_out.stderr);
+    assert_eq!(lines_out.status.code(), Some(3), "stderr={lines_err}");
+    assert!(lines_out.stdout.is_empty(), "stdout={:?}", lines_out.stdout);
+    assert!(
+        lines_err.contains("capacity_exhausted"),
+        "line mode stderr must name capacity_exhausted: {lines_err}"
+    );
+
+    // 3. Uncertain ID-bearing publish exhausting its budget names both the
+    //    Nats-Msg-Id and the last server reason.
+    backend.set_sticky_publish_error(Some(PublishError::UnknownOutcome));
+    let ambig_out = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            key,
+            "pub",
+            "orders",
+            "uncertain",
+            "--id",
+            "cap-ambig",
+            "--retry-timeout",
+            "80ms",
+        ],
+        None,
+    )
+    .await;
+    let ambig_err = String::from_utf8_lossy(&ambig_out.stderr);
+    assert_eq!(ambig_out.status.code(), Some(5), "stderr={ambig_err}");
+    assert!(ambig_out.stdout.is_empty(), "stdout={:?}", ambig_out.stdout);
+    assert!(
+        ambig_err.contains("cap-ambig") && ambig_err.contains("unknown_outcome"),
+        "ambiguous stderr must name msg id and reason: {ambig_err}"
+    );
+
+    // 4. PUB.INFO retries exhausting timeout during wait/reconnect must name
+    //    the last server reason instead of dropping it on reconnect timeout.
+    backend.clear_scripts();
+    for _ in 0..20 {
+        backend.script_publish_info(Err(PublishError::CapacityExhausted));
+    }
+    let info_out = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            key,
+            "pub",
+            "orders",
+            "with-id",
+            "--id",
+            "pubinfo-cap",
+            "--retry-timeout",
+            "80ms",
+        ],
+        None,
+    )
+    .await;
+    let info_err = String::from_utf8_lossy(&info_out.stderr);
+    assert_eq!(info_out.status.code(), Some(3), "stderr={info_err}");
+    assert!(info_out.stdout.is_empty(), "stdout={:?}", info_out.stdout);
+    assert!(
+        info_err.contains("capacity_exhausted"),
+        "PUB.INFO timeout stderr must name capacity_exhausted: {info_err}"
+    );
+
+    handle.shutdown();
+    task.await.expect("server task");
+}
+
+#[tokio::test]
+async fn pub_info_retries_once_more_after_cut_wait_without_reconnect() {
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x88; 16]);
+    let gen_id = GenerationId([0x89; 16]);
+    let seed = NKeySeed::generate_user();
+    let key_path = write_seed_file(dir.path(), "rw.nk", &seed);
+    let key = key_path.to_str().expect("utf8");
+
+    let backend = StubBackend::new(cluster, gen_id);
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // First PUB.INFO answer is recovery_in_progress (no reconnect); the next
+    // answer is good. With --retry-timeout 20ms (< 25ms minimum first backoff),
+    // the wait is cut to the remaining budget and the query is still tried once
+    // more after the wait.
+    backend.script_publish_info(Err(PublishError::RecoveryInProgress));
+    let out = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            key,
+            "pub",
+            "orders",
+            "after-cut-wait",
+            "--id",
+            "cut-wait-1",
+            "--retry-timeout",
+            "20ms",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(backend.record_count("orders"), 1);
+
+    handle.shutdown();
+    task.await.expect("server task");
+}
+
+#[tokio::test]
 async fn cli_queue_list_and_info_text_json_paging_uncounted_errors_and_retries() {
     use autobus_core::id::Slot;
     use autobus_core::ingress::{QueueEntry, QueueInfo, QueuePage};
