@@ -10,6 +10,8 @@
 //! order. Whoever is taken to surely have a record must have had it when it
 //! looked last.
 
+use std::ops::Range;
+
 use autobus_core::id::Paths;
 use autobus_core::range::{joined, union, without};
 use autobus_core::registry::{
@@ -1657,41 +1659,32 @@ impl Drop for Seed {
     }
 }
 
-/// Runs `one` for each seed on a few threads, and prints what they saw.
+/// One of the random schedules, by its seed. Returns what it saw how often.
+type Schedule = fn(u64) -> BTreeMap<&'static str, u32>;
+
+/// How many of the schedules that failed are named in the end.
+const MAX_NAMED: usize = 100;
+
+/// Runs `one` for each seed on a few threads, and prints what they saw. One
+/// that fails keeps none of the others from running.
 /// Of the schedules that always run, `all` has to be seen.
-pub(in crate::tests) fn each_seed(
-    runs: u64,
-    all: &[&str],
-    one: fn(u64) -> BTreeMap<&'static str, u32>,
-) {
+pub(in crate::tests) fn each_seed(runs: u64, all: &[&str], one: Schedule) {
     let given = |name| {
         let given = std::env::var(name).ok();
         given.map(|given| given.parse::<u64>().expect("a number"))
     };
     let (from, count) = (given("AUTOBUS_RANDOM_FROM"), given("AUTOBUS_RANDOM_RUNS"));
     let first = from.unwrap_or(1);
-    let last = first + count.unwrap_or(runs);
-    let batches: Vec<_> = (0..4)
-        .map(|batch| {
-            std::thread::spawn(move || {
-                let mut seen = BTreeMap::new();
-                for seed in (first + batch..last).step_by(4) {
-                    let _named = Seed(seed);
-                    for (what, count) in one(seed) {
-                        *seen.entry(what).or_insert(0) += count;
-                    }
-                }
-                seen
-            })
-        })
-        .collect();
-    let mut seen = BTreeMap::new();
-    for batch in batches {
-        for (what, count) in batch.join().expect("every schedule passes") {
-            *seen.entry(what).or_insert(0) += count;
-        }
-    }
+    let count_of = count.unwrap_or(runs);
+    let (seen, failed) = run_seeds(first..first + count_of, one);
     println!("{seen:?}");
+    let named = &failed[..failed.len().min(MAX_NAMED)];
+    assert!(
+        failed.is_empty(),
+        "{} of {count_of} schedules failed. AUTOBUS_RANDOM_RUNS=1 runs one of them again, \
+         with AUTOBUS_RANDOM_FROM as one of {named:?}",
+        failed.len()
+    );
     let missing: Vec<_> = all
         .iter()
         .filter(|what| !seen.contains_key(**what))
@@ -1700,6 +1693,53 @@ pub(in crate::tests) fn each_seed(
         from.or(count).is_some() || missing.is_empty(),
         "never: {missing:?}"
     );
+}
+
+/// What the schedules with these seeds saw, and those that failed, in order.
+fn run_seeds(seeds: Range<u64>, one: Schedule) -> (BTreeMap<&'static str, u32>, Vec<u64>) {
+    let batches: Vec<_> = (0..4)
+        .map(|batch| {
+            let seeds = (seeds.start + batch..seeds.end).step_by(4);
+            std::thread::spawn(move || {
+                let (mut seen, mut failed) = (BTreeMap::new(), Vec::new());
+                for seed in seeds {
+                    let ended = std::panic::catch_unwind(|| {
+                        let _named = Seed(seed);
+                        one(seed)
+                    });
+                    match ended {
+                        Ok(saw) => add(&mut seen, saw),
+                        Err(_) => failed.push(seed),
+                    }
+                }
+                (seen, failed)
+            })
+        })
+        .collect();
+    let (mut seen, mut failed) = (BTreeMap::new(), Vec::new());
+    for batch in batches {
+        let (saw, without) = batch.join().expect("a schedule that fails is caught");
+        add(&mut seen, saw);
+        failed.extend(without);
+    }
+    failed.sort_unstable();
+    (seen, failed)
+}
+
+fn add(seen: &mut BTreeMap<&'static str, u32>, more: BTreeMap<&'static str, u32>) {
+    for (what, count) in more {
+        *seen.entry(what).or_insert(0) += count;
+    }
+}
+
+#[test]
+fn a_schedule_that_fails_keeps_no_other_from_running() {
+    let (seen, failed) = run_seeds(10..30, |seed| {
+        assert!(![11, 12, 15].contains(&seed), "this one fails");
+        BTreeMap::from([("ran", 1)])
+    });
+    assert_eq!(failed, [11, 12, 15]);
+    assert_eq!(seen, BTreeMap::from([("ran", 17)]));
 }
 
 #[test]

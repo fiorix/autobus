@@ -2736,6 +2736,129 @@ fn a_member_that_left_before_it_was_verified_is_the_one_that_still_has_a_record(
     );
 }
 
+// An epoch of two records is recovered without its last member, which is on
+// record with them and not listed among the copies. Then a disaster destroys
+// all that are listed, and the other members. The one that is left has to tell
+// of its copies by itself, in a generation in which it is a member of nothing.
+fn the_only_one_left_after_a_disaster(case: &str, leaves: impl FnOnce(&mut Cluster, [u64; 3])) {
+    let settings = Settings::default();
+    let (mut cluster, members) = Cluster::mortal(8, settings).and_records(2);
+    let [.., away] = members;
+    leaves(&mut cluster, members);
+    let epoch = cluster.recovered_epoch();
+    let mut doomed = listed(&epoch, 2);
+    assert!(!doomed.contains(&away), "{case}: {epoch:?}");
+    let may_hold = epoch.may_hold(just(2));
+    assert!(may_hold.contains(&NodeId(away)), "{case}: {epoch:?}");
+    doomed.extend(members.iter().filter(|member| **member != away));
+
+    let left = cluster.struck(&doomed);
+    let mut disks = cluster.disks_with(2);
+    disks.retain(|node| left.contains(node));
+    assert_eq!(disks, [away], "{case}");
+    for node in &left {
+        let read = cluster.read(*node, "orders");
+        assert_eq!(read[..2], ["1:1", "1:2"], "{case}: at {node}");
+    }
+    let epoch = &cluster.epochs("orders")[0];
+    for at in [1, 2] {
+        assert!(listed(epoch, at).contains(&away), "{case}: {epoch:?}");
+    }
+}
+
+impl Cluster {
+    // A disaster destroys `doomed`, and the others go on in a new generation
+    // until it is whole. Returns those.
+    fn struck(&mut self, doomed: &BTreeSet<u64>) -> Vec<u64> {
+        let left: Vec<u64> = self.nodes().filter(|id| !doomed.contains(id)).collect();
+        let (nobody, mut seen) = (BTreeSet::new(), BTreeMap::new());
+        self.strike(doomed, &left, &nobody, false, &mut seen);
+        self.mend(&mut seen);
+        left
+    }
+}
+
+#[test]
+fn a_member_that_left_after_its_report_is_the_only_one_left_after_a_disaster() {
+    let leaves = |stops: bool| {
+        move |cluster: &mut Cluster, members: [u64; 3]| {
+            // All report what they hold, and nobody gets to verify it.
+            cluster.lost.extend(["Verify", "Repair"]);
+            for node in members {
+                cluster.crash(node);
+            }
+            for node in members {
+                cluster.start(node);
+            }
+            cluster.seconds(5);
+            assert_eq!(cluster.epochs("orders")[0].phase, Phase::Decided);
+            match stops {
+                true => cluster.crash(members[2]),
+                false => cluster.isolate(members[2]),
+            }
+            cluster.lost.clear();
+        }
+    };
+    the_only_one_left_after_a_disaster("down", leaves(true));
+    the_only_one_left_after_a_disaster("cut off, and it runs", leaves(false));
+}
+
+#[test]
+fn a_member_that_was_given_up_is_the_only_one_left_after_a_disaster() {
+    the_only_one_left_after_a_disaster("given up", |cluster, members| {
+        let [old, other, away] = members;
+        for node in members {
+            cluster.crash(node);
+        }
+        // One after the other says what it has, and only one of them stays.
+        cluster.start(away);
+        cluster.seconds(8);
+        cluster.crash(away);
+        cluster.start(other);
+        cluster.seconds(8);
+        let outside = cluster.nodes().find(|node| !members.contains(node));
+        let outside = outside.expect("nodes without a copy");
+        let epoch = cluster.shown(outside);
+        let mut known = tails(&epoch);
+        known.sort_unstable();
+        let mut both = [(other, 2, false), (away, 2, false)];
+        both.sort_unstable();
+        assert_eq!((epoch.phase, &known[..]), (Phase::Fenced, &both[..]));
+        let mut command = force(&epoch, &[old, away]);
+        if let Command::ForceEnd { gone, .. } = &mut command {
+            *gone = cluster.boots(&[old, away]);
+        }
+        let ended = cluster.admin(outside, command);
+        assert!(matches!(ended, Ok(Applied::ForceEnd { .. })), "{ended:?}");
+        let done = cluster.admin(outside, stopped(&epoch));
+        assert!(done.is_ok(), "{done:?}");
+    });
+}
+
+// The member was cut off before anybody had put on record that the records
+// are on its disk.
+#[test]
+fn a_copy_that_was_never_on_record_does_not_fill_the_gap_after_a_disaster() {
+    let mut cluster = Cluster::mortal(8, Settings::default());
+    let [old, _, away] = cluster.copies("orders");
+    for _ in 0..2 {
+        cluster.publish(old, "orders", None).expect("acknowledged");
+    }
+    cluster.isolate(away);
+    let doomed = listed(&cluster.recovered_epoch(), 2);
+    assert!(!doomed.contains(&away), "{doomed:?}");
+    let left = cluster.struck(&doomed);
+    assert!(cluster.disks_with(2).contains(&away));
+    // Its node may only look at it again after a while.
+    for _ in 0..2 {
+        for node in &left {
+            let read = cluster.read(*node, "orders");
+            assert_eq!(read[0], "gap>1:2", "at {node}: {read:?}");
+        }
+        cluster.seconds(60);
+    }
+}
+
 #[test]
 fn a_member_that_comes_back_with_a_damaged_record_tells_of_the_others() {
     let (mut cluster, [.., away]) = Cluster::with_records(3);
