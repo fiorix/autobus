@@ -42,8 +42,6 @@ const ASK_AGAIN: Duration = Duration::from_millis(500);
 /// For how many epochs it does so at that pace. With more it waits longer in
 /// proportion: the members answer for so many at a time, most requests have yet
 /// to leave this node, and to make all of them again would take all its time.
-/// The same goes for how long it waits for the other clean answers after the
-/// first.
 const ASKED_FOR: usize = 1_024;
 
 /// The longest that it waits then.
@@ -1211,21 +1209,16 @@ impl Coordinator {
 
     // How long to wait for an answer before the request is made again.
     fn ask_again(&self) -> Duration {
-        self.longer(ASK_AGAIN)
+        let times = u32::try_from(self.recoveries.len() / ASKED_FOR).unwrap_or(u32::MAX);
+        let longer = ASK_AGAIN.saturating_mul(times.saturating_add(1));
+        longer.min(ASK_AGAIN_MAX)
     }
 
     // How long to wait for the other members after the first has answered. If
     // all are clean, one command ends the epoch, and it takes several if not.
+    // The shard takes no publish until then, so this grows with nothing.
     fn clean_wait(&self) -> Duration {
-        let setting = self.view.cluster.settings.seal_clean_wait_ms;
-        self.longer(Duration::from_millis(setting))
-    }
-
-    // As many times `wait` as there are epochs to recover for that.
-    fn longer(&self, wait: Duration) -> Duration {
-        let times = u32::try_from(self.recoveries.len() / ASKED_FOR).unwrap_or(u32::MAX);
-        let longer = wait.saturating_mul(times.saturating_add(1));
-        longer.min(ASK_AGAIN_MAX.max(wait))
+        Duration::from_millis(self.view.cluster.settings.seal_clean_wait_ms)
     }
 
     // When there is something to do for this epoch without any news of it.
@@ -1822,17 +1815,18 @@ impl Coordinator {
             // is one that is blocked or removed, whose word does not count.
             // One that reported its own shutdown is: it answers while it
             // stops. The wait runs from the first answer that came to this
-            // node.
+            // node. It takes place once, but until there is an answer nothing
+            // is over with it.
             let silent = epoch.replicas.iter().any(|member| {
                 let known = self.view.nodes.get(&member.node);
                 known.is_some_and(|node| !node.state.is_member() || (!node.up && !node.stopped))
                     && !recovery.answers.contains_key(&member.node)
             });
-            let has_time = recovery.wait_until.is_none_or(|until| now < until);
-            if !any_dirty && !all_answered && !silent && has_time {
+            let is_late = recovery.wait_until.is_some_and(|until| until <= now);
+            if !any_dirty && !all_answered && !silent && !recovery.waited && !is_late {
                 return;
             }
-            recovery.waited = true;
+            recovery.waited = !answers.is_empty();
             if end.is_some() {
                 // A clean tail can supply the end. So do R dirty ones: the
                 // longest verified prefix, with the rest declared lost.
@@ -3165,34 +3159,64 @@ mod tests {
     }
 
     #[test]
-    fn with_very_many_epochs_the_others_have_longer_to_answer_clean() {
-        let first = |count| {
+    fn a_shard_waits_for_clean_answers_no_longer_however_many_epochs_end() {
+        // It takes no publish until its end is fixed.
+        for count in [1, 1_000, 4_096] {
             let view = wide(&handoff(3, Phase::Closing, 22, |_| {}), count);
             let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
             let mut out = Vec::new();
             coordinator.on_view(at(0), view, &mut out);
             coordinator.on_reply(at(10), Reply::Sealed(answer(1, true, 100)), &mut out);
-            (coordinator, Vec::new())
-        };
-        for (count, until) in [(1_000, 510), (4_096, 2_510)] {
-            let (mut coordinator, mut out) = first(count);
-            coordinator.on_timeout(at(until - 1), &mut out);
+            out.clear();
+            coordinator.on_timeout(at(509), &mut out);
             assert_eq!(proposals(&out), [[]; 0], "{count}");
-            coordinator.on_timeout(at(until), &mut out);
+            coordinator.on_timeout(at(510), &mut out);
             assert!(
                 matches!(&proposals(&out)[..], [it] if matches!(it[..], [Command::Decided { .. }])),
-                "{count}: {out:?}"
+                "{count}"
             );
         }
-        // Then one command is all that it takes.
-        let (mut coordinator, mut out) = first(4_096);
-        for node in [2, 3] {
-            coordinator.on_reply(at(2_000), Reply::Sealed(answer(node, true, 100)), &mut out);
-        }
+    }
+
+    #[test]
+    fn a_member_that_was_down_before_anybody_answered_takes_no_time_from_the_others() {
+        let seen = |applied, up| {
+            let view = handoff(3, Phase::Closing, applied, |_| {});
+            with_nodes(view, &[(3, node_view(up, 7))])
+        };
+        let mut coordinator = Coordinator::new(me(), seen(22, false));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), seen(22, false), &mut out);
+        coordinator.on_view(at(5), seen(23, true), &mut out);
+        coordinator.on_reply(at(10), Reply::Sealed(answer(1, true, 100)), &mut out);
+        coordinator.on_timeout(at(509), &mut out);
+        assert_eq!(proposals(&out), [[]; 0]);
+        coordinator.on_timeout(at(510), &mut out);
         assert!(
-            matches!(&proposals(&out)[..], [it] if matches!(it[..], [Command::SealClean { .. }])),
+            matches!(&proposals(&out)[..], [it] if matches!(it[..], [Command::Decided { .. }])),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn a_wait_for_clean_answers_that_was_skipped_does_not_begin_again() {
+        let seen = |applied, up| {
+            let view = handoff(3, Phase::Closing, applied, |_| {});
+            let mut view = (*with_nodes(view, &[(3, node_view(up, 7))])).clone();
+            let cluster = Arc::make_mut(&mut view.cluster);
+            cluster.settings.seal_clean_wait_ms = 20_000;
+            Arc::new(view)
+        };
+        let mut coordinator = Coordinator::new(me(), seen(22, false));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), seen(22, false), &mut out);
+        coordinator.on_reply(at(10), Reply::Sealed(answer(1, true, 100)), &mut out);
+        assert_eq!(proposals(&out).len(), 1);
+        // The member is back, and what was proposed has been lost.
+        coordinator.on_view(at(20), seen(23, true), &mut out);
+        out.clear();
+        coordinator.on_timeout(at(1_010), &mut out);
+        assert_eq!(proposals(&out).len(), 1);
     }
 
     // `answer` from a process that the node started after the epoch.
