@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use autobus_core::hash::takeover_rank;
 
-use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset, Roles, Slot};
+use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset, Roles, ShardId, Slot};
 use autobus_core::range::{OffsetRange, retained, union, without};
 use autobus_core::registry::{
     Command, Decision, EpochView, FenceReceipt, NodeState, NodeView, Phase, RegistryView,
@@ -38,6 +38,14 @@ use autobus_core::wire::{
 
 /// How long the coordinator waits for an answer before it asks again.
 const ASK_AGAIN: Duration = Duration::from_millis(500);
+
+/// For how many epochs it does so at that pace. With more it waits longer in
+/// proportion: the members answer for so many at a time, most requests have yet
+/// to leave this node, and to make all of them again would take all its time.
+const ASKED_FOR: usize = 1_024;
+
+/// The longest that it waits then.
+const ASK_AGAIN_MAX: Duration = Duration::from_secs(30);
 
 /// How many times the stretches of an epoch are cut at most. Each cut makes
 /// one more piece, which every member is asked about by itself.
@@ -72,6 +80,12 @@ const STUCK: Duration = Duration::from_secs(60);
 /// How long a holder that lacked a stretch is left alone while nobody is
 /// known to hold it, before it is asked what it holds now.
 const LOOK_AGAIN: Duration = Duration::from_secs(5);
+/// How often every epoch is looked at, also one of which nothing is new and
+/// nothing is due. Whether this node steps in for another is found out then.
+const LOOK_AT_ALL: Duration = Duration::from_secs(1);
+
+/// How many steps are taken for an epoch at once, while each changes something.
+const STEPS: usize = 4;
 /// The longest a holder is ever given for one call, whatever it has
 /// earned. Past a week nothing is gained, and a time that keeps doubling
 /// would in the end not fit the clock or the wire.
@@ -96,7 +110,7 @@ pub enum Output {
 }
 
 // A verification or a copy asked of one holder and not answered yet.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Asked {
     call: RangeCall,
     // The holder to copy from, for a copy.
@@ -110,7 +124,7 @@ struct Asked {
 }
 
 // What an answer is the answer to.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
     Verification,
     // With the holder it was to copy from.
@@ -121,7 +135,7 @@ enum Kind {
 }
 
 // A call that was given up on before it was answered.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Retired {
     // The holder to copy from, for a copy.
     source: Option<Incarnation>,
@@ -134,7 +148,7 @@ struct Retired {
 type Held = (Incarnation, OffsetRange);
 
 // What the coordinator has gathered for one superseded epoch.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Recovery {
     // The phase the epoch was last seen in.
     phase: Option<Phase>,
@@ -151,10 +165,10 @@ struct Recovery {
     // When a holder that could not verify or copy a stretch is asked
     // again.
     verify_again_at: BTreeMap<Held, MonoTime>,
-    // When the members were last asked to seal, and the old sequencer to
+    // When the members are asked again to seal, and the old sequencer to
     // stop. Each is repeated on its own schedule.
-    seal_asked_at: Option<MonoTime>,
-    stop_asked_at: Option<MonoTime>,
+    seal_again_at: Option<MonoTime>,
+    stop_again_at: Option<MonoTime>,
     // The members, and the old sequencer, that were behind when they were
     // asked, and when each is asked again.
     behind: BTreeMap<NodeId, MonoTime>,
@@ -247,6 +261,8 @@ struct Recovery {
     proposed: Option<(MonoTime, &'static str, usize)>,
     // Whether a member may have said something that is not on record yet.
     has_news: bool,
+    // When this is to be looked at, as the agenda has it.
+    due: Option<MonoTime>,
 }
 
 impl Recovery {
@@ -354,6 +370,33 @@ pub struct Coordinator {
     recoveries: BTreeMap<EpochKey, Recovery>,
     // Numbers this boot's calls to holders.
     calls: u64,
+    // Since when the oldest proposal waits for its answer.
+    open_since: Option<MonoTime>,
+    // Which recovery is to be looked at when.
+    agenda: BTreeSet<(MonoTime, EpochKey)>,
+    // What was gone by when the epochs were looked at last.
+    driven: Option<Driven>,
+    // How many steps were taken.
+    #[cfg(test)]
+    steps: usize,
+}
+
+// What a node has to do with an epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Part {
+    // It acts for the shard, or steps in for the node that does.
+    Acts,
+    // Neither, but it made the last move and goes on.
+    GoesOn,
+}
+
+// What the next step for an epoch depends on, beside what is gathered for it.
+#[derive(Debug)]
+struct Driven {
+    view: Arc<RegistryView>,
+    leads: bool,
+    // When every epoch is looked at again, whatever is known of it.
+    all_at: MonoTime,
 }
 
 impl Coordinator {
@@ -365,6 +408,11 @@ impl Coordinator {
             leads: false,
             recoveries: BTreeMap::new(),
             calls: 0,
+            open_since: None,
+            agenda: BTreeSet::new(),
+            driven: None,
+            #[cfg(test)]
+            steps: 0,
         }
     }
 
@@ -374,14 +422,28 @@ impl Coordinator {
         self.leads = leads;
     }
 
+    /// Tells the coordinator since when the oldest of its proposals waits for
+    /// an answer. What was proposed since then may still come true, however
+    /// long that takes, and is not proposed again.
+    pub fn set_open(&mut self, since: Option<MonoTime>) {
+        self.open_since = since;
+    }
+
+    // Whether what was proposed at `at` may still wait for its answer.
+    fn is_open(&self, at: MonoTime) -> bool {
+        self.open_since.is_some_and(|since| since <= at)
+    }
+
     /// Adopts a newer applied registry state and acts on it.
     pub fn on_view(&mut self, now: MonoTime, view: Arc<RegistryView>, out: &mut Vec<Output>) {
         if view.applied < self.view.applied {
             return;
         }
-        self.view = view;
-        self.forget_shut_out();
-        self.forget_overruled();
+        let before = std::mem::replace(&mut self.view, view);
+        if !has_same_nodes(&before, &self.view) {
+            self.forget_shut_out();
+        }
+        self.forget_overruled(&before);
         self.drive(now, out);
     }
 
@@ -433,11 +495,15 @@ impl Coordinator {
     }
 
     // Drops the answers that the record overrules by now. Their members
-    // are asked again, and say what holds today.
-    fn forget_overruled(&mut self) {
+    // are asked again, and say what holds today. In a shard that is as it
+    // was `before` there are none.
+    fn forget_overruled(&mut self, before: &RegistryView) {
         let view = &self.view;
-        for recovery in self.recoveries.values_mut() {
-            recovery.keep_answers(|answer| !Self::overruled(view, answer));
+        let changed = changed_shards(before, view);
+        for (key, recovery) in &mut self.recoveries {
+            if changed.contains(&key.shard) {
+                recovery.keep_answers(|answer| !Self::overruled(view, answer));
+            }
         }
     }
 
@@ -455,6 +521,28 @@ impl Coordinator {
     ///
     /// [`on_timeout`]: Self::on_timeout
     pub fn take(&mut self, now: MonoTime, reply: Reply) -> bool {
+        let key = match &reply {
+            Reply::Fenced(fence) => Some(fence.key),
+            Reply::Sealed(answer) => Some(answer.fence.key),
+            Reply::SealBehind { member, .. } => Some(member.key),
+            Reply::StopBehind { key, .. }
+            | Reply::Stopped { key, .. }
+            | Reply::Exited { key, .. } => Some(*key),
+            Reply::Range(reply) => Some(reply.call.key),
+            Reply::Store { .. } | Reply::Durable { .. } => None,
+        };
+        let is_news = self.note(now, reply);
+        if let Some(key) = key {
+            if is_news {
+                self.look_at(key, now);
+            } else {
+                self.look_when_due(key, now);
+            }
+        }
+        is_news
+    }
+
+    fn note(&mut self, now: MonoTime, reply: Reply) -> bool {
         // What a boot that is shut out says is not kept, for the reason
         // that what it said before is dropped.
         let said_by = match &reply {
@@ -882,6 +970,18 @@ impl Coordinator {
     /// pause, and the holder is given no longer for it, since nothing
     /// was learned about how long it takes.
     pub fn on_unsent(&mut self, now: MonoTime, request: &Request) {
+        self.make_again(now, now + self.ask_again(), request);
+    }
+
+    /// The same for one that had to wait here for so long that its answer would
+    /// come too late. Nothing is wrong with its holder, which is asked again
+    /// at once unless very many wait.
+    pub fn on_late(&mut self, now: MonoTime, request: &Request) {
+        let pause = self.ask_again().saturating_sub(ASK_AGAIN);
+        self.make_again(now, now + pause, request);
+    }
+
+    fn make_again(&mut self, now: MonoTime, at: MonoTime, request: &Request) {
         let (call, source) = match request {
             Request::Verify(call) => (*call, None),
             Request::Repair(repair) => (repair.call, Some(repair.source)),
@@ -899,10 +999,31 @@ impl Coordinator {
             return;
         }
         recovery.verifying.remove(&held);
-        recovery.verify_again_at.insert(held, now + ASK_AGAIN);
+        recovery.verify_again_at.insert(held, at);
         // The source was not tried, and nothing speaks against it.
         if let Some(source) = source {
             recovery.same_source.insert(held, source.node);
+        }
+        self.look_when_due(call.key, now);
+    }
+
+    /// Whether the answer to `request`, which this coordinator made and which
+    /// has yet to leave this node, would still tell it something.
+    pub fn waits_for(&self, request: &Request) -> bool {
+        let known = |key| self.recoveries.get(&key);
+        match request {
+            Request::Seal(seal) => {
+                known(seal.member.key).is_some_and(|known| known.seal_again_at.is_some())
+            }
+            Request::Stop(stop) => {
+                known(stop.key).is_some_and(|known| known.stop_again_at.is_some())
+            }
+            Request::Verify(call) | Request::Repair(Repair { call, .. }) => {
+                let held = (call.to, call.range);
+                let asked = known(call.key).and_then(|known| known.verifying.get(&held));
+                asked.is_some_and(|asked| asked.call == *call)
+            }
+            _ => true,
         }
     }
 
@@ -928,13 +1049,17 @@ impl Coordinator {
     /// be answered. Each is made again after a pause, and its holder is
     /// given no longer for it.
     pub fn on_link_down(&mut self, now: MonoTime, link: u64) {
-        for recovery in self.recoveries.values_mut() {
+        let mut touched = Vec::new();
+        for (key, recovery) in &mut self.recoveries {
             let lost: Vec<Held> = recovery
                 .verifying
                 .iter()
                 .filter(|(_, asked)| asked.link == Some(link))
                 .map(|(held, _)| *held)
                 .collect();
+            if !lost.is_empty() {
+                touched.push(*key);
+            }
             for held in lost {
                 let Some(asked) = recovery.verifying.remove(&held) else {
                     continue;
@@ -949,38 +1074,75 @@ impl Coordinator {
                 }
             }
         }
+        // Whoever a copy was made from is to be asked at once.
+        for key in touched {
+            self.look_at(key, now);
+        }
+    }
+
+    // Puts `key` on the agenda for when there is something to do for it by all
+    // that is known.
+    fn look_when_due(&mut self, key: EpochKey, now: MonoTime) {
+        if let Some(due) = self.recoveries.get(&key).and_then(|it| self.due(now, it)) {
+            self.look_at(key, due);
+        }
+    }
+
+    // Puts `key` on the agenda for `at`, unless it is there for before that.
+    fn look_at(&mut self, key: EpochKey, at: MonoTime) {
+        if let Some(recovery) = self.recoveries.get_mut(&key)
+            && recovery.due.is_none_or(|due| at < due)
+        {
+            if let Some(due) = recovery.due.replace(at) {
+                self.agenda.remove(&(due, key));
+            }
+            self.agenda.insert((at, key));
+        }
     }
 
     /// When [`on_timeout`](Self::on_timeout) next has something to do.
     pub fn next_deadline(&self) -> Option<MonoTime> {
+        self.agenda.first().map(|(at, _)| *at)
+    }
+
+    // How long to wait for an answer before the request is made again.
+    fn ask_again(&self) -> Duration {
+        let times = u32::try_from(self.recoveries.len() / ASKED_FOR).unwrap_or(u32::MAX);
+        let longer = ASK_AGAIN.saturating_mul(times.saturating_add(1));
+        longer.min(ASK_AGAIN_MAX)
+    }
+
+    // When there is something to do for this epoch without any news of it.
+    fn due(&self, now: MonoTime, recovery: &Recovery) -> Option<MonoTime> {
         let seal_wait = Duration::from_millis(self.view.cluster.settings.seal_clean_wait_ms);
-        self.recoveries
+        let verifying = recovery
+            .verifying
             .values()
-            .flat_map(|recovery| {
-                let verifying = recovery
-                    .verifying
-                    .values()
-                    .map(|asked| asked.at + asked.allowed + ASK_AGAIN)
-                    .chain(recovery.verify_again_at.values().copied())
-                    .chain(recovery.look_again_at.values().copied())
-                    .min();
-                [
-                    recovery.seal_asked_at.map(|at| at + ASK_AGAIN),
-                    recovery.behind.values().min().copied(),
-                    recovery.stop_behind,
-                    recovery.stop_asked_at.map(|at| at + ASK_AGAIN),
-                    recovery.proposed.map(|(at, ..)| at + PROPOSE_AGAIN),
-                    recovery.tell_at,
-                    recovery.stuck_at,
-                    verifying,
-                    recovery
-                        .first_receipt_at
-                        .filter(|_| !recovery.waited)
-                        .map(|at| at + seal_wait),
-                ]
-            })
-            .flatten()
-            .min()
+            .map(|asked| asked.at + asked.allowed + ASK_AGAIN)
+            .chain(recovery.verify_again_at.values().copied())
+            .chain(recovery.look_again_at.values().copied())
+            .min();
+        [
+            recovery.seal_again_at,
+            recovery.behind.values().min().copied(),
+            recovery.stop_behind,
+            recovery.stop_again_at,
+            // Nobody tells when the answer to a proposal comes.
+            recovery.proposed.map(|(at, ..)| {
+                let since = if self.is_open(at) { now } else { at };
+                since + PROPOSE_AGAIN
+            }),
+            recovery.tell_at,
+            recovery.stuck_at,
+            verifying,
+            recovery
+                .first_receipt_at
+                .filter(|_| !recovery.waited)
+                .map(|at| at + seal_wait),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn stopped(&mut self, key: EpochKey, sequencer: Incarnation, evidence: StopEvidence) {
@@ -1188,51 +1350,202 @@ impl Coordinator {
         ordered
     }
 
+    // Does what there is to do for the epochs that are not recovered.
+    //
+    // With very many of them most only wait at any time, and what comes in is
+    // about a few. So the others are passed over, or a node would do nothing
+    // but look at them.
     fn drive(&mut self, now: MonoTime, out: &mut Vec<Output>) {
         let view = Arc::clone(&self.view);
-        let mut live = BTreeSet::new();
-        for shard in &view.shards {
-            let acts = self.acts_for(shard);
+        let before = self
+            .driven
+            .take()
+            .filter(|driven| driven.leads == self.leads && has_same_nodes(&driven.view, &view));
+        let all = || view.shards.iter().map(|shard| shard.shard).collect();
+        let changed: BTreeSet<ShardId> = match &before {
+            None => all(),
+            Some(driven) => changed_shards(&driven.view, &view),
+        };
+        let all_at = before.map(|driven| driven.all_at).filter(|at| now < *at);
+        let shards: BTreeSet<ShardId> = match all_at {
+            None => all(),
+            Some(_) => {
+                let due = self.agenda.iter().take_while(|(at, _)| *at <= now);
+                let due = due.map(|(_, key)| key.shard);
+                due.chain(changed.iter().copied()).collect()
+            }
+        };
+        for shard in shards {
+            let is_changed = changed.contains(&shard);
+            let Some(shard) = view.shard(shard) else {
+                continue;
+            };
             // Every outstanding epoch is fenced without waiting for the
             // repair of an older one. Unresolved epochs come oldest first.
             for epoch in shard.unresolved() {
-                let steps_in = !acts && self.takes_over(shard, epoch);
-                let goes_on = !acts
-                    && self
-                        .recoveries
-                        .get(&epoch.key)
-                        .is_some_and(|recovery| recovery.moved(epoch));
-                if !acts && !steps_in && !goes_on {
-                    continue;
+                if is_changed || !self.only_waits(now, shard, epoch) {
+                    self.drive_one(now, shard, epoch, out);
                 }
-                live.insert(epoch.key);
-                let mut recovery = self.recoveries.remove(&epoch.key).unwrap_or_default();
-                recovery.own_move = goes_on.then_some(epoch.last_transition_ms);
-                if recovery.phase != Some(epoch.phase) {
-                    // A proposal made in an earlier phase has had its
-                    // answer: the phase moved.
-                    recovery.phase = Some(epoch.phase);
-                    recovery.proposed = None;
-                }
-                // The note of a proposal only holds back its repeat for a
-                // while. Past that it says nothing, and keeping it would
-                // leave a deadline that is due for ever once the command
-                // no longer applies.
-                if recovery
-                    .proposed
-                    .is_some_and(|(at, ..)| now.saturating_since(at) >= PROPOSE_AGAIN)
-                {
-                    recovery.proposed = None;
-                }
-                match epoch.phase {
-                    Phase::Closing | Phase::Fenced => self.seal(now, epoch, &mut recovery, out),
-                    Phase::Decided => self.repair(now, epoch, &mut recovery, out),
-                    Phase::Open | Phase::Recovered => {}
-                }
-                self.recoveries.insert(epoch.key, recovery);
             }
         }
-        self.recoveries.retain(|key, _| live.contains(key));
+        if !changed.is_empty() {
+            let is_over = |key: &&EpochKey| {
+                changed.contains(&key.shard)
+                    && view
+                        .epoch(**key)
+                        .is_none_or(|epoch| matches!(epoch.phase, Phase::Open | Phase::Recovered))
+            };
+            let over: Vec<EpochKey> = self.recoveries.keys().filter(is_over).copied().collect();
+            for key in over {
+                self.let_go(key);
+            }
+        }
+        self.driven = Some(Driven {
+            view,
+            leads: self.leads,
+            all_at: all_at.unwrap_or(now + LOOK_AT_ALL),
+        });
+        #[cfg(debug_assertions)]
+        self.check_passed_over(now);
+    }
+
+    // Everything that was passed over had nothing to do.
+    #[cfg(debug_assertions)]
+    fn check_passed_over(&mut self, now: MonoTime) {
+        let view = Arc::clone(&self.view);
+        for epoch in view.shards.iter().flat_map(|shard| shard.unresolved()) {
+            let Some(known) = self.recoveries.get(&epoch.key) else {
+                continue;
+            };
+            if known.due.is_some_and(|at| at <= now) {
+                continue;
+            }
+            let (calls, known) = (self.calls, known.clone());
+            let (mut out, mut recovery) = (Vec::new(), known.clone());
+            self.step(now, epoch, &mut recovery, &mut out);
+            self.calls = calls;
+            assert!(
+                out.is_empty(),
+                "at {now:?} passed over {known:?}, with {out:?} to do"
+            );
+        }
+    }
+
+    fn drive_one(
+        &mut self,
+        now: MonoTime,
+        shard: &ShardView,
+        epoch: &EpochView,
+        out: &mut Vec<Output>,
+    ) {
+        let known = self.let_go(epoch.key);
+        let Some(mut recovery) = self.take_up(shard, epoch, known) else {
+            return;
+        };
+        // What there is to do depends on what is noted, and a step notes what
+        // it found and whom it asked. Only one that leaves everything as it
+        // was shows that there is no more to do until something happens.
+        let mut is_settled = false;
+        for _ in 0..STEPS {
+            let before = recovery.clone();
+            #[cfg(test)]
+            {
+                self.steps += 1;
+            }
+            self.step(now, epoch, &mut recovery, out);
+            is_settled = recovery == before;
+            if is_settled {
+                break;
+            }
+        }
+        self.recoveries.insert(epoch.key, recovery);
+        self.look_when_due(epoch.key, now);
+        if !is_settled {
+            self.look_at(epoch.key, now + BEHIND_AGAIN);
+        }
+    }
+
+    // Takes what is known of `key` out, and off the agenda.
+    fn let_go(&mut self, key: EpochKey) -> Option<Recovery> {
+        let mut recovery = self.recoveries.remove(&key)?;
+        if let Some(due) = recovery.due.take() {
+            self.agenda.remove(&(due, key));
+        }
+        Some(recovery)
+    }
+
+    // Whether there is nothing to do for `epoch`, of which the registry says
+    // what it said before.
+    fn only_waits(&self, now: MonoTime, shard: &ShardView, epoch: &EpochView) -> bool {
+        let known = self.recoveries.get(&epoch.key);
+        match (known, self.part_in(shard, epoch, known)) {
+            (None, None) => true,
+            (Some(known), Some(part)) => {
+                let is_same = known.own_move.is_some() == (part == Part::GoesOn);
+                is_same && known.due.is_none_or(|due| now < due)
+            }
+            _ => false,
+        }
+    }
+
+    // Whether this node is to act for `epoch`, of which it has gathered what
+    // is `known`, and whether only because it began.
+    fn part_in(
+        &self,
+        shard: &ShardView,
+        epoch: &EpochView,
+        known: Option<&Recovery>,
+    ) -> Option<Part> {
+        if self.acts_for(shard) || self.takes_over(shard, epoch) {
+            return Some(Part::Acts);
+        }
+        let moved = known.is_some_and(|known| known.moved(epoch));
+        moved.then_some(Part::GoesOn)
+    }
+
+    // What is `known` of `epoch`, or nothing yet, if this node is to act for
+    // it. Otherwise that is forgotten.
+    fn take_up(
+        &self,
+        shard: &ShardView,
+        epoch: &EpochView,
+        known: Option<Recovery>,
+    ) -> Option<Recovery> {
+        let part = self.part_in(shard, epoch, known.as_ref())?;
+        let mut recovery = known.unwrap_or_default();
+        recovery.own_move = (part == Part::GoesOn).then_some(epoch.last_transition_ms);
+        Some(recovery)
+    }
+
+    // Does what there is to do for `epoch` now.
+    fn step(
+        &mut self,
+        now: MonoTime,
+        epoch: &EpochView,
+        recovery: &mut Recovery,
+        out: &mut Vec<Output>,
+    ) {
+        if recovery.phase != Some(epoch.phase) {
+            // A proposal made in an earlier phase has had its
+            // answer: the phase moved.
+            recovery.phase = Some(epoch.phase);
+            recovery.proposed = None;
+        }
+        // The note of a proposal only holds back its repeat for a
+        // while, or for as long as that may still have its answer to come.
+        // Past that it says nothing, and keeping it would leave a deadline
+        // that is due for ever once the command no longer applies.
+        if recovery
+            .proposed
+            .is_some_and(|(at, ..)| now.saturating_since(at) >= PROPOSE_AGAIN && !self.is_open(at))
+        {
+            recovery.proposed = None;
+        }
+        match epoch.phase {
+            Phase::Closing | Phase::Fenced => self.seal(now, epoch, recovery, out),
+            Phase::Decided => self.repair(now, epoch, recovery, out),
+            Phase::Open | Phase::Recovered => {}
+        }
     }
 
     // Whether the boot that gave `answer` is the one its node runs as.
@@ -1257,9 +1570,7 @@ impl Coordinator {
         // behind is asked again as soon as it can have caught up: the
         // wait for clean answers is as long as that pace, and a member
         // that is well would miss it.
-        let due = recovery
-            .seal_asked_at
-            .is_none_or(|at| now.saturating_since(at) >= ASK_AGAIN);
+        let due = recovery.seal_again_at.is_none_or(|at| now >= at);
         let mut owed = false;
         let destroyed = &self.view.cluster.destroyed;
         let left = epoch.replicas.iter();
@@ -1294,9 +1605,9 @@ impl Coordinator {
             });
         }
         if !owed {
-            recovery.seal_asked_at = None;
+            recovery.seal_again_at = None;
         } else if due {
-            recovery.seal_asked_at = Some(now);
+            recovery.seal_again_at = Some(now + self.ask_again());
         }
     }
 
@@ -1456,9 +1767,7 @@ impl Coordinator {
             return;
         };
         recovery.waited = true;
-        let stop_due = recovery
-            .stop_asked_at
-            .is_none_or(|at| now.saturating_since(at) >= ASK_AGAIN)
+        let stop_due = recovery.stop_again_at.is_none_or(|at| now >= at)
             || recovery.stop_behind.is_some_and(|at| now >= at);
         let whole = retained(epoch.repair_from(), decision.end, &decision.losses);
         let mut stretches = pieces(&whole, &recovery.cuts);
@@ -1580,7 +1889,7 @@ impl Coordinator {
         if lost {
             self.ask_members(now, epoch, superseded, recovery, out);
         } else {
-            recovery.seal_asked_at = None;
+            recovery.seal_again_at = None;
             recovery.behind.clear();
         }
         // Who is only looked through is given no copy to make: it would be
@@ -1872,7 +2181,7 @@ impl Coordinator {
         }
         let needs_stop = !decision.losses.is_empty() && !epoch.stopped;
         if needs_stop && recovery.stop.is_none() && stop_due {
-            recovery.stop_asked_at = Some(now);
+            recovery.stop_again_at = Some(now + self.ask_again());
             recovery.stop_behind = None;
             out.push(Output::Send {
                 to: epoch.sequencer.node,
@@ -1884,7 +2193,7 @@ impl Coordinator {
             });
         }
         if !needs_stop || recovery.stop.is_some() {
-            recovery.stop_asked_at = None;
+            recovery.stop_again_at = None;
             recovery.stop_behind = None;
         }
         let mut commands = Vec::new();
@@ -1986,13 +2295,33 @@ impl Coordinator {
         };
         let evidence = recovery.evidence();
         let repeat = recovery.proposed.is_some_and(|(at, last, on)| {
-            last == kind && on == evidence && now.saturating_since(at) < PROPOSE_AGAIN
+            let is_recent = now.saturating_since(at) < PROPOSE_AGAIN;
+            last == kind && on == evidence && (is_recent || self.is_open(at))
         });
         if !repeat {
             recovery.proposed = Some((now, kind, evidence));
             out.push(Output::Propose(commands));
         }
     }
+}
+
+// Whether all that `before` and `now` say of the cluster and its nodes is the
+// same. What did not change between two states is shared by them.
+fn has_same_nodes(before: &RegistryView, now: &RegistryView) -> bool {
+    Arc::ptr_eq(&before.nodes, &now.nodes) && Arc::ptr_eq(&before.cluster, &now.cluster)
+}
+
+// The shards on which `now` says something that `before` does not.
+fn changed_shards(before: &RegistryView, now: &RegistryView) -> BTreeSet<ShardId> {
+    let is_same = |at: usize, shard| {
+        before
+            .shards
+            .get(at)
+            .is_some_and(|it| Arc::ptr_eq(it, shard))
+    };
+    let shards = now.shards.iter().enumerate();
+    let changed = shards.filter(|(at, shard)| !is_same(*at, shard));
+    changed.map(|(_, shard)| shard.shard).collect()
 }
 
 // Takes back what `held`'s holder was counted for on that stretch and on
@@ -2332,6 +2661,182 @@ mod tests {
         };
         assert_eq!(*sealed, key(0, 1));
         assert_eq!(answers.len(), 3);
+    }
+
+    // `one` with `count` shards that are all like its only one.
+    fn wide(one: &RegistryView, count: u32) -> Arc<RegistryView> {
+        let mut view = one.clone();
+        let shards = (0..count).map(|number| {
+            let mut shard = one.shards[0].as_ref().clone();
+            shard.shard = ShardId(number);
+            shard.current = shard.current.map(|key| in_shard(key, number));
+            for epoch in &mut shard.epochs {
+                let epoch = Arc::make_mut(epoch);
+                epoch.key = in_shard(epoch.key, number);
+            }
+            Arc::new(shard)
+        });
+        view.shards = shards.collect();
+        Arc::new(view)
+    }
+
+    fn in_shard(key: EpochKey, number: u32) -> EpochKey {
+        EpochKey {
+            shard: ShardId(number),
+            ..key
+        }
+    }
+
+    #[test]
+    fn of_many_epochs_only_those_with_something_to_do_are_looked_at() {
+        let first = wide(&handoff(3, Phase::Closing, 22, |_| {}), 100);
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&first));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), Arc::clone(&first), &mut out);
+        assert_eq!(out.len(), 300);
+        out.clear();
+        let steps = |coordinator: &mut Coordinator| std::mem::take(&mut coordinator.steps);
+        assert!((100..=100 * STEPS).contains(&steps(&mut coordinator)));
+        // Time passes.
+        coordinator.on_timeout(at(10), &mut out);
+        assert_eq!(steps(&mut coordinator), 0);
+        // One hears something.
+        let mut said = answer(1, true, 100);
+        said.fence.key = in_shard(said.fence.key, 7);
+        coordinator.on_reply(at(20), Reply::Sealed(said), &mut out);
+        assert!((1..=STEPS).contains(&steps(&mut coordinator)));
+        // The registry says something new of another.
+        let mut next = first.as_ref().clone();
+        next.applied = Slot(23);
+        let shard = Arc::make_mut(&mut next.shards[8]);
+        Arc::make_mut(&mut shard.epochs[0]).phase = Phase::Fenced;
+        coordinator.on_view(at(30), Arc::new(next.clone()), &mut out);
+        assert!((1..=STEPS).contains(&steps(&mut coordinator)));
+        // And something that is about none of them.
+        next.applied = Slot(24);
+        coordinator.on_view(at(40), Arc::new(next.clone()), &mut out);
+        assert_eq!(steps(&mut coordinator), 0);
+        assert_eq!(out, []);
+        // All of them ask again.
+        coordinator.on_timeout(at(500), &mut out);
+        assert!((99..=100 * STEPS).contains(&steps(&mut coordinator)));
+        assert_eq!(out.len(), 299);
+        out.clear();
+        // Who else acts for an epoch is found out without any of that.
+        coordinator.on_timeout(at(999), &mut out);
+        let at_all = coordinator.driven.as_ref().expect("driven").all_at;
+        assert!(steps(&mut coordinator) <= STEPS);
+        assert_eq!(at_all, at(1_000));
+        // The nodes concern all of them.
+        let next = with_nodes(Arc::new(next), &[(1, node_view(true, 20))]);
+        coordinator.on_view(at(999), next, &mut out);
+        assert!(steps(&mut coordinator) >= 100);
+    }
+
+    #[test]
+    fn what_was_asked_about_an_epoch_that_is_over_is_not_waited_for() {
+        let view = handoff(3, Phase::Closing, 22, |_| {});
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let requests = |out: &mut Vec<Output>| -> Vec<Request> {
+            let sent = std::mem::take(out)
+                .into_iter()
+                .filter_map(|output| match output {
+                    Output::Send { request, .. } => Some(request),
+                    Output::Propose(_) => None,
+                });
+            sent.collect()
+        };
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        let seals = requests(&mut out);
+        assert_eq!(seals.len(), 3);
+        assert!(seals.iter().all(|it| coordinator.waits_for(it)));
+        // The end is known, and what is left is to check the copies and to stop
+        // the one before.
+        let lost = LossRange::unknown_tail(offset(101)).expect("a tail");
+        let view = handoff(3, Phase::Decided, 23, decided(100, vec![lost], 0));
+        coordinator.on_view(at(10), view, &mut out);
+        let calls = requests(&mut out);
+        let is_stop = |it: &&Request| matches!(it, Request::Stop(_));
+        let is_call = |it: &&Request| matches!(it, Request::Verify(_));
+        assert_eq!(calls.iter().filter(is_stop).count(), 1);
+        assert_eq!(calls.iter().filter(is_call).count(), 3);
+        assert!(!seals.iter().any(|it| coordinator.waits_for(it)));
+        assert!(calls.iter().all(|it| coordinator.waits_for(it)));
+        // A call that was made again is not the one that waited.
+        coordinator.on_late(at(20), calls.iter().find(is_call).expect("a call"));
+        coordinator.on_timeout(at(20), &mut out);
+        let again = requests(&mut out);
+        assert_eq!(again.len(), 1);
+        assert!(coordinator.waits_for(&again[0]));
+        assert_eq!(
+            calls.iter().filter(|it| coordinator.waits_for(it)).count(),
+            3
+        );
+        // And when all is done nobody has to answer anything.
+        let view = handoff(3, Phase::Recovered, 24, decided(100, Vec::new(), 0));
+        coordinator.on_view(at(30), view, &mut out);
+        let asked = seals.iter().chain(&calls).chain(&again);
+        assert_eq!(asked.filter(|it| coordinator.waits_for(it)).count(), 0);
+    }
+
+    // The more epochs there are the longer it takes until each has its answers,
+    // and the less there is to win by asking again.
+    #[test]
+    fn many_epochs_are_asked_about_again_at_a_slower_pace() {
+        let asks_again_by = |count: u32| {
+            let view = wide(&handoff(3, Phase::Closing, 22, |_| {}), count);
+            let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+            let mut out = Vec::new();
+            coordinator.on_view(at(0), view, &mut out);
+            assert_eq!(out.len(), 3 * count as usize);
+            let last = coordinator.agenda.last().expect("a deadline").0;
+            // Whoever hears nothing for that long asks everybody again.
+            out.clear();
+            coordinator.on_timeout(last, &mut out);
+            assert_eq!(out.len(), 3 * count as usize);
+            last
+        };
+        assert_eq!(asks_again_by(1), at(500));
+        assert_eq!(asks_again_by(1_024), at(500));
+        assert_eq!(asks_again_by(1_025), at(1_000));
+        assert_eq!(asks_again_by(4_096), at(2_000));
+        // An answer that got lost is missed before long in any case.
+        let mut coordinator = Coordinator::new(me(), handoff(3, Phase::Closing, 22, |_| {}));
+        let known = |number| (in_shard(key(0, 1), number), Recovery::default());
+        coordinator.recoveries = (0..100_000).map(known).collect();
+        assert_eq!(coordinator.ask_again(), ASK_AGAIN_MAX);
+    }
+
+    #[test]
+    fn what_was_proposed_is_not_proposed_again_while_it_waits_for_its_answer() {
+        let view = handoff(3, Phase::Closing, 22, |_| {});
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        for node in 1..=3 {
+            let said = Reply::Sealed(answer(node, true, 100));
+            coordinator.on_reply(at(10), said, &mut out);
+        }
+        let first = proposals(&out);
+        assert_eq!(first.len(), 1);
+        // The voters are slow. What this node said before is not decided yet,
+        // so neither is this.
+        for (now, since) in [(1_100, 2), (2_500, 10), (60_000, 10)] {
+            out.clear();
+            coordinator.set_open(Some(at(since)));
+            coordinator.on_timeout(at(now), &mut out);
+            assert_eq!(proposals(&out), [[]; 0]);
+            let due = coordinator.next_deadline();
+            assert!(
+                due > Some(at(now)) && due <= Some(at(now + 1_000)),
+                "{due:?}"
+            );
+        }
+        // It has its answer, and nothing came of it.
+        coordinator.set_open(Some(at(11)));
+        coordinator.on_timeout(at(61_000), &mut out);
+        assert_eq!(proposals(&out), first);
     }
 
     #[test]
