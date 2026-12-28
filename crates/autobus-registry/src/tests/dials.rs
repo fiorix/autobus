@@ -7,10 +7,9 @@ use autobus_core::id::{NodeId, Paths, Slot};
 use autobus_core::peer::PeerId;
 use autobus_core::time::MonoTime;
 
-use crate::dials::Dials;
+use crate::dials::{Dials, HOST_WAIT};
 
 const MINUTE: Duration = Duration::from_secs(60);
-const TIMEOUT: Duration = Duration::from_secs(5);
 const SECOND: Duration = Duration::from_secs(1);
 /// How long it takes until a dial that failed is made again.
 const PAUSE: Duration = Duration::from_secs(3);
@@ -22,8 +21,8 @@ enum End {
     Boot(u64),
     /// Nothing, as is known at once.
     Nobody,
-    /// Nothing, and nobody says so.
-    Silence,
+    /// The host of this voter does not say, so nothing is known of it.
+    Unsaid,
 }
 
 /// The dials of one voter to nodes that run as boot 1. An answer takes ten
@@ -62,8 +61,8 @@ impl Caller {
     fn observe(&mut self) {
         let boots = self.boots.iter();
         let boots = boots.map(|(node, boot)| (NodeId(*node), Slot(*boot)));
-        let times = (self.interval, TIMEOUT);
-        self.dials.observe(self.now, NodeId(self.me), boots, times);
+        self.dials
+            .observe(self.now, NodeId(self.me), boots, self.interval);
     }
 
     fn ends(&mut self, nodes: &[u64], end: End) {
@@ -99,7 +98,7 @@ impl Caller {
                         boot: Some(Slot(boot)),
                     }),
                     End::Nobody => None,
-                    End::Silence => continue,
+                    End::Unsaid => continue,
                 };
                 let at = self.now + Duration::from_millis(10);
                 waiting.push((at, question, answer));
@@ -883,21 +882,57 @@ fn another_boot_says_nothing_of_the_one_that_was_looked_for() {
     assert_eq!(caller.works(2), None);
 }
 
+/// Then the own host is busy, and that is no fault of the others.
 #[test]
-fn an_answer_that_takes_too_long_is_none() {
-    let mut caller = Caller::new(1, &[2, 3]);
-    caller.pass(MINUTE * 2);
-    caller.ends(&[2], End::Silence);
-    caller.calls.clear();
-    caller.pass(MINUTE * 2);
-    let times = times_of(&caller.calls, 2);
-    assert_eq!(times[1].saturating_since(times[0]), TIMEOUT, "at once then");
-    assert_eq!(caller.works(2), Some(false));
+fn a_dial_of_which_the_host_says_nothing_is_made_again_and_does_not_count() {
+    for others in [vec![2, 3], (2..=12).collect()] {
+        let mut caller = Caller::new(1, &others);
+        caller.pass(MINUTE * 2);
+        caller.ends(&others, End::Unsaid);
+        caller.calls.clear();
+        for _ in 0..600 {
+            caller.pass(SECOND);
+            assert_eq!(caller.are_too_few(), Some(false));
+            assert!(others.iter().all(|node| caller.works(*node) == Some(true)));
+        }
+        let times = times_of(&caller.calls, 2);
+        assert!(times.len() > 20, "{times:?}");
+        for pair in times.windows(2) {
+            assert_eq!(pair[1].saturating_since(pair[0]), HOST_WAIT);
+        }
+    }
 
-    // Whoever answers a question that is given up is not heard.
+    // It is no second failure, and does not take back the first.
+    let mut caller = Caller::new(1, &[2]);
+    fail(&mut caller, 1);
+    next_question(&mut caller);
+    let question = next_question(&mut caller);
+    caller.weigh();
+    assert_eq!(caller.are_too_few(), None, "one has failed");
+    caller.dials.answered(question, None);
+    caller.weigh();
+    assert_eq!(caller.are_too_few(), Some(true), "and now two");
+}
+
+/// A round of the host's loop can take many seconds, and an answer has to wait
+/// for two of them.
+#[test]
+fn a_late_answer_counts_until_the_dial_is_made_again() {
+    let longest = 10 * SECOND + 3 * SECOND + 10 * SECOND;
+    let late = |answer: Option<PeerId>| {
+        let mut caller = Caller::new(1, &[2]);
+        let question = next_question(&mut caller);
+        caller.now = caller.now + longest;
+        assert_eq!(caller.dial(), []);
+        caller.dials.answered(question, answer);
+        (caller.works(2), caller.are_too_few())
+    };
+    assert_eq!(late(Some(boot_1_of(2))), (Some(true), Some(false)));
+    assert_eq!(late(None), (None, None), "one that fails shows nothing yet");
+
     let mut caller = Caller::new(1, &[2]);
     let question = next_question(&mut caller);
-    caller.now = caller.now + TIMEOUT;
+    caller.now = caller.now + HOST_WAIT;
     let [(2, again)] = caller.dial()[..] else {
         panic!("dialed again");
     };

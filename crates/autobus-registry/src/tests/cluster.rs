@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use autobus_core::peer::PeerId;
 use autobus_core::registry::{RegistryClient, RegistryEvent, RequestId};
+use autobus_core::time::MonoTime;
 
 use super::*;
 use crate::Network;
@@ -47,6 +48,11 @@ pub(super) struct Cluster {
     pub refused: BTreeSet<(NodeId, NodeId)>,
     /// Whether nobody ever says what came of looking for a process.
     pub mute: bool,
+    /// How long it takes until somebody says so.
+    pub slow: Duration,
+    /// What came of it and is not said yet: when it will be, to whom, and
+    /// the question.
+    unsaid: Vec<(MonoTime, NodeId, u64, Option<PeerId>)>,
     /// How often a boot waited until somebody had looked for the one before.
     pub probes: usize,
 }
@@ -89,6 +95,8 @@ pub(super) fn around(network: Network) -> Cluster {
         deaf: BTreeSet::new(),
         refused: BTreeSet::new(),
         mute: false,
+        slow: Duration::ZERO,
+        unsaid: Vec::new(),
         probes: 0,
     }
 }
@@ -113,6 +121,12 @@ impl Cluster {
     /// Takes what every node reports and answers their questions about each
     /// other.
     fn listen(&mut self) {
+        let now = self.now();
+        for (_, node, probe, answer) in self.unsaid.extract_if(.., |(at, ..)| *at <= now) {
+            if let Some(registry) = self.network.registry(node) {
+                registry.probed(probe, answer);
+            }
+        }
         let nodes = self
             .network
             .nodes()
@@ -139,6 +153,11 @@ impl Cluster {
                     let is_refused = self.refused.contains(&(node, whom));
                     let there = is_up && !is_refused && !self.network.is_cut(node, whom);
                     let answer = there.then_some(PeerId { node: whom, boot });
+                    if self.slow > Duration::ZERO {
+                        let at = self.now() + self.slow;
+                        self.unsaid.push((at, node, probe, answer));
+                        continue;
+                    }
                     let registry = self.network.registry(node).expect("it asked");
                     registry.probed(probe, answer);
                 } else if let RegistryEvent::VotersHoldAll(holds_all) = event {
@@ -206,7 +225,8 @@ impl Cluster {
             if done(self) {
                 return true;
             }
-            match self.deadline() {
+            let said = self.unsaid.iter().map(|(at, ..)| *at).min();
+            match self.deadline().into_iter().chain(said).min() {
                 Some(at) if at <= end => self.network.run(at),
                 _ if self.now() < end => self.network.run(end),
                 _ => return false,
@@ -229,6 +249,7 @@ impl Cluster {
         self.leads.remove(&node);
         self.holds_all.remove(&node);
         self.last_probe.remove(&node);
+        self.unsaid.retain(|(_, asks, ..)| *asks != node);
     }
 
     pub fn send(&mut self, node: NodeId, command: Command) -> RequestId {
@@ -293,7 +314,7 @@ impl Cluster {
         let command = self.boot_command(node, nonce);
         // If a snapshot hides what became of it, the same boot again returns
         // what the first one did.
-        let outcomes = (0..3).find_map(|_| {
+        let outcomes = (0..5).find_map(|_| {
             let request = self.send(node, command.clone());
             match self.answer(node, request) {
                 Some(RegistryEvent::Completed { outcomes, .. }) => Some(outcomes),

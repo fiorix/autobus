@@ -23,8 +23,15 @@ struct Post {
     round: u64,
     /// Which paths of which nodes let nothing through.
     dead: BTreeMap<u64, Paths>,
-    /// Which nodes let new connections come to nothing without a word.
+    /// Which nodes let new connections come to nothing without a word. The
+    /// host gives up on those after a while.
     mute: BTreeSet<u64>,
+    /// How long it takes until it says so.
+    gives_up: Duration,
+    /// The new connections on which it still waits, and since when.
+    tried: Vec<(MonoTime, u64)>,
+    /// Whether the host of node 1 has no time to say what came of any.
+    is_busy: bool,
     /// Where new connections reach another process of the node.
     strange: BTreeSet<u64>,
     /// Whether anybody at all reaches node 1.
@@ -47,6 +54,9 @@ impl Post {
             round: 0,
             dead: BTreeMap::new(),
             mute: BTreeSet::new(),
+            gives_up: Duration::from_secs(5),
+            tried: Vec::new(),
+            is_busy: false,
             strange: BTreeSet::new(),
             connected: true,
             dials: 0,
@@ -86,6 +96,10 @@ impl Post {
     /// Opens every new connection that is due, unless that path is dead. In a
     /// cut nobody says that it cannot be done.
     fn dial(&mut self) {
+        let is_over = |(since, _): &mut (MonoTime, u64)| *since + self.gives_up <= self.now;
+        for (_, question) in self.tried.extract_if(.., is_over) {
+            self.liveness.dialed(question, None);
+        }
         let mut asked = Vec::new();
         let dials = &mut self.dials;
         self.liveness.dial(self.now, |id| {
@@ -93,9 +107,14 @@ impl Post {
             asked.push((id, *dials));
             *dials
         });
-        let is_mute = |id: &NodeId| !self.connected || self.mute.contains(&id.0);
-        let asked: Vec<_> = asked.into_iter().filter(|(id, _)| !is_mute(id)).collect();
+        if self.is_busy {
+            return;
+        }
         for (id, question) in asked {
+            if !self.connected || self.mute.contains(&id.0) {
+                self.tried.push((self.now, question));
+                continue;
+            }
             let dead = self.dead.get(&id.0).copied().unwrap_or(Paths::NONE);
             let works = !dead.contains(Paths::FRESH_DIAL);
             let boot = self.rig.incarnation(id.0).boot_slot;
@@ -321,13 +340,17 @@ fn a_report_waits_for_a_new_connection_made_after_it() {
     assert_eq!(told, [post.unsuspect(4, 3)]);
 }
 
-/// Each of the three dials takes as long as it may, so the first one is older
-/// than the rounds that show silence. Somebody else is reached before the last.
+/// The host tries for three seconds. If it is slow itself, that takes as long
+/// as it may, and the first of the three dials is older than the rounds that
+/// show silence. Somebody else is reached before the last.
 #[test]
 fn new_connections_that_come_to_nothing_without_a_word_are_reported() {
-    for (interval, timeout) in [(1_000, 5_000), (1_000, 3_000), (2_000, 30_000)] {
+    let settings = [(1_000, 5_000), (1_000, 3_000), (2_000, 30_000)];
+    let cases = settings.into_iter().flat_map(|of| [(of, 3), (of, 23)]);
+    for ((interval, timeout), wait) in cases {
         let mut post = Post::new(3, 4);
         post.set(interval, timeout);
+        post.gives_up = Duration::from_secs(wait);
         post.quiet_seconds(70);
         post.mute.insert(4);
         let mut told = Vec::new();
@@ -335,7 +358,7 @@ fn new_connections_that_come_to_nothing_without_a_word_are_reported() {
         while told.is_empty() {
             waited += 1;
             assert!(
-                waited < 62 + 3 * timeout / 1_000,
+                waited < 70 + 3 * wait + timeout / 1_000,
                 "nothing after {waited} s"
             );
             told = post.applied_second();
@@ -344,10 +367,24 @@ fn new_connections_that_come_to_nothing_without_a_word_are_reported() {
         post.quiet_seconds(120);
         post.mute.clear();
         // The one that is open has to be given up first.
-        let enough = 10 + timeout / 1_000;
+        let enough = 10 + wait + timeout / 1_000;
         let told: Vec<_> = (0..enough).flat_map(|_| post.applied_second()).collect();
         assert_eq!(told, [post.unsuspect(4, 2)]);
     }
+}
+
+/// It says nothing of the others that the host of the voter has no time.
+#[test]
+fn nobody_is_reported_while_the_host_does_not_say_what_came_of_a_connection() {
+    let mut post = Post::new(3, 4);
+    post.quiet_seconds(70);
+    post.is_busy = true;
+    let dials = post.dials;
+    post.quiet_seconds(300);
+    assert!(post.dials > dials + 20, "it goes on asking");
+    assert_eq!(post.liveness.too_few(), Some(None));
+    post.is_busy = false;
+    post.quiet_seconds(120);
 }
 
 #[test]

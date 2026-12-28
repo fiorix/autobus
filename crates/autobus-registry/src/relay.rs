@@ -19,6 +19,7 @@ use autobus_core::wire::RelayRefusal;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
+use crate::dials::HOST_WAIT;
 use crate::metrics::{Repeated, Trouble};
 
 /// How long a voter may take to answer before the next one is asked.
@@ -218,7 +219,7 @@ struct Carry {
 
 #[derive(Debug)]
 enum Stage {
-    /// A boot that waits until somebody has tried to reach the process that
+    /// A boot that waits until the host has tried to reach the process that
     /// it replaces, which is `boot` of the same node.
     Held {
         probe: u64,
@@ -226,6 +227,18 @@ enum Stage {
         payload: Bytes,
     },
     Proposed,
+}
+
+impl Carry {
+    /// When this stage has taken too long, if `patience` is how long another
+    /// node may be silent.
+    fn until(&self, patience: Duration) -> MonoTime {
+        self.since
+            + match self.stage {
+                Stage::Held { .. } => HOST_WAIT,
+                Stage::Proposed => patience,
+            }
+    }
 }
 
 /// A process whose boot was turned down, because `boot` of the same node still
@@ -375,27 +388,19 @@ impl Carried {
         refusal.is_some_and(|refusal| refusal.boot == boot && id.seq <= refusal.seq)
     }
 
-    /// When something here has waited for `patience`.
+    /// When [`expire`](Self::expire) has something to do.
     pub fn deadline(&self, patience: Duration) -> Option<MonoTime> {
-        let since = self.all.values().map(|carry| carry.since).min();
-        since.map(|since| since + patience)
+        self.all.values().map(|carry| carry.until(patience)).min()
     }
 
-    /// Boots that waited for `patience` without an answer.
-    pub fn overdue(&self, now: MonoTime, patience: Duration) -> Vec<Name> {
-        let overdue = |carry: &Carry| {
-            carry.since + patience <= now && matches!(carry.stage, Stage::Held { .. })
-        };
-        let all = self.all.iter().filter(|(_, carry)| overdue(carry));
-        all.map(|(name, _)| *name).collect()
-    }
-
-    /// Forgets what was not decided within `patience`. Nobody waits for it
-    /// any more.
-    pub fn expire(&mut self, now: MonoTime, patience: Duration) {
-        self.all.retain(|_, carry| {
-            carry.since + patience > now || matches!(carry.stage, Stage::Held { .. })
-        });
+    /// Forgets what was not decided within `patience`, for which nobody waits
+    /// any more, and the boots of which the host said nothing in time. Those
+    /// were not proposed. It returns them with where that has to be said.
+    pub fn expire(&mut self, now: MonoTime, patience: Duration) -> Vec<(Origin, ProposalId)> {
+        let is_late = |_: &Name, carry: &mut Carry| carry.until(patience) <= now;
+        let late = self.all.extract_if(.., is_late);
+        let held = late.filter(|(_, carry)| matches!(carry.stage, Stage::Held { .. }));
+        held.map(|((_, id), carry)| (carry.origin, id)).collect()
     }
 }
 
