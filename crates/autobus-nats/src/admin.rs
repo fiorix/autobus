@@ -283,6 +283,63 @@ pub fn explain_invalid_settings(
         .map(|bad| bad.to_string())
 }
 
+/// Maximum number of consensus voters (matches `autobus-registry`'s `MAX_VOTERS`).
+const MAX_VOTERS: usize = 1_024;
+
+/// Explains why the registry rejected `Command::Promote` with `Rejected::Invalid`
+/// against `view`, returning `None` when `view` does not explain the refusal.
+pub fn explain_invalid_promote(view: &RegistryView, nodes: &[NodeId]) -> Option<String> {
+    let voters = &view.cluster.voters;
+    let need = if voters.len() == 1 { 2 } else { 1 };
+    if nodes.len() != need {
+        let named = nodes.len();
+        let verb = if named == 1 { "was" } else { "were" };
+        return Some(if voters.len() == 1 {
+            format!(
+                "this cluster has 1 voter: promote exactly two nodes at once ({named} {verb} named)"
+            )
+        } else {
+            format!(
+                "this cluster has {} voters: promote exactly one node at a time ({named} {verb} named)",
+                voters.len()
+            )
+        });
+    }
+    if voters.len().saturating_add(nodes.len()) > MAX_VOTERS {
+        return Some(format!(
+            "this cluster already has {} voters (the maximum is {MAX_VOTERS})",
+            voters.len()
+        ));
+    }
+    if !nodes.is_sorted_by(|a, b| a < b) {
+        return None;
+    }
+    for id in nodes {
+        let node = view.nodes.get(id)?;
+        if voters.contains(&node.replica) {
+            return Some(format!("node {} already votes", id.0));
+        }
+    }
+    None
+}
+
+/// Explains why the registry rejected `Command::Demote` with `Rejected::Invalid`
+/// against `view`, returning `None` when `view` does not explain the refusal.
+pub fn explain_invalid_demote(view: &RegistryView, id: NodeId) -> Option<String> {
+    let voters = &view.cluster.voters;
+    let node = view.nodes.get(&id)?;
+    if !voters.contains(&node.replica) {
+        return Some(format!("node {} does not vote", id.0));
+    }
+    if voters.len() == 1 {
+        return Some(format!(
+            "node {} is the only voter and cannot be demoted",
+            id.0
+        ));
+    }
+    None
+}
+
 /// One safety concern returned when a registry command is rejected as `Unsafe`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ConcernInfo {
@@ -16263,5 +16320,82 @@ mod tests {
         )
         .expect("pinned queue info");
         check_json_superset(&qi_val, &pinned_qi, "QUEUE.INFO").expect("QUEUE.INFO schema mismatch");
+    }
+
+    #[test]
+    fn explain_invalid_promote_and_demote_cover_max_voters_and_fallbacks() {
+        let mut voters = Vec::with_capacity(MAX_VOTERS);
+        let mut nodes = BTreeMap::new();
+        for i in 1..=u64::try_from(MAX_VOTERS).expect("fits") {
+            let replica = ReplicaId(u32::try_from(i).expect("fits"));
+            voters.push(replica);
+            nodes.insert(
+                NodeId(i),
+                NodeView {
+                    replica,
+                    ..plain_node(i)
+                },
+            );
+        }
+        let extra_num = u64::try_from(MAX_VOTERS + 1).expect("fits");
+        let extra_id = NodeId(extra_num);
+        nodes.insert(
+            extra_id,
+            NodeView {
+                replica: ReplicaId(u32::try_from(MAX_VOTERS + 1).expect("fits")),
+                ..plain_node(extra_num)
+            },
+        );
+        let full_view = RegistryView {
+            applied: Slot(1),
+            time_ms: 1_000,
+            tick_seq: 1,
+            cluster: Arc::new(ClusterView {
+                cluster_id: ClusterId([0xaa; 16]),
+                cluster_version: 1,
+                generations: vec![GenerationId([0xbb; 16])],
+                begins: vec![Slot(0)],
+                destroyed: BTreeSet::new(),
+                admins_only: false,
+                shard_count: 8,
+                max_payload: 1024 * 1024,
+                max_dedup_window_ms: 120_000,
+                settings: Settings::default(),
+                configured: Slot(0),
+                voters,
+                elected: Slot(0),
+                change: None,
+                rebalance: None,
+            }),
+            nodes: Arc::new(nodes),
+            shards: Vec::new(),
+            tokens: Arc::new(BTreeMap::new()),
+            keys: Arc::new(BTreeMap::new()),
+        };
+
+        assert_eq!(
+            explain_invalid_promote(&full_view, &[extra_id]).as_deref(),
+            Some("this cluster already has 1024 voters (the maximum is 1024)")
+        );
+
+        // When the view does not explain the refusal (valid target or unknown
+        // node), both helpers return None so the bare fallback text stays.
+        let mut three_voter_view = full_view;
+        Arc::make_mut(&mut three_voter_view.cluster)
+            .voters
+            .truncate(3);
+        assert_eq!(
+            explain_invalid_promote(&three_voter_view, &[NodeId(4)]),
+            None
+        );
+        assert_eq!(
+            explain_invalid_promote(&three_voter_view, &[NodeId(99_999)]),
+            None
+        );
+        assert_eq!(explain_invalid_demote(&three_voter_view, NodeId(2)), None);
+        assert_eq!(
+            explain_invalid_demote(&three_voter_view, NodeId(99_999)),
+            None
+        );
     }
 }

@@ -61,7 +61,8 @@ use crate::admin::{
     build_force_end_plan, build_force_end_range_review, build_force_end_review, build_key_list,
     build_node_list, build_shard_info, build_shard_list, build_token_list, describe_missing_gone,
     encode_queue_list_page, enrich_node_unsafe_concerns, evaluate_range_holdings,
-    explain_invalid_settings, format_holder_no_answer_envelope, format_missing_gone_after_check,
+    explain_invalid_demote, explain_invalid_promote, explain_invalid_settings,
+    format_holder_no_answer_envelope, format_missing_gone_after_check,
     format_missing_gone_description, format_still_held_envelope, format_stop_required_description,
     parse_canonical_u32, parse_empty_json_request, parse_optional_json_request,
     permissions_to_strings, phase_str, plan_upgrade_finalize, roles_to_strings,
@@ -4141,22 +4142,28 @@ async fn handle_api_node_promote<B: Backend>(
     backend: Arc<B>,
     parsed: ParsedNodePromote,
 ) -> Vec<u8> {
+    let mut cached_view = None;
     let expect = match parsed.expect {
         Some(slot) => slot,
         None => {
             match fresh_authorized_view(&*backend, caller, API_NODE_PROMOTE, Permissions::ADMIN)
                 .await
             {
-                Ok(view) => view.cluster.elected,
+                Ok(view) => {
+                    let elected = view.cluster.elected;
+                    cached_view = Some(view);
+                    elected
+                }
                 Err(body) => return body,
             }
         }
     };
     let dry_run = parsed.dry_run;
+    let nodes = parsed.nodes;
     let cmd = Command::Promote {
         by: caller,
         expect,
-        nodes: parsed.nodes,
+        nodes: nodes.clone(),
     };
     match run_admin_command(&*backend, caller, cmd, dry_run).await {
         Ok(Ok(Applied::Promote { voters })) => serde_json::to_vec(&NodePromoteResponse {
@@ -4169,6 +4176,27 @@ async fn handle_api_node_promote<B: Backend>(
             "unexpected registry outcome for Promote: {other:?}"
         ))
         .to_json_bytes(),
+        Ok(Err(Rejected::Invalid)) => {
+            let explanation = cached_view
+                .as_ref()
+                .filter(|view| view.cluster.elected == expect)
+                .and_then(|view| explain_invalid_promote(view, &nodes));
+            let explanation = match explanation {
+                Some(desc) => Some(desc),
+                None => {
+                    fresh_authorized_view(&*backend, caller, API_NODE_PROMOTE, Permissions::ADMIN)
+                        .await
+                        .ok()
+                        .as_ref()
+                        .filter(|view| view.cluster.elected == expect)
+                        .and_then(|view| explain_invalid_promote(view, &nodes))
+                }
+            };
+            match explanation {
+                Some(description) => ErrorEnvelope::invalid_request(description).to_json_bytes(),
+                None => ErrorEnvelope::from_rejected(Rejected::Invalid).to_json_bytes(),
+            }
+        }
         Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
         Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
     }
@@ -4179,13 +4207,18 @@ async fn handle_api_node_demote<B: Backend>(
     backend: Arc<B>,
     req: NodeDemoteRequest,
 ) -> Vec<u8> {
+    let mut cached_view = None;
     let expect = match req.expect {
         Some(slot) => Slot(slot),
         None => {
             match fresh_authorized_view(&*backend, caller, API_NODE_DEMOTE, Permissions::ADMIN)
                 .await
             {
-                Ok(view) => view.cluster.elected,
+                Ok(view) => {
+                    let elected = view.cluster.elected;
+                    cached_view = Some(view);
+                    elected
+                }
                 Err(body) => return body,
             }
         }
@@ -4208,6 +4241,27 @@ async fn handle_api_node_demote<B: Backend>(
         Ok(Ok(other)) => {
             ErrorEnvelope::internal(format!("unexpected registry outcome for Demote: {other:?}"))
                 .to_json_bytes()
+        }
+        Ok(Err(Rejected::Invalid)) => {
+            let explanation = cached_view
+                .as_ref()
+                .filter(|view| view.cluster.elected == expect)
+                .and_then(|view| explain_invalid_demote(view, node));
+            let explanation = match explanation {
+                Some(desc) => Some(desc),
+                None => {
+                    fresh_authorized_view(&*backend, caller, API_NODE_DEMOTE, Permissions::ADMIN)
+                        .await
+                        .ok()
+                        .as_ref()
+                        .filter(|view| view.cluster.elected == expect)
+                        .and_then(|view| explain_invalid_demote(view, node))
+                }
+            };
+            match explanation {
+                Some(description) => ErrorEnvelope::invalid_request(description).to_json_bytes(),
+                None => ErrorEnvelope::from_rejected(Rejected::Invalid).to_json_bytes(),
+            }
         }
         Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
         Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),

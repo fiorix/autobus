@@ -4,8 +4,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
+use autobus_core::hash::shard_of;
 use autobus_core::id::{
     ClusterId, Epoch, GenerationId, Incarnation, JoinToken, NodeId, Offset, ShardId, TokenId,
 };
@@ -4286,6 +4288,14 @@ async fn run_queue_info(global: &GlobalOpts, args: QueueInfoArgs) -> u8 {
         return EXIT_INVALID_ARG;
     }
 
+    let count_timeout = match resolve_timeout(global, DEFAULT_QUEUE_LIST_TIMEOUT) {
+        Ok(t) => t,
+        Err((code, msg)) => {
+            eprintln!("autobus queue info: {msg}");
+            return code;
+        }
+    };
+
     let (mut client, op_timeout) = match connect_admin_client(global, "queue info").await {
         Ok(pair) => pair,
         Err(code) => return code,
@@ -4296,9 +4306,9 @@ async fn run_queue_info(global: &GlobalOpts, args: QueueInfoArgs) -> u8 {
         &mut client,
         global,
         "queue info",
-        op_timeout,
+        count_timeout,
         RetryPolicy::Standard,
-        async |c| c.queue_info(&queue, &req).await,
+        async |c| c.queue_info_with_timeout(&queue, &req, count_timeout).await,
     )
     .await
     {
@@ -4308,13 +4318,31 @@ async fn run_queue_info(global: &GlobalOpts, args: QueueInfoArgs) -> u8 {
             return code;
         }
     };
+
+    let shard = if global.json {
+        None
+    } else {
+        let info = match fetch_cluster_info(&mut client, global, "queue info", op_timeout).await {
+            Ok(info) => info,
+            Err(code) => {
+                client.close().await;
+                return code;
+            }
+        };
+        if info.shard_count == 0 {
+            eprintln!("autobus queue info: server INFO reported 0 shards");
+            client.close().await;
+            return EXIT_ERR;
+        }
+        Some(shard_of(&queue, info.shard_count))
+    };
     client.close().await;
 
     let code = write_stdout("queue info", |out| {
         if global.json {
             write_json_line(out, &resp)
         } else {
-            write_queue_info_text(out, &resp)
+            write_queue_info_text(out, &resp, shard.expect("shard computed for text output"))
         }
     });
     if code == EXIT_OK && resp.uncounted > 0 {
@@ -6341,8 +6369,13 @@ fn write_queue_list_text(out: &mut impl Write, resp: &QueueListResponse) -> io::
     Ok(())
 }
 
-fn write_queue_info_text(out: &mut impl Write, info: &QueueInfoResponse) -> io::Result<()> {
+fn write_queue_info_text(
+    out: &mut impl Write,
+    info: &QueueInfoResponse,
+    shard: ShardId,
+) -> io::Result<()> {
     writeln!(out, "queue: {}", info.queue)?;
+    writeln!(out, "shard: {}", shard.0)?;
     writeln!(out, "first: {}", info.first.as_deref().unwrap_or("-"))?;
     writeln!(out, "last: {}", info.last.as_deref().unwrap_or("-"))?;
     writeln!(out, "records: {}", info.records)?;
@@ -9138,12 +9171,13 @@ mod tests {
                 uncounted: 0,
                 after: None,
             },
+            ShardId(17),
         )
         .expect("render empty queue info");
         let empty_text = String::from_utf8(buf).expect("utf8");
         assert_eq!(
             empty_text,
-            "queue: orders.empty\nfirst: -\nlast: -\nrecords: 0\nuncounted: 0\n"
+            "queue: orders.empty\nshard: 17\nfirst: -\nlast: -\nrecords: 0\nuncounted: 0\n"
         );
 
         let mut buf = Vec::new();
@@ -9157,12 +9191,13 @@ mod tests {
                 uncounted: 4,
                 after: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1:5".into()),
             },
+            ShardId(3),
         )
         .expect("render populated queue info");
         let pop_text = String::from_utf8(buf).expect("utf8");
         assert_eq!(
             pop_text,
-            "queue: orders.live\nfirst: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1:1\nlast: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1:12\nrecords: 7\nafter: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1:5\nuncounted: 4\n"
+            "queue: orders.live\nshard: 3\nfirst: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1:1\nlast: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1:12\nrecords: 7\nafter: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1:5\nuncounted: 4\n"
         );
 
         let mut buf = Vec::new();
@@ -10226,5 +10261,187 @@ mod tests {
         let rev_err = parse_force_end_plan_file(bad_reviewed.as_bytes())
             .expect_err("unknown field in reviewed must fail");
         assert!(rev_err.contains("unknown field"), "err={rev_err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queue_info_waits_past_ten_seconds_in_virtual_time_and_respects_explicit_timeout() {
+        use std::sync::Arc;
+
+        use autobus_core::id::{ClientKey, Permissions};
+        use autobus_core::ingress::{
+            Backend, NotReady, Publish, PublishAck, PublishError, PublishInfo, QueueInfo,
+            ReadBatch, ReadError, ReadRequest, ServerInfo,
+        };
+        use autobus_core::registry::{ClusterView, KeyView, RegistryView};
+        use autobus_nats::{Server, ServerConfig};
+
+        struct DelayedQueueInfoBackend {
+            cluster: ClusterId,
+            view: Arc<RegistryView>,
+            delay: Duration,
+        }
+
+        impl Backend for DelayedQueueInfoBackend {
+            fn server_info(&self) -> ServerInfo {
+                ServerInfo {
+                    server_id: "node-1".into(),
+                    server_name: "node-1".into(),
+                    version: "0.1.0".into(),
+                    cluster_id: self.cluster,
+                    max_payload: 1024 * 1024,
+                    connect_urls: Vec::new(),
+                }
+            }
+
+            fn is_ready(&self) -> bool {
+                true
+            }
+
+            async fn authorize(&self, key: ClientKey) -> Result<Permissions, NotReady> {
+                Ok(self
+                    .view
+                    .keys
+                    .get(&key)
+                    .map_or(Permissions::NONE, |k| k.permissions))
+            }
+
+            async fn publish(&self, _publish: Publish) -> Result<PublishAck, PublishError> {
+                Err(PublishError::ShardUnavailable)
+            }
+
+            async fn publish_info(&self, _queue: QueueName) -> Result<PublishInfo, PublishError> {
+                Err(PublishError::ShardUnavailable)
+            }
+
+            async fn read(&self, _request: ReadRequest) -> Result<ReadBatch, ReadError> {
+                Err(ReadError::Unavailable)
+            }
+
+            async fn registry(&self) -> Result<Arc<RegistryView>, NotReady> {
+                Ok(Arc::clone(&self.view))
+            }
+
+            async fn queue_info(
+                &self,
+                _queue: QueueName,
+                _after: Option<Cursor>,
+            ) -> Result<QueueInfo, ReadError> {
+                tokio::time::sleep(self.delay).await;
+                Ok(QueueInfo {
+                    first: None,
+                    last: None,
+                    records: 0,
+                    uncounted: 0,
+                })
+            }
+        }
+
+        let wall_start = std::time::Instant::now();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let seed = NKeySeed::generate_user();
+        let key_path = dir.path().join("read.nk");
+        fs::write(&key_path, format!("{}\n", seed.seed_string())).expect("write seed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+        }
+
+        let cluster = ClusterId([0x77; 16]);
+        let mut keys = std::collections::BTreeMap::new();
+        keys.insert(
+            seed.client_key(),
+            KeyView {
+                permissions: Permissions::READ,
+                name: Some("reader".into()),
+                by: None,
+                changed: autobus_core::id::Slot(1),
+            },
+        );
+        let view = Arc::new(RegistryView {
+            applied: autobus_core::id::Slot(1),
+            time_ms: 1_000,
+            tick_seq: 1,
+            cluster: Arc::new(ClusterView {
+                cluster_id: cluster,
+                cluster_version: 1,
+                generations: vec![GenerationId([0x88; 16])],
+                begins: vec![autobus_core::id::Slot(0)],
+                destroyed: BTreeSet::new(),
+                admins_only: false,
+                shard_count: 64,
+                max_payload: 1024 * 1024,
+                max_dedup_window_ms: 120_000,
+                settings: Settings::default(),
+                configured: autobus_core::id::Slot(0),
+                voters: vec![autobus_core::id::ReplicaId(1)],
+                elected: autobus_core::id::Slot(0),
+                change: None,
+                rebalance: None,
+            }),
+            nodes: Arc::new(std::collections::BTreeMap::new()),
+            shards: Vec::new(),
+            tokens: Arc::new(std::collections::BTreeMap::new()),
+            keys: Arc::new(keys),
+        });
+
+        let backend = Arc::new(DelayedQueueInfoBackend {
+            cluster,
+            view,
+            delay: Duration::from_secs(15),
+        });
+        let (server, handle) = Server::bind(
+            "127.0.0.1:0".parse().expect("addr"),
+            backend,
+            ServerConfig::default(),
+        )
+        .await
+        .expect("bind");
+        let url = format!("ws://{}", handle.local_addr());
+        let task = tokio::spawn(async move {
+            let _ = server.run().await;
+        });
+
+        // Without --timeout, queue info must wait past 10s (server answers at 15s).
+        let default_global = GlobalOpts {
+            server: vec![url.clone()],
+            key: Some(key_path.clone()),
+            ca: None,
+            timeout: None,
+            json: true,
+            verbose: false,
+        };
+        let code = run_queue_info(
+            &default_global,
+            QueueInfoArgs {
+                queue: "orders.slow".into(),
+                after: None,
+            },
+        )
+        .await;
+        assert_eq!(code, EXIT_OK, "default queue info must wait past 10s");
+
+        // With an explicit --timeout shorter than 15s, it gives up on time.
+        let short_global = GlobalOpts {
+            timeout: Some("5s".into()),
+            ..default_global
+        };
+        let short_code = run_queue_info(
+            &short_global,
+            QueueInfoArgs {
+                queue: "orders.slow".into(),
+                after: None,
+            },
+        )
+        .await;
+        assert_eq!(short_code, EXIT_RETRYABLE);
+
+        handle.shutdown();
+        let _ = task.await;
+        assert!(
+            wall_start.elapsed() < Duration::from_secs(5),
+            "test must finish in virtual time, took {:?}",
+            wall_start.elapsed()
+        );
     }
 }

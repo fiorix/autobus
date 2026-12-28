@@ -9870,3 +9870,409 @@ async fn shard_force_end_range_who_has_rules_one_to_four() {
     handle.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
 }
+
+#[tokio::test]
+async fn promote_and_demote_invalid_refusals_explain_why_against_real_registry() {
+    use std::sync::Mutex;
+    use std::task::Waker;
+
+    use autobus_core::id::NodeKey;
+    use autobus_core::ingress::{
+        NotReady, Publish, PublishAck, PublishError, PublishInfo, ReadBatch, ReadRequest,
+        ServerInfo,
+    };
+    use autobus_core::registry::{Bootstrap, Outcome, RegistryClient, RegistryEvent};
+    use autobus_registry::{ScriptedClient, ScriptedRegistry, TestNode};
+
+    struct RegistryBackend {
+        cluster: ClusterId,
+        inner: Mutex<RegistryBackendState>,
+    }
+
+    struct RegistryBackendState {
+        registry: ScriptedRegistry,
+        client: ScriptedClient,
+        override_view_after_invalid: Option<Arc<RegistryView>>,
+        active_view_override: Option<Arc<RegistryView>>,
+    }
+
+    impl RegistryBackend {
+        fn new(bootstrap: Bootstrap, voters: Vec<TestNode>, others: Vec<TestNode>) -> Arc<Self> {
+            let cluster = bootstrap.cluster_id;
+            let generation = bootstrap.generation;
+            let mut registry =
+                ScriptedRegistry::new(bootstrap, voters, others).expect("valid registry");
+            let mut client = registry.start(NodeId(1), Waker::noop().clone());
+            registry.advance(NodeId(1), u64::MAX);
+            client.submit(vec![Command::Boot {
+                generation,
+                node: NodeId(1),
+                expected_prev: None,
+                nonce: [1u8; 16],
+                binary_version: "0.1.0".to_owned(),
+                max_cluster_version: 1,
+            }]);
+            let boot = registry.flights().pop().expect("boot").id;
+            registry.land(&[boot]);
+            registry.advance(NodeId(1), u64::MAX);
+            while client.poll().is_some() {}
+            Arc::new(Self {
+                cluster,
+                inner: Mutex::new(RegistryBackendState {
+                    registry,
+                    client,
+                    override_view_after_invalid: None,
+                    active_view_override: None,
+                }),
+            })
+        }
+
+        fn set_view_after_invalid(&self, view: Option<Arc<RegistryView>>) {
+            let mut g = self.inner.lock().expect("lock");
+            g.override_view_after_invalid = view;
+            g.active_view_override = None;
+        }
+    }
+
+    impl Backend for RegistryBackend {
+        fn server_info(&self) -> ServerInfo {
+            ServerInfo {
+                server_id: "node-1".into(),
+                server_name: "node-1".into(),
+                version: "0.1.0".into(),
+                cluster_id: self.cluster,
+                max_payload: 1024 * 1024,
+                connect_urls: Vec::new(),
+            }
+        }
+
+        fn is_ready(&self) -> bool {
+            true
+        }
+
+        async fn authorize(&self, key: ClientKey) -> Result<Permissions, NotReady> {
+            let g = self.inner.lock().expect("lock");
+            Ok(g.client
+                .view()
+                .keys
+                .get(&key)
+                .map_or(Permissions::NONE, |k| k.permissions))
+        }
+
+        async fn publish(&self, _publish: Publish) -> Result<PublishAck, PublishError> {
+            Err(PublishError::ShardUnavailable)
+        }
+
+        async fn publish_info(&self, _queue: QueueName) -> Result<PublishInfo, PublishError> {
+            Err(PublishError::ShardUnavailable)
+        }
+
+        async fn read(&self, _request: ReadRequest) -> Result<ReadBatch, ReadError> {
+            Err(ReadError::Unavailable)
+        }
+
+        async fn registry(&self) -> Result<Arc<RegistryView>, NotReady> {
+            let g = self.inner.lock().expect("lock");
+            if let Some(ref view) = g.active_view_override {
+                return Ok(Arc::clone(view));
+            }
+            Ok(g.client.view())
+        }
+
+        async fn admin(&self, _caller: ClientKey, command: Command) -> Result<Outcome, AdminError> {
+            let mut g = self.inner.lock().expect("lock");
+            let req = g.client.submit(vec![command]);
+            let ids: Vec<_> = g.registry.flights().iter().map(|f| f.id).collect();
+            g.registry.land(&ids);
+            g.registry.advance(NodeId(1), u64::MAX);
+            while let Some(event) = g.client.poll() {
+                if let RegistryEvent::Completed {
+                    request, outcomes, ..
+                } = event
+                    && request == req
+                {
+                    let outcome = outcomes.into_iter().next().expect("one outcome");
+                    if matches!(outcome, Err(Rejected::Invalid))
+                        && let Some(next_view) = g.override_view_after_invalid.take()
+                    {
+                        g.active_view_override = Some(next_view);
+                    }
+                    return Ok(outcome);
+                }
+            }
+            panic!("ScriptedRegistry did not settle admin request");
+        }
+
+        async fn rehearse(
+            &self,
+            _caller: ClientKey,
+            command: Command,
+        ) -> Result<Outcome, AdminError> {
+            let mut g = self.inner.lock().expect("lock");
+            let req = g.client.rehearse(command);
+            g.registry.advance(NodeId(1), u64::MAX);
+            while let Some(event) = g.client.poll() {
+                if let RegistryEvent::Rehearsed {
+                    request, outcome, ..
+                } = event
+                    && request == req
+                {
+                    if matches!(outcome, Err(Rejected::Invalid))
+                        && let Some(next_view) = g.override_view_after_invalid.take()
+                    {
+                        g.active_view_override = Some(next_view);
+                    }
+                    return Ok(outcome);
+                }
+            }
+            panic!("ScriptedRegistry did not settle rehearse request");
+        }
+    }
+
+    let admin_seed = NKeySeed::generate_user();
+    let mk_bootstrap = || Bootstrap {
+        cluster_id: CLUSTER,
+        generation: GEN1,
+        cluster_version: 1,
+        shard_count: 8,
+        max_payload: 1024 * 1024,
+        max_dedup_window_ms: 120_000,
+        settings: Settings::default(),
+        node_key: NodeKey([1u8; 32]),
+        url: "https://node-1.test".into(),
+        zone: Some("az-1".into()),
+        roles: Roles::ALL,
+        weight: 10,
+        admin_key: admin_seed.client_key(),
+    };
+    let node = || TestNode {
+        roles: Roles::ALL,
+        weight: 10,
+        zone: Some("az-2".into()),
+    };
+
+    let assert_invalid = |err: ClientError, expected_desc: &str, label: &str| {
+        let ClientError::Server(env) = err else {
+            panic!("{label}: expected Server error, got {err:?}");
+        };
+        assert_eq!(env.error.code, 400, "{label}: {env:?}");
+        assert_eq!(
+            env.error.err_code, ERR_CODE_INVALID_REQUEST,
+            "{label}: {env:?}"
+        );
+        assert_eq!(env.error.reason, "invalid_request", "{label}: {env:?}");
+        assert!(!env.error.retryable, "{label}: {env:?}");
+        assert_eq!(env.error.description, expected_desc, "{label}");
+    };
+
+    // --- Part A: 1-voter cluster (node 1 votes; nodes 2, 3, 4 do not) ---
+    let b1 = RegistryBackend::new(mk_bootstrap(), Vec::new(), vec![node(), node(), node()]);
+    let (s1, h1) = Server::bind(
+        "127.0.0.1:0".parse().expect("addr"),
+        Arc::clone(&b1),
+        ServerConfig::default(),
+    )
+    .await
+    .expect("bind 1-voter");
+    let addr1 = h1.local_addr();
+    let t1 = tokio::spawn(async move {
+        let _ = s1.run().await;
+    });
+    let c1 = Client::connect(ClientConfig {
+        servers: vec![format!("ws://{addr1}")],
+        seed: admin_seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(3),
+        verbose: false,
+    })
+    .await
+    .expect("connect 1-voter");
+
+    for dry_run in [true, false] {
+        for expect in [None, Some(0)] {
+            let err = c1
+                .promote_nodes(&NodePromoteRequest {
+                    nodes: vec![2],
+                    expect,
+                    dry_run,
+                })
+                .await
+                .expect_err("1 voter promote 1 must fail");
+            assert_invalid(
+                err,
+                "this cluster has 1 voter: promote exactly two nodes at once (1 was named)",
+                &format!("1v promote [2] dry_run={dry_run} expect={expect:?}"),
+            );
+
+            let err = c1
+                .promote_nodes(&NodePromoteRequest {
+                    nodes: vec![2, 3, 4],
+                    expect,
+                    dry_run,
+                })
+                .await
+                .expect_err("1 voter promote 3 must fail");
+            assert_invalid(
+                err,
+                "this cluster has 1 voter: promote exactly two nodes at once (3 were named)",
+                &format!("1v promote [2,3,4] dry_run={dry_run} expect={expect:?}"),
+            );
+
+            let err = c1
+                .promote_nodes(&NodePromoteRequest {
+                    nodes: vec![1, 2],
+                    expect,
+                    dry_run,
+                })
+                .await
+                .expect_err("1 voter promote existing voter must fail");
+            assert_invalid(
+                err,
+                "node 1 already votes",
+                &format!("1v promote [1,2] dry_run={dry_run} expect={expect:?}"),
+            );
+
+            let err = c1
+                .demote_node(&NodeDemoteRequest {
+                    node: 2,
+                    expect,
+                    dry_run,
+                })
+                .await
+                .expect_err("1 voter demote non-voter must fail");
+            assert_invalid(
+                err,
+                "node 2 does not vote",
+                &format!("1v demote 2 dry_run={dry_run} expect={expect:?}"),
+            );
+
+            let err = c1
+                .demote_node(&NodeDemoteRequest {
+                    node: 1,
+                    expect,
+                    dry_run,
+                })
+                .await
+                .expect_err("1 voter demote only voter must fail");
+            assert_invalid(
+                err,
+                "node 1 is the only voter and cannot be demoted",
+                &format!("1v demote 1 dry_run={dry_run} expect={expect:?}"),
+            );
+        }
+    }
+
+    c1.close().await;
+    h1.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), t1).await;
+
+    // --- Part B: 3-voter cluster (nodes 1, 2, 3 vote; nodes 4, 5 do not) ---
+    let b3 = RegistryBackend::new(mk_bootstrap(), vec![node(), node()], vec![node(), node()]);
+    let (s3, h3) = Server::bind(
+        "127.0.0.1:0".parse().expect("addr"),
+        Arc::clone(&b3),
+        ServerConfig::default(),
+    )
+    .await
+    .expect("bind 3-voter");
+    let addr3 = h3.local_addr();
+    let t3 = tokio::spawn(async move {
+        let _ = s3.run().await;
+    });
+    let c3 = Client::connect(ClientConfig {
+        servers: vec![format!("ws://{addr3}")],
+        seed: admin_seed,
+        ca_pem: None,
+        request_timeout: Duration::from_secs(3),
+        verbose: false,
+    })
+    .await
+    .expect("connect 3-voter");
+
+    for dry_run in [true, false] {
+        for expect in [None, Some(0)] {
+            let err = c3
+                .promote_nodes(&NodePromoteRequest {
+                    nodes: vec![4, 5],
+                    expect,
+                    dry_run,
+                })
+                .await
+                .expect_err("3 voters promote 2 must fail");
+            assert_invalid(
+                err,
+                "this cluster has 3 voters: promote exactly one node at a time (2 were named)",
+                &format!("3v promote [4,5] dry_run={dry_run} expect={expect:?}"),
+            );
+
+            let err = c3
+                .promote_nodes(&NodePromoteRequest {
+                    nodes: vec![2],
+                    expect,
+                    dry_run,
+                })
+                .await
+                .expect_err("3 voters promote existing voter must fail");
+            assert_invalid(
+                err,
+                "node 2 already votes",
+                &format!("3v promote [2] dry_run={dry_run} expect={expect:?}"),
+            );
+
+            let err = c3
+                .demote_node(&NodeDemoteRequest {
+                    node: 4,
+                    expect,
+                    dry_run,
+                })
+                .await
+                .expect_err("3 voters demote non-voter must fail");
+            assert_invalid(
+                err,
+                "node 4 does not vote",
+                &format!("3v demote 4 dry_run={dry_run} expect={expect:?}"),
+            );
+        }
+    }
+
+    // --- Part C: if the view moved on after Invalid, the bare text stays ---
+    let mut moved_view = (*b3.registry().await.expect("view")).clone();
+    Arc::make_mut(&mut moved_view.cluster).elected = Slot(99);
+    let moved_view = Arc::new(moved_view);
+
+    for dry_run in [true, false] {
+        b3.set_view_after_invalid(Some(Arc::clone(&moved_view)));
+        let err = c3
+            .promote_nodes(&NodePromoteRequest {
+                nodes: vec![4, 5],
+                expect: Some(0),
+                dry_run,
+            })
+            .await
+            .expect_err("moved-on view must still fail");
+        assert_invalid(
+            err,
+            "registry rejected command as invalid",
+            &format!("moved promote dry_run={dry_run}"),
+        );
+
+        b3.set_view_after_invalid(Some(Arc::clone(&moved_view)));
+        let err = c3
+            .demote_node(&NodeDemoteRequest {
+                node: 4,
+                expect: Some(0),
+                dry_run,
+            })
+            .await
+            .expect_err("moved-on view demote must still fail");
+        assert_invalid(
+            err,
+            "registry rejected command as invalid",
+            &format!("moved demote dry_run={dry_run}"),
+        );
+    }
+
+    c3.close().await;
+    h3.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), t3).await;
+}
