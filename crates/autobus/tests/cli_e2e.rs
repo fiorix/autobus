@@ -10974,6 +10974,7 @@ async fn cli_queue_list_and_info_text_json_paging_uncounted_errors_and_retries()
             },
         );
     }
+    let shard_count = view.cluster.shard_count;
     backend.set_registry_view(Some(Arc::new(view)));
     backend.grant_key(read_seed.client_key(), Permissions::READ);
     backend.grant_key(pub_seed.client_key(), Permissions::PUBLISH);
@@ -11010,10 +11011,14 @@ async fn cli_queue_list_and_info_text_json_paging_uncounted_errors_and_retries()
         "stderr={}",
         String::from_utf8_lossy(&info_empty.stderr)
     );
+    let empty_shard =
+        autobus_core::hash::shard_of(&QueueName::new("empty.q").expect("q"), shard_count).0;
     let empty_text = String::from_utf8_lossy(&info_empty.stdout);
     assert_eq!(
         empty_text,
-        "queue: empty.q\nfirst: -\nlast: -\nrecords: 0\nuncounted: 0\n"
+        format!(
+            "queue: empty.q\nshard: {empty_shard}\nfirst: -\nlast: -\nrecords: 0\nuncounted: 0\n"
+        )
     );
     assert!(info_empty.stderr.is_empty());
 
@@ -15711,6 +15716,159 @@ async fn cli_json_outputs_match_pinned_v1_fields() {
     )
     .expect("pinned queue info");
     check_json_superset(&qi_json, &pinned_qi, "cli.queue_info").expect("cli queue info schema");
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn cli_queue_info_prints_shard_in_text_only() {
+    use autobus_core::hash::shard_of;
+    use autobus_core::id::Slot;
+    use autobus_core::registry::KeyView;
+    use autobus_nats::QueueInfoResponse;
+
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x61; 16]);
+    let gen_id = GenerationId([0x62; 16]);
+    let read_seed = NKeySeed::generate_user();
+    let key_path = write_seed_file(dir.path(), "read.nk", &read_seed);
+    let key_str = key_path.to_str().expect("utf8");
+
+    let backend = StubBackend::new(cluster, gen_id);
+    let mut view = build_cli_ops_view(cluster, gen_id);
+    // Use a non-default shard count so the test proves the CLI derives the
+    // shard from cluster INFO rather than hardcoding 256.
+    Arc::make_mut(&mut view.cluster).shard_count = 64;
+    Arc::make_mut(&mut view.keys).insert(
+        read_seed.client_key(),
+        KeyView {
+            permissions: Permissions::READ,
+            name: Some("reader".into()),
+            by: None,
+            changed: Slot(1),
+        },
+    );
+    backend.set_registry_view(Some(Arc::new(view)));
+    backend.grant_key(read_seed.client_key(), Permissions::READ);
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    let queue = QueueName::new("orders.eu").expect("queue");
+    let expected_shard = shard_of(&queue, 64);
+
+    let text_out = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            key_str,
+            "queue",
+            "info",
+            "orders.eu",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        text_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let text = String::from_utf8_lossy(&text_out.stdout);
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines.len() >= 2, "out={text}");
+    assert_eq!(lines[0], "queue: orders.eu", "out={text}");
+    assert_eq!(
+        lines[1],
+        format!("shard: {}", expected_shard.0),
+        "shard line must appear right behind queue: out={text}"
+    );
+
+    let json_out = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            key_str,
+            "--json",
+            "queue",
+            "info",
+            "orders.eu",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(json_out.status.code(), Some(0));
+    let json_val: serde_json::Value = serde_json::from_slice(&json_out.stdout).expect("json");
+    assert!(
+        json_val.get("shard").is_none(),
+        "--json queue info must stay unchanged: {json_val}"
+    );
+    let parsed: QueueInfoResponse =
+        serde_json::from_slice(&json_out.stdout).expect("QueueInfoResponse");
+    assert_eq!(parsed.queue, "orders.eu");
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn cli_read_out_of_reach_prints_full_text_once_on_give_up() {
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x71; 16]);
+    let gen_id = GenerationId([0x7d; 16]);
+    let read_seed = NKeySeed::generate_user();
+    let key_path = write_seed_file(dir.path(), "read.nk", &read_seed);
+    let key_str = key_path.to_str().expect("utf8");
+
+    let backend = StubBackend::new(cluster, gen_id);
+    backend.grant_key(read_seed.client_key(), Permissions::READ);
+    let from = Position::new(
+        gen_id,
+        Epoch::new(7).expect("epoch"),
+        Offset::new(42).expect("offset"),
+    )
+    .expect("position");
+    let err = ReadError::OutOfReach {
+        shard: autobus_core::id::ShardId(17),
+        from,
+    };
+    let expected_msg = err.to_string();
+    backend.set_sticky_read_error(Some(err));
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    let out = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            key_str,
+            "--timeout",
+            "200ms",
+            "read",
+            "orders",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(3));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.matches(&expected_msg).count(),
+        1,
+        "expected full OutOfReach text once on stderr, got: {stderr:?}"
+    );
+    assert_eq!(
+        stderr.lines().count(),
+        1,
+        "expected single stderr line on give-up, got: {stderr:?}"
+    );
 
     handle.shutdown();
     task.await.expect("stopped");

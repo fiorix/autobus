@@ -89,6 +89,7 @@ name = "autobus-nats"
 version = "0.1.0"
 dependencies = [
  "autobus-core",
+ "autobus-registry",
  "base64",
  "bytes",
  "futures-util",

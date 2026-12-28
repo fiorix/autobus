@@ -181,8 +181,9 @@ impl Drop for PendingGuard {
     }
 }
 
-/// Default per-page timeout for `$AB.API.QUEUE.LIST` (a full log scan across
-/// every shard can take tens of seconds).
+/// Default per-request timeout for `$AB.API.QUEUE.LIST` and
+/// `$AB.API.QUEUE.INFO` (a full log count can take up to 30 seconds on the
+/// node).
 pub const DEFAULT_QUEUE_LIST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Default timeout for range `$AB.API.SHARD.FORCE_END` calls, which ask every
@@ -761,11 +762,23 @@ impl Client {
     }
 
     /// Fetches queue statistics for `queue` via `$AB.API.QUEUE.INFO.<queue>`
-    /// (read permission).
+    /// (read permission) using the client's configured `request_timeout`.
     pub async fn queue_info(
         &self,
         queue: &QueueName,
         req: &QueueInfoRequest,
+    ) -> Result<QueueInfoResponse, ClientError> {
+        self.queue_info_with_timeout(queue, req, self.config.request_timeout)
+            .await
+    }
+
+    /// Fetches queue statistics for `queue` via `$AB.API.QUEUE.INFO.<queue>`
+    /// (read permission) with an explicit per-request timeout.
+    pub async fn queue_info_with_timeout(
+        &self,
+        queue: &QueueName,
+        req: &QueueInfoRequest,
+        timeout: Duration,
     ) -> Result<QueueInfoResponse, ClientError> {
         let subject = format!("$AB.API.QUEUE.INFO.{queue}");
         let body = if req.after.is_some() {
@@ -774,7 +787,7 @@ impl Client {
             Bytes::new()
         };
         let payload = self
-            .request_single(&subject, Bytes::new(), body, self.config.request_timeout)
+            .request_single(&subject, Bytes::new(), body, timeout)
             .await?;
         parse_json_or_error::<QueueInfoResponse>(&payload)
     }
