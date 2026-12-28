@@ -134,6 +134,7 @@ jobs:
           npm install --no-save --no-audit --no-fund --prefix crates/autobus-nats/tests/js
           go=$(ls -d "$RUNNER_TOOL_CACHE"/go/1.27.*/*/bin/go | tail -n 1)
           echo "AUTOBUS_GO=$go" >> "$GITHUB_ENV"
+          (cd crates/autobus-nats/tests/go && "$go" mod download)
       - name: Toolchain, for the program of the next version
         if: contains(matrix.scripts, 'upgrade')
         run: rustup toolchain install

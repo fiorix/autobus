@@ -4,7 +4,9 @@ on:
   push:
     # `ci` is for changes to the workflows themselves.
     branches: [main, ci]
+    paths-ignore: ["*.md"]
   pull_request:
+    paths-ignore: ["*.md"]
   workflow_dispatch:
 
 permissions:
