@@ -761,6 +761,8 @@ struct History {
     unknown: usize,
     /// How often somebody was told that the settings are others now.
     configured: usize,
+    /// The last state that each node was told of.
+    told: BTreeMap<NodeId, Slot>,
 }
 
 impl History {
@@ -781,6 +783,7 @@ impl History {
                 assert_eq!(*first, state, "seed {seed}: {node} at {slot}");
                 self.times.insert(view.tick_seq, view.time_ms);
                 self.installed += usize::from(changed.all);
+                self.told.insert(node, slot);
             }
             RegistryEvent::Completed {
                 slot,
@@ -788,6 +791,8 @@ impl History {
                 outcomes,
             } => {
                 self.acknowledged = self.acknowledged.max(Some(slot));
+                let told = self.told.get(&node).copied();
+                assert!(told >= Some(slot), "seed {seed}: {node}: {told:?}, {slot}");
                 let command = self.open.remove(&(node, request)).expect("asked for");
                 match (command, &outcomes[0]) {
                     (Command::Tick { delta_ms, .. }, outcome) => {
@@ -1189,6 +1194,55 @@ fn states_that_nobody_polls_become_one() {
     assert_eq!(Some(last.applied), network.state(slow).applied());
     // The ticks after the boot changed nothing else.
     assert_eq!((&changed.nodes[..], changed.all), (&[first][..], false));
+}
+
+/// A node that is busy can have asked for much that is decided meanwhile.
+#[test]
+fn states_become_one_past_what_came_of_proposals() {
+    let mut network = three(9);
+    network.boot_all();
+    let [first, second, slow] = NODES;
+    // Until then it has something to say of the voters.
+    network.pass(2 * SECOND);
+    network.events(slow);
+    network.deaf.insert(slow);
+    let mut asked = Vec::new();
+    for _ in 0..20 {
+        let command = network.tick(slow);
+        asked.push(Some(network.send(slow, command)));
+        network.pass(SECOND / 10);
+    }
+    // And something of which nobody can say what became.
+    for other in [first, second] {
+        network.cut(slow, other);
+    }
+    let command = network.tick(slow);
+    asked.push(Some(network.send(slow, command)));
+    network.pass(6 * SECOND);
+    network.heal();
+    let command = network.tick(first);
+    // The lost one may still get there before it.
+    let _ = network.submit(first, command);
+    network.level();
+
+    network.deaf.clear();
+    let events = network.events(slow);
+    let answers = asked.iter().copied();
+    let expected: Vec<_> = [None].into_iter().chain(answers).collect();
+    assert_eq!(order(&events), expected, "{events:?}");
+    let last = network.state(slow).applied();
+    let mut completed = 0;
+    for event in &events {
+        match event {
+            RegistryEvent::Applied { view, .. } => assert_eq!(Some(view.applied), last),
+            RegistryEvent::Completed { slot, outcomes, .. } => {
+                assert!(Some(*slot) < last && outcomes[0].is_ok(), "{event:?}");
+                completed += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(completed, 20);
 }
 
 #[test]

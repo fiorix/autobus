@@ -59,7 +59,8 @@ const MAX_TURN: usize = 1_024;
 /// the boot of this node is accepted, with nothing beside it.
 ///
 /// States that nobody polled in time are announced as one, with everything
-/// that changed on the way.
+/// that changed on the way. What came of a proposal can so follow a later
+/// state than the one of its slot, but never an earlier one.
 ///
 /// A request that is not decided within `node_timeout`, or a boot within
 /// twice that, ends as unknown. It may still be decided later.

@@ -1020,6 +1020,7 @@ fn wander(seed: u64) -> Vec<String> {
     let mut asked = nodes.map(|_| BTreeSet::new());
     let mut known = Vec::new();
     let mut told = Vec::new();
+    let mut read = nodes.map(|node| Some(registry.position(node)));
     for step in 0..300 {
         let index = random.below(4) as usize;
         let (node, client) = (nodes[index], &mut clients[index]);
@@ -1064,6 +1065,7 @@ fn wander(seed: u64) -> Vec<String> {
             14 => {}
             _ => {
                 let mut shown = None;
+                let read = &mut read[index];
                 for event in drain(client) {
                     let (kind, request, slot) = brief(&event);
                     if let Some(request) = request {
@@ -1072,10 +1074,10 @@ fn wander(seed: u64) -> Vec<String> {
                     match kind {
                         "applied" => {
                             assert!(slot > shown, "seed {seed}: the log runs backwards");
-                            shown = slot;
+                            (shown, *read) = (slot, slot);
                         }
                         "completed" | "barrier" => {
-                            assert!(slot <= Some(registry.position(node)), "seed {seed}");
+                            assert!(slot <= *read, "seed {seed}: it has not read of {slot:?}");
                         }
                         _ => {}
                     }

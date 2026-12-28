@@ -750,7 +750,8 @@ fn a_host_that_does_not_poll_is_refused_more() {
             _ => events += 1,
         }
     }
-    assert_eq!(events, 2 * MAX_OPEN);
+    // Every answer, and the last of the states.
+    assert_eq!(events, MAX_OPEN + 1);
     // Reading made room.
     let request = registry.submit(vec![tick(&registry)]);
     assert!(matches!(
@@ -908,9 +909,10 @@ fn messages_do_not_pile_up_behind_a_disk_that_hangs() {
 }
 
 #[test]
-fn a_newer_state_is_joined_past_what_does_not_depend_on_one() {
+fn a_newer_state_is_joined_past_what_is_not_about_the_older_one() {
     let mut rig = Rig::new(1, 1, 3);
     let older = rig.view();
+    let slot = older.applied;
     rig.tick(10).expect("ticks");
     let newer = rig.view();
     let is_joined = |past: RegistryEvent| {
@@ -929,8 +931,30 @@ fn a_newer_state_is_joined_past_what_does_not_depend_on_one() {
         left.is_none()
     };
     let request = RequestId(1);
+    let outcome = Err(Rejected::NotPermitted);
     assert!(is_joined(RegistryEvent::Leads(true)));
     assert!(is_joined(RegistryEvent::DialsFew(None)));
+    assert!(is_joined(RegistryEvent::Unknown { request }));
+    assert!(is_joined(RegistryEvent::Refused {
+        request,
+        reason: SubmitError::Busy,
+    }));
+    assert!(is_joined(RegistryEvent::Completed {
+        request,
+        slot,
+        outcomes: vec![outcome.clone()],
+    }));
+
     assert!(!is_joined(RegistryEvent::VotersHoldAll(true)));
-    assert!(!is_joined(RegistryEvent::Unknown { request }));
+    assert!(!is_joined(RegistryEvent::Barrier {
+        request,
+        started: MonoTime::ZERO,
+        slot,
+    }));
+    assert!(!is_joined(RegistryEvent::Rehearsed {
+        request,
+        slot,
+        outcome,
+    }));
+    assert!(!is_joined(RegistryEvent::Halted(HaltReason::Removed)));
 }

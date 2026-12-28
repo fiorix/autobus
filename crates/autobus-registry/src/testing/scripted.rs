@@ -317,7 +317,8 @@ impl ScriptedRegistry {
 
     /// Shows `node` the next `slots` slots, or as many as there are, and
     /// returns how many that were. A client that has not polled in between
-    /// finds them joined into one event, unless one of them answered it.
+    /// finds them joined into one event, with what came of its proposals after
+    /// that. Only a barrier that passed keeps them apart.
     /// Nothing is shown to a node that does not run.
     pub fn advance(&mut self, node: NodeId, slots: u64) -> u64 {
         self.take_in();

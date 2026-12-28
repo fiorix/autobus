@@ -5,9 +5,10 @@ use std::sync::Arc;
 use autobus_core::registry::{Changed, RegistryEvent, RegistryView};
 
 /// Lets the newest state take the place of the one that was announced
-/// before it, unless a request was answered in between. A view can take
-/// half a mebibyte, and without this a client that is slow to ask would
-/// find one for every slot. Returns what could not be joined.
+/// before it, unless something stands between them that is about the older
+/// one. A view can take half a mebibyte, and without this a client that is
+/// slow to ask would find one for every slot. Returns what could not be
+/// joined.
 pub(crate) fn join_applied<'a>(
     newest_first: impl Iterator<Item = &'a mut RegistryEvent>,
     view: Arc<RegistryView>,
@@ -27,9 +28,15 @@ pub(crate) fn join_applied<'a>(
             RegistryEvent::Leads(_)
             | RegistryEvent::DialsFew(_)
             | RegistryEvent::ProbeNode { .. }
-            | RegistryEvent::Refused { .. } => {}
-            // And whether voters hold all depends on who votes, so it stays
-            // where it was told.
+            | RegistryEvent::Refused { .. }
+            | RegistryEvent::Unknown { .. } => {}
+            // Whoever reads what came of a proposal has to have seen the state
+            // behind its slot, and a later one shows that as well.
+            RegistryEvent::Completed { .. } => {}
+            // Whether voters hold all depends on who votes, and what is said
+            // of it before a barrier is about the state which that proves.
+            // What was rehearsed was tried on the state of that moment. So
+            // all of these stay behind the state that they are about.
             _ => break,
         }
     }
