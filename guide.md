@@ -21,7 +21,7 @@ Three numbers decide what a cluster survives.
 
 - **Copies** (`--replication`, 1 or 3): how many nodes have to hold a record before the publisher gets its answer.
 - **Storage nodes**: with three copies, three of them have to be up for anybody to publish.
-- **Voters**: the nodes that decide about the cluster itself, such as which node stores what. More than half of them have to be up, or the cluster turns all clients away.
+- **Voters**: the nodes that decide about the cluster itself: which nodes there are, keys, settings, and which node stores what. All this is the **registry**, and every node has a copy of it. More than half of the voters have to be up, or the cluster turns all clients away.
 
 | Nodes | Copies | Voters | When one node is down | When two are down |
 |---|---|---|---|---|
@@ -34,19 +34,26 @@ Three numbers decide what a cluster survives.
 
 The pause is about five seconds after a crash, which is how long a node may be silent (`node-timeout`), and about a second when a node is stopped in order. Publishers that use [message IDs](#publish) and try again get through. Without an ID, a publisher may be told that nobody knows whether its record was stored.
 
+With three nodes, the very last records from before a crash can be read only once the node is back. They are not lost.
+
 An even number of voters is no safer than one voter less. Use 1, 3 or 5. Nodes that do not vote follow along and do everything else.
 
 ### What an acknowledgement means
 
-A publisher gets its answer once every copy is **in the memory** of its node. The disks follow, usually within a second or two. So a record that was acknowledged is lost only if all nodes with a copy crash before one of them has written it. With one copy, one crash or power cut is enough. Put the copies where they do not fail together: give each node a `--zone`, such as its rack or site, and the copies go to different zones as long as there are enough.
+A publisher gets its answer once every copy is **in the memory** of its node. The disks follow, usually within a second or two. A disk that does not keep up takes longer. So a record that was acknowledged is lost only if all nodes with a copy crash before one of them has written it: if the power of all of them fails at once, the last second or two are lost. With one copy, one crash is enough. Put the copies where they do not fail together: give each node a `--zone`, such as its rack or site, and the copies go to different zones as long as there are enough.
 
 If records are lost, nobody passes over it in silence: readers get a gap of the kind `loss` at that place.
 
 ### Machines
 
-- **Linux**, on ext4, XFS or btrfs. A node refuses `tmpfs`, `overlayfs`, NFS, FUSE, and ext4 mounted with `data=writeback`. Autobus has been tested on ext4. Try XFS, btrfs and spinning disks with your own load first.
-- **Memory:** 2 GiB for a node is a good start. The store alone can take 1.25 GiB under full load.
-- **Disk:** what is published in a second, times the retention, times the copies, divided by the number of nodes, and room to spare. An example: 1 MiB/s, kept for 72 hours, with three copies on four nodes, is about 190 GiB for each node. Plan for one node less, since the others take over what it would store. Expired records go in whole files, so allow a tenth more for that. A node stops storing when less than 5 percent and 576 MiB of its disk are free, and in any case at less than 1.75 GiB.
+- **Linux**, on ext4, XFS or btrfs. A node refuses `tmpfs`, `overlayfs`, NFS, FUSE, and ext4 mounted with `data=writeback`. It does not refuse others, such as CIFS, CephFS or ZFS, but nobody has tried them. Do not use a file system that comes over the network. Autobus has been tested on ext4. Try XFS, btrfs and spinning disks with your own load first.
+- **Memory:** 2 GiB for a node is a good start. The store alone can take 1.25 GiB under full load. Do not set a tight `MemoryMax=`: if the system kills a node for want of memory, that is a crash.
+- **Disk:** what is published in a second, times the retention, times the copies, divided by the number of nodes. An example: 1 MiB/s, kept for 72 hours, with three copies on four nodes, is about 190 GiB for each node. Plan for one node less, since the others take over what it would store: 253 GiB. If most of it goes into one queue, do not divide at all, since three nodes hold all of that queue.
+  - Records stay somewhat longer than the retention, and go in whole files. Count a tenth and one hour more: 282 GiB.
+  - Count small records with 30 bytes more than they have, and with their message ID and headers.
+  - A node stops storing when no more than 5 percent and another 576 MiB of its disk are free, and never later than at 1.75 GiB. On ext4 another 5 percent are kept for root, unless you made the file system with `-m 0`. So the example needs a disk of 320 GiB.
+- **A file system of its own** for `/var/lib/autobus`. A node keeps some room free on its disk, but if something else fills it, the node cannot write, ends, and does not start again until there is room. The same goes for virtual disks that promise more space than there is.
+- **A second disk for metadata** is possible: `--meta-dir` at `init` or `join` puts what is synced most on another disk, such as an SSD beside spinning ones. It cannot be added or moved later. The two directories belong together: if one is lost, the node is lost. A node also stops storing when that disk has no more than 1 GiB free.
 - **Network:** every node has to reach every other one at its URL. There is no way through NAT.
 - **Clock:** keep the clocks right, for instance with NTP. The timestamps of records come from them. How long records are kept does not depend on them.
 
@@ -54,10 +61,10 @@ If records are lost, nobody passes over it in silence: readers get a gap of the 
 
 Two choices are made with `autobus init` and stay for the life of the cluster.
 
-- `--shards` (256 unless given): every queue belongs to one shard, and a shard is written by one node at a time. 256 is right for most clusters. With many thousands, nodes have work to do even when nobody publishes, and a start of the whole cluster takes longer.
-- `--max-dedup-window` (2 minutes unless given): the longest time over which a repeated message ID can ever be recognised. If you may want more than two minutes one day, say so now. The retention always has to be longer than this.
+- `--shards` (256 unless given): every queue belongs to one shard, and a shard is written by one node at a time. Whenever a shard gets another writer or other nodes to store it, it begins a new **epoch** on these nodes. The older epochs stay on the nodes that stored them until they expire. 256 is right for most clusters. With many thousands, nodes have work to do even when nobody publishes, and a start of the whole cluster takes longer.
+- `--max-dedup-window` (2 minutes unless given): the longest time over which a repeated message ID can ever be recognised. If you may want more than two minutes one day, say so now. It has to be shorter than the retention, which is 72 hours unless changed.
 
-The number of copies can be changed later.
+The number of copies can be changed later, with `--force`, and that counts for new records only.
 
 ## Try it on one machine
 
@@ -84,7 +91,7 @@ autobus read orders --follow            # waits for more, until Ctrl-C
 autobus queue list
 ```
 
-A queue needs no setup. It is there with its first record, and gone when its last one has expired. A name has up to 255 printable ASCII characters without spaces, `*` and `>`, and its parts are separated by dots, such as `orders.eu`. It cannot begin with `$` or `_INBOX.`.
+A queue needs no setup. It is there with its first record, and gone when its last one has expired. A name has 1 to 255 printable ASCII characters without spaces, `*` or `>`, with non-empty parts separated by dots, such as `orders.eu`. It cannot be `_INBOX` or begin with `$` or `_INBOX.`.
 
 To begin anew, stop the node with Ctrl-C and delete `./n1` and `./admin.nk`.
 
@@ -169,8 +176,8 @@ LimitNOFILE=65536
 WantedBy=multi-user.target
 ```
 
-- A node that finds its disk broken ends with an error. The limit of three starts in ten minutes keeps it from trying for ever.
-- A start reads all records once to check them, so with a large store it takes a while until the node listens. Do not set a time limit for the start.
+- A start reads all records once to check them, which takes 7 minutes for 190 GiB at 500 MB/s, and the node does not answer until then. Do not set a time limit for the start.
+- A node that finds its disk broken ends with an error. The limit of three starts keeps it from trying for ever. With a large store make `StartLimitIntervalSec` longer than three starts take. Your own restarts count too: after the third, `sudo systemctl reset-failed autobus` lets you go on.
 - With a private CA, add `Environment=AUTOBUS_CA=/etc/autobus/ca.pem`.
 
 ### 4. On the first machine: create the cluster
@@ -208,6 +215,8 @@ sudo rm /etc/autobus/join.tok
 
 The first node calls the new one back at its address before it lets it in, so the proxy has to work by then. If a join is interrupted, run the same command again: it goes on where it was and uses up no more of the token.
 
+With a private CA, add `--ca /etc/autobus/ca.pem` to `autobus join`, since `sudo` does not pass `AUTOBUS_CA` on. The user `autobus` has to be able to read the file.
+
 ### 6. Make three of them voters
 
 ```sh
@@ -216,13 +225,16 @@ autobus node promote 2 3
 autobus info
 ```
 
-`voter_nodes` has to say `1,2,3` in the end. Go from one voter to three in one step as here, since two voters are worse than one: if either is down, nothing works. From three on, change one at a time: for five voters, promote node 4, wait until `autobus info` names it, and then promote node 5.
+`voter_nodes` has to say `1,2,3` in the end. Go from one voter to three in one step as here, since two voters are worse than one: if either is down, nothing works. From three on, change one at a time: for five voters, promote node 4, wait until `voter_nodes` in `autobus info` names it and `voter_change` is gone, and then promote node 5. `node promote` takes exactly two nodes if there is one voter, and exactly one node otherwise. Anything else is refused with `registry rejected command as invalid`, and so is a node that votes already.
 
 ### 7. Check
 
+Name more than one node from now on, so that your commands get through when one is down:
+
 ```sh
+export AUTOBUS_SERVER=wss://n1.example.com,wss://n2.example.com,wss://n3.example.com,wss://n4.example.com
 autobus node list                         # every node: active, UP yes
-autobus pub test hello && autobus read test
+autobus pub test hello && autobus read test --wait 2s
 curl -s -o /dev/null -w '%{http_code}\n' https://n2.example.com/_autobus/ready      # 200
 ```
 
@@ -240,7 +252,7 @@ autobus key revoke UBYV...WPBL            # closes the connections of this key a
 ```
 
 - `key add` replaces all that the key could do before. Name every permission that it is to have.
-- `admin` alone allows neither publishing nor reading.
+- `admin` alone allows neither publishing nor reading, and is not enough for most admin commands, since they look at the cluster first. An operator's key needs `admin,read`.
 - Give each application a key of its own, so that you can take one away without touching the others.
 - The last admin key cannot be revoked. A key that loses `admin` takes with it the join tokens that it made.
 
@@ -259,7 +271,7 @@ The answer is the position of the record, such as `7504ecd60cb307b62da376925f233
 
 **Use a message ID whenever you may have to try again.** If a connection breaks before the answer is there, nobody can tell whether the record was stored. With the same ID you can send it again: the cluster stores it once and answers with the first position. It remembers IDs for the deduplication window, 2 minutes unless changed. `--lines` makes an ID for each line by itself.
 
-`autobus pub` tries again by itself for 30 seconds (`--retry-timeout`), and then names the last answer that it got.
+`autobus pub` tries again by itself for 30 seconds (`--retry-timeout`), and then names the last answer that it got. If nobody knows whether the record was stored, it tries again only if the record has an ID, and only within the deduplication window. Without an ID it ends at once with exit code 5.
 
 ### Read
 
@@ -288,7 +300,9 @@ A reader who comes to a place where records are missing is told so.
 
 A `loss` gap says that records may have been lost somewhere in the shard. It can show up in a queue that has lost nothing.
 
-`autobus read` prints gaps on stderr and goes on. With `--fail-on-gap` it stops in front of a gap and exits with 6. Run it again with `--skip-gap` to go past it.
+`autobus read` reports a gap and goes on. As a rule that is a line on stderr. With `--format jsonl` or `--json` it is an object with `"type":"gap"` on stdout, among the records, and with `--format pretty` a line `[GAP ...]` there.
+
+With `--fail-on-gap` it stops in front of a gap and exits with 6. To go past that gap and still stop at a later one, run it again with `--fail-on-gap --skip-gap`, from the place where it stopped: with the same `--cursor-file`, or with `--after` and the last record before the gap.
 
 ### Exit codes
 
@@ -316,21 +330,26 @@ import { readFileSync } from "node:fs";
 
 const seed = new TextEncoder().encode(readFileSync("app.nk", "utf8").trim());
 const nc = await wsconnect({
-  servers: process.env.AUTOBUS_SERVER,
+  servers: process.env.AUTOBUS_SERVER.split(","),
   authenticator: nkeyAuthenticator(seed),
 });
 
-const h = headers();
-h.set("Nats-Msg-Id", "order-101");
-const reply = await nc.request("orders", JSON.stringify({ id: 101 }), { headers: h, timeout: 10_000 });
-const answer = reply.json();
-if (answer.error) {
-  throw new Error(`${answer.error.reason}, worth trying again: ${answer.error.retryable}`);
+try {
+  const h = headers();
+  h.set("Nats-Msg-Id", "order-101");
+  const reply = await nc.request("orders", JSON.stringify({ id: 101 }), { headers: h, timeout: 10_000 });
+  const answer = reply.json();
+  if (answer.error) {
+    const again = answer.error.retryable || answer.error.code === 504;
+    throw new Error(`${answer.error.reason}, worth trying again with the same ID: ${again}`);
+  }
+  console.log(answer.cursor);
+} finally {
+  await nc.close();
 }
-console.log(answer.cursor);
-await nc.drain();
 ```
 
+- **When to send again:** after a timeout, a lost connection, or an answer with the code 503 or 504, and always **with the same message ID**. Unless every answer was a 503, stop before the deduplication window has passed since the first try. A later one can store the record a second time.
 - With `wss://`, add `wssOnly: true`, so that the client also uses `wss://` for the other nodes it learns of.
 - For a private CA set `NODE_EXTRA_CA_CERTS=/path/to/ca.pem`. The option `tls` does not work here.
 - `jetstream(nc).publish()` works too, but drops the position (`cursor`) and rounds the number `seq`. Use `nc.request()` as above if you need the position.
@@ -376,7 +395,7 @@ func main() {
 ```
 
 - For a private CA add the option `nats.RootCAs("ca.pem")`.
-- On `nats.ErrDisconnected`, `nats.ErrTimeout`, a deadline that has passed, or an answer with the code 503 or 504, send the record again **with the same message ID**.
+- Send the record again, with the same message ID and for as long as described for JavaScript, on `nats.ErrDisconnected`, `nats.ErrTimeout`, `nats.ErrNoResponders`, `jetstream.ErrNoStreamResponse`, `context.DeadlineExceeded`, and a `*jetstream.APIError` with the code 503 or 504.
 - `jetstream.PubAck` has no field for the position. Use `nc.RequestMsg` and take `cursor` out of the JSON if you need it.
 
 ### Reading from a program
@@ -397,13 +416,16 @@ export async function readBatch(nc, queue, after) {
   try {
     for await (const m of sub) {
       if (m.headers?.code === 204) {
-        if (Number(m.headers.get("Autobus-Batch-Count")) !== items.length) break;
-        return { items, next: m.headers.get("Autobus-Next-After") };
+        const count = m.headers.get("Autobus-Batch-Count");
+        const next = m.headers.get("Autobus-Next-After");
+        if (!count || !next || Number(count) !== items.length) break;
+        return { items, next };
       }
       const cursor = m.headers?.get("Autobus-Cursor");
       const gap = m.headers?.get("Autobus-Gap");
       if (!cursor && !gap) throw new Error(m.string());
-      items.push(gap ? { gap } : { cursor, data: m.data });
+      const reason = m.headers.get("Autobus-Gap-Reason");
+      items.push(gap ? { gap, reason } : { cursor, data: m.data });
     }
   } finally {
     clearTimeout(timer);
@@ -413,15 +435,15 @@ export async function readBatch(nc, queue, after) {
 }
 ```
 
-Save `next` once you have dealt with the batch, and pass it as `after` for the next one. An empty batch is normal: it means that nothing new came within `wait_ms`. [Read](design.md#read) in the design has every field.
+Look at each item for a `gap` before you use its `data`: `loss` and `trimmed` mean that records are missing there. Save `next` once you have dealt with the batch, and pass it as `after` for the next one. An empty batch is normal: it means that nothing new came within `wait_ms`. [Read](design.md#read) in the design has every field.
 
 A record can be missing for a moment from a read that comes right after it was published, if another node answers. It is there a moment later, in its place.
 
 ## Look after a cluster
 
-All of these commands need a key with `admin`, apart from those that only show something. Most of those that change something take `--dry-run`, which checks everything and changes nothing.
+The commands that change something need a key with `admin` and `read`, those that only show something need `read`. `autobus key list` and `autobus token list` need `admin`. Most of those that change something take `--dry-run`, which checks everything and changes nothing.
 
-If a command answers `refused as unsafe`, it says what would go wrong. `--force` passes over that. Read the reasons first: they are nearly always right.
+If a command answers `refused as unsafe`, it says what would go wrong. `--force` passes over most of these reasons. Read them first: they are nearly always right.
 
 ### See how it is
 
@@ -438,14 +460,14 @@ autobus queue info orders     # first and last position, and how many records
 One node at a time:
 
 1. `sudo systemctl restart autobus`, with the new program in its place if it is an update. The node hands over its work before it ends.
-2. Wait until `https://n2.example.com/_autobus/ready` answers 200 and `autobus node info 2` shows `compared: yes` and `lacking_epochs: 0`.
+2. Wait until `https://n2.example.com/_autobus/ready` answers 200 and `autobus node info 2` shows `compared: yes` and `lacking_epochs: 0`: the node has compared its disk with the registry, and has no records left to copy from others.
 3. Go on with the next node. Do the voters last.
 
-Once every node runs the new version, `autobus cluster upgrade-finalize` switches on what is new in it. Until then you can go back to the old program, and afterwards you cannot. If there is nothing to switch on, it says so.
+Once every node runs the new version, `autobus cluster upgrade-finalize` switches on what is new in it. Until then you can go back to the old program, and afterwards you cannot. If there is nothing to switch on, it says so. A node that is gone for good holds this up until you block or remove it.
 
 ### Add a node
 
-As in [step 5](#5-let-the-others-join). A new node gets work bit by bit. To give it its share at once:
+As in [step 5](#5-let-the-others-join). A new node gets work bit by bit, as long as all others are up. To give it its share at once:
 
 ```sh
 autobus shard rebalance
@@ -456,7 +478,8 @@ autobus shard rebalance
 In good order, for node 3:
 
 ```sh
-autobus node demote 3         # only if it votes. Then `autobus node promote 4` for another one
+autobus node promote 4        # only if node 3 votes: another one takes its place. Wait, see below
+autobus node demote 3         # only if it votes. Wait again
 autobus node drain 3          # gives its work to others
 autobus node list             # wait until TO_LEAVE of node 3 is 0
 ```
@@ -466,9 +489,9 @@ After each change of the voters, wait until `autobus info` shows no `voter_chang
 A drained node still holds old records, and others may need them. You have two ways:
 
 - **Wait.** Leave it running until its records have expired, and then run `autobus node remove 3`. The refusal says how long that takes.
-- **Go ahead.** `autobus node remove 3 --force` takes it out now. It is refused if a record would be left with no copy at all. The records that were on this node have one copy less from then on, since **old records are not copied to other nodes**. New ones have all their copies.
+- **Go ahead.** `autobus node remove 3 --force` takes it out now. It is refused if no other node **that is up** has a copy of some record. The records that were on this node have one copy less from then on, since **old records are not copied to other nodes**. New ones have all their copies.
 
-A node that was removed stops by itself. To use the machine again, delete its data directory and join as a new node.
+If `node remove` says that the node is still assigned, try again in a moment. A node that was removed stops by itself. To use the machine again, delete its data directory, and that of `--meta-dir` if it has one, and join as a new node.
 
 ### Change a setting
 
@@ -484,9 +507,13 @@ Leave the timers as they are unless you know that your network needs others. If 
 
 ### Backups
 
-**Never copy a data directory in order to start it somewhere else, and never restore one from a snapshot or a backup.** A node that wakes up with an old memory of itself can break the promises that it made to others. If a node is lost, add a new one. The other copies are the backup, and for anything beyond that, read the queues and store the records elsewhere.
+**Never copy a data directory in order to start it somewhere else, and never restore one from a snapshot or a backup,** nor a virtual machine that has one. A node that wakes up with an old memory of itself can break the promises that it made to others. If a node is lost, add a new one. The other copies are the backup, and for anything beyond that, read the queues and store the records elsewhere. With one copy (`--replication 1`) there is no backup at all: a lost disk is lost records.
 
-Moving a disk to another machine is fine, if the old machine will certainly not start the node again.
+### Move a node
+
+A node can move to another machine with its disk, if the old machine will certainly not start it again. Let the name of the node lead to the new machine first, set up the proxy there, and give the files to the user `autobus` of that machine (`chown -R`). A directory given with `--meta-dir` has to be at the same path again.
+
+To put a node on a larger disk, stop it, copy the whole directory with `cp -a`, run `sync`, and mount the new disk in the place of the old one. Never start the old copy again, and delete it as soon as the node is ready. In a cluster with one voter nothing would warn you.
 
 ## Watch a cluster
 
@@ -507,13 +534,13 @@ groups:
   - name: autobus
     rules:
       - alert: AutobusNodeAway
-        expr: up{job="autobus"} == 0 or autobus_node_ready == 0
+        expr: up{job="autobus"} == 0 or autobus_node_answers == 0 or autobus_node_ready == 0
         for: 2m
       - alert: AutobusNodesDown
         expr: max(autobus_registry_nodes_down) > 0
         for: 2m
       - alert: AutobusVoterMissing
-        expr: min(autobus_registry_voters_heard) < max(autobus_registry_voters)
+        expr: autobus_registry_voters_heard < autobus_registry_voters and autobus_registry_votes == 1
         for: 2m
       - alert: AutobusStalled
         expr: max(autobus_registry_recoveries_stalled) > 0
@@ -527,7 +554,9 @@ groups:
         expr: autobus_store_unsynced_seconds > 10
         for: 1m
       - alert: AutobusDamage
-        expr: increase(autobus_store_damaged_blocks_total[1h]) > 0
+        expr: >
+          increase(autobus_store_damaged_blocks_total[1h]) > 0 or
+          (autobus_store_damaged_blocks_total > 0 unless autobus_store_damaged_blocks_total offset 1h)
       - alert: AutobusRecordsLacking
         expr: autobus_node_lacking_epochs > 0
         for: 1h
@@ -544,10 +573,12 @@ A node writes to stderr, so with systemd it is in `journalctl -u autobus`. These
 | Line | Meaning |
 |---|---|
 | `ready: clients are admitted` | all is well |
-| `not ready: clients are turned away` | the node has lost contact with most voters |
+| `not ready: clients are turned away` | the node has lost contact with most voters, was blocked, or is stopping |
 | `node 3 counts as down: ...` | with the nodes that say so, and why |
 | `new connections to node 3 fail: ...` | often a certificate or the proxy |
 | `the disk with the records is full ...` | see [below](#a-disk-is-full) |
+| `storage write failed: ...` | the disk refused a write, and the node ends. See [below](#a-node-is-down) |
+| `run failed: the disk with ... answered nothing for a minute ...` | the disk hangs. Look at it before you start the node again |
 | `run failed: ...` | the node has ended, and this is why |
 
 Lines such as `no data link to node 3` while nodes start are normal, if `linked with node 3 again` follows.
@@ -565,8 +596,9 @@ Begin with `autobus node list` and `autobus shard list --stalled`. If one node d
 | `shard_unavailable` | too few storage nodes are up for all the copies, or a move is under way | if it lasts, bring a node back or [add one](#add-a-node) |
 | `recovery_in_progress` | another node is taking over | wait a few seconds. If it lasts, see [a shard cannot go on](#a-shard-cannot-go-on) |
 | `id_not_ready` | message IDs cannot be checked yet, for instance for one deduplication window after records were lost | wait. Records without an ID are accepted |
-| `capacity_exhausted` | [a disk is full](#a-disk-is-full), and there is no other node to go to | make room |
-| `write_cap_reached` | a shard waits for a node that is away, and has taken all that it may meanwhile | bring the node back |
+| `capacity_exhausted` | too much at once, or [a disk is full](#a-disk-is-full) and there is no other node to go to | look at `FULL` in `autobus node list`. If no node says `yes` there, publish more slowly or over more queues, and see the [limit for message IDs](#limits) |
+| `write_cap_reached` | a shard waits for a node that is away, and has taken all that it may meanwhile | bring the node back. If it is gone for good, see [a shard cannot go on](#a-shard-cannot-go-on) |
+| `unknown_outcome` | the record was sent on, and no answer came back. It may be stored | send it again with the same message ID within the deduplication window, or look for it in the queue |
 | `ingress_not_ready` | this node takes no clients right now | use another one |
 | `permission_denied` | the key may not publish | see [keys](#keys-and-permissions) |
 
@@ -574,32 +606,40 @@ Begin with `autobus node list` and `autobus shard list --stalled`. If one node d
 
 With a spare node the cluster has already moved on. Look at why it ended (`journalctl -u autobus`), and start it again. It catches up by itself.
 
-**If it said that its disk failed, or did not answer for a minute, look at the disk first.** What a node cannot read or write any more is not worth starting.
+**If the log says `storage write failed`, or that the disk answered nothing for a minute, look at the disk first.** Do not start a node on a disk that fails.
 
 ### A node is gone for good
 
-Here node 3 is lost with its disk, and node 4 takes its place as a voter.
+Here node 3 is lost with its disk, and node 4 takes its place as a voter. **With three nodes, [add the new node](#add-a-node) first.** Publishing goes on as soon as it is up. Then go on here with the number that it got in place of 4.
 
 ```sh
 autobus node demote 3             # if it voted. Wait until `autobus info` shows no voter_change
 autobus node promote 4            # wait again
-autobus node block 3              # keeps it out for good, even if it turns up again
+autobus node block 3              # keeps it out if it turns up again, until you unblock or remove it
 autobus node remove 3 --force
 ```
 
-Then [add a new node](#add-a-node) soon, so that there is a spare again. If `node remove` says that this node had the only copy of something, see [records are lost for good](#records-are-lost-for-good).
+`block` can be taken back with `autobus node unblock 3`, `remove` cannot. If there is a chance that the disk can be saved, wait with `remove`.
+
+If `node remove` says that the node is still assigned, wait a moment. If it stays so, see [a shard cannot go on](#a-shard-cannot-go-on). If it says that this node had the only copy of something, see [records are lost for good](#records-are-lost-for-good). With one copy `node block` says that as well, and needs `--force`.
+
+Then [add a new node](#add-a-node) soon, unless you have already, so that there is a spare again.
 
 ### A disk is full
 
-A node with a full disk stores nothing new and says so in `autobus node list` (`FULL`). It still takes clients, answers reads and runs admin commands, and its shards move to other nodes if there are enough. If there are not, publishing is refused with `capacity_exhausted`. Nothing that has not expired is deleted.
+`autobus node list` says `FULL` for a node whose disk is full. If it says so for none, this is not your problem.
 
-Make room in one of these ways:
+Such a node stores nothing new. It still takes clients, answers reads and runs admin commands, and its shards move to other nodes if there are enough. If there are not, publishing is refused with `capacity_exhausted`. Nothing that has not expired is deleted.
 
-- Keep records for a shorter time: `autobus config set --retention 48h --force`. Older records are deleted for good. The space comes back file by file, and a file goes once all in it has expired.
-- Make the file system larger.
+Look at `autobus shard list --stalled` first. A shard that cannot go on keeps files from being deleted, also what has expired in them. Otherwise make room in one of these ways:
+
+- Make the file system larger. The node may go on running.
 - Add nodes, and then run `autobus shard rebalance`. That helps new records. What is stored stays where it is until it expires.
+- Keep records for a shorter time: `autobus config set --retention 48h --force`. **Older records are deleted for good.** The first space comes back within seconds, if a whole file has expired, and the rest file by file.
 
 The node takes records again by itself once there is room. **Never delete files in a data directory.**
+
+If the log says `storage write failed: ... No space left on device`, something else has taken the room that the node leaves free, and the node has ended. Remove that, not files of the node, and start it again: `sudo systemctl reset-failed autobus && sudo systemctl start autobus`.
 
 ### A certificate has expired, or the proxy does not work
 
@@ -607,7 +647,9 @@ The node runs, but `autobus node list` shows it as down, with `fresh_dial` under
 
 ### Damaged records
 
-Nodes read their files through once a week and repair what they can: a node copies a damaged record from another one that has it. The log and `autobus_store_damaged_blocks_total` say so. There is nothing to do if `lacking_epochs` in `autobus node info` goes back to 0. A disk that does it again should be replaced.
+Nodes read all their files when they start, each file again a day after it was written, and then once a week. What is damaged they copy from another node that has it. `autobus_store_damaged_blocks_total` counts it. Do not rely on the log, which does not name every find. There is nothing to do if `lacking_epochs` in `autobus node info` goes back to 0. A disk that does it again should be replaced.
+
+If it does not go back within an hour, restart the node: what a shard is still writing to is repaired only after that. If it is still not 0 then, the nodes that have the record are down, or none has it any more, which with one copy is always so. `autobus shard info` shows it under `lacking`. Reads of the queue stop in front of it, with exit code 3, until it has expired. To get past it before that, see [records are lost for good](#records-are-lost-for-good).
 
 To check a node that does not run, reading everything and changing nothing:
 
@@ -615,15 +657,29 @@ To check a node that does not run, reading everything and changing nothing:
 sudo -u autobus autobus local inspect --data /var/lib/autobus/data --verify-crc
 ```
 
+Damage shows as numbers behind `damaged=`. If all is well, there is a `-`.
+
+### A read stops
+
+- `autobus read` says `read unavailable` and exits with 3: all nodes that have the next record are down, or it is damaged on all of them. `autobus shard list --stalled` does not show that. Bring one of the nodes back. If they are destroyed, see [records are lost for good](#records-are-lost-for-good).
+- It ends without an error, although more has been published: the shard may be waiting for a node, see the next section.
+
+A queue always belongs to the same shard. The answer to a publish tells which one, as `"stream":"shard-17-..."`: use `--json` with `autobus pub`. A test record that you publish for this stays in the queue like any other.
+
 ### A shard cannot go on
 
 `autobus shard list --stalled` shows which ones, and under `BLOCKED` what they wait for. `autobus shard info 17` has the details.
 
 - `id_hold` goes away by itself after one deduplication window. Until then the shard takes only records without a message ID.
-- Something with `node-3` in it, such as `fence:node-3`, means that the shard needs node 3. **Bring that node back, and the shard goes on by itself.**
-- `unassigned` means that too few storage nodes are up for all the copies.
+- `unassigned` means that there are not enough nodes to store all the copies. Nodes that are full, draining or blocked do not count.
+- `epoch-2:fence:node-1` and the like: none of the nodes that stored this part of the shard, its epoch 2, has answered. **Bring one of them back, and the shard goes on.** It does not matter which one.
+- `epoch-2:decision`: some have answered, but it is not certain yet what was written last. `autobus shard info 17` shows `tail: none` for the ones that are missing. **Bring them back.**
+- `epoch-2:sequencer_stop`: records were lost, and the cluster has to know that the node after `seq=` in `autobus shard info 17` stopped. Bring it back, or see [records are lost for good](#records-are-lost-for-good).
+- `epoch-2:repair:1:350`: records are being copied. If it lasts, there are not enough nodes to copy to, or a node with these records is away. `autobus shard info 17` names the nodes under `copies`.
+- `write_cap`: the shard waits for one of the things above, and takes only a limited amount meanwhile.
+- `store_gate_closed`, `fence` and `recovery` pass by themselves.
 
-Until the shard goes on, a read ends in front of the place in question, without an error, as if nothing had come after it.
+Until the shard goes on, a read ends in front of the place in question, without an error, as if nothing had come after it. `autobus read` does not show that something is held back, `shard list --stalled` does.
 
 What follows is only for nodes that will never come back, since it gives records up.
 
@@ -631,24 +687,28 @@ What follows is only for nodes that will never come back, since it gives records
 
 If all nodes that hold a record are destroyed, the cluster waits for them. It does not decide by itself that the record is lost: you have to say so. **This cannot be undone,** not even if the disk is found again. Readers get a `loss` gap at these places.
 
+**Be certain that these nodes are off for good.** One that still runs somewhere, cut off from the others, could go on answering publishers whose records nobody will ever see. And if one of them is only down, bring it back: that is enough, and nothing is lost.
+
 With three copies it takes the loss of all three nodes that have the record. They need not go at the same time, since old records are not copied to other nodes: whoever loses a node for good has two copies of what it held until those records expire. With one copy it happens whenever a node is destroyed.
 
-The commands name a node together with its last start, as `generation:node:start`. The generation is `active_generation` in `autobus info`, and the start is `BOOT` in `autobus node list`. In the examples that is `7504ecd60cb307b62da376925f233eb7:3:8`.
+The commands name a node together with its last start, as `generation:node:start`. A cluster has one generation from its beginning, and gets a new one only if it is [rebuilt after most voters were lost](#most-voters-are-gone-for-good). It is `active_generation` in `autobus info`, and the start is `BOOT` in `autobus node list`. `autobus shard info` shows it in one piece under `replicas`. In the examples it is `7504ecd60cb307b62da376925f233eb7:3:8`.
 
-First let the cluster list what only this node had:
+**1. What only this node had.** Let the cluster make a list:
 
 ```sh
 autobus shard force-end --destroyed-node 7504ecd60cb307b62da376925f233eb7:3:8 \
   --dry-run --plan-out plan.json
 ```
 
-Nothing has changed so far. Read the list, and if you agree:
+Nothing has changed so far. Read the list. If a note in it says `confirm-stop`, the cluster does not know yet that the process which last wrote to that shard has stopped. Make sure that it does not run any more, and run the command from the note. Then, if you agree with the list:
 
 ```sh
 autobus shard force-end --plan plan.json --accept-loss --reason "node 3 burned down"
 ```
 
-The list leaves out shards with the reason `no_fence`. There, every node that stored the newest records is gone, and nobody can say any more what was written last. Each of these shards needs a command of its own, which gives up all that was written to it since it last moved. Take the numbers from `autobus shard info 17`: the epoch with `phase=closing`, its `seq`, and every node under its `replicas`.
+If entries are `skipped`, something has changed since: make the list again.
+
+**2. What the list leaves out with the reason `no_fence`.** There, none of the nodes that stored the newest records has answered yet. Look at `autobus shard info 17`: the epoch with `phase=closing` names them under `replicas`. **If one of them is only down, bring it back. That is enough, and nothing is lost.** Only if every one of them is destroyed, the shard needs a command of its own. It gives up all that was written to the shard in that epoch, which is from the last move before the loss up to the loss. What was written after that stays. Take the numbers from the same line: `epoch G/E` is `--generation` and `--epoch`, `seq` is the node that wrote it, for `--sequencer`, and every node under `replicas` has to be named. If several epochs are `closing`, look at each by itself.
 
 ```sh
 autobus shard abandon-epoch 17 --generation 7504ecd60cb307b62da376925f233eb7 --epoch 2 \
@@ -657,7 +717,20 @@ autobus shard abandon-epoch 17 --generation 7504ecd60cb307b62da376925f233eb7 --e
   --waive-linearizability --accept-loss --reason "node 3 burned down"
 ```
 
-**Be certain that these nodes are off for good.** One that still runs somewhere, cut off from the others, could go on answering publishers whose records nobody will ever see. [Loss](design.md#loss-forced-recovery-and-break-glass-abandonment) in the design has the reasons.
+If the command warns and wants a `--confirm-abandon-risk`, one of the named nodes is up, has started again, or votes. Stop and look: that node may still have the records. Afterwards the shard takes no message IDs for one deduplication window.
+
+**3. What the list leaves out since other nodes may have it,** with the reason `needs_other_holders` or `needs_other_members`. The line names the nodes and the range. If one of these nodes is only down, bring it back instead. If all of them are destroyed, give the range up by itself:
+
+```sh
+autobus shard info 17      # the epoch: its phase, and `version` in the line `decision`
+autobus shard force-end 17 --generation 7504ecd60cb307b62da376925f233eb7 --epoch 2 \
+  --expected-state recovered --decision-version 1 --loss-range 1:350 \
+  --accept-loss --reason "nodes 3, 4 and 5 burned down"
+```
+
+This changes nothing yet. It asks the nodes that are up whether they have the range, shows what would be lost, and prints what to add to the same command to do it. Give up one range at a time, and look up the version again for each. For an epoch with `phase=fenced` leave out `--decision-version` and `--loss-range`, and name every destroyed node of that epoch with `--gone`, separated by commas.
+
+[Loss](design.md#loss-forced-recovery-and-break-glass-abandonment) in the design has the reasons for all this.
 
 ### All admin keys are lost
 
@@ -670,11 +743,11 @@ sudo -u autobus autobus local add-admin-key --data /var/lib/autobus/data --pubke
 sudo systemctl start autobus
 ```
 
-The new key counts as soon as the node says `the admin key ... that was left with this node is on record`, a moment after its start. It can do nothing but `admin`: use `autobus key add` to let it read or publish as well. Then revoke the lost keys.
+The new key counts as soon as the node says `the admin key ... that was left with this node is on record`, a moment after its start. It can do nothing but `admin`, and most commands need `read` as well. Let it have both, **and name `admin` again, or the key loses it**: `autobus key add UCT7...H7TE7 --perms admin,read,publish`. Then look at `autobus key list` and revoke the lost keys.
 
 ### The registry of a node is damaged
 
-If a node says that its registry cannot be read, its records can still be fine. For a node that does not vote (demote it first if it does):
+If a node says that its registry cannot be read, its records can still be fine. For a node that does not vote:
 
 ```sh
 sudo systemctl stop autobus
@@ -682,14 +755,16 @@ sudo -u autobus autobus local rebind-registry --data /var/lib/autobus/data --see
 sudo systemctl start autobus
 ```
 
-It keeps its number, its key and its records, and gets the registry from another node. After a crash, wait until it counts as down.
+It keeps its number, its key and its records, and gets the registry from another node. After a crash, wait until it counts as down. If the command is cut off, run it again.
+
+If the node voted, run `autobus node demote` against another node, and wait until `autobus info` shows no `voter_change` before you begin. Promote it again when it is up.
 
 ### Most voters are gone for good
 
-If more than half of the voters are down, all clients are turned away. **If you can bring back enough of them, do that, and nothing else is needed.** What follows is only for voters that are destroyed. It rebuilds the cluster from what is left, and it can lose records.
+If not more than half of the voters are up, all clients are turned away. **If you can bring back enough of them, do that, and nothing else is needed.** What follows is only for voters that are destroyed. It rebuilds the cluster from what is left, and it can lose records.
 
 1. **Make sure that the lost nodes can never start again,** and stop every other node of the cluster. An old node that comes back later would form a second cluster.
-2. On every node that is left, look at how far it is: `autobus local inspect --data /var/lib/autobus/data --verify-crc`. Take the one with the highest `registry_applied`, and export from it:
+2. On every node that is left, look at how far it is: `sudo -u autobus autobus local inspect --data /var/lib/autobus/data`. Take the one with the highest `registry_applied`, and export from it:
    ```sh
    sudo -u autobus autobus local snapshot-export --data /var/lib/autobus/data --out /var/lib/autobus/registry.snapshot
    ```
@@ -699,8 +774,8 @@ If more than half of the voters are down, all clients are turned away. **If you 
      --snapshot /var/lib/autobus/registry.snapshot --out /var/lib/autobus/recovery.bundle \
      --voters 3,4,5 --confirm-destroyed-voters 1,2
    ```
-   It lists the shards that lose something, and those that may.
-4. Copy `recovery.bundle` to every node that is left, and install the same file on each:
+   Name every node that is destroyed, also those that did not vote. Do not name one that is only off: what only that node has would be given up, and it would be kept out for good. The command lists the shards that lose something, and those that may.
+4. Copy `recovery.bundle` to every node that is left, and install the same file on each, also on the one where you made it:
    ```sh
    sudo -u autobus autobus local recover-cluster install --data /var/lib/autobus/data --bundle /var/lib/autobus/recovery.bundle
    ```
@@ -708,7 +783,7 @@ If more than half of the voters are down, all clients are turned away. **If you 
 6. The registry may have gone back a little. Look at `autobus key list` and `autobus node list`: a key that you revoked or a node that you blocked shortly before may count again. Put that right.
 7. Let the clients in: `autobus cluster admit-clients` shows what there is to check, and with `--yes` it does it.
 
-Every queue gets a `loss` gap with the reason `cluster_recovery`, even if nothing was lost. Join tokens are gone. Keep the bundle: a node that was off during all this needs it before it can take part again.
+Every queue gets a `loss` gap with the reason `cluster_recovery`, even if nothing was lost. Join tokens are gone. For one `--max-dedup-window` records with a message ID are refused with `id_not_ready`. If fewer nodes are left than there are copies, nobody can publish before others have joined. With fewer than three voters, add some soon. Keep the bundle: a node that was off during all this needs it before it can take part again.
 
 ### A node refuses to start
 
@@ -725,14 +800,14 @@ The last line says why. The most common ones:
 
 | What | Limit |
 |---|---|
-| size of a record | 1 MiB |
+| size of a record | 1 MiB with its headers, which can have 16 KiB |
 | shards | 65,536, fixed at `init` |
 | copies | 1 or 3 |
 | client connections to a node | 1,024 |
 | requests under way on one connection | 256, or 16 MiB |
-| message IDs remembered for a shard | 1,048,576. With the window of 2 minutes that is about 8,700 records with an ID in a second |
+| message IDs remembered for a shard | 1,048,576. With the window of 2 minutes that is about 8,700 records with an ID in a second, with one of 10 minutes 1,700. More are refused with `capacity_exhausted`, and records without an ID still go through |
 | length of a join token's life | 365 days |
 
-**Speed.** One queue is never faster than one node. Three nodes together on one machine with 8 cores and one SSD, which also ran the publishers, took 16,000 records of 100 bytes in a second, or 9,500 of 8 KB, with three copies of each. At half of that, the middle answer took 3 to 4 ms. Clusters on machines of their own, and spinning disks, have not been measured yet: try it with your own load.
+**Speed.** One queue is never faster than one node. Three nodes together on one machine with 8 cores and one SSD, which also ran the publishers, took 16,000 records of 100 bytes in a second, or 9,500 of 8 KB, with three copies of each. At half of that, the middle answer took 2 to 4 ms. Clusters on machines of their own, and spinning disks, have not been measured yet: try it with your own load.
 
 **Not there:** consumers that the server keeps track of, sharing a queue out among workers, wildcards over queues, permissions for single queues, a retention for single queues, and copying old records to a new node. The design lists [what is deferred](design.md#deferred).
