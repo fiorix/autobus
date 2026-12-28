@@ -910,6 +910,19 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         self.proposals = Proposals::with_at_once(1);
     }
 
+    // Checks that the coordinator takes exactly those calls for ones that wait
+    // here that do. It holds after everything that can leave has left.
+    #[cfg(test)]
+    pub(crate) fn check_held(&self) {
+        let Some(process) = &self.process else {
+            return;
+        };
+        let known: BTreeSet<u64> = process.coordinator.held().map(|call| call.id).collect();
+        let wanted = |request: &&Request| process.coordinator.waits_for(request);
+        let here = self.asks.in_turn().filter(wanted).filter_map(call_in);
+        assert_eq!(known, here.map(|call| call.id).collect());
+    }
+
     // How many requests about epochs that end wait here, and the most that
     // are out at one node.
     #[cfg(test)]

@@ -810,6 +810,7 @@ impl Cluster {
                 moved = true;
                 self.carry(node, outbound);
             }
+            self.core(node).check_held();
             let (waiting, out) = self.core(node).asked();
             self.held_back += u64::from(waiting > 0);
             self.most_out = self.most_out.max(out);

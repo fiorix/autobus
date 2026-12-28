@@ -1022,6 +1022,16 @@ impl Coordinator {
         }
     }
 
+    /// The calls that wait at this node, as far as this was told.
+    #[cfg(debug_assertions)]
+    pub fn held(&self) -> impl Iterator<Item = &RangeCall> {
+        let asked = self
+            .recoveries
+            .values()
+            .flat_map(|it| it.verifying.values());
+        asked.filter(|asked| asked.waits).map(|asked| &asked.call)
+    }
+
     /// `call`, which had to wait at this node, leaves. Or its holder answers
     /// nobody, and it might as well have left.
     pub fn on_left(&mut self, now: MonoTime, call: &RangeCall) {

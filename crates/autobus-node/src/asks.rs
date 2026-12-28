@@ -304,6 +304,13 @@ impl Asks {
 
 #[cfg(test)]
 impl Asks {
+    /// The requests that wait for their turn, and not for a node that answers
+    /// nothing.
+    pub(crate) fn in_turn(&self) -> impl Iterator<Item = &Request> {
+        let nodes = self.nodes.values().filter(|asked| !asked.is_told);
+        nodes.flat_map(|asked| asked.listed.values())
+    }
+
     /// How many wait, and the most that are out at one node.
     pub(crate) fn count(&self) -> (usize, usize) {
         let nodes = self.nodes.values();
