@@ -1250,6 +1250,17 @@ fn shard_settled(phase: Phase) -> bool {
     matches!(phase, Phase::Open | Phase::Recovered)
 }
 
+// Says which run it was if a test ends in the middle of it.
+struct Named(u64);
+
+impl Drop for Named {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("AUTOBUS_RANDOM_FROM={} AUTOBUS_RANDOM_RUNS=1", self.0);
+        }
+    }
+}
+
 // `AUTOBUS_RANDOM_RUNS` asks for a longer soak than the default, which is
 // sized to keep the ordinary test run short.
 fn random_runs(runs: u64, steps: u32, store: impl Fn() -> Disk) -> Coverage {
@@ -1257,9 +1268,15 @@ fn random_runs(runs: u64, steps: u32, store: impl Fn() -> Disk) -> Coverage {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(runs);
+    // The first of them, so that a soak can go where none has been.
+    let first: u64 = std::env::var("AUTOBUS_RANDOM_FROM")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1);
     let mut total = Coverage::default();
-    for run in 0..runs {
-        let seed = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(run + 1);
+    for run in first..first + runs {
+        let _named = Named(run);
+        let seed = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(run);
         let one = random_run(seed, steps, store());
         total.acked += one.acked;
         total.duplicates += one.duplicates;
