@@ -585,6 +585,7 @@ A node writes to stderr, so with systemd it is in `journalctl -u autobus`. These
 | `storage write failed: ...` or `storage writer stopped: ...` | the disk refused a write, and the node ends, unless it was only copying a record to repair it. See [below](#a-node-is-down) |
 | `ALERT: this node has another history of the cluster than node 3 ...` | the node serves nobody. See [two histories](#two-histories) |
 | `... the two have different histories` | the same, noticed when the two nodes connect. See [two histories](#two-histories) |
+| `... stale boot slot (current boot slot is 114)` | the node that was refused has started again later, as far as the other one knows. If `BOOT` in `autobus node list` is a smaller number for it than the one in this line, the two have [different histories](#two-histories). If not, an old process of it still runs somewhere |
 | `run failed: the disk with ... answered nothing for a minute ...` | the disk hangs. Look at it before you start the node again |
 | `run failed: ...` | the node has ended, and this is why |
 
@@ -805,10 +806,13 @@ Every queue gets a `loss` gap with the reason `cluster_recovery`, even if nothin
 
 If most voters were set back to an old copy together, for instance by restoring their machines, the cluster forgets what it decided after that copy, and decides other things instead. **Never restore voters that way.** A node that still knows the old decisions cannot go on with the cluster. It says that it has another history, or that registry states differ, and serves nobody. Records that were acknowledged after the copy was made may be on such nodes only.
 
-1. Stop these nodes, and leave their directories as they are.
-2. Read what they have. For that, make them a cluster of their own with steps 2 to 5 of [the part above](#most-voters-are-gone-for-good): name one of them as the voter, and the nodes of the real cluster as destroyed. The real cluster can run meanwhile, since neither lets the other in. **Do not let clients in there.** An admin key that has `read` as well can read all queues: `autobus --server wss://n4.example.com read orders`.
-3. Publish again in the real cluster what is missing there.
-4. Then these nodes are [gone for good](#a-node-is-gone-for-good). Delete their directories and let them join as new nodes.
+The cluster in turn waits for such a node wherever it counts on what that node has. `autobus shard list --stalled` shows these shards with `decision` or `fence`. They refuse to take records, and new nodes do not change that.
+
+1. Stop the nodes that know the old decisions, and keep their directories until all of this is done.
+2. Read what they have. For that, make them a cluster of their own with steps 2 to 5 of [the part above](#most-voters-are-gone-for-good): name one of them as the voter, and the nodes of the real cluster as destroyed. The real cluster can run meanwhile, since neither lets the other in. **Do not let clients in there.** An admin key that has `read` as well can read all queues: `autobus --server wss://n4.example.com read orders`. What only the real cluster has shows up there as lost.
+3. When you have everything, stop them, and give them up in the real cluster. Block each of them with `autobus node block 4 --force`. Then do for the shards that wait what [records are lost for good](#records-are-lost-for-good) says, with its step 1 if it is one node, and with its step 3 if there are several. A shard that goes on waiting with `sequencer_stop` needs the `confirm-stop` from there. After that, `autobus node remove 4 --force` goes through.
+4. Let them join as [new nodes](#add-a-node), each with an empty directory.
+5. Publish again in the real cluster what is missing there.
 
 ### A node refuses to start
 
