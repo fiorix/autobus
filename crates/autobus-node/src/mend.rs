@@ -289,6 +289,17 @@ pub(crate) fn epochs_lacking(
     lacking.map(|epoch| epoch.key)
 }
 
+/// Whether the store of `node` lacks something of the epoch `key`.
+pub(crate) fn is_lacking(
+    view: &RegistryView,
+    node: NodeId,
+    store: StoreLacks<'_>,
+    key: EpochKey,
+) -> bool {
+    let epoch = view.epoch(key);
+    epoch.is_some_and(|epoch| !lacking(epoch, node, store).is_empty())
+}
+
 // What the store lacks of `epoch` that somebody may still ask for.
 fn lacking(epoch: &EpochView, node: NodeId, store: StoreLacks<'_>) -> Vec<OffsetRange> {
     let ranges = epoch.on_record(node);

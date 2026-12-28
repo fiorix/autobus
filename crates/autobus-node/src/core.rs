@@ -52,7 +52,7 @@ use crate::count::{About, Counted};
 use crate::disk::Watch;
 use crate::holdings::{self, Holdings};
 use crate::look::{Calls, Look};
-use crate::lookout::{Lacks, Lookout};
+use crate::lookout::{Lacks, Lookout, Scope};
 use crate::mend::{self, Mend};
 use crate::remote::{Holder, answers, holders, needs};
 use crate::trim::{self, Floors, Reports};
@@ -3196,7 +3196,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             StoreEvent::Fault { .. } => self.fail(),
             StoreEvent::Damage { key } => {
                 if let Some(process) = &mut self.process {
-                    process.lookout.on_news();
+                    let lacks = |key, ranges: &[OffsetRange]| self.store.lacks(key, ranges);
+                    if mend::is_lacking(&self.view, self.config.node, &lacks, key) {
+                        process.lookout.on_lacking(key);
+                    }
                 }
                 self.compare(key);
             }
@@ -3211,8 +3214,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         {
             let lacks = |key, ranges: &[OffsetRange]| self.store.lacks(key, ranges);
             let told = process.compare.on_store(self.now, &self.view, key, &lacks);
-            if told.is_some() {
-                process.lookout.on_news();
+            if let Some(told) = &told {
+                let node = self.config.node;
+                let is_lacking = |key| mend::is_lacking(&self.view, node, &lacks, key);
+                process.lookout.on_compared(told, is_lacking);
             }
             self.work.extend(told.map(|told| Work::Propose(vec![told])));
             let copy = process.mend.on_store(self.now, &self.view, key, &lacks);
@@ -3467,10 +3472,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             process.holdings.on_view(now, &view, &mut held);
             let lacks = |key, ranges: &[OffsetRange]| self.store.lacks(key, ranges);
             let told = process.compare.on_view(now, &view, &lacks);
-            // The registry can have more on record for this node than its
-            // store ever knew of. No event of the store tells that.
-            if told.is_some() {
-                process.lookout.on_news();
+            if let Some(told) = &told {
+                let node = self.config.node;
+                let is_lacking = |key| mend::is_lacking(&view, node, &lacks, key);
+                process.lookout.on_compared(told, is_lacking);
             }
             self.work.extend(told.map(|told| Work::Propose(vec![told])));
             let copy = process.mend.on_view(now, &view, &lacks);
@@ -4052,16 +4057,24 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 process.holdings.on_timeout(now, &self.view, &mut held);
                 let lacks = |key, ranges: &[OffsetRange]| self.store.lacks(key, ranges);
                 let told = process.compare.on_timeout(now, &self.view, &lacks);
-                if told.is_some() {
-                    process.lookout.on_news();
+                let node = self.config.node;
+                let is_lacking = |key| mend::is_lacking(&self.view, node, &lacks, key);
+                if let Some(told) = &told {
+                    process.lookout.on_compared(told, is_lacking);
                 }
                 self.work.extend(told.map(|told| Work::Propose(vec![told])));
                 let copy = process.mend.on_timeout(now, &self.view, &lacks);
                 self.work.extend(copy.map(Work::copy));
                 let looks = process.lookout.next_deadline();
                 if looks.is_some_and(|from| from <= now) {
-                    let found = mend::epochs_lacking(&self.view, self.config.node, &lacks);
-                    let news = process.lookout.on_look(now, found.collect());
+                    let found = match process.lookout.scope() {
+                        Scope::All => mend::epochs_lacking(&self.view, node, &lacks).collect(),
+                        Scope::Known(mut known) => {
+                            known.retain(|key| is_lacking(*key));
+                            known
+                        }
+                    };
+                    let news = process.lookout.on_look(now, found);
                     self.alerts.extend(news.map(Alert::Lacking));
                 }
                 let boot = process.boot;

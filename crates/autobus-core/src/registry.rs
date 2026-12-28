@@ -2631,6 +2631,10 @@ impl EpochView {
     /// What of `ranges` somebody may still ask for, in ascending order: it is
     /// not trimmed, not declared lost and not behind the end.
     pub fn kept(&self, ranges: Vec<OffsetRange>) -> Vec<OffsetRange> {
+        // Most epochs ask for nothing here, and there can be very many.
+        if ranges.is_empty() {
+            return Vec::new();
+        }
         let kept = self
             .retained()
             .unwrap_or_else(|| Vec::from_iter(OffsetRange::after(self.floor, Offset::MAX)));

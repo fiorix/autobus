@@ -128,6 +128,37 @@ fn a_record_that_a_start_finds_damaged_is_told_and_copied_again() {
     cluster.is_mended(1, 1);
 }
 
+/// The next line may only come a minute after the last, and a copy takes a
+/// moment. What was damaged in between is told all the same, or nobody would
+/// hear of a disk that goes on losing records.
+#[test]
+fn damage_that_is_repaired_before_the_next_line_is_told_as_well() {
+    let mut cluster = Cluster::with_an_epoch_that_ended();
+    let one = cluster.first_epoch().key;
+    let told = [Alert::Lacking(Some(Lacks { epochs: 1, one }))];
+    let is_told = |cluster: &mut Cluster, awaited: &[Alert]| {
+        for _ in 0..61 {
+            cluster.pass(1_000);
+            let heard = cluster.core(1).take_alerts();
+            if !heard.is_empty() {
+                assert_eq!(heard, awaited);
+                return;
+            }
+        }
+        panic!("not told: {awaited:?}");
+    };
+    for nth in 0..2 {
+        let (file, at) = cluster.on_its_disk(1)[nth].clone();
+        let disk = &cluster.members[0].disk;
+        disk.corrupt(&file, at, 1).expect("a bit flips");
+        assert_eq!(cluster.read(1, NAME), ["1:1", "1:2", "1:3"]);
+        cluster.pass(1_000);
+        assert_eq!(cluster.lacks(1), [], "it is whole by now");
+        is_told(&mut cluster, &told);
+        is_told(&mut cluster, &[Alert::Lacking(None)]);
+    }
+}
+
 /// Whoever runs the node hears of it, whether a start found it or a read, and
 /// that it is over.
 #[test]
