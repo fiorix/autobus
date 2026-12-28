@@ -242,7 +242,12 @@ impl Asks {
         }
         asked.owes = asked.is_awaited(now).then_some(now);
         asked.is_told = false;
-        asked.calls().filter(|_| was_deaf).collect()
+        // Many can wait, and most answers come from a node that is not deaf.
+        if was_deaf {
+            asked.calls().collect()
+        } else {
+            Vec::new()
+        }
     }
 
     /// Whether `node` answers nothing of what it is asked. What waits for it
