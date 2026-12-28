@@ -2958,6 +2958,18 @@ pub enum RegistryEvent {
         /// What the other one reported, for the same slot.
         theirs: Digest,
     },
+    /// `node` sent a state that does not go on from the one of this node: the
+    /// two are of different histories of the cluster, and one of them was set
+    /// back. This node lacks slots that nobody sends one by one any more, so
+    /// it gets no further. Comes once for each node.
+    OtherHistory {
+        /// The other node.
+        node: NodeId,
+        /// The last slot that this node applied.
+        own: Slot,
+        /// The last slot of the state that came.
+        theirs: Slot,
+    },
     /// New connections of this voter fail to more than half of the other
     /// nodes, or, with `None`, half of them were reached again for a whole
     /// `fresh_dial_interval`. The fault is as likely here as there, or one

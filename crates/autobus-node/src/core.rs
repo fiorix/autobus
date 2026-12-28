@@ -306,6 +306,16 @@ pub enum Alert {
         /// What the other one reported.
         theirs: Digest,
     },
+    /// The registry of `node` does not go on from the one of this node. This
+    /// node gets no further, and serves nobody.
+    OtherHistory {
+        /// The other node.
+        node: NodeId,
+        /// The last slot that this node applied.
+        own: Slot,
+        /// The last slot that the other one sent.
+        theirs: Slot,
+    },
     /// New connections of this node reach too few of the others, or, with
     /// `None`, enough again.
     DialsFew(Option<Reached>),
@@ -2832,6 +2842,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             // two states is the wrong one nothing here can tell.
             RegistryEvent::DigestDiffers { node, own, theirs } => {
                 self.alerts.push(Alert::DigestDiffers { node, own, theirs });
+            }
+            RegistryEvent::OtherHistory { node, own, theirs } => {
+                self.alerts.push(Alert::OtherHistory { node, own, theirs });
             }
             RegistryEvent::DialsFew(reached) => {
                 self.alerts.push(Alert::DialsFew(reached));

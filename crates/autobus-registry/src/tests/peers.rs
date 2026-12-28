@@ -274,11 +274,12 @@ fn a_snapshot_names_the_version_that_it_needs_whatever_comes_with_it() {
     let mut other = desk.other;
     let old = other.export();
     let mut bring = |through, state: &Bytes, core: &Bytes| {
-        other.bring(Snapshot {
+        let snapshot = Snapshot {
             through,
             state: state.clone(),
             core: core.clone(),
-        });
+        };
+        other.bring(NodeId(1), snapshot);
         let result = other.run(MonoTime::ZERO, &mut Vec::new());
         (result, other.registry().applied())
     };
@@ -304,6 +305,52 @@ fn a_snapshot_names_the_version_that_it_needs_whatever_comes_with_it() {
     assert_eq!(bring(old.through, &later(&old.state), &old.core), same);
     let whole = bring(ahead.through, &ahead.state, &ahead.core);
     assert_eq!(whole, (Ok(()), Some(Slot(1))));
+}
+
+#[test]
+fn a_snapshot_of_another_history_is_not_taken_and_told_of_once_for_each_node() {
+    // The same node starts in the same slot of both, as two processes.
+    let after = |nonce, nodes: &[u64]| {
+        let mut desk = Desk::new();
+        for node in nodes {
+            let peer = PeerId {
+                node: NodeId(*node),
+                boot: None,
+            };
+            let mut boot = first_boot(*node);
+            if let Command::Boot { nonce: own, .. } = &mut boot {
+                *own = [nonce; 16];
+            }
+            let sent = proposal(*node, None, vec![boot]);
+            let answer = Desk::relay(&mut desk.voter, &desk.sent, peer, sent.id, sent.to_bytes());
+            assert_eq!(answer, Some(Ok(Slot(*node))));
+        }
+        desk.voter
+    };
+    let mut one = after(1, &[1]);
+    let other = after(2, &[1, 2]);
+    let mut bring = |from, snapshot| {
+        one.bring(NodeId(from), snapshot);
+        let mut events = Vec::new();
+        one.run(MonoTime::ZERO, &mut events).expect("it goes on");
+        events.retain(|event| matches!(event, RegistryEvent::OtherHistory { .. }));
+        (format!("{events:?}"), one.registry().applied())
+    };
+    let told = |node| {
+        let event = RegistryEvent::OtherHistory {
+            node: NodeId(node),
+            own: Slot(1),
+            theirs: Slot(2),
+        };
+        (format!("{:?}", [event]), Some(Slot(1)))
+    };
+    let nothing = ("[]".to_owned(), Some(Slot(1)));
+    assert_eq!(bring(2, other.export()), told(2));
+    assert_eq!(bring(2, other.export()), nothing);
+    assert_eq!(bring(3, other.export()), told(3));
+    // One of the same history is taken without a word.
+    let same = after(1, &[1, 2]);
+    assert_eq!(bring(2, same.export()), ("[]".to_owned(), Some(Slot(2))));
 }
 
 #[test]

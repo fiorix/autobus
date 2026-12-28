@@ -288,7 +288,9 @@ pub(crate) struct Engine<F> {
     /// The snapshot that this node reads elsewhere.
     pull: Option<(NodeId, SnapshotPull)>,
     next_read: u64,
-    arrived: Option<Snapshot>,
+    arrived: Option<(NodeId, Snapshot)>,
+    /// The nodes that sent a snapshot of another history.
+    strangers: BTreeSet<NodeId>,
     /// Whether the client believes that this voter leads.
     leads: bool,
     /// Whether the client believes that the voters hold all that was decided
@@ -625,6 +627,7 @@ impl<F: Files> Engine<F> {
             // An answer to an earlier process of this node can still arrive.
             next_read: first_read(&seat.seed),
             arrived: None,
+            strangers: BTreeSet::new(),
             leads: true,
             holds_all: false,
             elected: None,
@@ -890,8 +893,8 @@ impl<F: Files> Engine<F> {
         self.drive_change();
         self.send_due();
         self.advance(events)?;
-        if let Some(snapshot) = self.arrived.take() {
-            self.install(snapshot, events)?;
+        if let Some((from, snapshot)) = self.arrived.take() {
+            self.install(from, snapshot, events)?;
             self.advance(events)?;
         }
         self.compare_digests(events)?;

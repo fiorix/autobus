@@ -76,7 +76,7 @@ const READ: [&str; 7] = [
     "cancelled",
 ];
 
-const ALERTS: [&str; 2] = ["digest_differs", "dials_few"];
+const ALERTS: [&str; 3] = ["digest_differs", "other_history", "dials_few"];
 
 /// The calls that are watched, in the order in which the core has them.
 const WATCHED: [&str; 6] = [
@@ -134,7 +134,7 @@ pub(super) struct Numbers {
     // For which epoch of a shard a new one was last asked for.
     asked: BTreeMap<ShardId, EpochKey>,
     reads: Tally<7>,
-    alerts: Tally<2>,
+    alerts: Tally<3>,
 }
 
 impl Default for Numbers {
@@ -224,6 +224,7 @@ impl Numbers {
     pub(super) fn alert(&mut self, alert: &Alert) {
         match alert {
             Alert::DigestDiffers { .. } => self.alerts.count("digest_differs"),
+            Alert::OtherHistory { .. } => self.alerts.count("other_history"),
             Alert::DialsFew(Some(_)) => self.alerts.count("dials_few"),
             // That it is over is no alert, and a full disk and what the store
             // lacks have numbers of their own.

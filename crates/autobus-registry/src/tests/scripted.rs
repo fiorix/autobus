@@ -95,6 +95,7 @@ fn brief(event: &RegistryEvent) -> (&'static str, Option<RequestId>, Option<Slot
         RegistryEvent::DialsFew(Some(_)) => ("reaches too few", None, None),
         RegistryEvent::DialsFew(None) => ("reaches enough", None, None),
         RegistryEvent::DigestDiffers { .. } => ("differs", None, None),
+        RegistryEvent::OtherHistory { .. } => ("other history", None, None),
         RegistryEvent::Halted(_) => ("halted", None, None),
     }
 }

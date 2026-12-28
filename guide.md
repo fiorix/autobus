@@ -564,6 +564,8 @@ groups:
         for: 1h
       - alert: AutobusNodesDisagree
         expr: increase(autobus_registry_digests_differ_total[1h]) > 0
+      - alert: AutobusOtherHistory
+        expr: autobus_node_alerts_total{kind="other_history"} > 0
 ```
 
 Watch the certificates of the proxies as well. An expired one goes unnoticed at first, since connections that stand go on working. Then new ones fail, and the node counts as down.
@@ -581,6 +583,8 @@ A node writes to stderr, so with systemd it is in `journalctl -u autobus`. These
 | `records of ... are damaged or gone on this node ...` | see [below](#damaged-records) |
 | `the disk with the records is full ...` | see [below](#a-disk-is-full) |
 | `storage write failed: ...` or `storage writer stopped: ...` | the disk refused a write, and the node ends, unless it was only copying a record to repair it. See [below](#a-node-is-down) |
+| `ALERT: this node has another history of the cluster than node 3 ...` | the node serves nobody. See [two histories](#two-histories) |
+| `... the two have different histories` | the same, noticed when the two nodes connect. See [two histories](#two-histories) |
 | `run failed: the disk with ... answered nothing for a minute ...` | the disk hangs. Look at it before you start the node again |
 | `run failed: ...` | the node has ended, and this is why |
 
@@ -796,6 +800,15 @@ If not more than half of the voters are up, all clients are turned away. **If yo
 7. Let the clients in: `autobus cluster admit-clients` shows what there is to check, and with `--yes` it does it.
 
 Every queue gets a `loss` gap with the reason `cluster_recovery`, even if nothing was lost. Join tokens are gone. For one `--max-dedup-window` records with a message ID are refused with `id_not_ready`. If fewer nodes are left than there are copies, nobody can publish before others have joined. With fewer than three voters, add some soon. Keep the bundle: a node that was off during all this needs it before it can take part again.
+
+### Two histories
+
+If most voters were set back to an old copy together, for instance by restoring their machines, the cluster forgets what it decided after that copy, and decides other things instead. **Never restore voters that way.** A node that still knows the old decisions cannot go on with the cluster. It says that it has another history, or that registry states differ, and serves nobody. Records that were acknowledged after the copy was made may be on such nodes only.
+
+1. Stop these nodes, and leave their directories as they are.
+2. Read what they have. For that, make them a cluster of their own with steps 2 to 5 of [the part above](#most-voters-are-gone-for-good): name one of them as the voter, and the nodes of the real cluster as destroyed. The real cluster can run meanwhile, since neither lets the other in. **Do not let clients in there.** An admin key that has `read` as well can read all queues: `autobus --server wss://n4.example.com read orders`.
+3. Publish again in the real cluster what is missing there.
+4. Then these nodes are [gone for good](#a-node-is-gone-for-good). Delete their directories and let them join as new nodes.
 
 ### A node refuses to start
 

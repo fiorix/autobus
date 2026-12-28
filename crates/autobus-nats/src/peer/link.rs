@@ -608,7 +608,8 @@ pub(crate) fn validate_peer_in_view(
         // covers without recording that boot for this node.
         if view.applied >= claimed && node_view.boot != Some(claimed) {
             return Err(PeerViewReject::Other(HandshakeReject::Protocol(format!(
-                "claimed boot slot {claimed} is refuted by applied slot {}",
+                "node {remote_node} says that it started in slot {claimed} of the registry, and the \
+                 one here, at slot {}, does not have that: the two have different histories",
                 view.applied
             ))));
         }

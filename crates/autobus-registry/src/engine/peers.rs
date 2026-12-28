@@ -357,7 +357,7 @@ impl<F: Files> Engine<F> {
         match pull.receive(self.now, message) {
             Ok(None) => {}
             Ok(Some(snapshot)) => {
-                self.arrived = Some(snapshot);
+                self.arrived = Some((from, snapshot));
                 self.pull = None;
             }
             Err(_) => self.pull = None,
@@ -366,18 +366,20 @@ impl<F: Files> Engine<F> {
 
     /// Has what a transfer brings arrive without one.
     #[cfg(test)]
-    pub(crate) fn bring(&mut self, snapshot: Snapshot) {
-        self.arrived = Some(snapshot);
+    pub(crate) fn bring(&mut self, from: NodeId, snapshot: Snapshot) {
+        self.arrived = Some((from, snapshot));
     }
 
-    /// Goes on from the snapshot of another node, unless the log has caught
+    /// Goes on from the snapshot of node `from`, unless the log has caught
     /// up in the meantime.
     pub(super) fn install(
         &mut self,
+        from: NodeId,
         snapshot: Snapshot,
         events: &mut Vec<RegistryEvent>,
     ) -> Result<(), Failure> {
-        if self.registry.applied() >= Some(snapshot.through) {
+        let own = self.registry.applied();
+        if own >= Some(snapshot.through) {
             return Ok(());
         }
         // It is tried out before anything changes here. The version comes first
@@ -387,6 +389,23 @@ impl<F: Files> Engine<F> {
         let latest = self.registry.latest();
         let registry = match receive(snapshot.clone(), &self.genesis, replica, latest) {
             Ok(registry) if self.can_follow(&registry) => registry,
+            Ok(other) => {
+                // One of a later generation can go on from here, and is no
+                // other history. This is asked for again and again, and stays
+                // the same.
+                if let Some(own) = own
+                    && other.comes_from(&self.registry).is_err()
+                    && self.strangers.insert(from)
+                {
+                    let theirs = snapshot.through;
+                    events.push(RegistryEvent::OtherHistory {
+                        node: from,
+                        own,
+                        theirs,
+                    });
+                }
+                return Ok(());
+            }
             Err(OpenError::Unsupported { needed }) => {
                 return Err(HaltReason::UnsupportedVersion { needed }.into());
             }

@@ -879,7 +879,9 @@ impl PeerState {
                                     DisconnectReason::Superseded { by: cur }
                                 }
                                 _ => DisconnectReason::ProtocolError(format!(
-                                    "claimed boot slot {claimed_boot} refuted by applied slot {}",
+                                    "node {peer_node} says that it started in slot \
+                                     {claimed_boot} of the registry, and the one here, at slot \
+                                     {}, does not have that: the two have different histories",
                                     new_view.applied
                                 )),
                             };

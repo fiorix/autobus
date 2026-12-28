@@ -598,6 +598,12 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
                 hex(&theirs.sha256)
             );
         }
+        Notice::Alert(Alert::OtherHistory { node, own, theirs }) => eprintln!(
+            "autobus: ALERT: this node has another history of the cluster than node {node}: its \
+             registry is at slot {own}, and the one of node {node}, at slot {theirs}, does not go \
+             on from there. One of them was set back to an old copy. This node cannot catch up, \
+             and serves nobody. Leave its directory as it is, and see \"Two histories\" in the guide"
+        ),
         Notice::Alert(Alert::DialsFew(Some(reached))) => {
             eprintln!("autobus: {}", reached_line(reached));
         }
