@@ -209,6 +209,51 @@ fn a_disk_that_was_set_back_is_given_what_it_lacks() {
     cluster.is_mended(1, 3);
 }
 
+/// The disk of a member is one from before the records came, and nobody has said
+/// yet how far it had written when it looks at what it lacks. Its store never
+/// finds out, so it is the registry that brings it up.
+#[test]
+fn a_node_says_that_it_lacks_records_that_its_store_knows_nothing_of() {
+    // Once the registry has something new for it at the moment when it is to
+    // speak, and once it has not.
+    for late in [0, 300] {
+        let mut cluster = Cluster::new();
+        let copy = cluster.copy_of(2);
+        for _ in 0..3 {
+            cluster.publish(3, NAME, None).expect("acknowledged");
+        }
+        cluster.pass(2_000);
+        cluster.pass(late);
+        assert_ne!(cluster.sequencer(NAME), Some(2), "nobody else can say it");
+        // The sequencer says it after a second, and copies can take longer.
+        cluster.unsent.insert("Fetch");
+        cluster.crash(2);
+        cluster.set_back(2, copy);
+        cluster.start(2);
+        cluster.pass(100);
+        let is_on_record =
+            |cluster: &Cluster| !cluster.first_epoch().on_record(NodeId(2)).is_empty();
+        assert!(!is_on_record(&cluster));
+        assert_eq!(cluster.core(2).take_alerts(), []);
+        cluster.pass_until(100, 5_000, "what it wrote on record", is_on_record);
+        for _ in 0..30 {
+            cluster.pass(100);
+        }
+        assert_eq!(cluster.lacks(2), [(1, 3)]);
+        let one = cluster.first_epoch().key;
+        let lacks = Lacks { epochs: 1, one };
+        let heard = cluster.core(2).take_alerts();
+        assert_eq!(heard, [Alert::Lacking(Some(lacks))], "{late} ms late");
+
+        cluster.unsent.clear();
+        for _ in 0..90 {
+            cluster.pass(1_000);
+        }
+        assert_eq!((cluster.copied(2), cluster.lacks(2)), (3, vec![]));
+        assert_eq!(cluster.core(2).take_alerts(), [Alert::Lacking(None)]);
+    }
+}
+
 /// The two that have a record take turns in losing it. As long as one has it
 /// the other gets it back.
 #[test]
