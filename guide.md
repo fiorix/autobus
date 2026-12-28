@@ -585,7 +585,7 @@ A node writes to stderr, so with systemd it is in `journalctl -u autobus`. These
 | `storage write failed: ...` or `storage writer stopped: ...` | the disk refused a write, and the node ends, unless it was only copying a record to repair it. See [below](#a-node-is-down) |
 | `ALERT: this node has another history of the cluster than node 3 ...` | the node serves nobody. See [two histories](#two-histories) |
 | `... the two have different histories` | the same, noticed when the two nodes connect. See [two histories](#two-histories) |
-| `... stale boot slot (current boot slot is 114)` | the node that was refused has started again later, as far as the other one knows. If `BOOT` in `autobus node list` is a smaller number for it than the one in this line, the two have [different histories](#two-histories). If not, an old process of it still runs somewhere |
+| `... the refused node has a later start on record, in slot 114 ...` | if `BOOT` in `autobus node list` is a smaller number for it than the one in this line, the two have [different histories](#two-histories). If not, an old process of it still runs somewhere |
 | `run failed: the disk with ... answered nothing for a minute ...` | the disk hangs. Look at it before you start the node again |
 | `run failed: ...` | the node has ended, and this is why |
 

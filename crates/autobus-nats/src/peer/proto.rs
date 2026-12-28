@@ -419,7 +419,11 @@ impl fmt::Display for HandshakeReject {
             ),
             Self::BootBanned => f.write_str("this boot incarnation is banned"),
             Self::StaleBoot { current } => {
-                write!(f, "stale boot slot (current boot slot is {current})")
+                write!(
+                    f,
+                    "the refused node has a later start on record, in slot {current}: either an old \
+                     process of it still runs, or one of the two nodes was set back to an old copy"
+                )
             }
             Self::ClassNotAllowedBeforeBoot => f.write_str("link class is not allowed before boot"),
             Self::BadSignature => f.write_str("invalid node signature"),
