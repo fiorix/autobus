@@ -866,6 +866,19 @@ expect "$(node_col 1 4 7)" "$ORIG_WEIGHT" "node 4 weight restored to $ORIG_WEIGH
 wait_publishers_progress "roles"
 echo "   node 4 regained $N4_REGAINED_REPLICAS storage replica(s) in ${rebal2_ms}ms and weight restored to $ORIG_WEIGHT"
 
+# Waits until every node knows what `key add` or `key revoke` said in $1. A node
+# that is no voter hears of it a moment later, and until then goes by the old
+# state. `info` has a node look at the newest state before it answers.
+known_everywhere() {
+    slot=$(printf '%s\n' "$1" | sed -n 's/.*(changed_slot=\([0-9][0-9]*\).*/\1/p')
+    [ -n "$slot" ] || fail "no changed_slot in: $1"
+    for n in 1 2 3 4; do
+        INFO=$(client "$n" info)
+        at=$(printf '%s\n' "$INFO" | awk '$1 == "applied_slot:" { print $2 }')
+        [ "$at" -ge "$slot" ] || fail "node $n is at slot $at after info, before $slot"
+    done
+}
+
 echo "== 5. client keys (add, use, revoke across every node) and join token revocation"
 "$BIN" key gen --out "$DIR/app.nk" > "$DIR/keygen.out" 2> "$DIR/keygen.err" \
     || fail "key gen failed: $(cat "$DIR/keygen.err")"
@@ -883,6 +896,7 @@ expect "$code" 4 "unadded key info exit code (stderr: $(cat "$DIR/key-pre.err"))
 
 KADD_OUT=$(client 1 key add "$APP_PUBKEY" --perms publish,read --name e2e-app)
 echo "   $KADD_OUT"
+known_everywhere "$KADD_OUT"
 client 1 key list | awk -F '\t' -v k="$APP_PUBKEY" 'NR > 1 && $1 == k && $2 == "publish,read" && $3 == "e2e-app" { found = 1 } END { exit(found ? 0 : 1) }' \
     || fail "key list missing added key $APP_PUBKEY: $(client 1 key list)"
 
@@ -905,6 +919,7 @@ expect "$(printf '%s\n' "$DRY_KREV" | head -n 1)" "dry run: nothing was changed"
 
 KREV_OUT=$(client 1 key revoke "$APP_PUBKEY")
 echo "   $KREV_OUT"
+known_everywhere "$KREV_OUT"
 if client 1 key list | grep -q "$APP_PUBKEY"; then
     fail "active key list still contained revoked key $APP_PUBKEY"
 fi

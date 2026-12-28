@@ -253,6 +253,7 @@ autobus key revoke UBYV...WPBL            # closes the connections of this key a
 ```
 
 - `key add` replaces all that the key could do before. Name every permission that it is to have.
+- Another node can hear of the change a moment later. Until then it refuses a new key and still takes a revoked one. `autobus --server <node> info` brings that node up to date before it answers.
 - `admin` alone allows neither publishing nor reading, and is not enough for most admin commands, since they look at the cluster first. An operator's key needs `admin,read`.
 - Give each application a key of its own, so that you can take one away without touching the others.
 - The last admin key cannot be revoked. A key that loses `admin` takes with it the join tokens that it made.

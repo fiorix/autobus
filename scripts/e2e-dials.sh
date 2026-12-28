@@ -455,6 +455,24 @@ keyUsage=digitalSignature
 extendedKeyUsage=serverAuth
 EOF
 
+# `openssl x509` can date a certificate back only since version 3.4, and
+# `openssl ca` always could.
+cat > "$DIR/ca.cnf" <<EOF
+[ca]
+default_ca = dials
+[dials]
+database = $DIR/ca.index
+serial = $DIR/ca.serial
+new_certs_dir = $DIR
+default_md = sha256
+policy = any
+unique_subject = no
+[any]
+commonName = supplied
+EOF
+: > "$DIR/ca.index"
+echo 1000 > "$DIR/ca.serial"
+
 for n in 1 2 3 4; do
     openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
         -subj "/CN=node-$n.local" \
@@ -464,9 +482,9 @@ for n in 1 2 3 4; do
         -CAcreateserial -days 2 -extfile "$DIR/proxy.ext" \
         -out "$DIR/n$n.good.pem" 2> "$DIR/openssl.log" \
         || fail "node $n good cert failed: $(cat "$DIR/openssl.log")"
-    openssl x509 -req -in "$DIR/n$n.csr" -CA "$DIR/ca.pem" -CAkey "$DIR/ca.key" \
-        -CAcreateserial -not_before 20200101000000Z -not_after 20200102000000Z \
-        -extfile "$DIR/proxy.ext" \
+    openssl ca -batch -notext -config "$DIR/ca.cnf" -in "$DIR/n$n.csr" \
+        -cert "$DIR/ca.pem" -keyfile "$DIR/ca.key" -extfile "$DIR/proxy.ext" \
+        -startdate 20200101000000Z -enddate 20200102000000Z \
         -out "$DIR/n$n.expired.pem" 2> "$DIR/openssl.log" \
         || fail "node $n expired cert failed: $(cat "$DIR/openssl.log")"
     cp "$DIR/n$n.good.pem" "$DIR/n$n.pem"

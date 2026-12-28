@@ -23,10 +23,15 @@
 #      plan file to be refused with nothing proposed.
 #
 # The data directories must be on a filesystem the store accepts, so they
-# are created under target/ and not under /tmp.
+# are created under target/ and not under /tmp. Needs curl, for the numbers of
+# the nodes.
 set -eu
 
 cd "$(dirname "$0")/.."
+command -v curl > /dev/null 2>&1 || {
+    echo "e2e: skipped, nothing was checked: curl is not installed"
+    exit 0
+}
 BIN=${AUTOBUS_BIN:-}
 if [ -z "$BIN" ]; then
     cargo build --locked -p autobus
@@ -132,7 +137,8 @@ join() {
     seed=$2
     shift 2
     "$BIN" join --data "$DIR/n$node" --seed "$(url "$seed")" --advertise "$(url "$node")" \
-        --listen "127.0.0.1:$((BASE + node))" --token-file "$DIR/token" "$@" \
+        --listen "127.0.0.1:$((BASE + node))" --metrics-listen "127.0.0.1:$((BASE + 10 + node))" \
+        --token-file "$DIR/token" "$@" \
         2> "$DIR/join$node.log"
 }
 
@@ -212,16 +218,43 @@ epoch_json() {
     extract_epoch "$raw" "$3"
 }
 
+# Waits until the nodes $1 have all that they confirmed on the disk. A publish
+# is confirmed once every copy is in memory, so what is younger than a flush can
+# be lost if all of them are killed.
+on_disk() {
+    for n in $1; do
+        age=""
+        for _ in $(seq 1 100); do
+            age=$(curl -sf --max-time 5 "http://127.0.0.1:$((BASE + 10 + n))/metrics" \
+                | awk '$1 == "autobus_store_unsynced_seconds" { print $2 }')
+            [ "$age" = 0.000000 ] && continue 2
+            sleep 0.1
+        done
+        fail "node $n has records that are not on the disk: the oldest is $age s old"
+    done
+}
+
 # Reads queue $2 from node $1 with --fail-on-gap and proves node $1 itself
-# answered without failing over via INFO.connect_urls to another node.
+# answered without failing over via INFO.connect_urls to another node. A node
+# that has not heard yet of the last publishes gives the records before them, so
+# this waits for the rest, and never accepts anything else.
 read_direct() {
     node=$1
     queue=$2
     want=$3
     label=$4
-    OUT=$("$BIN" -v --server "$(url "$node")" read "$queue" --fail-on-gap 2> "$DIR/read.err") \
-        || fail "read $queue at node $node: exit $?: $(cat "$DIR/read.err")"
-    expect "$(joined "$OUT")" "$want" "$label"
+    for _ in $(seq 1 100); do
+        OUT=$("$BIN" -v --server "$(url "$node")" read "$queue" --fail-on-gap 2> "$DIR/read.err") \
+            || fail "read $queue at node $node: exit $?: $(cat "$DIR/read.err")"
+        got=""
+        [ -z "$OUT" ] || got=$(joined "$OUT")
+        [ "$got" != "$want" ] || break
+        case "$want" in
+            "$got"*) sleep 0.1 ;;
+            *) break ;;
+        esac
+    done
+    expect "$got" "$want" "$label"
     CONNECTS=$(grep -c '^autobus: connecting to ' "$DIR/read.err" || true)
     expect "$CONNECTS" 1 "connection count for $label (stderr: $(cat "$DIR/read.err"))"
     grep -qx "autobus: connecting to $(url "$node")" "$DIR/read.err" \
@@ -233,7 +266,8 @@ read_direct() {
 
 echo "== three voters open all shards at replication 3"
 "$BIN" init --data "$DIR/n1" --advertise "$(url 1)" --admin-key-out "$DIR/admin.nk" \
-    --listen "127.0.0.1:$((BASE + 1))" --shards 4 --replication 3 2> "$DIR/init.log" \
+    --listen "127.0.0.1:$((BASE + 1))" --metrics-listen "127.0.0.1:$((BASE + 11))" \
+    --shards 4 --replication 3 2> "$DIR/init.log" \
     || fail "init: $(cat "$DIR/init.log")"
 export AUTOBUS_KEY="$DIR/admin.nk"
 start 1
@@ -442,6 +476,7 @@ LIVE=$SEQ
 
 # Kill all three open epoch-2 replicas (node 4, $V2, $V1) with SIGKILL so none
 # writes a clean shutdown marker and every rebooted replica reports epoch 2 dirty.
+on_disk "4 $V2 $V1"
 stop 4 KILL 137
 stop "$V2" KILL 137
 stop "$V1" KILL 137

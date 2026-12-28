@@ -50,7 +50,10 @@ for name in "$@"; do
             ;;
     esac
     echo "FAILED  $name (${took} s, exit $code), the end of $log:"
-    tail -n 60 "$log" | sed 's/^/    /'
+    {
+        grep ': FAILED: ' "$log" || true
+        tail -n 60 "$log"
+    } | sed 's/^/    /'
     failed="$failed $name"
 done
 [ -z "$failed" ] || {
