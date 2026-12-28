@@ -9,6 +9,7 @@
 //! sender retries instead of mistaking lag for refusal.
 
 mod range;
+mod waiting;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -17,10 +18,12 @@ use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset, ShardId, S
 use autobus_core::peer::Origin;
 use autobus_core::registry::{FenceReceipt, Phase, RegistryView, SealAnswer};
 use autobus_core::store::{
-    Append, LocalStore, Started, StoreError, StoreEvent, StoreOp, StoreReply, Ticket,
+    Append, LocalStore, Started, StoreError, StoreEvent, StoreOp, StoreReply,
 };
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{Commit, Lag, Refusal, Reply, Request, Seal, Store, StoreAnswer};
+
+use waiting::Waiting;
 
 /// What the host must do for the replica.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -76,18 +79,28 @@ enum Pending {
     Range(range::Work),
 }
 
+impl Pending {
+    // The epoch of which it brings the end, and to whom.
+    fn end(&self) -> Option<(EpochKey, Origin)> {
+        match self {
+            Self::Fence { member, origin } => Some((member.key, *origin)),
+            Self::Seal { fence, origin } => Some((fence.key, *origin)),
+            _ => None,
+        }
+    }
+}
+
 /// The storage replica of one node incarnation.
 #[derive(Debug)]
 pub struct Replica {
     boot: Incarnation,
     view: Arc<RegistryView>,
-    pending: BTreeMap<Ticket, Pending>,
+    pending: Waiting,
     commits: BTreeMap<ShardId, (EpochKey, Offset)>,
     stored: BTreeMap<ShardId, (EpochKey, Offset)>,
     // Epochs that the store takes no more of. Damage alone is no reason for
     // that: the store names what is gone, and has the rest.
     faults: BTreeSet<EpochKey>,
-    range_count: usize,
     // At most one waiting retry per active verification. It occupies
     // no reader until the first request has finished.
     rechecks: Vec<range::Work>,
@@ -104,11 +117,10 @@ impl Replica {
         Self {
             boot,
             view,
-            pending: BTreeMap::new(),
+            pending: Waiting::default(),
             commits: BTreeMap::new(),
             stored: BTreeMap::new(),
             faults: BTreeSet::new(),
-            range_count: 0,
             rechecks: Vec::new(),
             halted: false,
             pull_seq: 1 << 63,
@@ -230,10 +242,7 @@ impl Replica {
         }
         match event {
             StoreEvent::Complete { ticket, result } => {
-                if let Some(pending) = self.pending.remove(&ticket) {
-                    if matches!(pending, Pending::Range(_)) {
-                        self.range_count -= 1;
-                    }
+                if let Some(pending) = self.pending.remove(ticket) {
                     self.finish(store, now, pending, result, out);
                 }
             }
@@ -391,18 +400,7 @@ impl Replica {
         }
         // A coordinator asks again while the disk is slow. The answer to what
         // it asked first is on its way.
-        let repeated = |pending: &Pending| match pending {
-            Pending::Fence {
-                member: of,
-                origin: from,
-            } => (of.key, *from) == (member.key, origin),
-            Pending::Seal {
-                fence,
-                origin: from,
-            } => (fence.key, *from) == (member.key, origin),
-            _ => false,
-        };
-        if self.pending.values().any(repeated) {
+        if self.pending.is_ending(member.key, origin) {
             return;
         }
         let op = StoreOp::Fence {
@@ -426,7 +424,6 @@ impl Replica {
             Ok(Started::Pending(ticket)) => {
                 if let Pending::Range(work) = &mut pending {
                     work.note_pending();
-                    self.range_count += 1;
                 }
                 self.pending.insert(ticket, pending);
             }

@@ -215,6 +215,30 @@ enum Barrier {
     Shutdown(Ticket),
 }
 
+impl Barrier {
+    // Who waits for the report of which member, if that is what this is.
+    fn seal(&self) -> Option<(Ticket, Member)> {
+        #[cfg(test)]
+        LOOKS.with(|looks| looks.set(looks.get() + 1));
+        match self {
+            Self::Seal(ticket, member) => Some((*ticket, *member)),
+            Self::Flush(_) | Self::Shutdown(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How often this thread has looked for those who wait for a report, since the
+/// last call.
+#[cfg(test)]
+pub(crate) fn looks() -> usize {
+    LOOKS.take()
+}
+
 type Change = (Entry, Option<Ticket>);
 
 enum Active {
@@ -1464,6 +1488,7 @@ impl Store {
     }
 
     fn journal_done(&mut self, changes: Vec<Change>) {
+        let mut is_news = false;
         for (entry, ticket) in changes {
             let reply = match entry {
                 Entry::Boot(b, _) => {
@@ -1500,13 +1525,12 @@ impl Store {
                     }
                     // With a floor from before it is still true, and the
                     // next one tells of the new one.
-                    let mut waiting = Vec::from_iter(ticket);
                     if report.floor == e.floor {
                         e.sealed = Some(report.clone());
-                        waiting.extend(self.seals_of(m));
+                        is_news = true;
                     }
-                    for t in waiting {
-                        self.complete(t, Ok(StoreReply::Sealed(report.clone())));
+                    if let Some(t) = ticket {
+                        self.complete(t, Ok(StoreReply::Sealed(report)));
                     }
                     continue;
                 }
@@ -1546,20 +1570,30 @@ impl Store {
                 self.complete(t, Ok(reply));
             }
         }
+        if is_news {
+            self.answer_seals();
+        }
     }
 
-    // Those who asked for the same report since. They need not wait for
-    // another flush.
-    fn seals_of(&mut self, member: Member) -> Vec<Ticket> {
-        let mut waiting = Vec::new();
-        self.barriers.retain(|barrier| match barrier {
-            Barrier::Seal(t, of) if *of == member => {
-                waiting.push(*t);
-                false
-            }
-            _ => true,
+    // Those who asked since for a report that is on record by now need not
+    // wait for another flush. When a cluster stops, there are as many reports
+    // at once as epochs, and as many who wait. So this goes through them once
+    // for all reports, and not for each.
+    fn answer_seals(&mut self) {
+        let mut answers = Vec::new();
+        self.barriers.retain(|barrier| {
+            let Some((ticket, member)) = barrier.seal() else {
+                return true;
+            };
+            let e = self.epochs.get(&member.key);
+            let report = e.and_then(|e| e.sealed.clone());
+            let waits = report.is_none();
+            answers.extend(report.map(|report| (ticket, report)));
+            waits
         });
-        waiting
+        for (ticket, report) in answers {
+            self.complete(ticket, Ok(StoreReply::Sealed(report)));
+        }
     }
 
     fn capacity(&mut self, full: bool) {

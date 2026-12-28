@@ -34,12 +34,9 @@ pub(crate) struct Pull {
 
 impl Replica {
     pub(crate) fn fail_ranges(&mut self, out: &mut Vec<Output>) {
-        for pending in std::mem::take(&mut self.pending).into_values() {
-            if let Pending::Range(work) = pending {
-                work.answer(Err(RangeError::Io), out);
-            }
+        for work in self.pending.give_up() {
+            work.answer(Err(RangeError::Io), out);
         }
-        self.range_count = 0;
         for pull in std::mem::take(&mut self.pulls).into_values() {
             pull.work.answer(Err(RangeError::Io), out);
         }
@@ -49,10 +46,7 @@ impl Replica {
     }
 
     pub(super) fn repair_busy(&mut self, work: Work, out: &mut Vec<Output>) -> bool {
-        let disk = self.pending.values().filter_map(|p| match p {
-            Pending::Range(other) if other.source.is_some() => Some(other),
-            _ => None,
-        });
+        let disk = self.pending.ranges().filter(|w| w.source.is_some());
         let mut count = 0;
         for other in self.pulls.values().map(|p| &p.work).chain(disk) {
             if other.call.key != work.call.key {

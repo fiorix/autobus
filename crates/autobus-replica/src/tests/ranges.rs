@@ -116,7 +116,7 @@ impl Host {
             })
             .collect();
         assert!(self.replica.pending.is_empty());
-        assert_eq!(self.replica.range_count, 0);
+        assert_eq!(self.replica.pending.ranges().len(), 0);
         assert_eq!(replies.len(), 1);
         replies.into_iter().next().unwrap()
     }
@@ -372,7 +372,7 @@ fn a_seal_and_a_check_that_meet_at_the_fence_are_both_answered() {
             "{checked:?}"
         );
         assert_eq!(host.told_of_the_end(), (vec![one], vec![one]));
-        assert!(host.replica.pending.is_empty() && host.replica.range_count == 0);
+        assert!(host.replica.pending.is_empty() && host.replica.pending.ranges().len() == 0);
     }
 }
 

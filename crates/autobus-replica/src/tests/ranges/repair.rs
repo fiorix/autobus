@@ -245,7 +245,7 @@ fn a_ban_during_install_withholds_the_receipt() {
             reply,
             &mut target.out,
         );
-        assert_eq!(target.replica.range_count, 1);
+        assert_eq!(target.replica.pending.ranges().len(), 1);
         let mut newer = view(decided(), 21);
         ban(&mut newer, banned);
         target.replica.on_view(newer);
@@ -406,7 +406,7 @@ fn only_two_distinct_sources_for_this_stretch_can_wait() {
     assert!(target.out.is_empty());
     assert_eq!(target.replica.alternates.len(), 2);
     assert_eq!(target.replica.pulls.len(), 1);
-    assert_eq!(target.replica.range_count, 0);
+    assert_eq!(target.replica.pending.ranges().len(), 0);
 }
 
 #[test]
@@ -424,7 +424,7 @@ fn a_failed_second_page_keeps_the_installed_prefix_and_the_next_sources_in_order
         reply,
         &mut target.out,
     );
-    assert_eq!(target.replica.range_count, 1);
+    assert_eq!(target.replica.pending.ranges().len(), 1);
     let (y, second) = offer(&mut target, 2, boot(3, 7));
     let (z, third) = offer(&mut target, 3, boot(1, 5));
     target.drive();
@@ -788,7 +788,7 @@ fn a_sealed_member_with_its_reader_in_use_turns_away_a_copy_as_busy() {
         ..decided_call(span(3, 3))
     };
     target.send(caller, Request::Verify(upper));
-    assert_eq!(target.replica.range_count, 1);
+    assert_eq!(target.replica.pending.ranges().len(), 1);
     let mut repair = Repair {
         call: RangeCall { id: 5, ..lower },
         source: boot(3, 7),
@@ -839,7 +839,7 @@ fn a_slow_scan_leaves_time_to_fetch_on_the_longer_retry() {
         repair.call.timeout_ms = timeout;
         target.out.clear();
         target.send(caller, Request::Repair(repair));
-        assert_eq!(target.replica.range_count, 1);
+        assert_eq!(target.replica.pending.ranges().len(), 1);
         target.now = target.now + std::time::Duration::from_millis(60_100);
         target.drive();
         if timeout == 60_000 {
@@ -1073,7 +1073,7 @@ fn a_spare_without_a_free_reader_turns_away_a_check_as_busy() {
         ..repair.call
     };
     target.send(caller, Request::Verify(repair.call));
-    assert_eq!(target.replica.range_count, 1);
+    assert_eq!(target.replica.pending.ranges().len(), 1);
     target.send(caller, Request::Verify(other));
     assert!(
         matches!(target.out.pop(), Some(Output::Reply { reply: Reply::Range(r), .. })

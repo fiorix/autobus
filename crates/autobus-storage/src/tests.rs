@@ -8,7 +8,7 @@ use autobus_core::registry::{FenceReceipt, MemberEvidence, SealAnswer, TailRepor
 use autobus_core::store::*;
 use autobus_core::time::MonoTime;
 use bytes::Bytes;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const NOW: MonoTime = MonoTime::ZERO;
 const FILE: &str = "log/p-00000001.data";
@@ -366,6 +366,68 @@ fn all_who_ask_for_a_fence_or_a_seal_wait_for_the_same_sync() {
         result: Ok(StoreReply::Done),
     };
     assert!(drive(&mut s).contains(&flushed));
+}
+
+#[test]
+fn reports_that_come_together_are_handed_out_in_one_go() {
+    const SHARDS: u32 = 50;
+    let config = Config {
+        shards: SHARDS,
+        ..config()
+    };
+    let mut s = Memory::default().open(config).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+    let of = |shard| {
+        let shard = ShardId(shard);
+        let key = EpochKey {
+            shard,
+            ..member().key
+        };
+        Member { key, ..member() }
+    };
+    for shard in 0..SHARDS {
+        let (member, applied) = (of(shard), Slot(30));
+        call(&mut s, StoreOp::Fence { member, applied }).unwrap();
+    }
+    let ask = |s: &mut Store, shards: std::ops::Range<u32>| -> BTreeSet<Ticket> {
+        let seals = shards.map(|shard| StoreOp::Seal { member: of(shard) });
+        let started = seals.map(|seal| s.submit(seal, NOW));
+        started
+            .map(|started| match started {
+                Ok(Started::Pending(ticket)) => ticket,
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    let step = |s: &mut Store| -> BTreeSet<Ticket> {
+        let mut answered = BTreeSet::new();
+        while answered.is_empty() {
+            assert!(s.step(Worker::Flusher));
+            let events = std::iter::from_fn(|| s.poll());
+            answered.extend(events.filter_map(|event| match event {
+                StoreEvent::Complete { ticket, result } => result.is_ok().then_some(ticket),
+                _ => None,
+            }));
+        }
+        answered
+    };
+    // The first one keeps the journal busy, so the others go there together.
+    let first = ask(&mut s, 0..1);
+    let mut others = ask(&mut s, 1..SHARDS);
+    assert_eq!(step(&mut s), first);
+    // By now they are on their way, and somebody else asks for the same.
+    others.extend(ask(&mut s, 1..SHARDS));
+    let flush = s.submit(StoreOp::Flush, NOW);
+    let Ok(Started::Pending(flush)) = flush else {
+        panic!("{flush:?}")
+    };
+    others.insert(flush);
+    crate::engine::looks();
+    assert_eq!(step(&mut s), others);
+    // Once at each that waited.
+    assert_eq!(crate::engine::looks(), SHARDS as usize);
+    // And nobody is told twice.
+    assert_eq!(drive(&mut s), []);
 }
 
 #[test]

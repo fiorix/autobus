@@ -9,7 +9,7 @@ use autobus_core::record::{Record, RecordFields};
 use autobus_core::registry::{
     ClusterView, EpochView, NodeState, NodeView, Settings, ShardView, Trimmed,
 };
-use autobus_core::store::Floor;
+use autobus_core::store::{Floor, Ticket};
 use autobus_storage::{Config, Memory, Store as Engine, Worker};
 
 const NOW: MonoTime = MonoTime::ZERO;
@@ -684,4 +684,5 @@ fn a_fence_that_fails_answers_nobody() {
     assert!(host.replica.halted);
 }
 
+mod ends;
 mod ranges;
