@@ -40,7 +40,7 @@ fn both_endpoints_must_be_present_current_and_allowed_through_completion() {
             host.out.clear();
             host.send(origin(LinkClass::Bulk, 1), Request::Fetch(fetch(call)));
             host.send(origin(LinkClass::Control, 2), Request::Verify(call));
-            assert_eq!(host.replica.range_count, 2);
+            assert_eq!(host.replica.pending.ranges().len(), 2);
             host.replica.on_view(newer);
             host.drive();
             assert!(host.replica.pending.is_empty());
@@ -988,7 +988,7 @@ fn concurrent_calls_are_bounded_and_halt_releases_each_waiter_once() {
             matches!(answer,Output::Reply{origin,reply:Reply::Range(r)} if origin.link==1+i as u64 && r.result==Err(RangeError::Io))
         );
     }
-    assert!(replica.pending.is_empty() && replica.range_count == 0);
+    assert!(replica.pending.is_empty() && replica.pending.ranges().len() == 0);
 }
 
 #[test]
@@ -1195,5 +1195,5 @@ fn simultaneous_verifications_on_different_links_each_get_one_answer() {
         .collect();
     links.sort_unstable();
     assert_eq!(links, [7, 8]);
-    assert!(host.replica.pending.is_empty() && host.replica.range_count == 0);
+    assert!(host.replica.pending.is_empty() && host.replica.pending.ranges().len() == 0);
 }

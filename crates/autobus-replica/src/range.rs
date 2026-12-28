@@ -146,10 +146,7 @@ impl Work {
 
 impl Replica {
     fn wait_for_check(&mut self, work: Work, out: &mut Vec<Output>) -> bool {
-        let Some(active) = self.pending.values().find_map(|pending| match pending {
-            Pending::Range(active) if active.same_check(&work) => Some(active),
-            _ => None,
-        }) else {
+        let Some(active) = self.pending.ranges().find(|of| of.same_check(&work)) else {
             return false;
         };
         let repeated = |other: &Work| other.origin == work.origin && other.call == work.call;
@@ -199,7 +196,7 @@ impl Replica {
             None if self.wait_for_check(work, out) => return,
             _ => {}
         }
-        if self.range_count + self.pulls.len() >= MAX_RANGES {
+        if self.pending.ranges().len() + self.pulls.len() >= MAX_RANGES {
             return work.answer(Err(RangeError::Busy), out);
         }
         let Some(member) = member else {
@@ -245,7 +242,7 @@ impl Replica {
         if !valid || fetch.max_items == 0 {
             return work.answer(Err(RangeError::Invalid), out);
         }
-        if self.range_count + self.pulls.len() >= MAX_RANGES {
+        if self.pending.ranges().len() + self.pulls.len() >= MAX_RANGES {
             return work.answer(Err(RangeError::Busy), out);
         }
         let mut op = page_request(fetch, work.deadline);
@@ -271,7 +268,7 @@ impl Replica {
         {
             return work.answer(Err(RangeError::Invalid), out);
         }
-        if self.range_count + self.pulls.len() >= MAX_RANGES {
+        if self.pending.ranges().len() + self.pulls.len() >= MAX_RANGES {
             return work.answer(Err(RangeError::Busy), out);
         }
         let op = count_request(count, through, work.deadline);
@@ -434,7 +431,8 @@ impl Replica {
             let away = missing(&epoch.locations, self.boot.node, call.range);
             return before(call.range, lost.into_iter().chain(away).min());
         }
-        if ids || epoch.replica(self.boot.node).is_none() || self.faults.contains(&call.key) {
+        let replica = epoch.replica(self.boot.node).ok_or(unavailable)?;
+        if ids || self.faults.contains(&call.key) {
             return Err(unavailable);
         }
         let mut limit = if epoch.phase == Phase::Open {
@@ -456,10 +454,13 @@ impl Replica {
                     .min(Offset::new(loss.first().get() - 1).expect("loss starts at a record"));
             }
         }
-        if let Some(saved) = startup
-            .epochs
-            .iter()
-            .find(|s| s.key == call.key && !s.clean)
+        // What the store found when it opened is of earlier boots, and it can
+        // be very much.
+        if replica != self.boot
+            && let Some(saved) = startup
+                .epochs
+                .iter()
+                .find(|s| s.key == call.key && !s.clean)
         {
             limit = limit.min(saved.saved_commit).min(saved.durable);
         }
