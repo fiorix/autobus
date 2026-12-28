@@ -1646,7 +1646,8 @@ mod tests {
         }
         assert_eq!(ahead.size, 4);
         assert_eq!(taken.recv().await, Some(LinkEvent::Removed));
-        assert!(ahead.next(&mut from).await.is_some());
+        let more = tokio::time::timeout(wait, ahead.next(&mut from)).await;
+        assert!(matches!(more, Ok(Some(_))), "{more:?}");
         assert_eq!(ahead.size, 0);
     }
 
