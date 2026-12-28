@@ -1317,7 +1317,11 @@ pub async fn run(
     }
     notify(Notice::Listening(ingress.local_addr()));
     let mut serving = tokio::spawn(server.run());
-    let mut running = tokio::spawn(host.run());
+    // The loop has a thread of its own. With many shards a round can take
+    // seconds, and what it wakes, such as the task that writes to a link, would
+    // wait for its end on the thread that they shared.
+    let runtime = tokio::runtime::Handle::current();
+    let mut running = tokio::task::spawn_blocking(move || runtime.block_on(host.run()));
     let mut dialing = tokio::spawn(dialer.run());
     // A node that stops admitting clients lets go of the ones it has: it
     // may be cut off from the cluster, and they are better served

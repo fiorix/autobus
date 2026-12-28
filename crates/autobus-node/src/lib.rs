@@ -5,6 +5,7 @@
 //! a host calls it with the current time, and it moves whatever the
 //! registry and the store have reported since the last call.
 
+mod asks;
 mod bundle;
 mod compare;
 mod core;

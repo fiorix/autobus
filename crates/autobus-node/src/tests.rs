@@ -2629,6 +2629,37 @@ fn a_commit_is_dated_when_it_happens_not_when_the_poll_began() {
     assert_eq!(machine.publish(2, "orders", Some("m")), Ok((1, 1, true)));
 }
 
+/// With many shards it takes long to go on from a new view, and the next one is
+/// there by then. There would be no end to that.
+#[test]
+fn views_that_take_long_do_not_keep_a_node_from_everything_else() {
+    let mut machine = Machine::init();
+    machine.poll();
+    let before = machine.core().view().applied.0;
+    let decided = |machine: &mut Machine| {
+        for ask in 0..10 {
+            machine.core().propose(ask, token(ADMIN));
+        }
+    };
+    // Ten views in no time are one turn.
+    decided(&mut machine);
+    machine.core().turn();
+    assert_eq!(machine.core().view().applied.0, before + 10);
+    assert!(!machine.core().is_behind());
+    // Every reading of the clock is 40 ms after the one before.
+    decided(&mut machine);
+    machine.clock.0.1.set(40);
+    machine.core().turn();
+    machine.clock.0.1.set(0);
+    let taken = machine.core().view().applied.0 - before - 10;
+    assert!((1..5).contains(&taken), "{taken} in one turn");
+    // The rest does not wait for anything else to happen.
+    assert!(machine.core().is_behind());
+    machine.core().turn();
+    assert_eq!(machine.core().view().applied.0, before + 20);
+    assert!(!machine.core().is_behind());
+}
+
 #[test]
 fn a_success_nobody_took_is_not_handed_over_after_a_halt() {
     let mut machine = Machine::init();

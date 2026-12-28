@@ -9,7 +9,8 @@
 //! through this one, which waits on the registry and on a connection to
 //! the newcomer and so runs beside the loop, never in it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -53,6 +54,21 @@ const ROOM_WAIT: Duration = Duration::from_millis(50);
 /// How many events of one class wait for the host loop. The transport
 /// holds back what does not fit, and its queues are bounded in bytes.
 const EVENTS: usize = 64;
+
+/// How many more of the control links are taken from the transport while the
+/// loop is busy. What the registries say to each other is among them, and must
+/// not wait for the loop: with many shards a round can take seconds, and a node
+/// that is not heard for that long counts as down. All that the others ask at
+/// once has room here.
+const CONTROL_AHEAD: usize = 4_096;
+
+/// The same for the other links, whose messages can be large.
+const AHEAD: usize = 64;
+
+/// How long the host loop may take for a round before the registry is cut off
+/// from the other nodes. A node whose loop hangs does nothing for its shards,
+/// and has to count as down.
+const LOOP_HANGS: Duration = Duration::from_secs(10);
 
 /// The weight a node is admitted with. An operator changes it later.
 const WEIGHT: u32 = 1;
@@ -132,6 +148,22 @@ pub(crate) struct NodeLinks {
     // Where the answer to a probe goes: the control queue of the loop.
     answers: mpsc::Sender<LinkEvent>,
     refused: Refused,
+    pulse: Arc<Pulse>,
+}
+
+/// When the host loop last began a round, in nanoseconds on its clock.
+#[derive(Debug, Default)]
+struct Pulse(AtomicU64);
+
+impl Pulse {
+    fn beat(&self, now: MonoTime) {
+        self.0.store(now.as_nanos(), Ordering::Relaxed);
+    }
+
+    fn is_alive(&self, now: MonoTime) -> bool {
+        let last = MonoTime::from_nanos(self.0.load(Ordering::Relaxed));
+        now.saturating_since(last) < LOOP_HANGS
+    }
 }
 
 /// What the last new connection to a node ran into, for each node to which it
@@ -164,6 +196,10 @@ impl Links for NodeLinks {
 
     fn registry(&self, origin: Origin, message: RegistryMessage) {
         self.inbox.deliver(origin, message);
+    }
+
+    fn turns(&self, now: MonoTime) {
+        self.pulse.beat(now);
     }
 
     fn probe(&self, probe: Probe) -> bool {
@@ -805,19 +841,36 @@ pub(crate) fn fit(
     let (control, control_events) = mpsc::channel(EVENTS);
     let (data, data_events) = mpsc::channel(EVENTS);
     let (bulk, bulk_events) = mpsc::channel(EVENTS);
+    let pulse = Arc::new(Pulse::default());
+    let direct = Direct {
+        hand: {
+            let inbox = inbox.clone();
+            move |origin, message| inbox.deliver(origin, message)
+        },
+        pulse: Arc::clone(&pulse),
+    };
     let links = NodeLinks {
         peer,
         inbox,
         answers: control.clone(),
         refused,
+        pulse,
     };
     let voice = Arc::new(Voice { said });
-    for (from, to) in [
-        (receivers.control, control),
-        (receivers.data, data),
-        (receivers.bulk, bulk),
+    for (from, to, ahead) in [
+        (receivers.control, control, CONTROL_AHEAD),
+        (receivers.data, data, AHEAD),
+        (receivers.bulk, bulk, AHEAD),
     ] {
-        tokio::spawn(pump(from, to, clock, desk.clone(), Arc::clone(&voice)));
+        let (desk, voice, direct) = (desk.clone(), Arc::clone(&voice), direct.clone());
+        tokio::spawn(pump(
+            from,
+            Ahead::new(to, ahead),
+            clock,
+            desk,
+            voice,
+            direct,
+        ));
     }
     let events = LinkEvents {
         control: control_events,
@@ -842,27 +895,87 @@ fn refusal(dialed: bool, error: &HandshakeError) -> Option<LinkEvent> {
     }
 }
 
+// The way to the registry that does not lead through the host loop.
+#[derive(Clone)]
+struct Direct<F> {
+    hand: F,
+    pulse: Arc<Pulse>,
+}
+
+impl<F: Fn(Origin, RegistryMessage)> Direct<F> {
+    // Hands `message` over, or gives it back if it has to go through the loop.
+    fn take(&self, now: MonoTime, origin: Origin, message: PeerMessage) -> Option<PeerMessage> {
+        match message {
+            PeerMessage::Registry(message) if self.pulse.is_alive(now) => {
+                (self.hand)(origin, message);
+                None
+            }
+            message => Some(message),
+        }
+    }
+}
+
+// The queue to the host loop, and what waits for room in it.
+struct Ahead {
+    to: mpsc::Sender<LinkEvent>,
+    waiting: VecDeque<LinkEvent>,
+    most: usize,
+}
+
+impl Ahead {
+    fn new(to: mpsc::Sender<LinkEvent>, most: usize) -> Self {
+        Self {
+            to,
+            waiting: VecDeque::new(),
+            most,
+        }
+    }
+
+    // The next event, while what came before moves on. `None` once either end
+    // is gone. The loop may end while the transport is idle: without a look at
+    // that end, the task would wait on the transport for good and keep it and
+    // the last view alive.
+    async fn next(&mut self, from: &mut mpsc::Receiver<PeerEvent>) -> Option<PeerEvent> {
+        loop {
+            tokio::select! {
+                room = self.to.reserve(), if !self.waiting.is_empty() => {
+                    let room = room.ok()?;
+                    if let Some(event) = self.waiting.pop_front() {
+                        room.send(event);
+                    }
+                }
+                event = from.recv(), if self.waiting.len() < self.most => return event,
+                () = self.to.closed() => return None,
+            }
+        }
+    }
+
+    fn push(&mut self, event: LinkEvent) {
+        self.waiting.push_back(event);
+    }
+
+    // Hands over what still waits.
+    async fn finish(self) {
+        for event in self.waiting {
+            if self.to.send(event).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
 // Carries the events of one class to the host loop until either end is
 // gone. A request to join never reaches the loop: it is answered from
-// here.
+// here. Neither does what another registry says.
 async fn pump(
     mut from: mpsc::Receiver<PeerEvent>,
-    to: mpsc::Sender<LinkEvent>,
+    mut to: Ahead,
     clock: SystemClock,
     desk: Desk,
     voice: Arc<Voice>,
+    direct: Direct<impl Fn(Origin, RegistryMessage)>,
 ) {
-    loop {
-        // The loop may end while this side is idle. Without a look at
-        // that end, the task would wait on the transport for good and
-        // keep it and the last view alive.
-        let event = tokio::select! {
-            event = from.recv() => event,
-            () = to.closed() => None,
-        };
-        let Some(event) = event else {
-            return;
-        };
+    while let Some(event) = to.next(&mut from).await {
         let event = match event {
             PeerEvent::Up { origin } => {
                 voice.link(origin, true);
@@ -881,8 +994,12 @@ async fn pump(
                 message,
                 arrived,
             } => {
+                let now = clock.now();
+                let Some(message) = direct.take(now, origin, message) else {
+                    continue;
+                };
                 let waited = u64::try_from(arrived.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                let at = MonoTime::from_nanos(clock.now().as_nanos().saturating_sub(waited));
+                let at = MonoTime::from_nanos(now.as_nanos().saturating_sub(waited));
                 LinkEvent::Message(origin, message, at)
             }
             PeerEvent::Join { link, key, request } => {
@@ -898,17 +1015,18 @@ async fn pump(
                 None => continue,
             },
         };
-        if to.send(event).await.is_err() {
-            return;
-        }
+        to.push(event);
     }
+    to.finish().await;
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
 
-    use autobus_core::id::{ClientKey, Epoch, EpochKey, GenerationId, Offset, ShardId, Slot};
+    use autobus_core::id::{
+        ClientKey, Epoch, EpochKey, GenerationId, Offset, ReplicaId, ShardId, Slot,
+    };
     use autobus_core::range::OffsetRange;
     use autobus_core::registry::{Bootstrap, Settings, Suspicion};
     use autobus_core::store::{ReadItems, ReadPage};
@@ -1322,6 +1440,98 @@ mod tests {
             .await;
             assert_eq!(tried.into_inner(), vec![busy.clone(); 3]);
         }
+    }
+
+    fn from_two() -> Origin {
+        Origin {
+            peer: PeerId {
+                node: NodeId(2),
+                boot: None,
+            },
+            class: Control,
+            dialed: false,
+            link: 7,
+        }
+    }
+
+    #[test]
+    fn registries_talk_past_a_loop_that_is_busy_but_not_past_one_that_hangs() {
+        let handed = RefCell::new(0);
+        let pulse = Arc::new(Pulse::default());
+        let direct = Direct {
+            hand: |_, _| *handed.borrow_mut() += 1,
+            pulse: Arc::clone(&pulse),
+        };
+        let at = MonoTime::from_millis;
+        let said = PeerMessage::Registry(RegistryMessage::Rebound {
+            replica: ReplicaId(3),
+        });
+        pulse.beat(at(5_000));
+        for now in [4_000, 5_000, 14_999] {
+            assert_eq!(direct.take(at(now), from_two(), said.clone()), None);
+        }
+        assert_eq!(*handed.borrow(), 3);
+        assert_eq!(
+            direct.take(at(15_000), from_two(), said.clone()),
+            Some(said)
+        );
+        // What is for the loop goes there in any case.
+        pulse.beat(at(15_000));
+        let other = answer(Err(RangeError::Busy));
+        assert_eq!(
+            direct.take(at(15_000), from_two(), other.clone()),
+            Some(other)
+        );
+        assert_eq!(*handed.borrow(), 3);
+    }
+
+    #[tokio::test]
+    async fn what_comes_after_the_loops_queue_is_full_is_still_taken_in() {
+        let event = |link| {
+            let origin = Origin { link, ..from_two() };
+            (PeerEvent::Up { origin }, LinkEvent::Up(origin))
+        };
+        let (given, mut from) = mpsc::channel(8);
+        let (to, mut taken) = mpsc::channel(1);
+        let mut ahead = Ahead::new(to, 3);
+        for link in 1..=5 {
+            assert!(given.try_send(event(link).0).is_ok());
+        }
+        // One finds room in the queue, and three wait.
+        for link in 1..=4 {
+            assert!(ahead.next(&mut from).await.is_some());
+            ahead.push(event(link).1);
+        }
+        let wait = Duration::from_millis(20);
+        let more = tokio::time::timeout(wait, ahead.next(&mut from)).await;
+        assert!(more.is_err(), "it takes in what it has no room for");
+        // They move on in their order, and make room.
+        assert_eq!(taken.recv().await, Some(event(1).1));
+        assert!(ahead.next(&mut from).await.is_some());
+        ahead.push(event(5).1);
+        drop(given);
+        let (last, ()) = tokio::join!(ahead.next(&mut from), async {
+            assert_eq!(taken.recv().await, Some(event(2).1));
+        });
+        assert!(last.is_none());
+        let rest = async {
+            let mut rest = Vec::new();
+            while let Some(event) = taken.recv().await {
+                rest.push(event);
+            }
+            rest
+        };
+        let ((), rest) = tokio::join!(ahead.finish(), rest);
+        assert_eq!(rest, [event(3).1, event(4).1, event(5).1]);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_taken_in_for_a_loop_that_is_gone() {
+        let (_given, mut from) = mpsc::channel(8);
+        let (to, taken) = mpsc::channel(1);
+        let mut ahead = Ahead::new(to, 3);
+        drop(taken);
+        assert!(ahead.next(&mut from).await.is_none());
     }
 
     #[test]

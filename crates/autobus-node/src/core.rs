@@ -45,6 +45,7 @@ use autobus_shard::reader::{Reader, Step};
 use autobus_shard::replica::{self, Replica};
 use autobus_shard::sequencer::{self, IdReadiness, Limits, Sequencer, Token};
 
+use crate::asks::Asks;
 use crate::bundle::Bundle;
 use crate::compare::Compare;
 use crate::count::{About, Counted};
@@ -201,6 +202,10 @@ const ASK_COMMIT_AGAIN: Duration = Duration::from_millis(100);
 /// meantime. With disks that finish something all the time there would be no end
 /// to that, and nothing would be sent or answered until then.
 const FOLLOW_UPS: usize = 4;
+
+/// How long a turn may take over new views of the registry before it takes in no
+/// more. What others sent and what is due waits meanwhile.
+const LONG_TURN: Duration = Duration::from_millis(100);
 
 /// Marks the token of a publish that another node handed over. The host
 /// counts its own tokens up from one and never reaches it.
@@ -528,6 +533,8 @@ pub struct Core<S, R, C> {
     work: VecDeque<Work>,
     // What the registry is asked for once all of that is done.
     proposals: Bundle,
+    // What the other nodes are asked about epochs that end.
+    asks: Asks,
     // What other nodes are to be sent, in order.
     outbound: Vec<Outbound>,
     // Publishes handed to another node, by the name they were sent under.
@@ -581,6 +588,8 @@ pub struct Core<S, R, C> {
     // on, and whether more may be committed than the reads that wait know of.
     recovery_due: bool,
     reads_due: bool,
+    // How long this turn took over new views of the registry.
+    viewing: Duration,
     #[cfg(test)]
     pub(crate) recovered: u64,
     // Commands proposed for a caller, by their submission.
@@ -775,6 +784,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             process: None,
             work: VecDeque::new(),
             proposals: Bundle::default(),
+            asks: Asks::default(),
             outbound: Vec::new(),
             forwards: BTreeMap::new(),
             forward_seq: 0,
@@ -801,6 +811,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             fresh_next: Vec::new(),
             recovery_due: false,
             reads_due: false,
+            viewing: Duration::ZERO,
             #[cfg(test)]
             recovered: 0,
             proposed: BTreeMap::new(),
@@ -889,6 +900,21 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     #[cfg(test)]
     pub(crate) fn trace_into(&mut self, trace: Trace) {
         self.trace = Some(trace);
+    }
+
+    // Has this node ask every other one for one thing at a time, and propose
+    // one bundle at a time, so that much waits where little is going on.
+    #[cfg(test)]
+    pub(crate) fn narrow(&mut self) {
+        self.asks = Asks::with_most(1);
+        self.proposals = Bundle::with_at_once(1);
+    }
+
+    // How many requests about epochs that end wait here, and the most that
+    // are out at one node.
+    #[cfg(test)]
+    pub(crate) fn asked(&self) -> (usize, usize) {
+        self.asks.count()
     }
 
     // Writes what a sequencer just did into the trace, at the one place
@@ -1044,6 +1070,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     /// Moves everything the registry and the store have reported and runs
     /// what is due.
     pub fn poll(&mut self) {
+        self.viewing = Duration::ZERO;
         self.tick();
         self.watch_disks();
         self.id_pages_left = ID_SCAN_PAGES;
@@ -1063,6 +1090,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     /// It goes through the shards or the reads only if something arrived that
     /// may matter to any of them, and then once, however much that was.
     pub fn turn(&mut self) {
+        self.viewing = Duration::ZERO;
         self.tick();
         self.follow_up();
     }
@@ -1072,7 +1100,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     fn follow_up(&mut self) -> bool {
         let mut stored = self.settle();
         for _ in 0..FOLLOW_UPS {
-            if !self.is_behind() {
+            if !self.has_more() {
                 break;
             }
             if std::mem::take(&mut self.recovery_due) {
@@ -1090,6 +1118,15 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     /// [`turn`](Self::turn) or [`poll`](Self::poll), so that the host does not
     /// sleep on it.
     pub fn is_behind(&self) -> bool {
+        self.has_more() || (self.is_late() && !self.is_over())
+    }
+
+    // Whether what the registry has to say waits for the next turn.
+    fn is_late(&self) -> bool {
+        self.viewing >= LONG_TURN
+    }
+
+    fn has_more(&self) -> bool {
         !self.is_over() && (self.recovery_due || self.reads_due || !self.work.is_empty())
     }
 
@@ -1103,6 +1140,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         }
         let mut out = Vec::new();
         if let Some(process) = &mut self.process {
+            process.coordinator.set_open(self.proposals.open_since());
             process.coordinator.on_timeout(self.now, &mut out);
         }
         self.route_coordinator(out);
@@ -1211,6 +1249,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 grace,
                 self.failing,
                 self.catch_up_at,
+                self.asks.next_deadline(),
                 // The next proof of contact, and the end of the last: a
                 // host that reads readiness has to look again then. Once
                 // the last has run out there is nothing left to look at,
@@ -1458,6 +1497,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 if !placed || !speaks_for(sender, &reply) {
                     return;
                 }
+                self.asks.answered(sender.node, &reply);
                 // The replica numbers its own calls apart from everybody
                 // else's, and takes their answers itself.
                 if let Reply::Range(answer) = &reply
@@ -1635,6 +1675,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         // A publish taken over that link has nobody waiting any more. It
         // runs to its end here all the same.
         self.taken.retain(|_, (from, _)| from.link != origin.link);
+        self.asks.link_down(origin.peer.node);
         // What this node asked over that connection to close an epoch
         // is answered there or not at all, so not any more. The
         // coordinator asks again soon instead of waiting out the time it
@@ -1717,6 +1758,14 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     pub fn send_failed(&mut self, message: Outbound) {
         self.tick();
         let now = self.now;
+        if let Outbound::To {
+            to,
+            message: PeerMessage::Request(request),
+            ..
+        } = &message
+        {
+            self.asks.unsent(now, *to, request);
+        }
         match message {
             Outbound::To {
                 message: PeerMessage::Forward(Forward { id, .. }),
@@ -1781,6 +1830,20 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     pub fn take_outbound(&mut self) -> Vec<Outbound> {
         self.tick();
         let now = self.now;
+        loop {
+            let process = self.process.as_ref();
+            let wanted = |request: &Request| {
+                process.is_some_and(|process| process.coordinator.waits_for(request))
+            };
+            let Some((to, request, is_in_time)) = self.asks.next(now, wanted) else {
+                break;
+            };
+            if is_in_time {
+                self.ask(to, request);
+            } else if let Some(process) = &mut self.process {
+                process.coordinator.on_late(now, &request);
+            }
+        }
         let mut batch = std::mem::take(&mut self.outbound);
         let mut late = Vec::new();
         batch.retain_mut(|outbound| {
@@ -2366,7 +2429,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     // A refusal stays true and is delivered.
     fn abandon(&mut self) {
         self.work.clear();
-        self.proposals.take();
+        self.proposals.clear();
         self.id_scans.clear();
         self.id_scans_failed.clear();
         self.down = None;
@@ -2477,7 +2540,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     }
 
     // Runs until neither the registry, the store nor the machines have
-    // anything further to say, or the node is over.
+    // anything further to say, or the node is over. The registry has to wait for
+    // the next turn if its views take long, as they do with many shards. The
+    // next one is there by then, and there would be no end to it. Those that
+    // wait become one.
     // Whether the store had something to report is returned.
     fn settle(&mut self) -> bool {
         let mut stored = false;
@@ -2485,9 +2551,18 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             // The clocks are read after an event is in hand and before it
             // is acted on: whatever it commits or starts is dated no
             // earlier than it happened.
-            if let Some(event) = self.registry.poll() {
+            let news = if self.is_late() {
+                None
+            } else {
+                self.registry.poll()
+            };
+            if let Some(event) = news {
+                let is_view = matches!(event, RegistryEvent::Applied { .. });
                 self.tick();
                 self.on_registry(event);
+                if is_view {
+                    self.viewing += self.clock.now().saturating_since(self.now);
+                }
             } else if let Some(event) = self.store.poll() {
                 self.tick();
                 stored = true;
@@ -2495,8 +2570,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             } else if let Some(work) = self.work.pop_front() {
                 self.tick();
                 self.carry_out(work);
-            } else if let Some(commands) = self.proposals.take() {
-                self.registry.submit(commands);
+            } else if let Some((since, commands)) = self.proposals.next() {
+                let request = self.registry.submit(commands);
+                self.proposals.sent(request, since);
             } else {
                 break;
             }
@@ -2506,6 +2582,12 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     }
 
     fn on_registry(&mut self, event: RegistryEvent) {
+        if let RegistryEvent::Completed { request, .. }
+        | RegistryEvent::Refused { request, .. }
+        | RegistryEvent::Unknown { request, .. } = &event
+        {
+            self.proposals.ended(*request);
+        }
         match event {
             RegistryEvent::Applied { view, .. } => {
                 self.ticks.observe(self.now, &view);
@@ -3079,9 +3161,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let now = self.now;
         match work {
             Work::Propose(commands) => {
-                if let Some(full) = self.proposals.add(commands) {
-                    self.registry.submit(full);
-                }
+                self.proposals.add(self.now, commands);
             }
             Work::Request(request) => self.request(request),
             Work::ToSequencer(reply) => {
@@ -3186,7 +3266,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 Some(sequencer) => sequencer.on_stop(node, *stop, &mut out),
                 None => {
                     if let Some(reply) = self.absent(stop) {
-                        self.work.push_back(Work::ToCoordinator(reply));
+                        self.answer_itself(reply);
                     }
                 }
             }
@@ -3302,6 +3382,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 .is_some_and(|epoch| epoch.recovered.is_none())
         });
         let mut recovery = Vec::new();
+        process.coordinator.set_open(self.proposals.open_since());
         process
             .coordinator
             .on_view(now, Arc::clone(&view), &mut recovery);
@@ -3739,7 +3820,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     self.work.push_back(Work::Propose(vec![command]));
                 }
                 sequencer::Output::Reply { to, reply } if to == self.config.node => {
-                    self.work.push_back(Work::ToCoordinator(reply));
+                    self.answer_itself(reply);
                 }
                 // An answer for another node is sent where its request is
                 // handled, with the link at hand. None reaches here.
@@ -3752,19 +3833,36 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     fn route_coordinator(&mut self, out: Vec<coordinator::Output>) {
         for output in out {
             match output {
-                coordinator::Output::Send { to, request } if to == self.config.node => {
-                    self.work.push_back(Work::Request(request));
+                coordinator::Output::Send { to, request } => {
+                    if let Some(request) = self.asks.ask(self.now, to, request) {
+                        self.ask(to, request);
+                    }
                 }
-                coordinator::Output::Send { to, request } => self.outbound.push(Outbound::To {
-                    to,
-                    class: request.class(),
-                    message: PeerMessage::Request(request),
-                }),
                 coordinator::Output::Propose(commands) => {
                     self.work.push_back(Work::Propose(commands));
                 }
             }
         }
+    }
+
+    // What a node asks itself takes the same turns as what it asks others. Its
+    // store does all of it one by one, and theirs would wait behind.
+    fn ask(&mut self, to: NodeId, request: Request) {
+        if to == self.config.node {
+            self.work.push_back(Work::Request(request));
+        } else {
+            self.outbound.push(Outbound::To {
+                to,
+                class: request.class(),
+                message: PeerMessage::Request(request),
+            });
+        }
+    }
+
+    // Hands the coordinator what this node says to a request of its own.
+    fn answer_itself(&mut self, reply: Reply) {
+        self.asks.answered(self.config.node, &reply);
+        self.work.push_back(Work::ToCoordinator(reply));
     }
 
     fn route_holdings(&mut self, out: Vec<holdings::Output>) {
@@ -3795,10 +3893,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             }
             match output {
                 replica::Output::Reply { origin, reply } if origin.link == LOCAL_LINK => {
-                    self.work.push_back(match reply {
-                        Reply::Store { .. } => Work::ToSequencer(reply),
-                        other => Work::ToCoordinator(other),
-                    });
+                    match reply {
+                        Reply::Store { .. } => self.work.push_back(Work::ToSequencer(reply)),
+                        other => self.answer_itself(other),
+                    }
                 }
                 replica::Output::Reply { origin, reply } => self.outbound.push(Outbound::Reply {
                     origin,
@@ -3847,6 +3945,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         self.store.advance(now, self.view.time_ms);
         if let Some(process) = &mut self.process {
             let mut recovery = Vec::new();
+            process.coordinator.set_open(self.proposals.open_since());
             process.coordinator.on_timeout(now, &mut recovery);
             let mut copies = Vec::new();
             process.replica.on_timeout(now, &mut copies);

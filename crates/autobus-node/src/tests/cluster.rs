@@ -275,6 +275,12 @@ struct Cluster {
     // reaches none is not served, and the voters take one down that they
     // have not heard from for the time the cluster sets.
     strict: bool,
+    // Every node asks for one thing at a time.
+    narrow: bool,
+    // In how many rounds something waited for that.
+    held_back: u64,
+    // And how many requests were out at one node at most.
+    most_out: usize,
     // How often the voters took a node down.
     taken_down: u64,
     // Since when a voter has not reached a node, by voter and node.
@@ -453,6 +459,9 @@ impl Cluster {
             clock,
             trace,
             strict: false,
+            narrow: false,
+            held_back: 0,
+            most_out: 0,
             taken_down: 0,
             silent: BTreeMap::new(),
             held: BTreeMap::new(),
@@ -536,8 +545,19 @@ impl Cluster {
         };
         let mut core = Core::new(config, store, voice, self.clock.clone());
         core.trace_into(Arc::clone(&self.trace));
+        if self.narrow {
+            core.narrow();
+        }
         member.core = Some(core);
         self.settle();
+    }
+
+    // From now on every node asks for one thing at a time.
+    fn narrow(&mut self) {
+        self.narrow = true;
+        for node in self.running_nodes() {
+            self.core(node).narrow();
+        }
     }
 
     fn view(&self) -> Arc<RegistryView> {
@@ -790,6 +810,9 @@ impl Cluster {
                 moved = true;
                 self.carry(node, outbound);
             }
+            let (waiting, out) = self.core(node).asked();
+            self.held_back += u64::from(waiting > 0);
+            self.most_out = self.most_out.max(out);
         }
         self.sample_commits();
         moved || self.view().applied != before
@@ -3171,6 +3194,7 @@ struct Covered {
     removed: u64,
     // Files that were deleted since all in them was trimmed.
     files_gone: u64,
+    held_back: u64,
     // Counts that ended while all this went on and said that they have
     // everything.
     whole_counts: u64,
@@ -3570,6 +3594,9 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
         false => Cluster::with(count, Settings::default()),
     };
     cluster.strict = strict;
+    if seed.is_multiple_of(3) {
+        cluster.narrow();
+    }
     let mut seen: BTreeMap<u64, Seen> = BTreeMap::new();
     let mut sent: BTreeMap<u64, Sent> = BTreeMap::new();
     let mut ids = 0;
@@ -3939,6 +3966,7 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     covered.behind = cluster.behind;
     covered.trimmed = covered.acked - left.len() as u64;
     covered.files_gone = cluster.files_gone;
+    covered.held_back = cluster.held_back;
     if trims {
         check_files(seed, &cluster, history.last);
     }
@@ -5783,7 +5811,8 @@ fn random_schedules_with_an_old_disk_and_power_cuts_lose_nothing_in_silence() {
         old_disk: true,
         ..Setting::default()
     };
-    random_schedules(3, 20, setting);
+    // Few of these come to a copy.
+    random_schedules(3, 60, setting);
     random_schedules(4, 10, setting);
 }
 
@@ -5840,6 +5869,7 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
         total.orders += covered.orders;
         total.removed += covered.removed;
         total.files_gone += covered.files_gone;
+        total.held_back += covered.held_back;
         for (total, covered) in total.by_time.iter_mut().zip(covered.by_time) {
             *total += covered;
         }
@@ -5886,6 +5916,44 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
     assert!(!removes || total.removed >= runs / 20, "{total:?}");
     assert!(!setting.apart || total.apart >= runs / 4, "{total:?}");
     assert!(total.whole_counts >= 5 * runs, "{total:?}");
+    // One of three has room for a single request.
+    assert!(runs < 3 || total.held_back >= 1, "{total:?}");
+}
+
+#[test]
+fn a_whole_cluster_comes_back_where_each_node_answers_one_question_at_a_time() {
+    let settings = Settings {
+        trickle_rebalance_rate: 0,
+        ..Settings::default()
+    };
+    let mut cluster = Cluster::with_shards(4, settings, 24);
+    cluster.narrow();
+    let epochs = |cluster: &Cluster| -> Vec<EpochKey> {
+        let view = cluster.view();
+        let current = view.shards.iter().filter_map(|shard| shard.current);
+        current.collect()
+    };
+    let before = epochs(&cluster);
+    for node in 1..=4 {
+        cluster.crash(node);
+    }
+    cluster.held_back = 0;
+    for node in 1..=4 {
+        cluster.start(node);
+    }
+    for _ in 0..200 {
+        cluster.pass(100);
+    }
+    assert_eq!(cluster.most_out, 1);
+    assert!(cluster.held_back >= 5, "{}", cluster.held_back);
+    // Every shard goes on in a new epoch, and nothing is left of the one
+    // before that somebody still has to find out.
+    let after = epochs(&cluster);
+    assert_eq!(after.len(), 24);
+    assert!(before.iter().all(|key| !after.contains(key)));
+    let view = cluster.view();
+    let left = view.shards.iter().flat_map(|shard| shard.unresolved());
+    assert_eq!(left.count(), 0);
 }
 
 // Names the seed of a schedule that panics, so that it can be run alone.

@@ -725,6 +725,12 @@ pub trait Links: Send {
     /// Hands a message between registry handles to this node's registry.
     fn registry(&self, origin: Origin, message: RegistryMessage);
 
+    /// The loop begins a round at `now`. While it does that often enough the
+    /// links may hand such messages to the registry themselves.
+    fn turns(&self, now: MonoTime) {
+        let _ = now;
+    }
+
     /// Asks who answers at a node's address under that node's key, on a
     /// connection of its own. Returns whether the question was taken. The
     /// answer to one that was comes as [`LinkEvent::Probed`] on the
@@ -916,6 +922,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 self.core.stop();
             }
             let began = self.clock.now();
+            self.links.turns(began);
             let looks = began >= look_at;
             if looks {
                 self.core.poll();
