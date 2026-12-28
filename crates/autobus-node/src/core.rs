@@ -923,6 +923,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         assert_eq!(known, here.map(|call| call.id).collect());
     }
 
+    // How many requests wait here for their turn, and not for a node that
+    // answers nothing.
+    #[cfg(test)]
+    pub(crate) fn in_turn(&self) -> usize {
+        self.asks.in_turn().count()
+    }
+
     // How many requests about epochs that end wait here, and the most that
     // are out at one node.
     #[cfg(test)]

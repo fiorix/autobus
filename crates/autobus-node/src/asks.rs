@@ -125,13 +125,18 @@ impl Asked {
         self.out.values().any(|left| !left.is_over(now))
     }
 
-    fn leaves(&mut self, now: MonoTime, ask: Ask) {
-        // It was asked nothing for a while, so that its silence until now says
-        // nothing. One whose link is gone is asked again and again.
-        let last = self.last.replace(now);
+    // Something is asked, and nothing waits. If that is the first for a while,
+    // the silence of the node until now says nothing. One whose link is gone is
+    // asked again and again.
+    fn wakes(&mut self, now: MonoTime) {
+        let last = self.last;
         if last.is_some_and(|last| now.saturating_since(last) >= OUT * 2) {
             (self.owes, self.is_told) = (None, false);
         }
+    }
+
+    fn leaves(&mut self, now: MonoTime, ask: Ask) {
+        self.last = Some(now);
         self.out.insert(
             ask,
             Left {
@@ -186,6 +191,7 @@ impl Asks {
             asked.out.remove(&ask);
         }
         if asked.waiting.is_empty() && asked.has_room(now, self.most) {
+            asked.wakes(now);
             asked.leaves(now, ask);
             return Some(request);
         }
@@ -670,6 +676,15 @@ mod tests {
         assert!(asks.is_deaf(at(5_000), FIRST));
         asks.answered(at(5_001), FIRST, &answered(&call(1)));
         assert!(!asks.is_deaf(at(5_001), FIRST));
+        // Nobody looked for a long time, and more than one waits.
+        let mut asks = full(at(0));
+        for id in [1, 2] {
+            assert_eq!(asks.ask(at(1), FIRST, call(id)), None);
+        }
+        assert_eq!(asks.unheard(at(60_000)).len(), 2);
+        assert_eq!(asks.next(at(60_000), |_| true), Some((FIRST, call(1))));
+        assert!(asks.is_deaf(at(60_000), FIRST));
+        assert_eq!(asks.in_turn().count(), 0);
     }
 
     #[test]

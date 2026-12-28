@@ -1815,8 +1815,8 @@ impl Coordinator {
             // is one that is blocked or removed, whose word does not count.
             // One that reported its own shutdown is: it answers while it
             // stops. The wait runs from the first answer that came to this
-            // node. It takes place once, but until there is an answer nothing
-            // is over with it.
+            // node. It takes place once, but nothing is over with it before
+            // there is an end to propose or the time has passed.
             let silent = epoch.replicas.iter().any(|member| {
                 let known = self.view.nodes.get(&member.node);
                 known.is_some_and(|node| !node.state.is_member() || (!node.up && !node.stopped))
@@ -1826,7 +1826,7 @@ impl Coordinator {
             if !any_dirty && !all_answered && !silent && !recovery.waited && !is_late {
                 return;
             }
-            recovery.waited = !answers.is_empty();
+            recovery.waited |= end.is_some() || is_late;
             if end.is_some() {
                 // A clean tail can supply the end. So do R dirty ones: the
                 // longest verified prefix, with the rest declared lost.
@@ -3194,6 +3194,29 @@ mod tests {
         coordinator.on_timeout(at(510), &mut out);
         assert!(
             matches!(&proposals(&out)[..], [it] if matches!(it[..], [Command::Decided { .. }])),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn a_member_that_was_down_when_there_was_only_a_fence_is_waited_for() {
+        let seen = |applied, up| {
+            let view = handoff(3, Phase::Closing, applied, |_| {});
+            with_nodes(view, &[(3, node_view(up, 7))])
+        };
+        let mut coordinator = Coordinator::new(me(), seen(22, false));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), seen(22, false), &mut out);
+        coordinator.on_reply(at(10), Reply::Fenced(answer(1, true, 100).fence), &mut out);
+        coordinator.on_view(at(15), seen(23, true), &mut out);
+        out.clear();
+        for node in 1..=2 {
+            coordinator.on_reply(at(20), Reply::Sealed(answer(node, true, 100)), &mut out);
+        }
+        assert_eq!(proposals(&out), [[]; 0]);
+        coordinator.on_reply(at(30), Reply::Sealed(answer(3, true, 100)), &mut out);
+        assert!(
+            matches!(&proposals(&out)[..], [it] if matches!(it[..], [Command::SealClean { .. }])),
             "{out:?}"
         );
     }

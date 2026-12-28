@@ -6017,6 +6017,7 @@ fn what_waits_for_a_node_that_answers_no_call_is_not_taken_for_waiting_here() {
     }
     let waiting = |cluster: &mut Cluster, node| cluster.core(node).asked().0;
     assert!((1..=4).any(|node| waiting(&mut cluster, node) > 0));
+    assert!((1..=4).all(|node| cluster.core(node).in_turn() == 0));
     assert!(unresolved(&cluster) > 0);
     cluster.lost.clear();
     cluster.pass_until(100, 30_000, "all recovered", |it| unresolved(it) == 0);
