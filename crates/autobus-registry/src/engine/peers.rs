@@ -179,7 +179,7 @@ impl<F: Files> Engine<F> {
     }
 
     /// Lets a boot go on after the process that it replaces was looked for.
-    pub(super) fn release(&mut self, name: &Name) {
+    fn release(&mut self, name: &Name) {
         if let Some(payload) = self.carried.release(self.now, name) {
             self.submitted
                 .push(Submission::carried(name.0, name.1, payload));

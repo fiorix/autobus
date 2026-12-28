@@ -219,8 +219,8 @@ struct Open {
 
 impl Open {
     /// When its fate counts as unknown, if `patience` is how long another
-    /// node may be silent. The voter that a boot goes through may wait as
-    /// long for the process that it replaces.
+    /// node may be silent. The voter that a boot goes through first looks for
+    /// the process that it replaces.
     fn until(&self, patience: Duration) -> MonoTime {
         self.since + patience * if self.boots { 2 } else { 1 }
     }
@@ -885,9 +885,6 @@ impl<F: Files> Engine<F> {
         self.observe();
         self.read_letters(events)?;
         self.compare_digests(events)?;
-        for name in self.carried.overdue(self.now, self.patience()) {
-            self.release(&name);
-        }
         self.look_after_others(events);
         self.propose(events);
         self.drive_change();
@@ -986,7 +983,12 @@ impl<F: Files> Engine<F> {
             }
             waits
         });
-        self.carried.expire(now, patience);
+        // The host found no time to look for the process that such a boot
+        // replaces. That is no reason to take it for dead: another voter may
+        // reach it.
+        for (origin, id) in self.carried.expire(now, patience) {
+            self.answer(origin, id, Err(RelayRefusal::Busy));
+        }
     }
 
     fn refusal(&self, request: RequestId, error: Error) -> RegistryEvent {

@@ -34,6 +34,11 @@
 //! dial that failed began, and once a round that a majority answered has left
 //! since the last one that is needed did.
 //!
+//! The host opens the connections and says of each what came of it, also when
+//! nobody answered. If it says nothing at all, it is busy itself, and that
+//! shows nothing of the other node. Such a dial neither works nor fails. It is
+//! made again.
+//!
 //! Every node has its place in the interval, which follows from its number
 //! and that of the voter. The first dial comes at the first such place. One
 //! that failed is repeated after a few seconds. What restarts can fail for a
@@ -52,6 +57,14 @@ use autobus_core::time::MonoTime;
 const RETRY: Duration = Duration::from_secs(1);
 /// The longest wait before a dial that failed is made again.
 const LONGEST_PAUSE: Duration = Duration::from_secs(3);
+/// How long the host may take to say who answers at the address of a node.
+///
+/// Its loop has to take the question and then the answer, and between the two
+/// it tries for three seconds. A loop counts as hanging once a round takes ten,
+/// and then nobody hears this node any more. So whatever the host has not said
+/// by now, it will not say while this voter matters to anybody. This is about
+/// the own node, so it does not follow from how long another may be silent.
+pub(crate) const HOST_WAIT: Duration = Duration::from_secs(25);
 
 /// The other nodes, by when they were dialed and what came of it. It does no
 /// IO: [`dial`](Self::dial) says whom to dial, and the answer comes back
@@ -61,8 +74,6 @@ pub(crate) struct Dials {
     interval: Duration,
     /// Since when that is the interval.
     since: MonoTime,
-    /// How long an answer may take.
-    timeout: Duration,
     me: NodeId,
     nodes: BTreeMap<NodeId, Dialed>,
     /// When the last dial began that somebody answered.
@@ -217,18 +228,18 @@ impl Dialed {
 
 impl Dials {
     /// Has this follow the state: `boots` are those of the other nodes that
-    /// run, for `me` to dial.
+    /// run, for `me` to dial once per `interval`.
     pub fn observe(
         &mut self,
         now: MonoTime,
         me: NodeId,
         boots: impl Iterator<Item = (NodeId, Slot)>,
-        (interval, timeout): (Duration, Duration),
+        interval: Duration,
     ) {
         if self.interval != interval {
             (self.interval, self.since) = (interval, now);
         }
-        (self.me, self.timeout) = (me, timeout);
+        self.me = me;
         let mut known = std::mem::take(&mut self.nodes);
         let nodes = boots.map(|(id, boot)| {
             let same = known.remove(&id).filter(|node| node.boot == boot);
@@ -321,15 +332,8 @@ impl Dials {
     }
 
     /// Begins every dial that is due. `ask` puts the question and names it.
-    /// One that nobody answered in time has failed.
+    /// One that the host said nothing of in time is made again.
     pub fn dial(&mut self, now: MonoTime, mut ask: impl FnMut(NodeId) -> u64) {
-        let timeout = self.timeout;
-        for node in self.nodes.values_mut() {
-            let is_late = node.last.is_some_and(|last| last + timeout <= now);
-            if node.open.is_some() && is_late {
-                node.fail();
-            }
-        }
         let nodes = self.nodes.iter();
         let due = nodes.filter(|(id, node)| self.next(**id, node) <= now);
         let due: Vec<NodeId> = due.map(|(id, _)| *id).collect();
@@ -352,7 +356,8 @@ impl Dials {
 
     /// Takes the answer to `question`: the process that answered, or `None`
     /// if nobody did. Another boot than the one looked for says nothing of
-    /// that one, but it was reached.
+    /// that one, but it was reached. An answer to a dial that was made again
+    /// since is not heard.
     pub fn answered(&mut self, question: u64, answer: Option<PeerId>) {
         let mut nodes = self.nodes.iter_mut();
         let asked = nodes.find(|(_, node)| node.open == Some(question));
@@ -371,7 +376,7 @@ impl Dials {
         }
     }
 
-    /// When the next dial is due, or an answer overdue.
+    /// When the next dial is due.
     pub fn deadline(&self) -> Option<MonoTime> {
         let nodes = self.nodes.iter().map(|(id, node)| self.next(*id, node));
         nodes.chain(self.proof().map(|(_, at)| at)).min()
@@ -380,7 +385,7 @@ impl Dials {
     fn next(&self, id: NodeId, node: &Dialed) -> MonoTime {
         let last = node.last.unwrap_or(node.since);
         if node.open.is_some() {
-            return last + self.timeout;
+            return last + HOST_WAIT;
         }
         if let Some(since) = node.suspected.filter(|_| !node.is_reached()) {
             return if node.last < Some(since) {

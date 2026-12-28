@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::consensus::Checkpoint;
+use crate::dials::HOST_WAIT;
 use crate::relay::{Carried, Errands, Known, Verdict};
 use crate::transfer::{Offer, PullError, Snapshot, SnapshotPull, Wanted};
 
@@ -413,7 +414,7 @@ fn a_voter_carries_only_so_many_and_each_for_its_sender() {
 }
 
 #[test]
-fn a_boot_that_was_held_gets_as_long_again() {
+fn a_boot_waits_for_the_host_and_then_for_consensus() {
     let origin = Origin {
         peer: PeerId {
             node: NodeId(2),
@@ -428,20 +429,28 @@ fn a_boot_that_was_held_gets_as_long_again() {
     let patience = Duration::from_secs(5);
     let mut carried = Carried::default();
     carried.hold(at(0), origin, id, payload.clone(), (7, Slot(3)));
-    assert_eq!(carried.deadline(patience), Some(at(5)));
-    assert_eq!(carried.overdue(at(4), patience), []);
-    assert_eq!(carried.overdue(at(4), Duration::from_secs(4)), [own]);
-    // Whoever holds it has to let it go on before it can be forgotten.
-    carried.expire(at(6), patience);
-    assert_eq!(carried.release(at(6), &own), Some(payload.clone()));
-    assert_eq!(carried.release(at(6), &own), None);
-    assert_eq!(carried.overdue(at(20), patience), []);
-    assert_eq!(carried.deadline(patience), Some(at(11)));
-    carried.expire(at(10), patience);
+    // How long another node may be silent says nothing of the own host.
+    let end = at(0) + HOST_WAIT;
+    for patience in [1, 5, 600].map(Duration::from_secs) {
+        assert_eq!(carried.deadline(patience), Some(end));
+        assert_eq!(carried.expire(at(23), patience), []);
+    }
+    assert_eq!(carried.release(at(23), &own), Some(payload.clone()));
+    assert_eq!(carried.release(at(23), &own), None);
+    assert_eq!(carried.deadline(patience), Some(at(28)));
+    assert_eq!(carried.expire(at(27), patience), []);
     let known = carried.look_up(origin, &id, &payload);
     assert_eq!(known, Known::Pending);
-    carried.expire(at(11), patience);
+    // Nobody is told of one that may be decided still.
+    assert_eq!(carried.expire(at(28), patience), []);
     assert_eq!(carried.look_up(origin, &id, &payload), Known::No);
+
+    // One that was not proposed is given back.
+    carried.hold(at(0), origin, id, payload.clone(), (8, Slot(3)));
+    assert_eq!(carried.expire(end, patience), [(origin, id)]);
+    assert_eq!(carried.held(8), None);
+    assert_eq!(carried.release(end, &own), None);
+    assert_eq!(carried.deadline(patience), None);
 }
 
 #[test]

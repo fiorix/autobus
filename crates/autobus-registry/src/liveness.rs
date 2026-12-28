@@ -308,8 +308,7 @@ impl Liveness {
             .collect();
         let boots = self.watched.iter().map(|(id, watched)| (*id, watched.boot));
         let interval = Duration::from_millis(settings.fresh_dial_interval_ms);
-        let times = (interval, self.timeout);
-        self.dials.observe(now, me.node, boots, times);
+        self.dials.observe(now, me.node, boots, interval);
     }
 
     /// No answer that counts from now on takes longer than `timeout`, so

@@ -19,6 +19,7 @@ use super::moves::set_config;
 use super::network::{Sent, direct, engines, link_from};
 use super::*;
 use crate::Weather;
+use crate::dials::HOST_WAIT;
 use crate::engine::{Engine, Seat};
 use crate::testing::disk::{Memory, aftermaths};
 use crate::testing::network::Group;
@@ -369,14 +370,67 @@ fn a_boot_is_refused_while_the_process_it_replaces_still_answers() {
 fn a_boot_goes_on_when_nobody_can_say_whether_the_old_process_runs() {
     let mut network = cluster(3, 1, 4, 4);
     network.boot_all();
-    network.mute = true;
     for node in [NodeId(3), OTHER] {
+        let first = network.view(node).nodes[&node].boot;
         network.crash(node);
         network.restart(node).expect("opens");
+        // It may well run where no voter reaches it.
+        network.twins.insert(node);
+        network.refused.extend((1..=4).map(|by| (NodeId(by), node)));
+        network.catch_up(node);
         let asked = network.now();
-        network.boot(node, 9);
+        let boot = network.boot(node, 9);
         let took = network.now().saturating_since(asked);
-        assert!(took >= 5 * SECOND && took < 7 * SECOND, "{node}: {took:?}");
+        assert!(
+            Some(boot.boot_slot) > first && took < SECOND,
+            "{node}: {took:?}"
+        );
+    }
+    assert_eq!(network.probes, 2);
+}
+
+/// The hosts of the voters have no time to look for the process that a boot
+/// replaces, and it still runs.
+#[test]
+fn a_boot_waits_as_long_as_no_voter_can_look_for_the_old_process() {
+    let (mut network, first) = cluster_to_boot_again(3);
+    network.twins.insert(OTHER);
+    network.mute = true;
+    let command = network.boot_command(OTHER, 9);
+    let asked = network.now();
+    let request = network.send(OTHER, command.clone());
+    let answer = network.answer(OTHER, request);
+    assert!(
+        matches!(answer, Some(RegistryEvent::Unknown { .. })),
+        "{answer:?}"
+    );
+    assert_eq!(network.now().saturating_since(asked), 10 * SECOND);
+    network.pass(3 * LONG);
+    network.catch_up(OTHER);
+    assert_eq!(network.view(OTHER).nodes[&OTHER].boot, first);
+
+    // Once they have time again it is found.
+    network.mute = false;
+    let request = network.send(OTHER, command);
+    let answer = network.answer(OTHER, request);
+    assert!(is_running(answer.as_ref()), "{answer:?}");
+}
+
+/// The new process gives every request up after ten seconds. The first one is
+/// decided all the same, and the one that it makes after that returns what the
+/// first one did.
+#[test]
+fn a_boot_gets_through_although_the_hosts_take_longer_than_its_process_waits() {
+    for seconds in [12, 17, 23] {
+        let (mut network, first) = cluster_to_boot_again(3);
+        network.slow = seconds * SECOND;
+        let asked = network.now();
+        let boot = network.boot(OTHER, 9);
+        let took = network.now().saturating_since(asked);
+        assert!(Some(boot.boot_slot) > first);
+        let limit = network.slow + 11 * SECOND;
+        assert!(took >= network.slow && took < limit, "{took:?}");
+        assert_eq!(network.view(OTHER).nodes[&OTHER].boot, Some(boot.boot_slot));
     }
 }
 
@@ -446,33 +500,6 @@ fn what_waits_already_goes_by_the_timeout_as_it_is_now() {
             assert_eq!(network.now().saturating_since(asked), expected);
         }
     }
-}
-
-#[test]
-fn a_boot_waits_no_longer_for_an_answer_than_the_timeout_is_now() {
-    let mut network = cluster(3, 1, 4, 6);
-    network.boot_all();
-    network.mute = true;
-    network.crash(OTHER);
-    network.restart(OTHER).expect("opens");
-    network.catch_up(OTHER);
-    let command = network.boot_command(OTHER, 9);
-    let asked = network.now();
-    let request = network.send(OTHER, command);
-    network.pass(SECOND / 2);
-    set_timeout(&mut network, 1_500);
-    let answer = network.answer(OTHER, request);
-    assert!(
-        matches!(answer, Some(RegistryEvent::Completed { .. })),
-        "{answer:?}"
-    );
-    let took = network.now().saturating_since(asked);
-    // Messages take a few milliseconds, and nothing else may.
-    let expected = 3 * SECOND / 2;
-    assert!(
-        took >= expected && took < expected + SECOND / 50,
-        "{took:?}"
-    );
 }
 
 /// A cluster in which a new process of [`OTHER`] is about to replace the one
@@ -937,6 +964,51 @@ fn a_refused_boot_stays_refused_when_a_copy_comes_later() {
         Some(slot),
         "a copy of an old one"
     );
+}
+
+/// Its host is slow, and what it has not said shows nothing of another node.
+#[test]
+fn a_voter_gives_a_boot_back_if_its_host_never_says_who_answers() {
+    let asks = PeerId {
+        node: NodeId(2),
+        boot: None,
+    };
+    let from = |message: &RegistryMessage| Origin {
+        peer: asks,
+        ..link_from(NodeId(2), message)
+    };
+    let mut desk = Desk::new();
+    let (second, _) = boot_second(&mut desk);
+    let applied = desk.voter.registry().applied();
+    let start = desk.voter.now();
+    let boot = next_boot(1, 7, second.boot_slot);
+    let (events, _) = told(&mut desk, start, from(&boot), boot.clone());
+    let probe = probe_in(&events).expect("somebody may still run");
+    let end = start + HOST_WAIT;
+    assert!(desk.voter.deadline().is_some_and(|at| at <= end));
+    for quarters in 1..100 {
+        let now = start + quarters * SECOND / 4;
+        desk.voter.run(now, &mut Vec::new()).expect("goes on");
+        assert_eq!(results(&desk.sent.take(NodeId(2))), [], "at {now:?}");
+    }
+    desk.voter.run(end, &mut Vec::new()).expect("goes on");
+    let busy = Err(RelayRefusal::Busy);
+    assert_eq!(results(&desk.sent.take(NodeId(2))), [busy]);
+    // Now it is too late to let it through.
+    desk.voter.probed(end, probe, None);
+    desk.voter.run(end, &mut Vec::new()).expect("goes on");
+    assert_eq!(desk.voter.registry().applied(), applied);
+
+    // Whoever asks again gets in, although the answer waits for two rounds of
+    // ten seconds and the host tried for three.
+    let (events, answers) = told(&mut desk, end, from(&boot), boot);
+    assert_eq!(results(&answers), []);
+    let probe = probe_in(&events).expect("it asks again");
+    let late = end + 23 * SECOND;
+    desk.voter.probed(late, probe, None);
+    desk.voter.run(late, &mut Vec::new()).expect("goes on");
+    let slot = desk.voter.registry().applied().expect("a slot");
+    assert_eq!(results(&desk.sent.take(NodeId(2))), [Ok(slot)]);
 }
 
 #[test]
