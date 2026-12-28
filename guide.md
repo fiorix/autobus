@@ -226,7 +226,7 @@ autobus node promote 2 3
 autobus info
 ```
 
-`voter_nodes` has to say `1,2,3` in the end. Go from one voter to three in one step as here, since two voters are worse than one: if either is down, nothing works. From three on, change one at a time: for five voters, promote node 4, wait until `voter_nodes` in `autobus info` names it and `voter_change` is gone, and then promote node 5. `node promote` takes exactly two nodes if there is one voter, and exactly one node otherwise. Anything else is refused with `registry rejected command as invalid`, and so is a node that votes already.
+`voter_nodes` has to say `1,2,3` in the end. Go from one voter to three in one step as here, since two voters are worse than one: if either is down, nothing works. From three on, change one at a time: for five voters, promote node 4, wait until `voter_nodes` in `autobus info` names it and `voter_change` is gone, and then promote node 5. `node promote` takes exactly two nodes if there is one voter, and exactly one node otherwise. Anything else is refused, and so is a node that votes already.
 
 ### 7. Check
 
@@ -577,6 +577,7 @@ A node writes to stderr, so with systemd it is in `journalctl -u autobus`. These
 | `not ready: clients are turned away` | the node has lost contact with most voters, was blocked, or is stopping |
 | `node 3 counts as down: ...` | with the nodes that say so, and why |
 | `new connections to node 3 fail: ...` | often a certificate or the proxy |
+| `records of ... are damaged or gone on this node ...` | see [below](#damaged-records) |
 | `the disk with the records is full ...` | see [below](#a-disk-is-full) |
 | `storage write failed: ...` or `storage writer stopped: ...` | the disk refused a write, and the node ends, unless it was only copying a record to repair it. See [below](#a-node-is-down) |
 | `run failed: the disk with ... answered nothing for a minute ...` | the disk hangs. Look at it before you start the node again |
@@ -648,7 +649,7 @@ The node runs, but `autobus node list` shows it as down, with `fresh_dial` under
 
 ### Damaged records
 
-Nodes read all their files when they start, each file again a day after it was written, and then once a week. What is damaged they copy from another node that has it. `autobus_store_damaged_blocks_total` counts it. Do not rely on the log, which does not name every find. There is nothing to do if `lacking_epochs` in `autobus node info` goes back to 0. A disk that does it again should be replaced.
+Nodes read all their files when they start, each file again a day after it was written, and then once a week. What is damaged they copy from another node that has it. The log says `records of epoch 2 of shard 17 are damaged or gone on this node`, and `this node lacks no records any more` once all is copied, each at most once a minute. There is nothing to do then, and `lacking_epochs` in `autobus node info` is 0 again. `autobus_store_damaged_blocks_total` counts what was found. A disk that does it again should be replaced.
 
 If it does not go back within an hour, restart the node: what a shard is still writing to is repaired only after that. There is no hurry as long as the other nodes have the record, and with three nodes nobody can publish while it starts, so choose the time. If it is still not 0 then, the nodes that have the record are down, or none has it any more, which with one copy is always so. `autobus shard info` shows it under `lacking`. Reads of the queue stop in front of it, with exit code 3, until it has expired.
 
@@ -660,14 +661,14 @@ To check a node that does not run, reading everything and changing nothing:
 sudo -u autobus autobus local inspect --data /var/lib/autobus/data --verify-crc
 ```
 
-All is well if there is a `-` behind `unknown_files`, `missing_files` and every `damaged=`, and no line begins with `missing_copies`. Numbers behind `damaged=` can also be damage that was repaired since: then a line `found_copy` names the same epoch, with these numbers in its range.
+If records are damaged or gone, the command says so and ends with 1. They are behind `unknown_files`, `missing_files` and `damaged=`, and in lines that begin with `missing_copies`. Numbers behind `damaged=` can also be damage that was repaired since: then a line `found_copy` names the same epoch, with these numbers in its range.
 
 ### A read stops
 
-- `autobus read` says `read unavailable` and exits with 3: all nodes that have the next record are down, or it is damaged on all of them. `autobus shard list --stalled` does not show that. Bring one of the nodes back. If the record is damaged, see [damaged records](#damaged-records). If the nodes are destroyed, see [records are lost for good](#records-are-lost-for-good).
+- `autobus read` says `read unavailable: no node gave ... of shard 17` and exits with 3: all nodes that have this record are down, or it is damaged on all of them. It can be a record of another queue of the shard. `autobus shard list --stalled` does not show that. Bring one of the nodes back. If the record is damaged, see [damaged records](#damaged-records). If the nodes are destroyed, see [records are lost for good](#records-are-lost-for-good).
 - It ends without an error, although more has been published: the shard may be waiting for a node, see the next section.
 
-A queue always belongs to the same shard. The answer to a publish tells which one, as `"stream":"shard-17-..."`: use `--json` with `autobus pub`. A test record that you publish for this stays in the queue like any other.
+A queue always belongs to the same shard. `autobus queue info orders` tells which one.
 
 ### A shard cannot go on
 
