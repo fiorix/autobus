@@ -563,7 +563,8 @@ impl Directories for Linux {
     fn detect_fs(path: &Path) -> io::Result<bool> {
         let dir = File::open(path).at("open directory", path)?;
         let stats = fstatfs(&dir).at("fstatfs", path)?;
-        match stats.f_type {
+        // It has a sign with glibc and none with musl.
+        match stats.f_type as libc::c_long {
             libc::EXT4_SUPER_MAGIC => {
                 let dev = dir.metadata().at("read device of", path)?.dev();
                 check_ext4(dev, Path::new("/sys/dev/block"), Path::new("/proc/fs/ext4"))
