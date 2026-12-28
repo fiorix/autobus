@@ -277,8 +277,8 @@ for n in 1 2 3; do
     code=0
     "$BIN" --server "$(url "$n")" read orders > "$DIR/read" 2> "$DIR/read.err" || code=$?
     expect "$code" 3 "read in front of a lost record at node $n ($(cat "$DIR/read.err"))"
-    grep -q "no node gave $at of shard [0-3]" "$DIR/read.err" \
-        || fail "node $n does not name the lost record $at: $(cat "$DIR/read.err")"
+    grep -q "no node gave $generation:$epoch:$offset of shard [0-3]" "$DIR/read.err" \
+        || fail "node $n does not name the lost record $offset: $(cat "$DIR/read.err")"
     says_so "$n" yes
     cmp -s "$DIR/read" "$DIR/before" \
         || fail "node $n serves something else: $(diff "$DIR/before" "$DIR/read" | head -5)"
