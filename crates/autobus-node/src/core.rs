@@ -309,7 +309,7 @@ pub enum Alert {
     /// `None`, enough again.
     DialsFew(Option<Reached>),
     /// Whether the disk is full, down to what the store leaves free. The
-    /// node admits no clients then.
+    /// node stores no new records then.
     DiskFull(bool),
 }
 
@@ -1003,8 +1003,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         self.config.node
     }
 
-    /// Whether the node admits clients: it is running and its store has
-    /// room.
+    /// Whether the node admits clients: it is running and in contact with
+    /// the cluster. A full disk is no reason against it. Reads still work
+    /// then, publishes to shards that have room elsewhere do too, and an
+    /// operator has to get in to make room.
     pub fn is_ready(&self) -> bool {
         // By the last reading of the clock, which every call of the host
         // refreshes: a look at readiness does not read it again.
@@ -1020,7 +1022,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         // Nobody takes a word from a node that is blocked, so it can serve
         // nobody. It hears of it at times before its contact has run out.
         let is_member = self.own_state().is_some_and(NodeState::is_member);
-        (self.status == Status::Running && !self.full && is_member)
+        (self.status == Status::Running && is_member)
             .then(|| self.fresh_until())
             .flatten()
     }
@@ -2210,9 +2212,18 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                         .get(&epoch.sequencer.node)
                         .is_some_and(|node| node.up)
             });
+        // A full disk stops a shard only if it cannot go elsewhere. If it can,
+        // the next publish is what makes it go, so nobody may wait for that.
+        let is_full = |node: NodeId| {
+            let known = self.view.nodes.get(&node);
+            known.is_some_and(|node| node.full) || (self.full && node == self.config.node)
+        };
+        let mut members = current.iter().flat_map(|epoch| &epoch.replicas);
+        let is_stuck = members.any(|member| is_full(member.node)) && !self.view.has_place();
         // A sequencer that has asked for its own replacement issues no more
         // positions, though its epoch is still the current one.
         let ready = self.is_ready()
+            && !is_stuck
             && (sequencer.is_some_and(Sequencer::is_active) || elsewhere)
             && shard.store_gate.is_some();
         // The sequencer knows more than the registry shows: it may still be

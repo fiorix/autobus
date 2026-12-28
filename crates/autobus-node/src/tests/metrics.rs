@@ -172,7 +172,7 @@ fn a_node_that_admits_nobody_says_why() {
         for news in [&[Alert::DiskFull(full)][..], &[]] {
             machine.store().inject = Some(StoreEvent::Capacity { full });
             machine.poll();
-            not_ready(&mut machine, if full { &["store_full"] } else { &[] });
+            not_ready(&mut machine, &[]);
             assert_eq!(machine.core().take_alerts(), news);
         }
     }
@@ -191,7 +191,7 @@ fn a_node_that_starts_on_a_full_disk_says_so() {
     machine.disk.set_full(true);
     machine.start();
     assert_eq!(machine.core().take_alerts(), [Alert::DiskFull(true)]);
-    not_ready(&mut machine, &["store_full"]);
+    not_ready(&mut machine, &[]);
 }
 
 #[test]

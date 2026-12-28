@@ -589,7 +589,7 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
         }
         Notice::Alert(Alert::DiskFull(true)) => eprintln!(
             "autobus: the disk with the records is full, down to the part that is always left \
-             free: this node takes no records and no clients until there is room again"
+             free: this node stores no new records until there is room again"
         ),
         Notice::Alert(Alert::DiskFull(false)) => {
             eprintln!("autobus: there is room on the disk with the records again");

@@ -265,7 +265,6 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 ("starting", self.status == Status::Booting),
                 ("stopping", is_over),
                 ("no_contact", !self.in_contact(self.now)),
-                ("store_full", self.full),
                 ("blocked", is_shut_out),
             ]
             .map(|(reason, holds)| (reason, u64::from(holds))),

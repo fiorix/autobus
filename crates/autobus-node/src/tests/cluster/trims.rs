@@ -559,3 +559,61 @@ fn a_reseat_leaves_what_is_left_of_the_room_while_other_shards_trim() {
         assert_eq!(acked, Ok((3, offset, false)));
     }
 }
+
+// Nodes that store nothing new still let everybody in: whoever reads, and
+// whoever can make room by keeping less.
+#[test]
+fn with_all_disks_full_records_are_read_and_an_operator_makes_room() {
+    let settings = Settings {
+        dedup_window_ms: 4_000,
+        ..Settings::default()
+    };
+    let mut cluster = Cluster::with(4, settings);
+    cluster.strict = true;
+    for offset in 1..=3 {
+        let acked = cluster.publish(1, "orders", None);
+        assert_eq!(acked, Ok((1, offset, false)));
+    }
+    let set_full = |cluster: &mut Cluster, nodes: &[u64], full| {
+        for node in nodes {
+            cluster.members[*node as usize - 1].disk.set_full(full);
+        }
+        cluster.pass(2_000);
+    };
+    let is_ready = |cluster: &mut Cluster, node| {
+        assert!(cluster.core(node).is_ready());
+        let info = cluster.core(node).publish_info(&queue("orders"));
+        let info = info.expect("info");
+        assert_eq!(info.ready, info.id_ready);
+        info.ready
+    };
+    set_full(&mut cluster, &[1, 2, 3, 4], true);
+    assert!(cluster.view().nodes.values().all(|node| node.full));
+    for node in 1..=4 {
+        assert!(!is_ready(&mut cluster, node));
+        let taken = cluster.publish(node, "orders", None);
+        assert_eq!(taken, Err(PublishError::CapacityExhausted));
+        assert_eq!(cluster.read(node, "orders"), ["1:1", "1:2", "1:3"]);
+    }
+
+    cluster.configure(SettingsChange {
+        retention_ms: Some(RETENTION),
+        ..SettingsChange::default()
+    });
+    cluster.trimmed_at("orders", cursor(1, 3));
+    assert!(cluster.view().nodes.values().all(|node| node.full));
+
+    // One without room passes on what it is given.
+    let sequencer = cluster.sequencer("orders").expect("an epoch");
+    let member = cluster.epochs("orders").pop().expect("an epoch").replicas;
+    let other = cluster
+        .nodes()
+        .find(|node| member.iter().all(|member| member.node.0 != *node))
+        .expect("a fourth node");
+    let mut roomy = cluster.nodes().collect::<Vec<_>>();
+    roomy.retain(|node| *node != other);
+    set_full(&mut cluster, &roomy, false);
+    assert_ne!(other, sequencer);
+    assert!(is_ready(&mut cluster, other));
+    assert_eq!(cluster.publish(other, "orders", None), Ok((1, 4, false)));
+}

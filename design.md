@@ -258,11 +258,11 @@ One HTTP/1.1 listener binds to loopback by default for proxied traffic, plus an 
 |---|---|---|---|
 | `--listen` (proxied) | `/_autobus/peer` | WebSocket, binary | peer handshake, join, replica rebind and cluster links |
 | `--listen` (proxied) | `/_autobus/health` | HTTP | return 200 whenever the daemon can serve peer traffic, including while draining or full |
-| `--listen` (proxied) | `/_autobus/ready` | HTTP | return 200 for fresh, booted, caught-up client ingress whose store is not full, also while the node drains or has all the client connections it takes, otherwise 503 |
+| `--listen` (proxied) | `/_autobus/ready` | HTTP | return 200 for fresh, booted, caught-up client ingress, also while the node drains, has a full disk or has all the client connections it takes, otherwise 503 |
 | `--listen` (proxied) | any path outside `/_autobus` | WebSocket, binary | NATS client protocol. All other paths below `/_autobus/` return 404 |
 | `--metrics-listen` (local only, off unless given) | `/metrics` | HTTP (`GET`, `HEAD`) | Prometheus metrics (write/flush latency, queue depths, memory pools, stalled recoveries, cold read shedding). Refuses an address that is not loopback. Answers four scrapes at once and further ones with 503. If the node itself does not answer within 2 s, the reply has the metrics of connections and links and `autobus_node_answers 0` |
 
-Keeping `/metrics` on a separate unproxied loopback address ensures a catch-all reverse proxy never exposes internal diagnostics publicly. Keeping `/_autobus/health` separate from client-only `/_autobus/ready` ensures a full or isolated node remains reachable by peers for `SEAL`, recovery and historical reads.
+Keeping `/metrics` on a separate unproxied loopback address ensures a catch-all reverse proxy never exposes internal diagnostics publicly. Keeping `/_autobus/health` separate from client-only `/_autobus/ready` ensures an isolated node remains reachable by peers for `SEAL`, recovery and historical reads.
 
 ### Client ingress during isolation
 
@@ -976,7 +976,7 @@ A single node can run with `--replication 1` and one voter. For a fault-tolerant
 | sequencer crashes while a predecessor is unrecovered | its write-cap usage is unknown | successor accepts no capped writes until that epoch's end is decided |
 | proxy reload | many links close together | reconnect with jitter, reseat if timeouts are exceeded |
 | read storm | cold reads slow down or receive `busy` | whoever was turned away asks another node or tries again. There is room as soon as a read ends |
-| disk reserve reached | node gets no new seats and admits no clients, admins included, and lets go of those it has. It goes on to serve other nodes | reseat, preserve data, re-enter only above `reserve_low + growth`. While no other nodes have room for all copies, the epoch stays: publishes are refused with exhausted capacity before they get a position, what already has one waits for room, and reads go on through nodes that have room |
+| disk reserve reached | node gets no new seats and stores no new records. It still admits clients, serves reads and commands, and hands publishes to the sequencers of other nodes | reseat, preserve data, re-enter only above `reserve_low + growth`. While no other nodes have room for all copies, the epoch stays: publishes are refused with exhausted capacity before they get a position, and what already has one waits for room. An operator makes room with a shorter retention, more space or more nodes |
 | write or sync of records fails, also with `ENOSPC` | node takes no further part, writes what it can for up to 5 s and ends its process with an error | reseat as after a crash. Look at the disk before the node is started again. Its open epochs come back dirty |
 | write or sync of `meta.journal` fails | node ends its process at once, since nobody can say what is on record | the same |
 | disk completes nothing for 60 s while something waits for it | node ends its process and names the disk | reseat as after a crash, start again once the disk works |
