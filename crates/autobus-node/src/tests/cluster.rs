@@ -985,7 +985,7 @@ impl Cluster {
     // Tells the oracle of a publish a client sends, however it then
     // reaches a node.
     fn sent(&mut self, token: u64, publish: &Publish) {
-        let shard = shard_of(&publish.queue, SHARDS);
+        let shard = shard_of(&publish.queue, self.view().cluster.shard_count);
         self.log.borrow_mut().oracle.invoke(token, shard, publish);
     }
 
@@ -5942,18 +5942,8 @@ fn a_whole_cluster_comes_back_where_each_node_answers_one_question_at_a_time() {
     for node in 1..=4 {
         cluster.start(node);
     }
-    let left = |cluster: &Cluster| {
-        let view = cluster.view();
-        let left = view.shards.iter().flat_map(|shard| shard.unresolved());
-        left.count()
-    };
     // No answer is missing, so that none is waited for until it counts as lost.
-    let mut took = 0;
-    while left(&cluster) > 0 {
-        cluster.pass(100);
-        took += 100;
-        assert!(took < 4_000, "{} are left", left(&cluster));
-    }
+    cluster.pass_until(100, 4_000, "all recovered", |it| unresolved(it) == 0);
     for _ in 0..200 {
         cluster.pass(100);
     }
@@ -5964,7 +5954,72 @@ fn a_whole_cluster_comes_back_where_each_node_answers_one_question_at_a_time() {
     let after = epochs(&cluster);
     assert_eq!(after.len(), 24);
     assert!(before.iter().all(|key| !after.contains(key)));
-    assert_eq!(left(&cluster), 0);
+    assert_eq!(unresolved(&cluster), 0);
+}
+
+// How many epochs ended or have to, and are not recovered.
+fn unresolved(cluster: &Cluster) -> usize {
+    let view = cluster.view();
+    let left = view.shards.iter().flat_map(|shard| shard.unresolved());
+    left.count()
+}
+
+// Four nodes that ask each other for one thing at a time and all start again,
+// while the requests in `lost` arrive nowhere.
+fn all_start_again_without(lost: &[&'static str]) -> Cluster {
+    let settings = Settings {
+        trickle_rebalance_rate: 0,
+        ..Settings::default()
+    };
+    let mut cluster = Cluster::with_shards(4, settings, 24);
+    // Something to check in most of the shards.
+    for at in 0..48 {
+        let acked = cluster.publish(1, &format!("queue-{at}"), None);
+        acked.expect("acknowledged");
+    }
+    // On all disks, or it would be gone.
+    cluster.pass(2_000);
+    cluster.narrow();
+    for node in 1..=4 {
+        cluster.crash(node);
+    }
+    cluster.lost.extend(lost);
+    cluster.held_back = 0;
+    for node in 1..=4 {
+        cluster.start(node);
+    }
+    cluster
+}
+
+/// The answers would have come on it, so that none is waited for any more.
+#[test]
+fn what_left_on_a_connection_that_is_gone_keeps_nothing_else_from_leaving() {
+    let mut cluster = all_start_again_without(&["Seal", "Stop", "Verify", "Repair"]);
+    cluster.pass(100);
+    assert!(cluster.held_back > 0);
+    assert!(unresolved(&cluster) > 0);
+    cluster.lost.clear();
+    let pairs = [(1, 2), (1, 3), (1, 4), (2, 3), (2, 4), (3, 4)];
+    for (a, b) in pairs {
+        cluster.cut(a, b);
+        cluster.heal(a, b);
+    }
+    cluster.pass_until(100, 4_000, "all recovered", |it| unresolved(it) == 0);
+}
+
+/// What waits for a node that answers nothing waits for its answer, and not for
+/// others that were asked first. Each round checks that the coordinator knows.
+#[test]
+fn what_waits_for_a_node_that_answers_no_call_is_not_taken_for_waiting_here() {
+    let mut cluster = all_start_again_without(&["Verify", "Repair"]);
+    for _ in 0..80 {
+        cluster.pass(100);
+    }
+    let waiting = |cluster: &mut Cluster, node| cluster.core(node).asked().0;
+    assert!((1..=4).any(|node| waiting(&mut cluster, node) > 0));
+    assert!(unresolved(&cluster) > 0);
+    cluster.lost.clear();
+    cluster.pass_until(100, 30_000, "all recovered", |it| unresolved(it) == 0);
 }
 
 // Names the seed of a schedule that panics, so that it can be run alone.

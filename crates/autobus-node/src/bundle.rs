@@ -58,11 +58,6 @@ impl Proposals {
         self.ending.add(now, commands);
     }
 
-    /// Whether there is a bundle that may go out.
-    pub(crate) fn has_next(&self) -> bool {
-        self.serving.has_next() || self.ending.has_next()
-    }
-
     /// Hands the next bundle to `submit`, if there is one that may go out.
     pub(crate) fn submit(&mut self, submit: impl FnOnce(Vec<Command>) -> RequestId) -> bool {
         for bundle in [&mut self.serving, &mut self.ending] {
@@ -141,10 +136,6 @@ impl Bundle {
         }
         self.commands.extend(commands);
         self.bytes += bytes;
-    }
-
-    fn has_next(&self) -> bool {
-        self.out.len() < self.at_once && !(self.full.is_empty() && self.commands.is_empty())
     }
 
     // The next bundle, with when the first command in it came up. It is not
@@ -275,14 +266,11 @@ mod tests {
                 request += 1;
                 RequestId(request)
             }) {}
-            assert!(!proposals.has_next());
             sent
         };
-        assert!(!proposals.has_next());
         proposals.add_ending(at(1), vec![told(1, 4_000)]);
         proposals.add_ending(at(2), vec![told(2, 4_000)]);
         proposals.add(at(3), vec![told(3, 0)]);
-        assert!(proposals.has_next());
         let both = [vec![told(3, 0)], vec![told(1, 4_000)]];
         assert_eq!(send(&mut proposals), both);
         assert_eq!(proposals.ending_since(), Some(at(1)));
@@ -293,13 +281,11 @@ mod tests {
         assert_eq!(send(&mut proposals), [[told(4, 0)]]);
         proposals.ended(RequestId(2));
         assert_eq!(proposals.ending_since(), Some(at(2)));
-        assert!(proposals.has_next());
         assert_eq!(send(&mut proposals), [[told(2, 4_000)]]);
         // Nothing is left of what a node had to say that is over.
         proposals.add(at(5), vec![told(5, 0)]);
         proposals.clear();
         assert_eq!(proposals.ending_since(), None);
-        assert!(!proposals.has_next());
         proposals.add_ending(at(6), vec![told(6, 0)]);
         assert_eq!(send(&mut proposals), [[told(6, 0)]]);
         assert_eq!(send(&mut proposals), [[]; 0]);

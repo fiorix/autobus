@@ -2753,14 +2753,43 @@ fn what_ends_an_epoch_is_proposed_once_however_long_the_answer_takes() {
     assert_eq!(machine.durable.borrow().log.len(), before + 1);
     machine.durable.borrow_mut().let_apply = None;
     machine.poll();
+    let ended = ended_since(&machine, before);
+    assert_eq!(ended.len(), SHARDS as usize);
+    assert!(ended.values().all(|times| *times == 1), "{ended:?}");
+}
+
+// How often each epoch ended by what the registry applied after the first
+// `before` commands.
+fn ended_since(machine: &Machine, before: usize) -> BTreeMap<EpochKey, u32> {
     let mut ended = BTreeMap::new();
     for (command, _) in &machine.durable.borrow().log[before..] {
         if let Command::Decided { key, .. } | Command::SealClean { key, .. } = command {
             *ended.entry(*key).or_insert(0) += 1;
         }
     }
-    assert_eq!(ended.len(), SHARDS as usize);
-    assert!(ended.values().all(|times| *times == 1), "{ended:?}");
+    ended
+}
+
+/// There will be no other answer to it, so nothing may wait for one.
+#[test]
+fn what_ends_an_epoch_is_proposed_again_after_the_registry_refused_it() {
+    let mut machine = Machine::init();
+    machine.publish(1, "orders", None).expect("acknowledged");
+    machine.flush();
+    let before = machine.durable.borrow().log.len();
+    machine.crash();
+    // The first thing after the process is let in.
+    machine.durable.borrow_mut().hold = true;
+    machine.start();
+    machine.durable.borrow_mut().answer_next = Some(Answer::Refuse(SubmitError::Busy));
+    machine.durable.borrow_mut().hold = false;
+    machine.poll();
+    assert!(machine.durable.borrow().answer_next.is_none());
+    assert_eq!(ended_since(&machine, before).len(), 0);
+    for _ in 0..5 {
+        machine.pass(1_000);
+    }
+    assert_eq!(ended_since(&machine, before).len(), SHARDS as usize);
 }
 
 #[test]

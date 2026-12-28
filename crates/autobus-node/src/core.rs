@@ -1140,7 +1140,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     }
 
     fn has_more(&self) -> bool {
-        let is_due = self.recovery_due || self.reads_due || self.proposals.has_next();
+        let is_due = self.recovery_due || self.reads_due;
         !self.is_over() && (is_due || !self.work.is_empty())
     }
 

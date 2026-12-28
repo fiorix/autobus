@@ -104,6 +104,8 @@ struct Asked {
     // those which wait are to be counted as asked.
     owes: Option<MonoTime>,
     is_told: bool,
+    // When something was let leave last, whether it then did or not.
+    last: Option<MonoTime>,
 }
 
 impl Asked {
@@ -125,8 +127,9 @@ impl Asked {
 
     fn leaves(&mut self, now: MonoTime, ask: Ask) {
         // It was asked nothing for a while, so that its silence until now says
-        // nothing.
-        if self.waiting.is_empty() && !self.is_awaited(now) {
+        // nothing. One whose link is gone is asked again and again.
+        let last = self.last.replace(now);
+        if last.is_some_and(|last| now.saturating_since(last) >= OUT * 2) {
             (self.owes, self.is_told) = (None, false);
         }
         self.out.insert(
@@ -648,6 +651,25 @@ mod tests {
             assert_eq!(asks.answered(at(50_001), FIRST, &answered(&call(3))), []);
         };
         assert_eq!(deaf_from(&another), Some(65_000));
+    }
+
+    #[test]
+    fn a_node_is_deaf_as_long_as_it_answers_nothing_whatever_leaves_for_it() {
+        // Its link is gone, and what is to leave comes back each time.
+        let mut asks = Asks::default();
+        for ms in (0..20_000).step_by(500) {
+            assert_eq!(asks.is_deaf(at(ms), FIRST), ms >= 5_000, "{ms}");
+            assert!(asks.ask(at(ms), FIRST, call(ms)).is_some());
+            asks.unsent(at(ms), FIRST, &call(ms));
+        }
+        // Nothing comes back, and the only one that waits leaves when those
+        // before it count as lost.
+        let mut asks = full(at(0));
+        assert_eq!(asks.ask(at(1), FIRST, call(1)), None);
+        assert_eq!(asks.next(at(5_000), |_| true), Some((FIRST, call(1))));
+        assert!(asks.is_deaf(at(5_000), FIRST));
+        asks.answered(at(5_001), FIRST, &answered(&call(1)));
+        assert!(!asks.is_deaf(at(5_001), FIRST));
     }
 
     #[test]
