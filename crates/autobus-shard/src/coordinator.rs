@@ -114,6 +114,31 @@ pub enum Output {
     Propose(Vec<Command>),
 }
 
+// That a holder which was asked has not said what its store has of a stretch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Silence {
+    since: MonoTime,
+    // Whether it was asked for a copy. Then it is since when it has not made
+    // it, whatever it says: one that fails each time is of no more use than one
+    // that hangs.
+    copy: bool,
+    // Since when the call that it is to answer waits at this node. That long it
+    // stands still.
+    held: Option<MonoTime>,
+}
+
+impl Silence {
+    fn time(&self, now: MonoTime) -> Duration {
+        self.held.unwrap_or(now).saturating_since(self.since)
+    }
+
+    fn goes_on(&mut self, now: MonoTime) {
+        if let Some(held) = self.held.take() {
+            self.since = self.since + now.saturating_since(held);
+        }
+    }
+}
+
 // A verification or a copy asked of one holder and not answered yet.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Asked {
@@ -122,9 +147,8 @@ struct Asked {
     source: Option<Incarnation>,
     // When it left, or was made.
     at: MonoTime,
-    // While it waits at this node, how long its holder had said nothing when it
-    // was made.
-    waits: Option<Duration>,
+    // Whether it still waits at this node.
+    waits: bool,
     // How long the holder was given.
     allowed: Duration,
     // The connection the call left on, once the transport has said. Its
@@ -232,11 +256,9 @@ struct Recovery {
     // tries another, so that one unreachable source does not stand in the
     // way of the others.
     last_source: BTreeMap<Held, NodeId>,
-    // Since when each holder that was asked has not said what its store
-    // has of a stretch that is still wanted, and whether it was asked for a
-    // copy. Then it is since when it has not made it, whatever it says: one
-    // that fails each time is of no more use than one that hangs.
-    silent: BTreeMap<Held, (MonoTime, bool)>,
+    // The holders that were asked and have said nothing of a stretch that is
+    // still wanted.
+    silent: BTreeMap<Held, Silence>,
     // When the next of them has said nothing for too long, or for twice as
     // long as that, and so on.
     stuck_at: Option<MonoTime>,
@@ -288,24 +310,26 @@ impl Recovery {
         let of = self.silent.iter().filter(|((node, stretch), _)| {
             node == holder && whole.iter().any(|part| overlaps(part, stretch))
         });
-        let since = of.map(|(_, (since, _))| *since).min()?;
-        Some(now.saturating_since(since)).filter(|time| *time >= STUCK)
+        let longest = of.map(|(_, silence)| silence.time(now)).max();
+        longest.filter(|time| *time >= STUCK)
     }
 
     // `call` was answered with what the store has: its stretch, or not all of
     // it. That can have been cut since, and the parts asked for anew.
     fn heard(&mut self, call: &RangeCall, held: bool) {
         let verifying = &self.verifying;
-        self.silent.retain(|(holder, of), (since, copy)| {
-            if *holder != call.to || !overlaps(of, &call.range) || (*copy && !held) {
+        self.silent.retain(|(holder, of), silence| {
+            if *holder != call.to || !overlaps(of, &call.range) || (silence.copy && !held) {
                 return true;
             }
             let later = verifying.get(&(*holder, *of));
             let later = later.filter(|asked| asked.call != *call);
-            // Nobody says nothing to what has not left yet.
-            let later = later.filter(|asked| asked.waits.is_none());
             if let Some(asked) = later {
-                (*since, *copy) = (asked.at, asked.source.is_some());
+                *silence = Silence {
+                    since: asked.at,
+                    copy: asked.source.is_some(),
+                    held: asked.waits.then_some(asked.at),
+                };
             }
             later.is_some()
         });
@@ -980,14 +1004,16 @@ impl Coordinator {
 
     /// `call` has to wait at this node until its holder has answered others.
     /// That says nothing about the holder, and is not held against it.
-    pub fn on_held(&mut self, call: &RangeCall) {
+    pub fn on_held(&mut self, now: MonoTime, call: &RangeCall) {
+        let held = (call.to, call.range);
         if let Some(recovery) = self.recoveries.get_mut(&call.key)
-            && let Some(asked) = recovery.verifying.get_mut(&(call.to, call.range))
+            && let Some(asked) = recovery.verifying.get_mut(&held)
             && asked.call == *call
         {
-            let silent = recovery.silent.remove(&(call.to, call.range));
-            let silent = silent.map(|(since, _)| asked.at.saturating_since(since));
-            asked.waits = Some(silent.unwrap_or_default());
+            asked.waits = true;
+            if let Some(silence) = recovery.silent.get_mut(&held) {
+                silence.held.get_or_insert(now);
+            }
         }
     }
 
@@ -1005,12 +1031,10 @@ impl Coordinator {
             return;
         }
         asked.at = now;
-        if let Some(silent) = asked.waits.take() {
-            let since = u64::try_from(silent.as_nanos()).unwrap_or(u64::MAX);
-            let since = MonoTime::from_nanos(now.as_nanos().saturating_sub(since));
-            let copy = asked.source.is_some();
-            let (since, _) = *recovery.silent.entry(held).or_insert((since, copy));
-            let look = look_at_silence(now, since);
+        asked.waits = false;
+        if let Some(silence) = recovery.silent.get_mut(&held) {
+            silence.goes_on(now);
+            let look = look_at_silence(now, silence.since);
             recovery.stuck_at = Some(recovery.stuck_at.map_or(look, |at| at.min(look)));
         }
         self.look_when_due(call.key, now);
@@ -1183,7 +1207,7 @@ impl Coordinator {
         let verifying = recovery
             .verifying
             .values()
-            .filter(|asked| asked.waits.is_none())
+            .filter(|asked| !asked.waits)
             .map(|asked| asked.at + asked.allowed + ASK_AGAIN)
             .chain(recovery.verify_again_at.values().copied())
             .chain(recovery.look_again_at.values().copied())
@@ -1327,10 +1351,7 @@ impl Coordinator {
                 let made = recovery.receipts.iter().any(|made| made.holder == boot)
                     || recovery.vouched.iter().any(|(holder, _)| *holder == boot);
                 let mut silent = recovery.silent.iter();
-                let at_it = silent.any(|((holder, _), (_, copy))| *holder == boot && *copy)
-                    || recovery.verifying.iter().any(|((holder, _), asked)| {
-                        *holder == boot && asked.waits.is_some() && asked.source.is_some()
-                    });
+                let at_it = silent.any(|((holder, _), silence)| *holder == boot && silence.copy);
                 let far = current.is_none_or(|current| current.replica(boot.node).is_none());
                 // A node on its way out keeps what it has and is given
                 // nothing new.
@@ -2062,14 +2083,17 @@ impl Coordinator {
         // A holder is no less silent for a stretch that was cut. But no copy
         // is waited for where there is nothing to copy from, or of one that
         // is given none to make any more.
-        for ((holder, of), (since, copy)) in std::mem::take(&mut recovery.silent) {
+        for ((holder, of), mut silence) in std::mem::take(&mut recovery.silent) {
             if holders.contains(&holder) {
-                let copy = copy && !searched.contains(&holder);
+                silence.copy &= !searched.contains(&holder);
                 let parts = stretches.iter().filter(|part| overlaps(part, &of));
-                for part in parts.filter(|part| !copy || !nowhere.contains(part)) {
-                    let known = recovery.silent.entry((holder, *part));
-                    let known = known.or_insert((since, copy));
-                    *known = (known.0.min(since), known.1 || copy);
+                for part in parts.filter(|part| !silence.copy || !nowhere.contains(part)) {
+                    let known = recovery.silent.entry((holder, *part)).or_insert(silence);
+                    let copy = known.copy || silence.copy;
+                    if silence.time(now) > known.time(now) {
+                        *known = silence;
+                    }
+                    known.copy = copy;
                 }
             }
         }
@@ -2088,7 +2112,7 @@ impl Coordinator {
         let overdue: Vec<Held> = recovery
             .verifying
             .iter()
-            .filter(|(_, asked)| asked.waits.is_none())
+            .filter(|(_, asked)| !asked.waits)
             .filter(|(_, asked)| now.saturating_since(asked.at) >= asked.allowed + ASK_AGAIN)
             .map(|(held, _)| *held)
             .collect();
@@ -2216,15 +2240,19 @@ impl Coordinator {
                     timeout_ms: u64::try_from(allowed.as_millis()).unwrap_or(u64::MAX),
                 };
                 recovery.latest.insert(held, call.id);
-                let asked = (now, source.is_some());
-                recovery.silent.entry(held).or_insert(asked);
+                let silence = recovery.silent.entry(held).or_insert(Silence {
+                    since: now,
+                    copy: source.is_some(),
+                    held: None,
+                });
+                silence.goes_on(now);
                 recovery.verifying.insert(
                     held,
                     Asked {
                         call,
                         source,
                         at: now,
-                        waits: None,
+                        waits: false,
                         allowed,
                         link: None,
                     },
@@ -2239,7 +2267,8 @@ impl Coordinator {
             }
         }
         let silences = recovery.silent.values();
-        let silences = silences.map(|(since, _)| look_at_silence(now, *since));
+        let silences = silences.filter(|silence| silence.held.is_none());
+        let silences = silences.map(|silence| look_at_silence(now, silence.since));
         recovery.stuck_at = silences.min();
         // A look is due only at a holder that waits for one now. A timer left
         // behind by any other would stay due for ever.
@@ -2893,7 +2922,7 @@ mod tests {
         let first = asks(&mut coordinator, 0);
         assert_eq!(given(&first), [(1, 10_000), (2, 10_000), (3, 10_000)]);
         for call in &first {
-            coordinator.on_held(call);
+            coordinator.on_held(at(0), call);
         }
         // However long that takes.
         for now in [10_500, 60_000, 61_000, 200_000] {
@@ -2909,7 +2938,7 @@ mod tests {
         // These wait as well. Their holders were silent before that for 10.5 s,
         // and are for another 20.5 s after it.
         for call in &second {
-            coordinator.on_held(call);
+            coordinator.on_held(at(210_500), call);
         }
         assert_eq!(asks(&mut coordinator, 300_000), []);
         for call in &second {
@@ -2920,7 +2949,7 @@ mod tests {
         // So another 29 s make a minute, which ends before the time that these
         // are given.
         for call in &third {
-            coordinator.on_held(call);
+            coordinator.on_held(at(320_500), call);
         }
         assert_eq!(asks(&mut coordinator, 400_000), []);
         for call in &third {
@@ -2931,13 +2960,49 @@ mod tests {
         assert_eq!(given(&others), [(4, 10_000)]);
         // What is said of a call that was made again concerns nobody.
         for call in &first {
-            coordinator.on_held(call);
+            coordinator.on_held(at(430_000), call);
             coordinator.on_left(at(430_000), call);
         }
         let last = asks(&mut coordinator, 440_500);
         assert_eq!(
             given(&last),
             [(1, 80_000), (2, 80_000), (3, 80_000), (4, 20_000)]
+        );
+        // A holder that was silent for too long before one waits is that all the
+        // time, and for no longer.
+        let (key, held) = (last[0].key, (last[0].to, last[0].range));
+        let silent = |coordinator: &Coordinator, now| {
+            let known = &coordinator.recoveries[&key];
+            known.stuck(at(now), &held.0, &[held.1])
+        };
+        for call in &last {
+            coordinator.on_held(at(440_500), call);
+        }
+        let so_far = Some(Duration::from_millis(71_500));
+        for now in [440_500, 500_000, 600_000] {
+            assert_eq!(asks(&mut coordinator, now), []);
+            assert_eq!(silent(&coordinator, now), so_far);
+        }
+        for call in &last {
+            coordinator.on_left(at(600_000), call);
+        }
+        assert_eq!(silent(&coordinator, 600_000), so_far);
+        assert_eq!(asks(&mut coordinator, 600_001), []);
+        assert_eq!(
+            silent(&coordinator, 601_000),
+            Some(Duration::from_millis(72_500))
+        );
+        // If it answers one that was given up on while the next one waits, it has
+        // time from when that leaves.
+        coordinator.on_held(at(601_000), &last[0]);
+        let known = coordinator.recoveries.get_mut(&key).expect("known");
+        known.heard(&first[0], true);
+        assert_eq!(known.silent[&held].time(at(700_000)), Duration::ZERO);
+        coordinator.on_left(at(700_000), &last[0]);
+        let known = &coordinator.recoveries[&key];
+        assert_eq!(
+            known.silent[&held].time(at(700_001)),
+            Duration::from_millis(1)
         );
     }
 

@@ -1498,7 +1498,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 if !placed || !speaks_for(sender, &reply) {
                     return;
                 }
-                self.asks.answered(self.now, sender.node, &reply);
+                self.has_answered(sender.node, &reply);
                 // The replica numbers its own calls apart from everybody
                 // else's, and takes their answers itself.
                 if let Reply::Range(answer) = &reply
@@ -3861,7 +3861,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     } else if let (Some(call), Some(process)) = (call, &mut self.process)
                         && !self.asks.is_deaf(self.now, to)
                     {
-                        process.coordinator.on_held(&call);
+                        process.coordinator.on_held(self.now, &call);
                     }
                 }
                 // Dated now, as the coordinator has it.
@@ -3888,8 +3888,19 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
 
     // Hands the coordinator what this node says to a request of its own.
     fn answer_itself(&mut self, reply: Reply) {
-        self.asks.answered(self.now, self.config.node, &reply);
+        self.has_answered(self.config.node, &reply);
         self.work.push_back(Work::ToCoordinator(reply));
+    }
+
+    // `node` said something. What still waits for it here does so from now on
+    // because of what others ask, and not because it answers nothing.
+    fn has_answered(&mut self, node: NodeId, reply: &Reply) {
+        let calls = self.asks.answered(self.now, node, reply);
+        if let Some(process) = &mut self.process {
+            for call in calls {
+                process.coordinator.on_held(self.now, &call);
+            }
+        }
     }
 
     fn route_holdings(&mut self, out: Vec<holdings::Output>) {

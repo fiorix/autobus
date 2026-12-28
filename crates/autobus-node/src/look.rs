@@ -17,7 +17,7 @@ use autobus_core::wire::{DecisionRef, RangeCall, RangeDone, RangeError, RangeRep
 
 /// The calls made here are numbered from this one up to those of
 /// [`Mend`](crate::mend::Mend). The coordinator counts from one.
-const FIRST_CALL: u64 = 1 << 61;
+pub(crate) const FIRST_CALL: u64 = 1 << 61;
 
 /// How long all of it may take.
 const TIMEOUT: Duration = Duration::from_secs(30);

@@ -5941,6 +5941,18 @@ fn a_whole_cluster_comes_back_where_each_node_answers_one_question_at_a_time() {
     for node in 1..=4 {
         cluster.start(node);
     }
+    let left = |cluster: &Cluster| {
+        let view = cluster.view();
+        let left = view.shards.iter().flat_map(|shard| shard.unresolved());
+        left.count()
+    };
+    // No answer is missing, so that none is waited for until it counts as lost.
+    let mut took = 0;
+    while left(&cluster) > 0 {
+        cluster.pass(100);
+        took += 100;
+        assert!(took < 4_000, "{} are left", left(&cluster));
+    }
     for _ in 0..200 {
         cluster.pass(100);
     }
@@ -5951,9 +5963,7 @@ fn a_whole_cluster_comes_back_where_each_node_answers_one_question_at_a_time() {
     let after = epochs(&cluster);
     assert_eq!(after.len(), 24);
     assert!(before.iter().all(|key| !after.contains(key)));
-    let view = cluster.view();
-    let left = view.shards.iter().flat_map(|shard| shard.unresolved());
-    assert_eq!(left.count(), 0);
+    assert_eq!(left(&cluster), 0);
 }
 
 // Names the seed of a schedule that panics, so that it can be run alone.

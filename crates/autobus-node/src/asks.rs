@@ -15,6 +15,8 @@ use autobus_core::id::{EpochKey, NodeId};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{RangeCall, Repair, Reply, Request};
 
+use crate::look;
+
 /// How many may be out at one node. The queue of a link takes several times as
 /// many, but whatever is ahead of the voters' messages there holds them up, and
 /// a seal has two answers, which share a queue with them on the way back.
@@ -41,8 +43,8 @@ impl Ask {
         match request {
             Request::Seal(seal) => Some(Self::Seal(seal.member.key)),
             Request::Stop(stop) => Some(Self::Stop(stop.key)),
-            Request::Verify(call) => Some(Self::Call(call.id)),
-            Request::Repair(repair) => Some(Self::Call(repair.call.id)),
+            Request::Verify(call) => Self::call(call.id),
+            Request::Repair(repair) => Self::call(repair.call.id),
             Request::Store(_) | Request::Commit(_) | Request::Fetch(_) | Request::Count(_) => None,
         }
     }
@@ -56,9 +58,15 @@ impl Ask {
             Reply::Stopped { key, .. }
             | Reply::StopBehind { key, .. }
             | Reply::Exited { key, .. } => Some(Self::Stop(*key)),
-            Reply::Range(reply) => Some(Self::Call(reply.call.id)),
+            Reply::Range(reply) => Self::call(reply.call.id),
             Reply::Fenced(_) | Reply::Store { .. } | Reply::Durable { .. } => None,
         }
+    }
+
+    // Everybody but the coordinator numbers its calls from there on. Those take
+    // no turns here, and what is said to them is no answer to one that does.
+    fn call(id: u64) -> Option<Self> {
+        (id < look::FIRST_CALL).then_some(Self::Call(id))
     }
 }
 
@@ -92,8 +100,8 @@ struct Asked {
     listed: BTreeMap<Ask, Request>,
     // Nothing leaves before this.
     paused: Option<MonoTime>,
-    // Since when it was asked and has answered nothing, and whether it was said
-    // that those which wait are to be counted as asked.
+    // Since when it could have answered and has not, and whether it was said that
+    // those which wait are to be counted as asked.
     owes: Option<MonoTime>,
     is_told: bool,
 }
@@ -110,7 +118,17 @@ impl Asked {
         self.out.len() < most
     }
 
+    // Whether an answer to something can still come.
+    fn is_awaited(&self, now: MonoTime) -> bool {
+        self.out.values().any(|left| !left.is_over(now))
+    }
+
     fn leaves(&mut self, now: MonoTime, ask: Ask) {
+        // It was asked nothing for a while, so that its silence until now says
+        // nothing.
+        if self.waiting.is_empty() && !self.is_awaited(now) {
+            (self.owes, self.is_told) = (None, false);
+        }
         self.out.insert(
             ask,
             Left {
@@ -124,6 +142,10 @@ impl Asked {
     fn is_deaf(&self, now: MonoTime) -> bool {
         let owes = self.owes;
         owes.is_some_and(|since| now.saturating_since(since) >= OUT)
+    }
+
+    fn calls(&self) -> impl Iterator<Item = RangeCall> {
+        self.listed.values().filter_map(call_in).copied()
     }
 }
 
@@ -170,8 +192,8 @@ impl Asks {
         None
     }
 
-    /// `request` did not leave for `to`. Its link is gone, or takes no more
-    /// for now.
+    /// `request`, which this let leave for `to`, did not. Its link is gone, or
+    /// takes no more for now.
     pub(crate) fn unsent(&mut self, now: MonoTime, to: NodeId, request: &Request) {
         if let Some(ask) = Ask::of(request)
             && let Some(asked) = self.nodes.get_mut(&to)
@@ -199,19 +221,28 @@ impl Asks {
         }
     }
 
-    /// `node` said something that may be an answer.
-    pub(crate) fn answered(&mut self, now: MonoTime, node: NodeId, reply: &Reply) {
-        let Some(asked) = self.nodes.get_mut(&node) else {
-            return;
-        };
+    /// `node` said something that may be an answer. If it counted as deaf until
+    /// then, this returns the calls that wait only for their turn from now on.
+    pub(crate) fn answered(
+        &mut self,
+        now: MonoTime,
+        node: NodeId,
+        reply: &Reply,
+    ) -> Vec<RangeCall> {
         let ask = Ask::answered_by(reply);
+        if ask.is_none() && !matches!(reply, Reply::Fenced(_)) {
+            return Vec::new();
+        }
+        let Some(asked) = self.nodes.get_mut(&node) else {
+            return Vec::new();
+        };
+        let was_deaf = asked.is_deaf(now);
         if let Some(ask) = ask {
             asked.out.remove(&ask);
         }
-        if ask.is_some() || matches!(reply, Reply::Fenced(_)) {
-            asked.owes = (!asked.out.is_empty()).then_some(now);
-            asked.is_told = false;
-        }
+        asked.owes = asked.is_awaited(now).then_some(now);
+        asked.is_told = false;
+        asked.calls().filter(|_| was_deaf).collect()
     }
 
     /// Whether `node` answers nothing of what it is asked. What waits for it
@@ -228,7 +259,7 @@ impl Asks {
         for asked in self.nodes.values_mut() {
             if !asked.is_told && !asked.waiting.is_empty() && asked.is_deaf(now) {
                 asked.is_told = true;
-                calls.extend(asked.listed.values().filter_map(call_in).copied());
+                calls.extend(asked.calls());
             }
         }
         calls
@@ -286,7 +317,8 @@ impl Asks {
 mod tests {
     use autobus_core::id::{Member, Slot};
     use autobus_core::registry::{FenceReceipt, SealAnswer};
-    use autobus_core::wire::{RangeCall, Seal, Stop};
+
+    use autobus_core::wire::{RangeError, RangeReply, Seal, Stop};
 
     use super::*;
     use crate::holdings::tests::{key, me, range};
@@ -332,6 +364,13 @@ mod tests {
             answered_by: me(),
             applied: Slot(1),
         }
+    }
+
+    // What a holder says to the call in `request`.
+    fn answered(request: &Request) -> Reply {
+        let call = *call_in(request).expect("a call");
+        let result = Err(RangeError::Busy);
+        Reply::Range(Box::new(RangeReply { call, result }))
     }
 
     fn sealed(epoch: u32) -> Reply {
@@ -517,6 +556,7 @@ mod tests {
         // Without others too, however much room there is.
         let mut asks = Asks::default();
         assert_eq!(asks.ask(at(0), FIRST, seal(1, 1)), Some(seal(1, 1)));
+        assert_eq!(asks.ask(at(4_800), FIRST, seal(2, 1)), Some(seal(2, 1)));
         asks.unsent(at(4_800), FIRST, &seal(2, 1));
         assert_eq!(asks.ask(at(5_000), FIRST, seal(1, 1)), None);
         assert_eq!(leaving(&mut asks, at(5_300)), [(FIRST, seal(1, 1))]);
@@ -539,11 +579,23 @@ mod tests {
         assert_eq!(asks.unheard(at(5_000)), calls(&[1, 2]));
         assert!(asks.is_deaf(at(5_000), FIRST));
         assert_eq!(asks.unheard(at(5_001)), []);
-        // It answers after all, if only a part.
-        asks.answered(at(6_000), FIRST, &Reply::Fenced(fence(1)));
-        assert!(!asks.is_deaf(at(10_999), FIRST));
-        assert_eq!(asks.unheard(at(10_999)), []);
-        assert_eq!(asks.unheard(at(11_000)), calls(&[1, 2]));
+        // What it says to others is no answer to that.
+        let other = answered(&call(look::FIRST_CALL));
+        assert_eq!(asks.answered(at(5_002), FIRST, &other), []);
+        assert!(asks.is_deaf(at(5_002), FIRST));
+        // It answers after all, if only a part. From then on they wait for their
+        // turn again.
+        let part = Reply::Fenced(fence(1));
+        assert_eq!(asks.answered(at(6_000), FIRST, &part), calls(&[1, 2]));
+        assert!(!asks.is_deaf(at(6_000), FIRST));
+        assert_eq!(asks.answered(at(6_001), FIRST, &part), []);
+        assert_eq!(asks.unheard(at(6_001)), []);
+        // More leave, and there is silence once more.
+        let leave = |asks: &mut Asks, now| asks.next(now, |_| true).map(|(_, request)| request);
+        assert_eq!(leave(&mut asks, at(6_002)), Some(seal(1_000, 1)));
+        assert_eq!(leave(&mut asks, at(6_002)), Some(call(1)));
+        assert_eq!(asks.unheard(at(11_001)), []);
+        assert_eq!(asks.unheard(at(11_002)), calls(&[2]));
         // What did not leave is no sign of life either.
         let mut asks = full(at(0));
         assert_eq!(asks.ask(at(10), FIRST, call(1)), None);
@@ -554,7 +606,46 @@ mod tests {
         // And whoever has answered everything owes nothing.
         let mut asks = Asks::default();
         assert_eq!(asks.ask(at(0), FIRST, seal(1, 1)), Some(seal(1, 1)));
-        asks.answered(at(1), FIRST, &sealed(1));
+        assert_eq!(asks.answered(at(1), FIRST, &sealed(1)), []);
         assert!(!asks.is_deaf(at(60_000), FIRST));
+    }
+
+    #[test]
+    fn a_node_that_was_asked_nothing_for_a_while_has_time_to_answer() {
+        // It is asked for something at the start, and at a minute for more than
+        // has room.
+        let deaf_from = |between: &dyn Fn(&mut Asks)| {
+            let mut asks = Asks::default();
+            assert_eq!(asks.ask(at(0), FIRST, call(1)), Some(call(1)));
+            asks.sent(FIRST, &call(1), 11);
+            between(&mut asks);
+            for id in 1_000..1_000 + MOST as u64 {
+                assert!(asks.ask(at(60_000), FIRST, call(id)).is_some());
+            }
+            assert_eq!(asks.ask(at(60_000), FIRST, call(2)), None);
+            let mut times = (60_000..70_000).step_by(1_000);
+            times.find(|now| asks.is_deaf(at(*now), FIRST))
+        };
+        assert_eq!(deaf_from(&|_| {}), Some(65_000));
+        assert_eq!(deaf_from(&|asks| asks.link_down(FIRST, 11)), Some(65_000));
+        let unsent = |asks: &mut Asks| asks.unsent(at(1), FIRST, &call(1));
+        assert_eq!(deaf_from(&unsent), Some(65_000));
+        // One stays without an answer, and later ones have theirs.
+        let another = |asks: &mut Asks| {
+            assert!(asks.ask(at(50_000), FIRST, call(3)).is_some());
+            assert_eq!(asks.answered(at(50_001), FIRST, &answered(&call(3))), []);
+        };
+        assert_eq!(deaf_from(&another), Some(65_000));
+    }
+
+    #[test]
+    fn what_others_ask_takes_no_turns() {
+        let other = call(look::FIRST_CALL);
+        let mut asks = full(at(0));
+        assert_eq!(asks.ask(at(1), FIRST, other.clone()), Some(other.clone()));
+        let mut asks = Asks::default();
+        asks.unsent(at(1), FIRST, &other);
+        // Nor does it say anything of the link that the rest could go by.
+        assert_eq!(asks.ask(at(2), FIRST, seal(1, 1)), Some(seal(1, 1)));
     }
 }

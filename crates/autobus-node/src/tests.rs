@@ -2711,6 +2711,31 @@ fn views_with_message_ids_to_read_back_take_long_as_well() {
     assert!(long(&mut machine) >= 1);
 }
 
+/// What a node asks itself takes turns like what it asks others, and its answers
+/// make room.
+#[test]
+fn a_node_asks_itself_one_thing_after_the_other() {
+    let mut machine = Machine::init();
+    machine.publish(1, "orders", None).expect("acknowledged");
+    machine.flush();
+    machine.crash();
+    machine.make();
+    machine.core().narrow();
+    machine.poll();
+    // One had its answer at once. The next leaves with what goes to others.
+    let left = SHARDS as usize - 1;
+    assert_eq!(machine.core().asked(), (left, 0));
+    for _ in 0..10 {
+        assert_eq!(machine.core().take_outbound(), []);
+        machine.poll();
+    }
+    assert_eq!(machine.core().asked(), (0, 0));
+    // No time has passed.
+    let view = Arc::clone(machine.core().view());
+    let left = view.shards.iter().flat_map(|shard| shard.unresolved());
+    assert_eq!(left.count(), 0);
+}
+
 /// A registry that is slow to answer gets no more to do for that.
 #[test]
 fn what_ends_an_epoch_is_proposed_once_however_long_the_answer_takes() {

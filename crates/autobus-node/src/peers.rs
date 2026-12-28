@@ -52,22 +52,26 @@ const ADMISSIONS: usize = 8;
 const ROOM_WAIT: Duration = Duration::from_millis(50);
 
 /// How many events of one class wait for the host loop. The transport
-/// holds back what does not fit, and its queues are bounded in bytes.
+/// holds back what does not fit.
 const EVENTS: usize = 64;
 
 /// How many more of the control links are taken from the transport while the
 /// loop is busy. What the registries say to each other is among them, and must
 /// not wait for the loop: with many shards a round can take seconds, and a node
 /// that is not heard for that long counts as down. All that the others ask at
-/// once has room here, and none of it is large.
+/// once has room here. One with a long list counts for several.
 const CONTROL_AHEAD: usize = 16_384;
+
+/// How many ranges in a list take about as much memory as an event does.
+const RANGES: usize = 16;
 
 /// The same for the other links, whose messages can be large and may wait.
 const AHEAD: usize = 1;
 
 /// How long the host loop may take for a round before the registry is cut off
 /// from the other nodes. A node whose loop hangs does nothing for its shards,
-/// and has to count as down.
+/// and has to count as down. How long the registry waits for the host to say
+/// who answers a dial follows from this.
 const LOOP_HANGS: Duration = Duration::from_secs(10);
 
 /// The weight a node is admitted with. An operator changes it later.
@@ -934,18 +938,38 @@ fn may_come_on(class: LinkClass, message: &PeerMessage) -> bool {
                 answer.result,
                 Ok(RangeDone::Page(_) | RangeDone::Counted(_))
             ),
-            PeerMessage::Reply(_) | PeerMessage::Registry(_) => true,
-            PeerMessage::Forward(_)
+            PeerMessage::Reply(Reply::Store { .. } | Reply::Durable { .. })
+            | PeerMessage::Forward(_)
             | PeerMessage::Forwarded(_)
             | PeerMessage::AskCommit(_)
             | PeerMessage::Commits(_) => false,
+            PeerMessage::Reply(_) | PeerMessage::Registry(_) => true,
         }
+}
+
+// For how many events `event` counts while it waits.
+fn size(event: &LinkEvent) -> usize {
+    let ranges = match event {
+        LinkEvent::Message(_, PeerMessage::Reply(Reply::Sealed(answer)), _) => answer
+            .tail
+            .as_ref()
+            .map_or(0, |tail| tail.beyond.len() + tail.unavailable.len()),
+        LinkEvent::Message(_, PeerMessage::Reply(Reply::Range(answer)), _) => {
+            match &answer.result {
+                Ok(RangeDone::Verified(receipt)) => receipt.ranges.len(),
+                _ => 0,
+            }
+        }
+        _ => 0,
+    };
+    1 + ranges / RANGES
 }
 
 // The queue to the host loop, and what waits for room in it.
 struct Ahead {
     to: mpsc::Sender<LinkEvent>,
     waiting: VecDeque<LinkEvent>,
+    size: usize,
     most: usize,
 }
 
@@ -954,6 +978,7 @@ impl Ahead {
         Self {
             to,
             waiting: VecDeque::new(),
+            size: 0,
             most,
         }
     }
@@ -968,16 +993,18 @@ impl Ahead {
                 room = self.to.reserve(), if !self.waiting.is_empty() => {
                     let room = room.ok()?;
                     if let Some(event) = self.waiting.pop_front() {
+                        self.size -= size(&event);
                         room.send(event);
                     }
                 }
-                event = from.recv(), if self.waiting.len() < self.most => return event,
+                event = from.recv(), if self.size < self.most => return event,
                 () = self.to.closed() => return None,
             }
         }
     }
 
     fn push(&mut self, event: LinkEvent) {
+        self.size += size(&event);
         self.waiting.push_back(event);
     }
 
@@ -1059,7 +1086,7 @@ mod tests {
     };
     use autobus_core::peer::AskCommit;
     use autobus_core::range::OffsetRange;
-    use autobus_core::registry::{Bootstrap, Settings, Suspicion};
+    use autobus_core::registry::{Bootstrap, RepairReceipt, Settings, Suspicion};
     use autobus_core::store::{ReadItems, ReadPage};
     use autobus_core::wire::RangeCall;
     use autobus_registry::{ScriptedRegistry, TestNode};
@@ -1576,6 +1603,51 @@ mod tests {
         };
         let ((), rest) = tokio::join!(ahead.finish(), rest);
         assert_eq!(rest, [event(3).1, event(4).1, event(5).1]);
+    }
+
+    #[tokio::test]
+    async fn an_event_with_a_long_list_takes_the_room_of_several() {
+        let at = |offset| Offset::new(offset).expect("offset");
+        let held = |ranges: u64| {
+            let ranges = (1..=ranges).map(|it| OffsetRange::new(at(it * 2), at(it * 2)));
+            let receipt = RepairReceipt {
+                key: EpochKey {
+                    generation: GenerationId([1; 16]),
+                    shard: ShardId(0),
+                    epoch: Epoch::FIRST,
+                },
+                holder: Incarnation {
+                    generation: GenerationId([1; 16]),
+                    node: NodeId(2),
+                    boot_slot: Slot(3),
+                },
+                decided_at: Slot(9),
+                ranges: ranges.map(|range| range.expect("range")).collect(),
+            };
+            let message = answer(Ok(RangeDone::Verified(receipt)));
+            LinkEvent::Message(from_two(), message, MonoTime::ZERO)
+        };
+        let sizes = [0, 15, 16, 47, 48].map(|ranges| size(&held(ranges)));
+        assert_eq!(sizes, [1, 1, 2, 3, 4]);
+        let (given, mut from) = mpsc::channel(8);
+        let (to, mut taken) = mpsc::channel(1);
+        let mut ahead = Ahead::new(to, 4);
+        for _ in 0..3 {
+            let origin = from_two();
+            assert!(given.try_send(PeerEvent::Up { origin }).is_ok());
+        }
+        // The first one goes to the loop at once, and the second fills it up.
+        ahead.push(LinkEvent::Removed);
+        assert!(ahead.next(&mut from).await.is_some());
+        ahead.push(held(48));
+        let wait = Duration::from_millis(20);
+        while let Ok(more) = tokio::time::timeout(wait, ahead.next(&mut from)).await {
+            assert!(more.is_some() && ahead.size < 4, "{}", ahead.size);
+        }
+        assert_eq!(ahead.size, 4);
+        assert_eq!(taken.recv().await, Some(LinkEvent::Removed));
+        assert!(ahead.next(&mut from).await.is_some());
+        assert_eq!(ahead.size, 0);
     }
 
     #[tokio::test]
