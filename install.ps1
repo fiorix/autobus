@@ -158,16 +158,31 @@ function Install-Autobus {
             Stop-Install "cannot write to $dir"
         }
 
-        $is = $null
+        $exitCode = -1
+        $stdout = ''
         try {
-            $is = (& $staged --version 2>$null | Select-Object -First 1)
-            if ($LASTEXITCODE -ne 0 -or -not $is) {
-                Stop-Install 'the program does not run on this machine. Nothing was installed'
-            }
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $staged
+            $psi.Arguments = '--version'
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $errTask = $proc.StandardError.ReadToEndAsync()
+            $stdout = $proc.StandardOutput.ReadToEnd()
+            $null = $errTask.GetAwaiter().GetResult()
+            $proc.WaitForExit()
+            $exitCode = $proc.ExitCode
         }
         catch {
             Stop-Install 'the program does not run on this machine. Nothing was installed'
         }
+        $lines = @($stdout -split "`r?`n" | Where-Object { $_ })
+        if ($exitCode -ne 0 -or $lines.Count -eq 0) {
+            Stop-Install 'the program does not run on this machine. Nothing was installed'
+        }
+        $is = [string]$lines[0]
 
         $dest = Join-Path $dir 'autobus.exe'
         try {

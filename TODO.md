@@ -7,7 +7,7 @@ Where the code stands on 29 December 2026, and what is left. Correctness comes b
 - Version 1 is code complete on Linux. Its files, messages and JSON names are frozen: a change needs a new format number, and clusters of version 1 have to go on.
 - The last full check passed on `961823b`: lints, 2,466 tests, 15 restarts of real nodes, and 12 runs of the scripts with real nodes. What changed since, up to `e0acb15`, passed the lints, all tests of the four crates that it touches, 16 restarts and the same 12 runs. The 31 tests of the simulator in `sim/` pass as well.
 - It has run with up to eight nodes on one machine, on x86_64 and on arm64 Linux, on ext4. It has not run in production.
-- There is no release yet. Whoever wants the program builds it from source.
+- Release `v0.1.0` is published on GitHub (Linux `x86_64` and `aarch64`).
 - Full cluster nodes (`init`, `join`, `run`, `local`) and `autobus-storage` run on Linux only. Non-Linux platforms (Windows, macOS, FreeBSD) build the client and cluster admin CLI (`pub`, `read`, `info`, `config`, `cluster`, `node`, `shard`, `queue`, `token`, `key`).
 
 ## Next: CI, releases and installers
@@ -20,7 +20,7 @@ Full node binaries are built for Linux (`x86_64` and `aarch64`), and CLI-only bi
 - [x] `schedules.yml`: random schedules with new seeds each week. Each night would be better, but a private repository pays for the minutes.
 - [x] `install.sh` and `scripts/package.sh` for Linux (full node and CLI), macOS (`aarch64` CLI), and FreeBSD (`x86_64` and `aarch64` CLI), with `scripts/test-install.sh`, `cli-macos`, and `cli-freebsd` in `.github/workflows/checks.yml`.
 - [x] `install.ps1` and `scripts/package-windows.ps1` for the Windows CLI, with `scripts/test-install.ps1` and `cli-windows` (`x86_64` and `aarch64`) in `.github/workflows/checks.yml`.
-- [x] All of it green at GitHub, on 28 December 2026. `release.yml` and `schedules.yml` have not run yet.
+- [x] All of it green at GitHub, on 28 December 2026, and `release.yml` published `v0.1.0` (`Linux` `x86_64` and `aarch64`) on 29 December 2026. `schedules.yml` has not run yet.
 - [ ] Release `v0.2.0` with full Linux binaries (`x86_64`, `aarch64`) and CLI binaries for FreeBSD (`x86_64`, `aarch64`), macOS (`aarch64`), and Windows (`x86_64`, `aarch64`), with updated docs (`README.md`, `guide.md`, `TODO.md`). The version 1 of this text is the one of the files and messages.
 - [ ] Make the repository public, some day. Then describe installing and updating via `curl | sh` (`install.sh` for Linux, FreeBSD, and macOS) and `irm | iex` (`install.ps1` for Windows) in `README.md` and `guide.md`.
 - [ ] Make `autobus` installable via Homebrew (`brew`) for macOS (and Linux), WinGet (`winget`) for Windows, and `curl | sh` (`install.sh`) for Linux, FreeBSD, and any other Unix platform.
