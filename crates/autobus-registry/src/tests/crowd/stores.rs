@@ -1916,6 +1916,7 @@ fn every_epoch_ends_whatever_was_going_on() {
         "a record without a copy",
         "all in place",
         "an end after a disaster is undone by the next one",
+        "an end that is short of nodes to the last",
         "an end that was read up to is undone",
         "an end without some members",
         "back to an earlier state",
@@ -1943,6 +1944,7 @@ fn every_epoch_ends_whatever_was_going_on() {
         "damage that was found after a word",
         "nobody is left with the records of a retired node",
         "nothing is lost",
+        "one that was shut out is let in at last",
     ];
     each_seed(60, &all, |seed| {
         let mut stores = Stores::new(seed);
