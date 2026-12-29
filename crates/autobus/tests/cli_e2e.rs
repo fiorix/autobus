@@ -7862,11 +7862,32 @@ async fn read_ends_with_0_only_if_nothing_was_held_back() {
 
     // It comes just after the read has ended in front of it.
     backend.clear_read_log();
-    backend.recover_on_look();
+    backend.begin_epochs_by_answer(1);
     let out = read(&[&url], &[]).await;
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "r1\nr2\nr3\n");
     assert_eq!(backend.recorded_reads().len(), 4);
+
+    // An epoch can also come and go between two looks and leave none open.
+    // The first look asks for the cluster and then for the shard.
+    let after = at(2, 1).cursor().to_string();
+    for (answers, reads) in [(0, 2), (3, 3)] {
+        backend.set_epoch(None, 2);
+        backend.clear_read_log();
+        backend.begin_epochs_by_answer(answers);
+        let out = read(&[&url], &["--after", &after]).await;
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(backend.recorded_reads().len(), reads);
+    }
+
+    // The command ends also if they never stop coming.
+    backend.begin_epochs_by_answer(u32::MAX);
+    let out = read(&[&url], &["--after", &after]).await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "stderr={stderr}");
+    assert!(stderr.contains("again and again"), "stderr={stderr}");
+    backend.begin_epochs_by_answer(0);
+    backend.set_epoch(Epoch::new(2), 2);
 
     // Nobody says whether there is more.
     let batch = ReadBatch {

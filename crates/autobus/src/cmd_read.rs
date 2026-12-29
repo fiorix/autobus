@@ -351,9 +351,11 @@ pub async fn run(global: &GlobalOpts, args: ReadArgs) -> u8 {
     let mut skip_leading_gaps = args.skip_gap;
     let raw_single_no_newline = args.no_newline || args.limit == Some(1);
     let mut shard: Option<ShardId> = None;
-    // The epoch that the shard was written to before the last reads, all of them
-    // over one connection, if nothing was held back then.
-    let mut open_before: Option<Option<OpenEpoch>> = None;
+    // The newest epochs of the shard before the last read, if nothing was held
+    // back then and the node that said so gave the read as well.
+    let mut before: Option<Newest> = None;
+    // Since when that is all that keeps the command from its end.
+    let mut settling_since: Option<Instant> = None;
 
     loop {
         if let Some(limit) = args.limit
@@ -577,7 +579,10 @@ pub async fn run(global: &GlobalOpts, args: ReadArgs) -> u8 {
 
         // Another node can lag behind what was seen before.
         if has_reconnected {
-            open_before = None;
+            before = None;
+        }
+        if item_count > 0 {
+            settling_since = None;
         }
         pending_since = None;
         pending_tail = false;
@@ -614,34 +619,42 @@ pub async fn run(global: &GlobalOpts, args: ReadArgs) -> u8 {
                     break;
                 }
                 let look = look_behind(&mut client, global, &queue, &mut shard, op_timeout).await;
-                let (shard, now) = match look {
-                    Ok(look) => look,
-                    Err(code) => {
-                        eprintln!(
-                            "autobus read: cannot tell whether records behind {} are held back",
-                            batch.next_after
-                        );
-                        client.close().await;
-                        return code;
+                let since = *settling_since.get_or_insert_with(Instant::now);
+                let code = match look {
+                    // An epoch that held something back at the time of the last
+                    // read had ended by then. It was open at the look before, or
+                    // it came after that, and either shows.
+                    Ok((_, Behind::Nothing(newest))) if before.as_ref() == Some(&newest) => break,
+                    Ok((_, Behind::Nothing(newest))) if since.elapsed() <= op_timeout => {
+                        before = Some(newest);
+                        continue;
                     }
-                };
-                match now {
-                    Behind::HeldBack => {
+                    Ok((shard, Behind::HeldBack)) => {
                         eprintln!(
-                            "autobus read: there can be more. Shard {shard} has an epoch that \
-                             ended and is not recovered yet, so records behind {} can be held \
-                             back. Read on from there later",
+                            "autobus read: there can be more: shard {shard} has an epoch that \
+                             ended and is not recovered yet, and holds back what comes after it. \
+                             Read on later with --after {}",
                             batch.next_after
                         );
                         client.close().await;
                         return EXIT_RETRYABLE;
                     }
-                    // Whatever was held back at the time of the last read was so
-                    // because an epoch had ended, and since then another one
-                    // would have to be open.
-                    Behind::Nothing(open) if open_before.as_ref() == Some(&open) => break,
-                    Behind::Nothing(open) => open_before = Some(open),
-                }
+                    Ok((shard, Behind::Nothing(_))) => {
+                        eprintln!(
+                            "autobus read: shard {shard}, or the node that answers, changes again \
+                             and again"
+                        );
+                        EXIT_RETRYABLE
+                    }
+                    Err(code) => code,
+                };
+                eprintln!(
+                    "autobus read: cannot tell whether anything is held back. Read on later with \
+                     --after {}",
+                    batch.next_after
+                );
+                client.close().await;
+                return code;
             }
         }
     }
@@ -650,15 +663,20 @@ pub async fn run(global: &GlobalOpts, args: ReadArgs) -> u8 {
     EXIT_OK
 }
 
-/// The epoch that a shard is written to: its generation and its number.
-type OpenEpoch = (String, u32);
+/// The newest epochs of a shard. None ends and none begins without a change here.
+#[derive(Eq, PartialEq)]
+struct Newest {
+    generation: Option<String>,
+    open: Option<u32>,
+    highest: Option<u32>,
+}
 
 /// What is behind the end of a read, as one look at the registry finds it.
 enum Behind {
     /// Some epoch has ended and is not recovered, and no read gets past it.
     HeldBack,
-    /// All that have ended are recovered, and this one is open, if any.
-    Nothing(Option<OpenEpoch>),
+    /// All that have ended are recovered.
+    Nothing(Newest),
 }
 
 /// Looks at the shard of `queue`, which it also notes in `shard`. If there is no
@@ -697,12 +715,17 @@ async fn look_behind(
         async |client| client.shard_list(&only).await,
     )
     .await?;
-    let found = list.shards.into_iter().find(|found| found.shard == id.0);
-    let behind = match found {
-        Some(found) if found.unresolved_count > 0 => Behind::HeldBack,
-        found => Behind::Nothing(
-            found.and_then(|found| found.current_generation.zip(found.current_epoch)),
-        ),
+    let Some(found) = list.shards.into_iter().find(|found| found.shard == id.0) else {
+        eprintln!("autobus read: the server says nothing of shard {id}");
+        return Err(EXIT_ERR);
+    };
+    let behind = match found.unresolved_count {
+        0 => Behind::Nothing(Newest {
+            generation: found.current_generation,
+            open: found.current_epoch,
+            highest: found.highest_epoch,
+        }),
+        _ => Behind::HeldBack,
     };
     Ok((id, behind))
 }

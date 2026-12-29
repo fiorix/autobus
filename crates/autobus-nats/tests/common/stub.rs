@@ -132,7 +132,8 @@ struct StubState {
     who_has_after_views: VecDeque<Arc<RegistryView>>,
     who_has_log: Vec<(EpochKey, OffsetRange)>,
     release_cap: Option<Cursor>,
-    recovers_on_look: bool,
+    last_epoch: Epoch,
+    epochs_by_answer: u32,
     refuses_looks: bool,
     next_timestamp_ms: u64,
 }
@@ -157,7 +158,7 @@ fn view_of(state: &StubState) -> RegistryView {
             ..plain_epoch(key, boot(1), vec![boot(1)])
         })
     };
-    let last = state.epoch.unwrap_or(Epoch::FIRST);
+    let last = state.last_epoch;
     let epochs = match state.release_cap {
         Some(_) => vec![
             of(last, Phase::Closing),
@@ -332,7 +333,8 @@ impl StubBackend {
                 who_has_after_views: VecDeque::new(),
                 who_has_log: Vec::new(),
                 release_cap: None,
-                recovers_on_look: false,
+                last_epoch: Epoch::FIRST,
+                epochs_by_answer: 0,
                 refuses_looks: false,
                 next_timestamp_ms: now_ms,
             }),
@@ -513,6 +515,7 @@ impl StubBackend {
     pub fn set_epoch(&self, epoch: Option<Epoch>, next_offset: u64) {
         let mut s = self.state.lock().expect("stub lock");
         s.epoch = epoch;
+        s.last_epoch = epoch.unwrap_or(s.last_epoch);
         s.next_offset = next_offset;
     }
 
@@ -824,10 +827,11 @@ impl StubBackend {
         self.notify.notify_waiters();
     }
 
-    /// Has whatever the release cap stands for be over by the time that somebody
-    /// looks at the registry, right after a read ended in front of it.
-    pub fn recover_on_look(&self) {
-        self.state.lock().expect("stub lock").recovers_on_look = true;
+    /// Has one more epoch begin before each of the next `answers` about the
+    /// registry, with all before it recovered, and nothing held back any more.
+    /// Where none is open, that one is over by then as well.
+    pub fn begin_epochs_by_answer(&self, answers: u32) {
+        self.state.lock().expect("stub lock").epochs_by_answer = answers;
     }
 
     /// Has the node serve reads, but not say what the registry has.
@@ -1379,10 +1383,11 @@ impl Backend for StubBackend {
         if state.refuses_looks {
             return Err(NotReady);
         }
-        if std::mem::take(&mut state.recovers_on_look) {
+        if state.epochs_by_answer > 0 {
+            state.epochs_by_answer -= 1;
             state.release_cap = None;
-            let last = state.epoch.expect("an epoch").get();
-            state.epoch = Epoch::new(last + 1);
+            state.last_epoch = Epoch::new(state.last_epoch.get() + 1).expect("one more");
+            state.epoch = state.epoch.map(|_| state.last_epoch);
         }
         match state.has_own_view && state.registry_view.is_none() {
             true => Ok(Arc::new(view_of(&state))),
