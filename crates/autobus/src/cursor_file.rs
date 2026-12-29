@@ -1,7 +1,7 @@
 //! Crash-safe JSON cursor file scoped to a cluster and queue.
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -138,8 +138,11 @@ pub fn save_cursor_file(
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp_path, path)?;
-        let dir = File::open(parent)?;
-        dir.sync_all()?;
+        #[cfg(unix)]
+        {
+            let dir = fs::File::open(parent)?;
+            dir.sync_all()?;
+        }
         Ok(())
     })();
 

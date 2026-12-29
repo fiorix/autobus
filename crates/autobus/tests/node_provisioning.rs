@@ -5,6 +5,8 @@
 //! directory, since these cases are about files and exit codes, not about
 //! durability.
 
+#![cfg(target_os = "linux")]
+
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};

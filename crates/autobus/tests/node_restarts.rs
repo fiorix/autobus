@@ -14,6 +14,8 @@
 //! target directory, a free port and about half a minute. Run it with
 //! `cargo test -p autobus --test node_restarts -- --ignored`.
 
+#![cfg(target_os = "linux")]
+
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader};

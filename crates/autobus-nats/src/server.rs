@@ -4764,7 +4764,7 @@ mod tests {
 
     #[test]
     fn every_registry_read_in_server_goes_through_fresh_authorized_view() {
-        let source = include_str!("server.rs");
+        let source = include_str!("server.rs").replace("\r\n", "\n");
         let prod_code = source
             .split("#[cfg(test)]")
             .next()

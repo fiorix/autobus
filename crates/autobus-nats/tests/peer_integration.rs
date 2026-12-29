@@ -1469,8 +1469,11 @@ impl TlsProxy {
                         }
 
                         // Read plaintext from upstream and encrypt into TLS buffer.
-                        if !upstream_eof {
-                            match upstream.read(&mut buf) {
+                        // Wait until the previous TLS records have drained so
+                        // `conn.writer()` never hits rustls's 64 KiB send buffer
+                        // limit when the client socket briefly returns WouldBlock.
+                        if !upstream_eof && !conn.wants_write() {
+                            match upstream.read(&mut buf[..16_384]) {
                                 Ok(0) => {
                                     upstream_eof = true;
                                     conn.send_close_notify();
