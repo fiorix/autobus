@@ -40,7 +40,9 @@ enum LocalCommand {
     AddAdminKey(GrantArgs),
     /// Go on with a node whose registry is lost or cannot be read. It keeps
     /// its ID, its key and its records, and gets a new member ID and the
-    /// registry from another node. A voter has to be demoted first.
+    /// registry from another node. A voter has to be demoted first. Nothing
+    /// changes if what is left of the registry is of another history than that
+    /// of the other node.
     RebindRegistry(RebindArgs),
     /// Begin a new generation of a cluster that has lost most of its voters
     /// for good. Every node that is left has to be stopped, and none that is

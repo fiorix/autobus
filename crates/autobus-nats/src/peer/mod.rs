@@ -28,13 +28,13 @@ use tokio_tungstenite::WebSocketStream;
 
 use crate::client::build_tls_config;
 use crate::peer::link::{
-    run_dial_join, run_inbound_connection, run_probe, run_probe_only_connection,
+    run_dial_join, run_dial_registry, run_inbound_connection, run_probe, run_probe_only_connection,
 };
 use crate::peer::manager::{EventSenders, HandshakePermit, HandshakePool, PeerRunner, PeerState};
 use crate::peer::proto::{WIRE_VERSION_MAX, WIRE_VERSION_MIN};
 
 pub use crate::peer::link::{
-    HandshakeError, JoinError, JoinLink, JoinOutcome, ProbeError, ProbeResult,
+    HandshakeError, JoinError, JoinLink, JoinOutcome, ProbeError, ProbeResult, RegistryReader,
 };
 pub use crate::peer::manager::PeerRunner as PeerTransportRunner;
 pub use crate::peer::proto::{
@@ -465,6 +465,25 @@ pub async fn dial_join(
 ) -> Result<JoinOutcome, JoinError> {
     let tls = build_tls_config(ca_pem).map_err(|e| JoinError::Config(e.to_string()))?;
     run_dial_join(seed_url, signer, request, tls, timeout).await
+}
+
+/// Connects to `seed_url` (`/_autobus/peer`) as a node of its cluster that does
+/// not run, over an ordinary bulk link like that of a process whose boot is not
+/// applied yet. Returns the link, on which the registry of the seed can be read.
+///
+/// Nothing of this goes on record, and a process of the node that does run
+/// keeps its links. The seed proves the key that it answers a probe with, and
+/// `signer` has to hold the pinned key of the node. [`JoinError::Rejected`]
+/// tells why the seed gives that node no link.
+pub async fn dial_registry(
+    seed_url: &str,
+    signer: &NodeSigner,
+    reader: RegistryReader,
+    ca_pem: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<JoinLink, JoinError> {
+    let tls = build_tls_config(ca_pem).map_err(|e| JoinError::Config(e.to_string()))?;
+    run_dial_registry(seed_url, signer, reader, tls, timeout).await
 }
 
 /// Standalone peer probe without a running [`PeerHandle`]. Opens a fresh
