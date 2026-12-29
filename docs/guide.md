@@ -1,6 +1,6 @@
 # Autobus user guide
 
-How to set up a cluster, use it, look after it, and what to do when something goes wrong. The [README](README.md) says what Autobus is, and the [design](design.md) says how it works and why.
+How to set up a cluster, use it, look after it, and what to do when something goes wrong. The [README](../README.md) says what Autobus is, and the [design](design.md) says how it works and why.
 
 - [Plan the cluster](#plan-the-cluster)
 - [Try it on one machine](#try-it-on-one-machine)
