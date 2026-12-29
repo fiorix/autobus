@@ -306,8 +306,8 @@ pub enum Alert {
         /// What the other one reported.
         theirs: Digest,
     },
-    /// The registry of `node` does not go on from the one of this node. This
-    /// node gets no further, and serves nobody.
+    /// The registry of `node` does not go on from the one of this node, which
+    /// cannot catch up from it.
     OtherHistory {
         /// The other node.
         node: NodeId,
