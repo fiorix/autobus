@@ -52,6 +52,10 @@ Small, and none of it loses records:
 - [ ] If the log of a registry is damaged and this run also cannot read the snapshot beside it, `rebind-registry` tells of the damage only and compares nothing. It says so on stderr.
 - [ ] If the voters were set back and the same request of a node to start is decided a second time, a node of the older branch that holds no records cannot tell the two apart by its state (`comes_from`). It stops as soon as it sees its start under another slot, so nothing more is lost. A stricter check would keep nodes out that go on well today, so it stays as it is for now.
 
+To decide before the first release, since it would change what `run` asks of everybody with separate metadata:
+
+- [ ] `autobus run` on a copy of a data directory runs as the original node if the metadata is separate and the original is stopped, because `meta.ref` in the copy leads to the metadata of the original. What is written meanwhile is in the copy only: the original lacks it afterwards, and with `--replication 1` nobody else has it. The `local` commands that change something refuse this until `--meta-dir` names the directory. `run` takes only `--data`. While the original runs, the lock on its metadata stops the copy, but the message does not say why.
+
 Larger:
 
 - [ ] `shard force-end --destroyed-node` takes one node, so the loss of several needs a command for each range. This changes a frozen request, so it needs a new form beside the old one.
