@@ -1,11 +1,11 @@
 # TODO
 
-Where the code stands on 28 December 2026, and what is left. Correctness comes before speed for now. The specification is [design.md](design.md), and the [guide](guide.md) says how to run a cluster.
+Where the code stands on 29 December 2026, and what is left. Correctness comes before speed for now. The specification is [design.md](design.md), and the [guide](guide.md) says how to run a cluster.
 
 ## Where it stands
 
 - Version 1 is code complete on Linux. Its files, messages and JSON names are frozen: a change needs a new format number, and clusters of version 1 have to go on.
-- The last full check passed on `4a339d1`: lints, 2,428 tests, 11 restarts of real nodes, and 13 runs of the scripts with real nodes. The 31 tests of the simulator in `sim/` pass as well.
+- The last full check passed on `961823b`: lints, 2,466 tests, 15 restarts of real nodes, and 12 runs of the scripts with real nodes. The 31 tests of the simulator in `sim/` pass as well.
 - It has run with up to eight nodes on one machine, on x86_64 and on arm64 Linux, on ext4. It has not run in production.
 - There is no release yet. Whoever wants the program builds it from source.
 - Only Linux builds. `autobus-storage` has its file operations for Linux only, and the node and the command line depend on them.
@@ -50,7 +50,7 @@ Small, and none of it loses records:
 - [ ] The repair of damaged records may use up the reserve of a full disk. It needs a floor below which it waits.
 - [ ] Client keys and tokens have no limit in number, and a revoked key stays on record.
 - [ ] After a power cut of the whole cluster, the first nodes that are back take all shards. The wait that prevents it holds only after an orderly stop. The shards move back one each minute.
-
+- [ ] If the log of a registry is damaged and this run also cannot read the snapshot beside it, `rebind-registry` tells of the damage only and compares nothing. It says so on stderr.
 - [ ] If the voters were set back and the same request of a node to start is decided a second time, a node of the older branch that holds no records cannot tell the two apart by its state (`comes_from`). It stops as soon as it sees its start under another slot, so nothing more is lost. A stricter check would keep nodes out that go on well today, so it stays as it is for now.
 
 Larger:
