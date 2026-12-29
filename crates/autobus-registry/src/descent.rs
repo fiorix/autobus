@@ -109,6 +109,10 @@ impl Snapshot {
     /// If `older` turns out to be the [later](Departure::Later) one, the two
     /// change places, and any other error proves that they are of two
     /// histories. If that is all, the sender may only be behind.
+    ///
+    /// Both have to be of one generation. A new one that has decided nothing yet
+    /// ends in the slot of the state that it was made from, and that one counts
+    /// as another history here, and not as an earlier one.
     pub fn goes_on_from(&self, older: &Inspection, genesis: &Genesis) -> Result<(), Departure> {
         let held = older.held.as_ref();
         let held = &held

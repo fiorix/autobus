@@ -3,6 +3,7 @@
 //! The node that needs one asks for it part by part, one part at a time, so
 //! the sender keeps no state for a reader that went away.
 
+use std::fmt;
 use std::time::Duration;
 
 use autobus_core::id::Slot;
@@ -71,13 +72,27 @@ impl Snapshot {
 /// Why a transfer ended without a snapshot. Another node may have one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PullError {
-    /// The other node does not answer.
+    /// The other node does not answer, or only in crumbs.
     Silent,
     /// The other node has no snapshot that recent, or no longer the one that
     /// this transfer began with.
     Gone,
     /// What arrived is not what was announced.
     Damaged,
+    /// It is larger than the reader takes, see
+    /// [`at_most`](SnapshotPull::at_most).
+    TooLarge,
+}
+
+impl fmt::Display for PullError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Silent => "it does not answer any more",
+            Self::Gone => "it has none that recent",
+            Self::Damaged => "what it sent is damaged",
+            Self::TooLarge => "what it wants to send is too large for a registry",
+        })
+    }
 }
 
 /// Reads a snapshot of the registry from one other node.
@@ -95,6 +110,10 @@ pub struct SnapshotPull {
     have: Vec<u8>,
     due: MonoTime,
     attempts: u32,
+    /// The bytes that have arrived since the attempts were counted anew.
+    fresh: usize,
+    /// The most bytes that it takes.
+    most: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -115,7 +134,20 @@ impl SnapshotPull {
             have: Vec::new(),
             due: now,
             attempts: 0,
+            fresh: 0,
+            most: u64::MAX,
         }
+    }
+
+    /// Takes no snapshot of more than `most` bytes, from a node that nobody
+    /// has proof of yet.
+    ///
+    /// A registry has no largest size, since its history grows as long as the
+    /// records are kept. So a member that catches up sets no limit: with one it
+    /// could be kept out for good.
+    #[must_use]
+    pub fn at_most(self, most: u64) -> Self {
+        Self { most, ..self }
     }
 
     /// When [`poll`](Self::poll) has something to do.
@@ -187,8 +219,16 @@ impl SnapshotPull {
         if part != expected || part.through < self.at_least || !fits {
             return Err(PullError::Damaged);
         }
+        if part.total > self.most {
+            return Err(PullError::TooLarge);
+        }
         self.have.extend_from_slice(&bytes);
-        self.attempts = 0;
+        self.fresh += bytes.len();
+        // Every part but the last is full. Somebody who sends less gets no
+        // more time for it.
+        if self.fresh >= PART {
+            (self.attempts, self.fresh) = (0, 0);
+        }
         self.due = now;
         if end < part.total {
             return Ok(None);
