@@ -146,8 +146,15 @@ start
 # What survives a kill depends on what the store had flushed, so only
 # what must hold is checked: the two records that went through a graceful
 # stop are there, what is read is a prefix of what was acknowledged, and
-# the loss is reported once, last.
-OUT=$(client read orders --format jsonl)
+# the loss is reported once, last. Until it is known what was lost, a read
+# says that there can be more, and one that does not has all of it.
+for _ in $(seq 1 100); do
+    code=0
+    OUT=$("$BIN" read orders --format jsonl 2> "$DIR/client.err") || code=$?
+    [ "$code" = 3 ] || break
+    sleep 0.1
+done
+expect "$code" 0 "exit code of a read after an unclean restart ($(cat "$DIR/client.err"))"
 RECORDS=$(echo "$OUT" | grep '"type":"record"' | sed 's/.*"data":"\([^"]*\)".*/\1/' | tr '\n' ' ')
 case "$RECORDS" in
     "one two " | "one two three " | "one two three four ") ;;

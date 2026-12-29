@@ -161,10 +161,17 @@ inspected() {
     expect "$code" "$2" "a look at the files of node $1 ($(cat "$DIR/look"))"
 }
 
-# Checks whether node $1 has said since its start that it lacks records.
+# Checks whether node $1 has said since its start that it lacks records. A node
+# writes what it has to say a few times a second, so its numbers can be ahead of
+# that, and whether it says nothing is known only a little later.
 says_so() {
     said=no
-    grep -q "are damaged or gone on this node" "$DIR/run$1.log" && said=yes
+    looks=50
+    [ "$2" = yes ] || looks=5
+    for _ in $(seq 1 "$looks"); do
+        grep -q "are damaged or gone on this node" "$DIR/run$1.log" && said=yes && break
+        sleep 0.1
+    done
     expect "$said" "$2" "whether node $1 says that it lacks records"
 }
 
