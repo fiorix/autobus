@@ -79,8 +79,9 @@ fn parse_lower_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
         return None;
     }
     let mut out = [0; N];
-    for (byte, pair) in out.iter_mut().zip(digits.chunks_exact(2)) {
-        *byte = hex_digit(pair[0])? << 4 | hex_digit(pair[1])?;
+    let (pairs, _) = digits.as_chunks::<2>();
+    for (byte, &[hi, lo]) in out.iter_mut().zip(pairs) {
+        *byte = hex_digit(hi)? << 4 | hex_digit(lo)?;
     }
     Some(out)
 }

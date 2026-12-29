@@ -2403,12 +2403,7 @@ fn eval_ops_command(view_opt: &mut Option<Arc<RegistryView>>, command: Command) 
                 Ok(Applied::Undrain { changed: expect })
             }
         }
-        Command::Block {
-            node,
-            expect,
-            force: _,
-            ..
-        } => {
+        Command::Block { node, expect, .. } => {
             if let Some(view_arc) = view_opt {
                 let Some(nv) = view_arc.nodes.get(&node) else {
                     return Err(Rejected::UnknownNode);
@@ -2471,12 +2466,7 @@ fn eval_ops_command(view_opt: &mut Option<Arc<RegistryView>>, command: Command) 
                 Ok(Applied::Unblock { changed: expect })
             }
         }
-        Command::Remove {
-            node,
-            expect,
-            force: _,
-            ..
-        } => {
+        Command::Remove { node, expect, .. } => {
             if let Some(view_arc) = view_opt {
                 let Some(nv) = view_arc.nodes.get(&node) else {
                     return Err(Rejected::UnknownNode);

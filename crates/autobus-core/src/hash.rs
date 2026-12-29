@@ -25,22 +25,23 @@ fn merge(hash: u64, acc: u64) -> u64 {
         .wrapping_add(PRIME_4)
 }
 
-fn lane(bytes: &[u8]) -> u64 {
-    u64::from_le_bytes(bytes.try_into().expect("an 8-byte lane"))
+fn lane(bytes: &[u8; 8]) -> u64 {
+    u64::from_le_bytes(*bytes)
 }
 
 /// XXH64 of `input` with `seed`.
 pub fn xxh64(input: &[u8], seed: u64) -> u64 {
-    let mut stripes = input.chunks_exact(32);
-    let mut hash = if input.len() >= 32 {
+    let (stripes, rest) = input.as_chunks::<32>();
+    let mut hash = if !stripes.is_empty() {
         let mut acc = [
             seed.wrapping_add(PRIME_1).wrapping_add(PRIME_2),
             seed.wrapping_add(PRIME_2),
             seed,
             seed.wrapping_sub(PRIME_1),
         ];
-        for stripe in &mut stripes {
-            for (acc, bytes) in acc.iter_mut().zip(stripe.chunks_exact(8)) {
+        for stripe in stripes {
+            let (stripe_lanes, _) = stripe.as_chunks::<8>();
+            for (acc, bytes) in acc.iter_mut().zip(stripe_lanes) {
                 *acc = round(*acc, lane(bytes));
             }
         }
@@ -58,14 +59,13 @@ pub fn xxh64(input: &[u8], seed: u64) -> u64 {
     };
     hash = hash.wrapping_add(input.len() as u64);
 
-    let mut lanes = stripes.remainder().chunks_exact(8);
-    for bytes in &mut lanes {
+    let (lanes, mut tail) = rest.as_chunks::<8>();
+    for bytes in lanes {
         hash = (hash ^ round(0, lane(bytes)))
             .rotate_left(27)
             .wrapping_mul(PRIME_1)
             .wrapping_add(PRIME_4);
     }
-    let mut tail = lanes.remainder();
     if let Some((word, rest)) = tail.split_first_chunk::<4>() {
         hash = (hash ^ u64::from(u32::from_le_bytes(*word)).wrapping_mul(PRIME_1))
             .rotate_left(23)

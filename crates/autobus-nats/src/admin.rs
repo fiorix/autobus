@@ -6482,9 +6482,10 @@ pub fn parse_lower_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
         return None;
     }
     let mut out = [0u8; N];
-    for (byte, pair) in out.iter_mut().zip(digits.chunks_exact(2)) {
-        let hi = hex_nibble(pair[0])?;
-        let lo = hex_nibble(pair[1])?;
+    let (pairs, _) = digits.as_chunks::<2>();
+    for (byte, &[hi, lo]) in out.iter_mut().zip(pairs) {
+        let hi = hex_nibble(hi)?;
+        let lo = hex_nibble(lo)?;
         *byte = (hi << 4) | lo;
     }
     Some(out)
