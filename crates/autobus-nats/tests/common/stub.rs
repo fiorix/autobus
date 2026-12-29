@@ -25,9 +25,9 @@ use autobus_core::queue::QueueName;
 use autobus_core::range::{LossRange, OffsetRange, intersect, retained, union};
 use autobus_core::record::{Record, RecordFields};
 use autobus_core::registry::{
-    Abandoned, Applied, Command, Concern, Decision, EpochView, ForcedLoss, KeyAuthor, KeyView,
-    Location, MAX_KEY_NAME, NodeChange, NodeState, NodeView, Outcome, Phase, Rebalance,
-    RegistryView, Rejected, StopEvidence, TokenView, VoterChange, keeps_seat,
+    Abandoned, Applied, ClusterView, Command, Concern, Decision, EpochView, ForcedLoss, KeyAuthor,
+    KeyView, Location, MAX_KEY_NAME, NodeChange, NodeState, NodeView, Outcome, Phase, Rebalance,
+    RegistryView, Rejected, Settings, ShardView, StopEvidence, TokenView, VoterChange, keeps_seat,
 };
 use autobus_nats::batch::compare_within_generation;
 use autobus_nats::read_item_wire_bytes;
@@ -116,6 +116,8 @@ struct StubState {
     payload_publish_scripts: HashMap<Bytes, VecDeque<PublishError>>,
     payload_hold_until_scripts_done: HashSet<Bytes>,
     registry_view: Option<Arc<RegistryView>>,
+    /// Until a test says what the registry has, or that it has nothing.
+    has_own_view: bool,
     admin_scripts: VecDeque<Result<Outcome, AdminError>>,
     admin_log: Vec<(ClientKey, Command)>,
     rehearse_scripts: VecDeque<Result<Outcome, AdminError>>,
@@ -130,7 +132,88 @@ struct StubState {
     who_has_after_views: VecDeque<Arc<RegistryView>>,
     who_has_log: Vec<(EpochKey, OffsetRange)>,
     release_cap: Option<Cursor>,
+    recovers_on_look: bool,
+    refuses_looks: bool,
     next_timestamp_ms: u64,
+}
+
+/// What the registry of a node says that serves the reads and publishes of
+/// `state`, for tests that set no view: one shard, which goes on in a second
+/// epoch while a release cap stands for the end of the one before.
+fn view_of(state: &StubState) -> RegistryView {
+    let boot = |node| Incarnation {
+        generation: state.generation,
+        node: NodeId(node),
+        boot_slot: Slot(node),
+    };
+    let of = |epoch: Epoch, phase| {
+        let key = EpochKey {
+            generation: state.generation,
+            shard: ShardId(0),
+            epoch,
+        };
+        Arc::new(EpochView {
+            phase,
+            ..plain_epoch(key, boot(1), vec![boot(1)])
+        })
+    };
+    let last = state.epoch.unwrap_or(Epoch::FIRST);
+    let epochs = match state.release_cap {
+        Some(_) => vec![
+            of(last, Phase::Closing),
+            of(Epoch::new(last.get() + 1).expect("one more"), Phase::Open),
+        ],
+        None if state.epoch.is_none() => vec![of(last, Phase::Recovered)],
+        None => vec![of(last, Phase::Open)],
+    };
+    let current = epochs.last().filter(|epoch| epoch.phase == Phase::Open);
+    let keys = state.keys.iter().map(|(key, permissions)| {
+        let view = KeyView {
+            permissions: *permissions,
+            name: None,
+            by: None,
+            changed: Slot(1),
+        };
+        (*key, view)
+    });
+    RegistryView {
+        applied: Slot(1),
+        time_ms: state.next_timestamp_ms,
+        tick_seq: 1,
+        cluster: Arc::new(ClusterView {
+            cluster_id: state.server_info.cluster_id,
+            cluster_version: 1,
+            generations: state.generation_order.clone(),
+            begins: state.generation_order.iter().map(|_| Slot(0)).collect(),
+            destroyed: BTreeSet::new(),
+            admins_only: false,
+            shard_count: 1,
+            max_payload: state.server_info.max_payload,
+            max_dedup_window_ms: state.dedup_window_ms,
+            settings: Settings::default(),
+            configured: Slot(1),
+            voters: vec![ReplicaId(1)],
+            elected: Slot(0),
+            change: None,
+            rebalance: None,
+        }),
+        nodes: Arc::new([(NodeId(1), plain_node(1))].into()),
+        keys: Arc::new(keys.collect()),
+        tokens: Arc::default(),
+        shards: vec![Arc::new(ShardView {
+            shard: ShardId(0),
+            current: current.map(|epoch| epoch.key),
+            high_water: epochs.last().map(|epoch| epoch.key.epoch),
+            epochs,
+            trim: None,
+            earlier_trims: Vec::new(),
+            trim_ms: 0,
+            marks: Vec::new(),
+            store_gate: Some(Slot(1)),
+            write_cap: None,
+            id_hold: None,
+        })],
+    }
 }
 
 struct QueuesCancelHook {
@@ -234,6 +317,7 @@ impl StubBackend {
                 payload_publish_scripts: HashMap::new(),
                 payload_hold_until_scripts_done: HashSet::new(),
                 registry_view: None,
+                has_own_view: true,
                 admin_scripts: VecDeque::new(),
                 admin_log: Vec::new(),
                 rehearse_scripts: VecDeque::new(),
@@ -248,6 +332,8 @@ impl StubBackend {
                 who_has_after_views: VecDeque::new(),
                 who_has_log: Vec::new(),
                 release_cap: None,
+                recovers_on_look: false,
+                refuses_looks: false,
                 next_timestamp_ms: now_ms,
             }),
             notify: Notify::new(),
@@ -604,7 +690,9 @@ impl StubBackend {
     }
 
     pub fn set_registry_view(&self, view: Option<Arc<RegistryView>>) {
-        self.state.lock().expect("stub lock").registry_view = view;
+        let mut state = self.state.lock().expect("stub lock");
+        state.registry_view = view;
+        state.has_own_view = false;
     }
 
     pub fn registry_view_snapshot(&self) -> Option<Arc<RegistryView>> {
@@ -734,6 +822,17 @@ impl StubBackend {
     pub fn set_release_cap(&self, cap: Option<Cursor>) {
         self.state.lock().expect("stub lock").release_cap = cap;
         self.notify.notify_waiters();
+    }
+
+    /// Has whatever the release cap stands for be over by the time that somebody
+    /// looks at the registry, right after a read ended in front of it.
+    pub fn recover_on_look(&self) {
+        self.state.lock().expect("stub lock").recovers_on_look = true;
+    }
+
+    /// Has the node serve reads, but not say what the registry has.
+    pub fn refuse_looks(&self, refuses: bool) {
+        self.state.lock().expect("stub lock").refuses_looks = refuses;
     }
 
     pub fn record_count(&self, queue: &str) -> usize {
@@ -1276,12 +1375,19 @@ impl Backend for StubBackend {
         if !self.is_ready() {
             return Err(NotReady);
         }
-        self.state
-            .lock()
-            .expect("stub lock")
-            .registry_view
-            .clone()
-            .ok_or(NotReady)
+        let mut state = self.state.lock().expect("stub lock");
+        if state.refuses_looks {
+            return Err(NotReady);
+        }
+        if std::mem::take(&mut state.recovers_on_look) {
+            state.release_cap = None;
+            let last = state.epoch.expect("an epoch").get();
+            state.epoch = Epoch::new(last + 1);
+        }
+        match state.has_own_view && state.registry_view.is_none() {
+            true => Ok(Arc::new(view_of(&state))),
+            false => state.registry_view.clone().ok_or(NotReady),
+        }
     }
 
     async fn admin(&self, caller: ClientKey, command: Command) -> Result<Outcome, AdminError> {

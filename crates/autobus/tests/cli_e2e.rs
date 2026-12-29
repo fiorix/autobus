@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autobus_core::id::{ClusterId, Epoch, GenerationId, Offset, Permissions};
-use autobus_core::ingress::{Gap, GapKind, PublishError, ReadError};
+use autobus_core::ingress::{Gap, GapKind, PublishError, ReadBatch, ReadError};
 use autobus_core::position::{Cursor, Position};
 use autobus_core::queue::QueueName;
 use autobus_nats::{IngressHandle, NKeySeed, Server, ServerConfig};
@@ -7677,12 +7677,7 @@ async fn read_time_seek_past_tip_quiet_follow_no_spin_and_unresolved_boundary_ca
         None,
     )
     .await;
-    assert_eq!(
-        past_tip.status.code(),
-        Some(0),
-        "stderr={}",
-        String::from_utf8_lossy(&past_tip.stderr)
-    );
+    assert_held_back(&past_tip, boundary);
     assert!(past_tip.stdout.is_empty());
     let saved_tip: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&past_tip_cursor).expect("cursor")).expect("json");
@@ -7713,7 +7708,7 @@ async fn read_time_seek_past_tip_quiet_follow_no_spin_and_unresolved_boundary_ca
         None,
     )
     .await;
-    assert_eq!(blocked_since.status.code(), Some(0));
+    assert_held_back(&blocked_since, boundary);
     assert!(blocked_since.stdout.is_empty());
     let saved_blocked: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&blocked_cursor).expect("cursor")).expect("json");
@@ -7722,7 +7717,7 @@ async fn read_time_seek_past_tip_quiet_follow_no_spin_and_unresolved_boundary_ca
     // 3. Reading from oldest stops at the unresolved boundary, never releasing
     //    unreleased-ep2 until the boundary clears.
     let bounded_out = run_cli(&["--server", &url, "--key", key, "read", "quiet"], None).await;
-    assert_eq!(bounded_out.status.code(), Some(0));
+    assert_held_back(&bounded_out, boundary);
     assert_eq!(String::from_utf8_lossy(&bounded_out.stdout), "r1\nr2\n");
 
     // 4. --follow on a quiet queue over a fixed 700ms window with --wait 200ms
@@ -7793,6 +7788,119 @@ async fn read_time_seek_past_tip_quiet_follow_no_spin_and_unresolved_boundary_ca
 
     handle.shutdown();
     task.await.expect("stopped");
+}
+
+// A read that ended at `end`, and not because there is no more.
+fn assert_held_back(out: &Output, end: Cursor) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "stderr={stderr}");
+    let is_told = stderr.contains("there can be more") && stderr.contains(&end.to_string());
+    assert!(is_told, "stderr={stderr}");
+}
+
+#[tokio::test]
+async fn read_ends_with_0_only_if_nothing_was_held_back() {
+    let dir = tempdir().expect("tempdir");
+    let gen_id = GenerationId([0x4a; 16]);
+    let seed = NKeySeed::generate_user();
+    let key_path = write_seed_file(dir.path(), "k.nk", &seed);
+    let key = key_path.to_str().expect("utf8");
+    let at = |epoch: u32, offset: u64| {
+        let (epoch, offset) = (Epoch::new(epoch), Offset::new(offset));
+        Position::new(gen_id, epoch.expect("epoch"), offset.expect("offset")).expect("position")
+    };
+    // Two records, and one more behind the end of the first epoch.
+    let start = async || {
+        let backend = StubBackend::new(ClusterId([0x4a; 16]), gen_id);
+        // Whoever may read may also ask whether there is more.
+        backend.grant_key(seed.client_key(), Permissions::READ);
+        for (position, body) in [(at(1, 1), "r1"), (at(1, 2), "r2"), (at(2, 1), "r3")] {
+            backend.push_record_explicit(
+                QueueName::new("jobs").expect("a name"),
+                position,
+                1_700_000_000_000,
+                None,
+                Bytes::new(),
+                Bytes::from_static(body.as_bytes()),
+            );
+        }
+        let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+        (backend, format!("ws://{addr}"), handle, task)
+    };
+    let read = async |urls: &[&str], args: &[&str]| {
+        let servers = urls.iter().flat_map(|url| ["--server", *url]);
+        let line: Vec<&str> = servers
+            .chain(["--key", key, "--timeout", "1s", "read", "jobs"])
+            .chain(args.iter().copied())
+            .collect();
+        run_cli(&line, None).await
+    };
+    let (backend, url, handle, task) = start().await;
+    let end = at(1, 2).cursor();
+
+    // Nothing is held back.
+    let out = read(&[&url], &[]).await;
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "r1\nr2\nr3\n");
+    assert!(out.stderr.is_empty());
+
+    // The third one is, and stdout has the same as without a word about it.
+    backend.set_release_cap(Some(end));
+    let out = read(&[&url], &["--json"]).await;
+    assert_held_back(&out, end);
+    let lines = String::from_utf8_lossy(&out.stdout).lines().count();
+    assert_eq!(lines, 2);
+    let after = end.to_string();
+    assert_held_back(&read(&[&url], &["--after", &after]).await, end);
+    assert_held_back(&read(&[&url], &["--tail", "--wait", "10ms"]).await, end);
+    // Whoever has all that was asked for need not know.
+    for args in [&["--limit", "2"][..], &["--tail"]] {
+        let out = read(&[&url], args).await;
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        assert!(out.stderr.is_empty(), "{args:?}");
+    }
+
+    // It comes just after the read has ended in front of it.
+    backend.clear_read_log();
+    backend.recover_on_look();
+    let out = read(&[&url], &[]).await;
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "r1\nr2\nr3\n");
+    assert_eq!(backend.recorded_reads().len(), 4);
+
+    // Nobody says whether there is more.
+    let batch = ReadBatch {
+        items: Vec::new(),
+        next_after: at(2, 1).cursor(),
+    };
+    backend.script_read(Ok(batch.clone()));
+    backend.refuse_looks(true);
+    let out = read(&[&url], &["--after", &at(2, 1).cursor().to_string()]).await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "stderr={stderr}");
+    assert!(stderr.contains("cannot tell whether"), "stderr={stderr}");
+    backend.refuse_looks(false);
+
+    // The node goes away between the two looks, and the next one can lag
+    // behind it. So what that one has counts only once it was looked at.
+    let (other, other_url, other_handle, other_task) = start().await;
+    other.set_epoch(Epoch::new(2), 2);
+    backend.clear_read_log();
+    backend.script_read(Ok(batch));
+    for _ in 0..2 {
+        backend.script_read(Err(ReadError::Unavailable));
+    }
+    let after = at(2, 1).cursor().to_string();
+    let out = read(&[&url, &other_url], &["--after", &after]).await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(backend.recorded_reads().len(), 3);
+    assert_eq!(other.recorded_reads().len(), 2);
+
+    for (handle, task) in [(handle, task), (other_handle, other_task)] {
+        handle.shutdown();
+        task.await.expect("stopped");
+    }
 }
 
 #[tokio::test]

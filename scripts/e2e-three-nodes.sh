@@ -4,10 +4,11 @@
 # them through a node without a vote, and both are made voters. Then a
 # record published through any node is read from every node, a graceful
 # restart of one node loses nothing, a node that is killed comes back and
-# the cluster recovers what it held, a node that falls silent is counted
-# down and up again, and a node left without a majority of the voters
-# turns clients away until the others return. What the first node counts
-# is held against all that.
+# the cluster recovers what it held, and until then no read that stops
+# short passes for a whole one, a node that falls silent is counted down
+# and up again, and a node left without a majority of the voters turns
+# clients away until the others return. What the first node counts is held
+# against all that.
 #
 # The data directories must be on a filesystem the store accepts, so they
 # are created under target/ and not under /tmp. Needs curl, for the two
@@ -314,6 +315,19 @@ stop 3 KILL 137
 says 1 "$before" "link to node 3: "
 counts 'autobus_peer_dial_failures_total\{class="control"\} [1-9][0-9]*'
 start 3
+# Until what it held is recovered, records are held back. A read that ends in
+# front of them does not end as if it had printed everything.
+short=0
+for _ in $(seq 1 20); do
+    code=0
+    OUT=$("$BIN" --server "$(url 1)" read orders 2> "$DIR/short.log") || code=$?
+    case "$code" in
+        0) expect "$(joined "$OUT")" "one-1 one-2 one-3 two-1 two-2 two-3 " "a read that ends with 0" ;;
+        3) short=$((short + 1)) ;;
+        *) fail "a read during a recovery: exit $code: $(cat "$DIR/short.log")" ;;
+    esac
+done
+echo "   $short of 20 reads said that there can be more"
 says 1 "$before" "linked with node 3 again"
 shards_open 1
 # Every record was acknowledged by three nodes and two of them never

@@ -288,6 +288,8 @@ autobus read orders --follow --cursor-file ./orders.cursor --format jsonl
 
 With `--cursor-file` the command notes how far it got, and goes on from there the next time. If it is killed between printing a record and noting it, it prints that record again: be ready to see a record twice.
 
+After a node has failed, records can be held back for some seconds, and longer if too few nodes are left. `autobus read` then prints what there is, says on stderr that there can be more, and exits with 3. Read on later, with the same `--cursor-file` or with `--after` and the cursor that it names. It cannot know whether the records that are held back are of this queue or of another one in the same shard. With `--follow` it waits for them by itself.
+
 Reading takes nothing away. Any number of readers can read the same queue, each at its own pace, until the records expire. The cluster does not know who has read what, and does not share the records of a queue out among several workers.
 
 ### Gaps
@@ -313,7 +315,7 @@ With `--fail-on-gap` it stops in front of a gap and exits with 6. To go past tha
 | 0 | done |
 | 1 | an error that trying again does not cure |
 | 2 | something is wrong with the command line |
-| 3 | not possible right now, try again later |
+| 3 | not possible right now, try again later. `autobus read` also ends with it if there can be more than it could print |
 | 4 | the key is not known or may not do this |
 | 5 | nobody can tell whether the record was stored. Send it again with the same ID within the deduplication window, or look for it |
 | 6 | a gap, with `--fail-on-gap` |
@@ -674,7 +676,7 @@ If records are damaged or gone, the command says so and ends with 1. They are be
 ### A read stops
 
 - `autobus read` says `read unavailable: no node gave ... of shard 17` and exits with 3: all nodes that have this record are down, or it is damaged on all of them. It can be a record of another queue of the shard. `autobus shard list --stalled` does not show that. Bring one of the nodes back: `autobus shard info 17` lists them under `copies`. If the record is damaged, see [damaged records](#damaged-records). If the nodes are destroyed, see step 3 of [records are lost for good](#records-are-lost-for-good). A node that was removed is still in the list, and is gone as well.
-- It ends without an error, although more has been published: the shard may be waiting for a node, see the next section.
+- `autobus read` says that there can be more and exits with 3, or a client of your own gets no more records although more have been published: the shard waits for something, see the next section.
 
 A queue always belongs to the same shard. `autobus queue info orders` tells which one.
 
@@ -691,7 +693,7 @@ A queue always belongs to the same shard. `autobus queue info orders` tells whic
 - `write_cap`: the shard waits for one of the things above, and takes only a limited amount meanwhile.
 - `store_gate_closed` stands beside `fence` or `decision` and goes away with them. `fence` without a node and `recovery` pass by themselves.
 
-Until the shard goes on, a read ends in front of the place in question, without an error, as if nothing had come after it. `autobus read` does not show that something is held back, `shard list --stalled` does.
+Until the shard goes on, a read ends in front of the place in question. `autobus read` then says that there can be more and exits with 3. A client of your own gets no error, only no more records: `shard list --stalled` shows whether something is held back.
 
 What follows is only for nodes that will never come back, since it gives records up.
 
@@ -854,7 +856,7 @@ Now start it in the first one, at an address that only this machine has:
 autobus run --data ./n4 --listen 127.0.0.1:7504 --metrics-listen 127.0.0.1:0
 ```
 
-**3. Give it empty nodes until there are as many as there are copies.** With fewer it holds records back, and `autobus read` ends in front of them **without an error**. If `inspect` said `state=draining` for node 4, run `autobus node undrain 4` first, or nobody can join it. For three copies it takes two:
+**3. Give it empty nodes until there are as many as there are copies.** With fewer it holds records back, and `autobus read` ends in front of them and exits with 3. If `inspect` said `state=draining` for node 4, run `autobus node undrain 4` first, or nobody can join it. For three copies it takes two:
 
 ```sh
 (umask 077 && autobus token create --ttl 1h --uses 2 > join.tok)

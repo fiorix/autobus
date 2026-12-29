@@ -4999,7 +4999,7 @@ async fn connect_admin_client(global: &GlobalOpts, cmd: &str) -> Result<(Client,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RetryPolicy {
+pub(crate) enum RetryPolicy {
     /// Read-only or `--dry-run` call: retries retryable server errors,
     /// disconnects, and timeouts without mutating cluster state.
     Standard,
@@ -5026,7 +5026,7 @@ fn write_retry_policy(dry_run: bool) -> RetryPolicy {
     }
 }
 
-async fn fetch_cluster_info(
+pub(crate) async fn fetch_cluster_info(
     client: &mut Client,
     global: &GlobalOpts,
     cmd: &str,
@@ -5043,7 +5043,7 @@ async fn fetch_cluster_info(
     .await
 }
 
-async fn retry_admin<T, F>(
+pub(crate) async fn retry_admin<T, F>(
     client: &mut Client,
     global: &GlobalOpts,
     cmd: &str,

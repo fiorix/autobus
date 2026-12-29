@@ -4,19 +4,22 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
+use autobus_core::hash::shard_of;
+use autobus_core::id::ShardId;
 use autobus_core::ingress::GapKind;
 use autobus_core::position::Cursor;
 use autobus_core::queue::QueueName;
 use autobus_nats::envelope::{ERR_CODE_INVALID_CURSOR, ERR_CODE_INVALID_REQUEST};
 use autobus_nats::{
-    Client, ClientConfig, ClientError, EdgeLimits, ReadRequestPayload, VerifiedBatch, VerifiedGap,
-    VerifiedItem, VerifiedRecord,
+    Client, ClientConfig, ClientError, EdgeLimits, ReadRequestPayload, ShardListRequest,
+    VerifiedBatch, VerifiedGap, VerifiedItem, VerifiedRecord,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use clap::{Args, ValueEnum};
 use serde::Serialize;
 
+use crate::cmd_admin::{RetryPolicy, fetch_cluster_info, retry_admin};
 use crate::cursor_file::{CursorFileError, load_cursor_file, save_cursor_file};
 use crate::duration::{parse_byte_size, parse_duration, resolve_since};
 use crate::{
@@ -347,6 +350,10 @@ pub async fn run(global: &GlobalOpts, args: ReadArgs) -> u8 {
     let mut wait_deadline: Option<Instant> = None;
     let mut skip_leading_gaps = args.skip_gap;
     let raw_single_no_newline = args.no_newline || args.limit == Some(1);
+    let mut shard: Option<ShardId> = None;
+    // The epoch that the shard was written to before the last reads, all of them
+    // over one connection, if nothing was held back then.
+    let mut open_before: Option<Option<OpenEpoch>> = None;
 
     loop {
         if let Some(limit) = args.limit
@@ -417,7 +424,7 @@ pub async fn run(global: &GlobalOpts, args: ReadArgs) -> u8 {
         };
 
         let batch_start = Instant::now();
-        let batch = if let Some(ref mut sigs) = signals {
+        let (batch, has_reconnected) = if let Some(ref mut sigs) = signals {
             tokio::select! {
                 res = read_batch_with_retry(
                     &mut client,
@@ -568,6 +575,10 @@ pub async fn run(global: &GlobalOpts, args: ReadArgs) -> u8 {
             }
         }
 
+        // Another node can lag behind what was seen before.
+        if has_reconnected {
+            open_before = None;
+        }
         pending_since = None;
         pending_tail = false;
         current_after = Some(batch.next_after);
@@ -597,13 +608,103 @@ pub async fn run(global: &GlobalOpts, args: ReadArgs) -> u8 {
                 && !tail_needs_wait
                 && (was_tail || prev_after == Some(batch.next_after))
             {
-                break;
+                // Nothing was to be printed, and whoever goes on from here gets
+                // whatever is held back.
+                if was_tail {
+                    break;
+                }
+                let look = look_behind(&mut client, global, &queue, &mut shard, op_timeout).await;
+                let (shard, now) = match look {
+                    Ok(look) => look,
+                    Err(code) => {
+                        eprintln!(
+                            "autobus read: cannot tell whether records behind {} are held back",
+                            batch.next_after
+                        );
+                        client.close().await;
+                        return code;
+                    }
+                };
+                match now {
+                    Behind::HeldBack => {
+                        eprintln!(
+                            "autobus read: there can be more. Shard {shard} has an epoch that \
+                             ended and is not recovered yet, so records behind {} can be held \
+                             back. Read on from there later",
+                            batch.next_after
+                        );
+                        client.close().await;
+                        return EXIT_RETRYABLE;
+                    }
+                    // Whatever was held back at the time of the last read was so
+                    // because an epoch had ended, and since then another one
+                    // would have to be open.
+                    Behind::Nothing(open) if open_before.as_ref() == Some(&open) => break,
+                    Behind::Nothing(open) => open_before = Some(open),
+                }
             }
         }
     }
 
     client.close().await;
     EXIT_OK
+}
+
+/// The epoch that a shard is written to: its generation and its number.
+type OpenEpoch = (String, u32);
+
+/// What is behind the end of a read, as one look at the registry finds it.
+enum Behind {
+    /// Some epoch has ended and is not recovered, and no read gets past it.
+    HeldBack,
+    /// All that have ended are recovered, and this one is open, if any.
+    Nothing(Option<OpenEpoch>),
+}
+
+/// Looks at the shard of `queue`, which it also notes in `shard`. If there is no
+/// answer it says why, and returns the exit code.
+async fn look_behind(
+    client: &mut Client,
+    global: &GlobalOpts,
+    queue: &QueueName,
+    shard: &mut Option<ShardId>,
+    op_timeout: Duration,
+) -> Result<(ShardId, Behind), u8> {
+    let id = match *shard {
+        Some(id) => id,
+        None => {
+            let info = fetch_cluster_info(client, global, "read", op_timeout).await?;
+            if info.shard_count == 0 {
+                eprintln!("autobus read: server INFO reported 0 shards");
+                return Err(EXIT_ERR);
+            }
+            *shard.insert(shard_of(queue, info.shard_count))
+        }
+    };
+    // The list has the same few bytes for a shard whatever its history is. What
+    // `shard info` says can be too large to be sent.
+    let only = ShardListRequest {
+        after: id.0.checked_sub(1).map(|before| before.to_string()),
+        limit: Some(1),
+        stalled: false,
+    };
+    let list = retry_admin(
+        client,
+        global,
+        "read",
+        op_timeout,
+        RetryPolicy::Standard,
+        async |client| client.shard_list(&only).await,
+    )
+    .await?;
+    let found = list.shards.into_iter().find(|found| found.shard == id.0);
+    let behind = match found {
+        Some(found) if found.unresolved_count > 0 => Behind::HeldBack,
+        found => Behind::Nothing(
+            found.and_then(|found| found.current_generation.zip(found.current_epoch)),
+        ),
+    };
+    Ok((id, behind))
 }
 
 async fn connect_read_with_503_retry(
@@ -693,6 +794,7 @@ async fn connect_read_with_503_retry(
     }
 }
 
+/// Also returns whether it had to connect again.
 #[allow(clippy::too_many_arguments)]
 async fn read_batch_with_retry(
     client: &mut Client,
@@ -704,8 +806,9 @@ async fn read_batch_with_retry(
     op_timeout: Duration,
     follow: bool,
     verbose: bool,
-) -> Result<VerifiedBatch, u8> {
+) -> Result<(VerifiedBatch, bool), u8> {
     let start = Instant::now();
+    let mut has_reconnected = false;
     let mut attempt: u32 = 0;
     let mut consecutive_503: u32 = 0;
     let mut last_server_desc: Option<String> = None;
@@ -717,7 +820,7 @@ async fn read_batch_with_retry(
             .read_batch(queue, request, input_cursor, max_items, max_bytes)
             .await
         {
-            Ok(batch) => return Ok(batch),
+            Ok(batch) => return Ok((batch, has_reconnected)),
             Err(ClientError::Auth(msg)) => {
                 eprintln!("autobus read: {msg}");
                 return Err(EXIT_AUTH);
@@ -809,6 +912,7 @@ async fn read_batch_with_retry(
         }
         if need_reconnect {
             consecutive_503 = 0;
+            has_reconnected = true;
             if let Err(rec_err) = client.reconnect().await
                 && matches!(rec_err, ClientError::Auth(_))
             {

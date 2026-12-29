@@ -413,6 +413,7 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
     .expect("read connect");
 
     // 1. Before a registry view is available, all four read APIs return retryable 503.
+    backend.set_registry_view(None);
     let err_info = read_client
         .cluster_info()
         .await

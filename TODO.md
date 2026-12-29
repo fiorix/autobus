@@ -42,7 +42,6 @@ Not planned: a node or the command line for macOS, Windows and FreeBSD. Each wou
 
 Small, and none of it loses records:
 
-- [ ] `autobus read` ends without a word in front of records that wait for an epoch to be recovered. `autobus queue list` and `autobus queue info` warn of them.
 - [ ] `autobus shard list --stalled` does not show a shard whose records are on no node that is up.
 - [ ] `autobus node unblock` has no `--dry-run`, though the API has one.
 - [ ] `autobus local inspect` ends with 0 if the registry in the directory is older than the store, though the node would not start on it. It ends with 1 for a damaged copy that nobody counts on.

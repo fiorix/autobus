@@ -740,7 +740,7 @@ The `autobus` binary runs the daemon and provides bootstrap, join, publish, read
 | `0` | success |
 | `1` | general runtime or protocol error |
 | `2` | invalid CLI arguments, subject or cursor |
-| `3` | retryable cluster error (shard unavailable, busy, timeout, recovery in progress) |
+| `3` | retryable cluster error (shard unavailable, busy, timeout, recovery in progress). Also a `read` without `--follow` that ends in front of an epoch that is not recovered |
 | `4` | authentication or permission denied |
 | `5` | ambiguous publish outcome (disconnected or timed out after send, safe retry exhausted) |
 | `6` | gap encountered during read when `--fail-on-gap` is enabled |
@@ -808,6 +808,7 @@ autobus read QUEUE \
 - In `raw` mode write payloads to `stdout` and gap details to `stderr`. Use newline delimiters unless reading a single record or using `--no-newline`. In `jsonl` mode emit records with exact string cursors and inline gap objects including the reason and next cursor. In `pretty` mode show cursors, timestamps, headers and payloads.
 - After successful output and flush, replace the cursor file using a synced temporary file, rename and parent directory sync. A crash between output and checkpoint can repeat output. On `--fail-on-gap` emit only the pre-gap portion of a verified batch, report the gap on `stderr`, checkpoint no further than the last emitted pre-gap position and exit 6. Resume at the gap unless the operator crosses it with `--skip-gap` or `--after`.
 - With `--follow`, use the last completed watermark as the next exclusive `after` cursor. Reconnect transparently across advertised peers. A recovery discontinuity obeys the same gap rules as other loss.
+- Without `--follow`, a read that reaches the released tip looks at its shard before it ends. If an epoch there has ended and is not recovered, records can be held back: say so on `stderr` with the cursor to go on from, and exit 3. `stdout` and the cursor file are the same as without it. Exit 0 only if the same epoch was open before and after the last read, over one connection, and read once more otherwise. A read that got all it was to print, by `--limit` or with `--tail` alone, does not look. The batch reply has nothing about this, so another client asks `SHARD.LIST` itself.
 
 ### Administration and cluster operations
 
