@@ -511,7 +511,7 @@ impl World<'_> {
         };
         let evidence = EpochEvidence {
             members: nodes.clone().zip(&self.members).map(evidence).collect(),
-            stop: Some(recovery).filter(|_| self.kind != Kind::Active),
+            stop: (self.kind != Kind::Active).then_some(recovery),
             ..EpochEvidence::default()
         };
         EpochView {
