@@ -7,11 +7,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autobus_core::id::{EpochKey, JoinToken, NodeId, Paths};
+use autobus_core::ingress::AdminError;
 use autobus_core::peer::LinkClass;
 use autobus_core::registry::{Reached, Rejected};
 use autobus_nats::nkey::encode_user_public_key;
 use autobus_nats::parse_roles;
-use autobus_node::daemon::{self, Admits, Downtime, InitOptions, JoinOptions, Notice, RunOptions};
+use autobus_node::daemon::{
+    self, Admits, Asker, Downtime, InitOptions, JoinOptions, Notice, RunOptions, SeedFault,
+};
 use autobus_node::{Alert, Lacks};
 use clap::Args;
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -444,6 +447,41 @@ fn reached_line(reached: Reached) -> String {
     )
 }
 
+// How much of the URL of a node that joins goes into a log.
+const ASKER_URL: usize = 200;
+
+// What a log says of a node that could not come in through this one.
+fn nobody_in_line(asker: &Asker, why: &SeedFault) -> String {
+    let whom = match asker {
+        // Whoever asks can write there what they like.
+        Asker::New { url } => {
+            let url: String = url.chars().take(ASKER_URL).collect();
+            format!("the node at {} asked to join", url.escape_debug())
+        }
+        Asker::Known(node) => format!("node {node} asked for a new member ID"),
+    };
+    let why = match why {
+        SeedFault::Draining { node } => format!(
+            "it is being drained, and a node comes in only through one that stays. Name another \
+             node as the seed, or run `autobus node undrain {node}`, let the node in, and drain \
+             this one again"
+        ),
+        SeedFault::Refused(Rejected::NotReady { .. }) => {
+            "it counts as down, or did a moment ago".to_owned()
+        }
+        SeedFault::Refused(why) => format!("the registry refused it: {why:?}"),
+        SeedFault::Registry(AdminError::NotReady) => "it cannot reach the registry now".to_owned(),
+        SeedFault::Registry(AdminError::UnknownOutcome) => {
+            "it did not hear what the registry made of it".to_owned()
+        }
+        SeedFault::Registry(error) => format!("the registry was not asked: {error}"),
+        SeedFault::Slow => "it did not get done in time".to_owned(),
+        SeedFault::Busy => "too many ask at once".to_owned(),
+        SeedFault::Changed => "what the registry holds of that node changed meanwhile".to_owned(),
+    };
+    format!("{whom}, and this node could not let it in: {why}")
+}
+
 // The words in a row, as one says them.
 fn listed(words: &[&str]) -> String {
     match words {
@@ -660,6 +698,9 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
         Notice::Admits(Admits::Nobody) => {
             eprintln!("autobus: not ready: clients are turned away");
         }
+        Notice::LetsNobodyIn { asker, why } => {
+            eprintln!("autobus: {}", nobody_in_line(&asker, &why));
+        }
     };
     let asked = async {
         let _ = (&mut asked.0).await;
@@ -708,6 +749,29 @@ mod tests {
             "this node counts as down: node 1 cannot reach it, or hear nothing of it"
         );
         assert_eq!(line(false, why(&[], Paths::NONE)), "node 4 counts as down");
+    }
+
+    #[test]
+    fn a_node_that_lets_nobody_in_says_whom_and_why() {
+        let new = |url: &str| Asker::New {
+            url: url.to_owned(),
+        };
+        let draining = SeedFault::Draining { node: NodeId(3) };
+        let said = nobody_in_line(&new("wss://n4.test"), &draining);
+        let start = "the node at wss://n4.test asked to join, and this node could not let it in: \
+                     it is being drained";
+        assert!(said.starts_with(start), "{said}");
+        assert!(said.contains("`autobus node undrain 3`"), "{said}");
+        let down = SeedFault::Refused(Rejected::NotReady { node: NodeId(3) });
+        assert_eq!(
+            nobody_in_line(&Asker::Known(NodeId(4)), &down),
+            "node 4 asked for a new member ID, and this node could not let it in: it counts as \
+             down, or did a moment ago"
+        );
+        // Whoever asks writes no line of its own, and no long one.
+        let said = nobody_in_line(&new(&"x\n\u{1b}[2J".repeat(1_000)), &SeedFault::Busy);
+        assert!(!said.contains(char::is_control), "{said}");
+        assert!(said.len() < 1_000, "{said}");
     }
 
     #[test]
