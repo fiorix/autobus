@@ -111,6 +111,8 @@ impl Bundle {
 pub struct Preparation {
     /// The directory of a node that is left.
     pub data: PathBuf,
+    /// The directory of its metadata. It has to be named if it is another one.
+    pub meta: Option<PathBuf>,
     /// The state of the old registry, as [`export`](crate::local::export)
     /// wrote it.
     pub snapshot: PathBuf,
@@ -179,7 +181,8 @@ pub fn prepare(options: &Preparation) -> Result<Prepared, Error> {
     let source = source.map_err(unfit)?;
 
     // The node that prepares it is one that will install it.
-    let stopped = Stopped::open(data, "prepare a new generation in")?;
+    let meta = options.meta.as_deref();
+    let stopped = Stopped::open(data, meta, "prepare a new generation in")?;
     let refused = |why: String| failed("prepare a new generation in", data, why);
     let file = stopped.itself.file.as_ref();
     let file = file.map_err(|error| refused(error.to_string()))?;
@@ -264,11 +267,17 @@ pub struct Installed {
 }
 
 /// Has the node below `data`, which does not run, go on in the generation of
-/// `bundle`. Cut off at any point, this is finished by the next one.
+/// `bundle`. Cut off at any point, this is finished by the next one. `meta` has
+/// to name the directory of its metadata, if that is another one.
 ///
 /// With `force` it does so although the registry of the node cannot be read to
 /// its end, or another new generation was made there.
-pub fn install(data: &Path, bundle: &Path, force: bool) -> Result<Installed, Error> {
+pub fn install(
+    data: &Path,
+    meta: Option<&Path>,
+    bundle: &Path,
+    force: bool,
+) -> Result<Installed, Error> {
     let bytes = fs::read(bundle).map_err(|error| failed("read", bundle, error))?;
     let unfit = |why: String| failed("install", bundle, why);
     let made = Bundle::from_file(&bytes).map_err(unfit)?;
@@ -276,7 +285,7 @@ pub fn install(data: &Path, bundle: &Path, force: bool) -> Result<Installed, Err
     let generation = made.genesis.generation;
     let (source, view) = made.check().map_err(unfit)?;
 
-    let stopped = Stopped::open(data, "install a new generation in")?;
+    let stopped = Stopped::open(data, meta, "install a new generation in")?;
     let refused = |why: String| failed("install a new generation in", data, why);
     let node = stopped.itself.node;
     let meta = stopped.itself.meta.clone();
@@ -528,6 +537,18 @@ impl<'a> Source<'a> {
     }
 }
 
+// What somebody is told who may not know that the metadata in `meta` changes as
+// well. It names the danger first: whoever only does what the end says changes
+// the original of a copy.
+fn unnamed(data: &Path, meta: &Path) -> String {
+    let (data, meta) = (data.display(), meta.display());
+    format!(
+        "its metadata is in {meta}, and this changes it there. If {data} is a copy, that is still \
+         the metadata of the original node: copy what is in it into {data} as well, and then \
+         remove {data}/meta.ref. Only if you mean the node that uses it, add --meta-dir {meta}"
+    )
+}
+
 fn or_none(boot: Option<Incarnation>) -> String {
     boot.map_or_else(
         || "none".to_owned(),
@@ -544,11 +565,20 @@ struct Stopped {
 }
 
 impl Stopped {
-    fn open(data: &Path, doing: &str) -> Result<Self, Error> {
+    // `meta` is the directory of the metadata, as far as somebody named it.
+    fn open(data: &Path, meta: Option<&Path>, doing: &str) -> Result<Self, Error> {
         if !is_initialised(data) {
             return Err(failed(doing, data, UNUSED));
         }
-        let lock = StoreLock::open(data, None, true).map_err(|error| failed(doing, data, error))?;
+        let refused = |error| failed(doing, data, error);
+        // Before the lock, which makes a file where there is none.
+        let separate = StoreLock::separate_meta(data, meta).map_err(refused)?;
+        if let (Some(separate), None) = (separate, meta) {
+            return Err(failed(doing, data, unnamed(data, &separate)));
+        }
+        // What nobody named is in `data`, or it is not opened.
+        let meta = meta.unwrap_or(data);
+        let lock = StoreLock::open(data, Some(meta), true).map_err(refused)?;
         let itself = Itself::read(lock.node_id(), lock.store_id(), lock.meta_dir());
         let store = lock.inspect(Config::default(), Look::Records);
         Ok(Self {
@@ -851,7 +881,7 @@ mod tests {
     // Has the registry of the node below `data` know of a start that its store
     // does not know of.
     fn boot(data: &Path, nonce: [u8; 16]) {
-        let stopped = Stopped::open(data, "start").expect("it does not run");
+        let stopped = Stopped::open(data, None, "start").expect("it does not run");
         let itself = &stopped.itself;
         let file = itself.file.as_ref().expect("a node");
         let genesis = file.genesis().expect("a generation");
@@ -909,6 +939,7 @@ mod tests {
         };
         let options = Preparation {
             data: data.clone(),
+            meta: None,
             snapshot,
             out: bundle.clone(),
             voters: vec![NodeId(1)],
@@ -916,7 +947,7 @@ mod tests {
             force: false,
         };
         only_its_own(&|| prepare(&options).map(drop));
-        only_its_own(&|| install(&data, &bundle, false).map(drop));
+        only_its_own(&|| install(&data, None, &bundle, false).map(drop));
     }
 
     #[test]
@@ -927,6 +958,7 @@ mod tests {
         export(&data, &snapshot, false).expect("exported");
         let options = Preparation {
             data: data.clone(),
+            meta: None,
             snapshot,
             out: bundle.clone(),
             voters: vec![NodeId(1)],
@@ -939,13 +971,23 @@ mod tests {
             let mut changed = made.clone();
             change(&mut changed);
             fs::write(&other, changed.to_file()).expect("written");
-            let error = install(&data, &other, false).expect_err(why).to_string();
+            let error = install(&data, None, &other, false)
+                .expect_err(why)
+                .to_string();
             assert!(error.contains(why), "{error}");
         };
         let why = "does not have the destroyed nodes";
         refused(&|made| made.destroyed.push(NodeId(2)), why);
-        assert!(!install(&data, &bundle, false).expect("installed").is_repeat);
-        assert!(install(&data, &bundle, false).expect("the same").is_repeat);
+        assert!(
+            !install(&data, None, &bundle, false)
+                .expect("installed")
+                .is_repeat
+        );
+        assert!(
+            install(&data, None, &bundle, false)
+                .expect("the same")
+                .is_repeat
+        );
         // The registry has kept no digest yet that would tell the two apart.
         let why = "began otherwise";
         refused(&|made| made.genesis.max_entry_bytes -= 1, why);
@@ -954,7 +996,7 @@ mod tests {
     #[test]
     fn a_registry_that_is_a_generation_further_is_not_that_of_the_node() {
         let place = Scratch::with_a_node("recover-further");
-        let stopped = Stopped::open(&place.data(), "look at").expect("no node runs");
+        let stopped = Stopped::open(&place.data(), None, "look at").expect("no node runs");
         let mut file = stopped.itself.file.as_ref().expect("a node").clone();
         let mut view = Arc::unwrap_or_clone(view());
         file.cluster_id = view.cluster.cluster_id.to_string();

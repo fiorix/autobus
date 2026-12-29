@@ -114,6 +114,11 @@ struct PrepareArgs {
     /// The data directory of a node that is left.
     #[arg(long, value_name = "DIR")]
     data: PathBuf,
+    /// The metadata directory of the node, if it has a separate one. It has to
+    /// be named, since this command changes it, and a copy of a data directory
+    /// still leads to that of the original.
+    #[arg(long, value_name = "DIR")]
+    meta_dir: Option<PathBuf>,
     /// The latest state of the registry, from `local snapshot-export`.
     #[arg(long, value_name = "FILE")]
     snapshot: PathBuf,
@@ -138,6 +143,11 @@ struct InstallArgs {
     /// The data directory of the node.
     #[arg(long, value_name = "DIR")]
     data: PathBuf,
+    /// The metadata directory of the node, if it has a separate one. It has to
+    /// be named, since this command changes it, and a copy of a data directory
+    /// still leads to that of the original.
+    #[arg(long, value_name = "DIR")]
+    meta_dir: Option<PathBuf>,
     /// The file that `prepare` made.
     #[arg(long, value_name = "BUNDLE")]
     bundle: PathBuf,
@@ -270,6 +280,7 @@ fn not_compared(compared: Compared) -> Option<String> {
 fn run_prepare(global: &GlobalOpts, args: PrepareArgs) -> u8 {
     let prepared = local::prepare(&Preparation {
         data: args.data,
+        meta: args.meta_dir,
         snapshot: args.snapshot,
         out: args.out.clone(),
         voters: args.voters.into_iter().map(NodeId).collect(),
@@ -422,7 +433,8 @@ fn run_prepare(global: &GlobalOpts, args: PrepareArgs) -> u8 {
 }
 
 fn run_install(global: &GlobalOpts, args: InstallArgs) -> u8 {
-    let installed = match local::install(&args.data, &args.bundle, args.force) {
+    let meta = args.meta_dir.as_deref();
+    let installed = match local::install(&args.data, meta, &args.bundle, args.force) {
         Ok(installed) => installed,
         Err(error) => {
             eprintln!("autobus: local recover-cluster install: {error}");

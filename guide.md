@@ -800,6 +800,8 @@ If not more than half of the voters are up, all clients are turned away. **If yo
      --voters 3,4,5 --confirm-destroyed-voters 1,2
    ```
    Name every node that is destroyed, also those that did not vote. Those that you removed earlier count as destroyed by themselves. Do not name one that is only off: what only that node has would be given up, and it would be kept out for good. The command lists the shards that lose something, and those that may.
+
+   If the node keeps its metadata in a separate directory, `prepare` and `install` refuse until you add `--meta-dir` with that directory. The refusal names it.
 4. Copy `recovery.bundle` to every node that is left, and install the same file on each, also on the one where you made it. Only the user `autobus` may read it, so give it to that user on the other machines: `sudo chown autobus /var/lib/autobus/recovery.bundle`.
    ```sh
    sudo -u autobus autobus local recover-cluster install --data /var/lib/autobus/data --bundle /var/lib/autobus/recovery.bundle
@@ -831,7 +833,7 @@ sudo chown -R "$USER" n4
 autobus local inspect --data ./n4
 ```
 
-**Go on only if the line `metadata:` ends with `/n4`.** Otherwise the next commands change the original.
+The line `metadata:` has to end with `/n4`. Otherwise `n4/meta.ref` is still there and leads to the original, and `prepare` refuses. **Do not add the `--meta-dir` that it asks for,** since that is the original's. Delete `n4` and copy it again.
 
 The lines that begin with `node 1:` and so on show all nodes that it knows. Name **all of them but itself** as destroyed, also others with the old history. That counts only in this copy. Name none that is not in the list, such as a node that joined the real cluster later: `prepare` refuses it.
 
