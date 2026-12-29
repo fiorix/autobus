@@ -8,12 +8,16 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use autobus_core::id::{ClusterId, Incarnation, NodeId, ReplicaId, Slot};
-use autobus_core::registry::Genesis;
+use autobus_core::registry::{Genesis, RegistryView};
 use autobus_core::wire::{JoinRefusal, RebindRequest, SeedRequest};
-use autobus_nats::peer::{JoinError, JoinOutcome, NodeSigner, dial_join};
-use autobus_registry::{Admitted, LocalRegistry, Snapshot};
+use autobus_nats::peer::{
+    HandshakeReject, JoinError, JoinOutcome, NodeSigner, RegistryReader, dial_join, dial_registry,
+};
+use autobus_registry::{Admitted, Departure, Inspection, LocalRegistry, Snapshot};
 use autobus_storage::inspect::Look;
 use autobus_storage::{Config, StoreLock};
 use serde::{Deserialize, Serialize};
@@ -29,6 +33,23 @@ use crate::starts;
 const REBIND_FILE: &str = "rebind.json";
 const REBIND_FILE_TMP: &str = "rebind.json.tmp";
 const FORMAT: u32 = 1;
+
+/// How often a seed is asked again that has not applied what the node has, a
+/// second apart. One that only lags behind is through long before that.
+const MAX_WAITS: u32 = 10;
+
+/// Why there is no registry of a seed to compare that of the node with.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Unread {
+    /// The seed gives this node no link. It gives it no new ID for the same
+    /// reason, and tells it when asked for one.
+    Refused,
+    /// It has none that covers the slot that was asked for, or did not send
+    /// all of it.
+    Short(String),
+    /// There is no link to it.
+    Failed(String),
+}
 
 /// What a seed gave a node that asked for a new member ID.
 struct Given {
@@ -207,11 +228,104 @@ pub(crate) fn settle(meta: &Path, node: &NodeFile) -> Result<(), Error> {
 /// It keeps its store, and with that everything it has promised about records.
 /// What it promised in consensus is lost with its registry, so the cluster
 /// gives a voter none. Cut off at any point, this is finished by the next one.
+///
+/// If the registry that it has can still be read, that of the seed has to go on
+/// from it. Otherwise the two are of two histories, and the records that the
+/// node holds are not all of the one that it would go on with. Then nothing is
+/// asked of the cluster, and nothing below `data` changes.
 pub async fn rebind(data: &Path, seed: &str, ca: Option<&Path>) -> Result<Rebound, Error> {
     let ca = ca_bundle(ca)?;
-    let ask =
-        async |signer: &NodeSigner, request| ask_seed(seed, ca.as_deref(), signer, request).await;
-    rebind_with(data, ask).await
+    let ca = ca.as_deref();
+    let read = async |signer: &NodeSigner, reader, at_least| {
+        read_seed(seed, ca, signer, reader, at_least).await
+    };
+    let ask = async |signer: &NodeSigner, request| ask_seed(seed, ca, signer, request).await;
+    rebind_with(data, read, ask).await
+}
+
+async fn read_seed(
+    seed: &str,
+    ca: Option<&[u8]>,
+    signer: &NodeSigner,
+    reader: RegistryReader,
+    at_least: Slot,
+) -> Result<Snapshot, Unread> {
+    let link = dial_registry(seed, signer, reader, ca, JOIN_WAIT).await;
+    let link = link.map_err(|error| match error {
+        JoinError::Rejected(
+            HandshakeReject::NodeBlocked
+            | HandshakeReject::NodeRemoved { .. }
+            | HandshakeReject::UnknownNode
+            | HandshakeReject::BadSignature
+            | HandshakeReject::GenerationMismatch { .. }
+            | HandshakeReject::ClusterMismatch,
+        ) => Unread::Refused,
+        error => Unread::Failed(format!("{seed}: {error}")),
+    })?;
+    let sent = pull(link, at_least).await;
+    sent.map_err(|error| Unread::Short(format!("read the registry from {seed}: {error}")))
+}
+
+// Whether the cluster goes on from the registry in `old`, as far as that can
+// be read and the seed can tell. `read` asks the seed for its own, which has to
+// cover the slot that is named.
+async fn compare(
+    old: &Inspection,
+    genesis: &Genesis,
+    applied: Slot,
+    read: impl AsyncFn(Slot) -> Result<Snapshot, Unread>,
+) -> Result<(), String> {
+    let judge = |sent: &Snapshot| sent.goes_on_from(old, genesis);
+    let failed = |why| {
+        Err(format!(
+            "cannot compare its registry with that of the seed: {why}. Nothing has changed. Run \
+             this again, or name another node"
+        ))
+    };
+    match read(applied).await {
+        Ok(sent) => return judge(&sent).map_err(told),
+        Err(Unread::Refused) => return Ok(()),
+        Err(Unread::Failed(why)) => return failed(why),
+        Err(Unread::Short(_)) => {}
+    }
+    // Voters that were set back are behind this node for as long as it takes
+    // them to decide as much again. What they have by now can prove it.
+    let behind = match read(Slot(0)).await {
+        Ok(sent) => match judge(&sent) {
+            Err(why @ Departure::Later { .. }) => why,
+            result => return result.map_err(told),
+        },
+        Err(Unread::Refused) => return Ok(()),
+        Err(Unread::Failed(why) | Unread::Short(why)) => return failed(why),
+    };
+    for _ in 0..MAX_WAITS {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        match read(applied).await {
+            Ok(sent) => return judge(&sent).map_err(told),
+            Err(Unread::Refused) => return Ok(()),
+            Err(Unread::Failed(why)) => return failed(why),
+            Err(Unread::Short(_)) => {}
+        }
+    }
+    Err(told(behind))
+}
+
+fn told(why: Departure) -> String {
+    match why {
+        Departure::Later { applied, through } => format!(
+            "its registry goes to slot {applied}, and that of the seed only to {through}, so \
+             nobody can tell whether the two are of one history. If the seed has yet to catch \
+             up, name another node, best a voter. If the voters were set back to an old copy, \
+             see \"Two histories\" in the guide. The directory stays as it is"
+        ),
+        Departure::Unreadable(error) => {
+            format!("cannot read the registry that the seed sent: {error}. Name another node")
+        }
+        why => format!(
+            "its registry and that of the seed are of two histories: {why}. The directory stays \
+             as it is. See \"Two histories\" in the guide"
+        ),
+    }
 }
 
 async fn ask_seed(
@@ -298,9 +412,10 @@ fn refusal_text(refusal: JoinRefusal) -> String {
     }
 }
 
-// The same with whatever `ask` gets from the cluster.
+// The same with whatever `read` and `ask` get from the cluster.
 async fn rebind_with(
     data: &Path,
+    read: impl AsyncFn(&NodeSigner, RegistryReader, Slot) -> Result<Snapshot, Unread>,
     ask: impl AsyncFn(&NodeSigner, RebindRequest) -> Result<Given, Denied>,
 ) -> Result<Rebound, Error> {
     let refused = |why: &str| failed("rebind the registry in", data, why);
@@ -311,15 +426,14 @@ async fn rebind_with(
     let lock = lock.map_err(|error| failed("open the store in", data, error))?;
     let meta = lock.meta_dir().to_path_buf();
     let mut node = read_node_file(&meta, lock.node_id(), &hex(&lock.store_id()))?;
-    let (mut claim, is_new) = match Claim::find(&meta, &node)? {
-        Some(claim) => (claim, false),
-        None => (Claim::begin(&meta, &node)?, true),
+    let claim = match Claim::find(&meta, &node)? {
+        Some(claim) if claim.is_through(&node) => {
+            let previous = claim.file.previous;
+            claim.end()?;
+            return Ok(rebound(&meta, &node, previous));
+        }
+        claim => claim,
     };
-    let previous = claim.file.previous;
-    if claim.is_through(&node) {
-        claim.end()?;
-        return Ok(rebound(&meta, &node, previous));
-    }
     let cluster = node.cluster_id.parse();
     let cluster: ClusterId = cluster.map_err(|_| refused("its cluster is not one"))?;
     let genesis = node.genesis();
@@ -329,6 +443,33 @@ async fn rebind_with(
     let store = lock.inspect(Config::default(), Look::Headers);
     let store = store.map_err(|error| failed("read the store in", data, error))?;
     let after = store.last_boot.map(|boot| boot.boot_slot);
+
+    // An operation that is under way says nothing of whether this was done.
+    let dir = node.registry_dir(&meta);
+    let old = autobus_registry::inspect(&dir, &genesis, ReplicaId(node.replica));
+    // One of another node or cluster says no more of this one than none does.
+    let is_own = |view: &Arc<RegistryView>| {
+        node.is_of(view) && old.node.is_none_or(|known| known == lock.node_id())
+    };
+    let applied = old.view.as_ref().filter(|view| is_own(view));
+    let applied = applied.map(|view| view.applied);
+    if let Some(applied) = applied {
+        let reader = RegistryReader {
+            cluster,
+            generation,
+            node: lock.node_id(),
+            applied,
+        };
+        let read = async |at_least| read(&signer, reader, at_least).await;
+        let compared = compare(&old, &genesis, applied, read).await;
+        compared.map_err(|why| refused(&why))?;
+    }
+
+    let (mut claim, is_new) = match claim {
+        Some(claim) => (claim, false),
+        None => (Claim::begin(&meta, &node)?, true),
+    };
+    let previous = claim.file.previous;
     let mut request = RebindRequest {
         cluster,
         generation,
@@ -373,6 +514,11 @@ async fn rebind_with(
     if given.replica == request.previous {
         return Err(refused("the seed gave it the member ID that it had"));
     }
+    // The voters can have been set back since the first look.
+    if applied.is_some() {
+        let compared = given.snapshot.goes_on_from(&old, &given.genesis);
+        compared.map_err(|why| refused(&told(why)))?;
+    }
 
     let itself = Admitted {
         cluster,
@@ -414,8 +560,11 @@ fn rebound(meta: &Path, node: &NodeFile, previous: u32) -> Rebound {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::collections::BTreeMap;
 
     use autobus_core::id::GenerationId;
+    use autobus_core::registry::{Applied, Command, RegistryClient, RegistryEvent};
+    use autobus_registry::SCHEMA_VERSION;
 
     use super::*;
     use crate::core::Start;
@@ -459,6 +608,275 @@ mod tests {
         }
     }
 
+    // A seed that gives the node no link.
+    async fn no_link(_: &NodeSigner, _: RegistryReader, _: Slot) -> Result<Snapshot, Unread> {
+        Err(Unread::Refused)
+    }
+
+    // The registry of a node that has the only vote, and that starts with one
+    // nonce after the other. Each start takes a slot.
+    fn starts_with(dir: &Path, file: &NodeFile, nonces: &[u8]) {
+        let genesis = file.genesis().expect("a generation");
+        let generation = genesis.generation;
+        let replica = ReplicaId(file.replica);
+        let waker = std::task::Waker::noop().clone();
+        let registry = LocalRegistry::open(dir, genesis, replica, Box::new(()), waker);
+        let mut registry = registry.expect("it opens");
+        for nonce in nonces {
+            let node = NodeId(file.node_id);
+            let boot = Command::Boot {
+                generation,
+                node,
+                expected_prev: registry.view().nodes[&node].boot,
+                nonce: [*nonce; 16],
+                binary_version: "0.1.0".to_owned(),
+                max_cluster_version: SCHEMA_VERSION,
+            };
+            registry.submit(vec![boot]);
+            let until = std::time::Instant::now() + Duration::from_secs(60);
+            let outcomes = loop {
+                match registry.poll() {
+                    Some(RegistryEvent::Completed { outcomes, .. }) => break outcomes,
+                    Some(_) => {}
+                    None => std::thread::sleep(Duration::from_millis(1)),
+                }
+                assert!(std::time::Instant::now() < until, "no answer");
+            };
+            assert!(matches!(outcomes[..], [Ok(Applied::Boot { .. })]));
+        }
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        fs::create_dir(to).expect("a new directory");
+        for (name, contents) in tree(from) {
+            fs::write(to.join(name), contents).expect("written");
+        }
+    }
+
+    // Every file below `dir`, by its path from there.
+    fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        let mut dirs = vec![dir.to_path_buf()];
+        while let Some(next) = dirs.pop() {
+            for entry in fs::read_dir(&next).expect("a directory") {
+                let path = entry.expect("an entry").path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let name = path.strip_prefix(dir).expect("below it").to_path_buf();
+                files.insert(name, fs::read(&path).expect("a file"));
+            }
+        }
+        files
+    }
+
+    // A node whose registry knows of some starts, and what seeds have that know
+    // of others.
+    struct Branches {
+        place: Scratch,
+        fork: PathBuf,
+    }
+
+    impl Branches {
+        fn new(name: &str) -> Self {
+            let place = Scratch::with_a_node(name);
+            let fork = place.0.join("fork");
+            let dir = place.node().registry_dir(&place.data());
+            copy_dir(&dir, &fork);
+            starts_with(&dir, &place.node(), &[1, 2, 3]);
+            Self { place, fork }
+        }
+
+        fn sent(&self, nonces: &[u8]) -> Snapshot {
+            let (dir, file) = (self.place.0.join("seed"), self.place.node());
+            copy_dir(&self.fork, &dir);
+            starts_with(&dir, &file, nonces);
+            let genesis = file.genesis().expect("a generation");
+            let seen = autobus_registry::inspect(&dir, &genesis, ReplicaId(file.replica));
+            fs::remove_dir_all(&dir).expect("removed");
+            seen.export().expect("it opens").sent()
+        }
+
+        // What becomes of it if the seed has one after the other of `seen`, a
+        // second apart. Without an error the cluster was asked, and the disk
+        // had an operation by then.
+        async fn rebind(&self, seen: &[Snapshot]) -> Result<(), String> {
+            let begin = tokio::time::Instant::now();
+            let read = async |_: &NodeSigner, reader: RegistryReader, at_least| {
+                assert_eq!(reader.applied, Slot(3));
+                let now = begin.elapsed().as_secs() as usize;
+                let has = seen.get(now).or(seen.last()).expect("something");
+                match has.through() >= at_least {
+                    true => Ok(has.clone()),
+                    false => Err(Unread::Short("Gone".to_owned())),
+                }
+            };
+            let is_asked = RefCell::new(false);
+            let ask = async |_: &NodeSigner, _: RebindRequest| {
+                is_asked.replace(true);
+                Err(Denied::No("the node votes".to_owned()))
+            };
+            let before = tree(&self.place.data());
+            let refused = rebind_with(&self.place.data(), read, ask).await;
+            let why = refused.expect_err("it votes").to_string();
+            assert_eq!(tree(&self.place.data()), before, "{why}");
+            match is_asked.into_inner() {
+                true => Ok(()),
+                false => Err(why),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_is_told_if_the_cluster_does_not_go_on_from_what_it_knows() {
+        let branches = Branches::new("rebind-branches");
+        let begin = tokio::time::Instant::now();
+        for same in [&[1, 2, 3][..], &[1, 2, 3, 4, 5]] {
+            let asked = branches.rebind(&[branches.sent(same)]).await;
+            assert_eq!(asked, Ok(()), "{same:?}");
+        }
+        // The voters were set back, and have decided more since, or less. There
+        // is nothing to wait for.
+        for other in [&[1, 2, 9, 8][..], &[1, 9], &[9]] {
+            let refused = branches.rebind(&[branches.sent(other)]).await;
+            let why = refused.expect_err("another history");
+            let is_told = why.contains("two histories") && why.contains("in the guide");
+            assert!(is_told, "{other:?}: {why}");
+        }
+        assert_eq!(begin.elapsed(), Duration::ZERO);
+
+        // A seed that lags behind gets there. If it was set back it shows once
+        // it has decided something else.
+        let sent = |nonces: &[u8]| branches.sent(nonces);
+        let gets_there = [sent(&[1]), sent(&[1, 2]), sent(&[1, 2, 3, 4])];
+        assert_eq!(branches.rebind(&gets_there).await, Ok(()));
+        let parts = [sent(&[1]), sent(&[1]), sent(&[1, 9, 8])];
+        let why = branches.rebind(&parts).await.expect_err("another history");
+        assert!(why.contains("two histories: "), "{why}");
+        // One that stays where it is can be either, and nobody waits for long.
+        let begin = tokio::time::Instant::now();
+        let why = branches.rebind(&[sent(&[1])]).await.expect_err("behind");
+        assert!(why.contains("slot 3") && why.contains("only to 1"), "{why}");
+        assert!(why.contains("name another node"), "{why}");
+        let waited = begin.elapsed().as_secs();
+        assert_eq!(waited, u64::from(MAX_WAITS));
+    }
+
+    #[tokio::test]
+    async fn what_can_be_read_of_a_damaged_registry_counts_and_nothing_else() {
+        let branches = Branches::new("rebind-damaged");
+        let (data, node) = (branches.place.data(), branches.place.node());
+        let other = branches.sent(&[1, 9, 8, 7]);
+        let log = node.registry_dir(&data).join("log");
+        let whole = fs::read(&log).expect("a log");
+        let seen = |data: &Path| {
+            let genesis = node.genesis().expect("a generation");
+            let dir = node.registry_dir(data);
+            autobus_registry::inspect(&dir, &genesis, ReplicaId(node.replica))
+        };
+        let mut applied = Vec::new();
+        for len in (0..whole.len()).rev().step_by(64) {
+            fs::write(&log, &whole[..len]).expect("written");
+            let seen = seen(&data);
+            assert!(seen.refusal.is_some(), "at {len}");
+            let known = seen.view.map(|view| view.applied);
+            applied.push(known);
+            let read = async |_: &NodeSigner, reader: RegistryReader, _| {
+                assert_eq!(Some(reader.applied), known);
+                Ok(other.clone())
+            };
+            let ask = async |_: &NodeSigner, _: RebindRequest| Err(Denied::No("asked".to_owned()));
+            let why = rebind_with(&data, read, ask).await.expect_err("it ends");
+            let why = why.to_string();
+            let is_told = why.contains("two histories");
+            assert_eq!(is_told, known >= Some(Slot(2)), "{known:?}: {why}");
+            assert_eq!(why.ends_with("asked"), !is_told, "{known:?}: {why}");
+        }
+        applied.dedup();
+        assert_eq!(applied, [2, 1, 0].map(|slot| Some(Slot(slot))));
+        // Without any there is nothing to compare, so nothing is read.
+        fs::remove_dir_all(node.registry_dir(&data)).expect("removed");
+        let read = async |_: &NodeSigner, _: RegistryReader, _| panic!("there is none");
+        let ask = async |_: &NodeSigner, _: RebindRequest| Err(Denied::No("asked".to_owned()));
+        let why = rebind_with(&data, read, ask).await.expect_err("it ends");
+        assert!(why.to_string().ends_with("asked"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_seed_that_cannot_be_compared_with_is_no_other_history() {
+        let branches = Branches::new("rebind-unread");
+        let data = branches.place.data();
+        let ask = async |_: &NodeSigner, _: RebindRequest| panic!("nothing is to be asked");
+        // An operation that was under way before stays as it is.
+        for is_under_way in [false, true] {
+            if is_under_way {
+                Claim::begin(&data, &branches.place.node()).expect("written");
+            }
+            let before = tree(&data);
+            for unread in [
+                Unread::Failed("timed out".to_owned()),
+                Unread::Short("timed out".to_owned()),
+            ] {
+                let read = async |_: &NodeSigner, _: RegistryReader, _| Err(unread.clone());
+                let why = rebind_with(&data, read, ask).await.expect_err("no seed");
+                let why = why.to_string();
+                let is_told = why.contains("cannot compare") && why.contains("timed out");
+                assert!(is_told && !why.contains("histories"), "{why}");
+                assert_eq!(tree(&data), before);
+            }
+        }
+    }
+
+    // The answer to the first request got lost, and the cluster went on.
+    #[tokio::test]
+    async fn an_operation_that_is_under_way_is_compared_and_asked_for_again() {
+        let branches = Branches::new("rebind-again");
+        let place = &branches.place;
+        let claim = Claim::begin(&place.data(), &place.node()).expect("written");
+        let ask = async |_: &NodeSigner, request: RebindRequest| {
+            assert_eq!(request.operation, claim.operation);
+            Err(Denied::Unknown("timed out".to_owned()))
+        };
+        let rebind = async |nonces: &[u8]| {
+            let sent = branches.sent(nonces);
+            let read = async |_: &NodeSigner, _: RegistryReader, _| Ok(sent.clone());
+            let why = rebind_with(&place.data(), read, ask).await;
+            assert_eq!(place.claim().as_ref(), Some(&claim.file));
+            why.expect_err("no answer").to_string()
+        };
+        let why = rebind(&[1, 2, 3, 4, 5, 6]).await;
+        assert!(why.contains("timed out"), "{why}");
+        let why = rebind(&[1, 2, 9, 8, 7, 6]).await;
+        assert!(why.contains("two histories"), "{why}");
+    }
+
+    // The voters were set back between the look and the answer.
+    #[tokio::test]
+    async fn the_registry_that_comes_with_the_new_id_is_compared_as_well() {
+        let branches = Branches::new("rebind-late-branch");
+        let (data, node) = (branches.place.data(), branches.place.node());
+        let before = tree(&data);
+        let (same, other) = (branches.sent(&[1, 2, 3, 4]), branches.sent(&[1, 2, 9, 8]));
+        let read = async |_: &NodeSigner, _: RegistryReader, _| Ok(same.clone());
+        let ask = async |_: &NodeSigner, request: RebindRequest| {
+            let snapshot = other.clone();
+            Ok(Given {
+                node: request.node,
+                replica: ReplicaId(request.previous.0 + 1),
+                genesis: node.genesis().expect("a generation"),
+                through: snapshot.through(),
+                snapshot,
+            })
+        };
+        let why = rebind_with(&data, read, ask).await;
+        let why = why.expect_err("another history").to_string();
+        assert!(why.contains("two histories"), "{why}");
+        let mut after = tree(&data);
+        assert!(after.remove(Path::new(REBIND_FILE)).is_some());
+        assert_eq!(after, before);
+    }
+
     #[tokio::test]
     async fn an_operation_is_on_the_disk_before_it_is_asked_for_and_until_there_is_an_answer() {
         let place = Scratch::with_a_node("rebind-claim");
@@ -472,7 +890,7 @@ mod tests {
                 asked.borrow_mut().push(request.operation);
                 Err(denied.clone())
             };
-            let refused = rebind_with(&place.data(), ask).await;
+            let refused = rebind_with(&place.data(), no_link, ask).await;
             refused.expect_err("there is no answer").to_string()
         };
         // A no to the first question ends it, and the node runs as before.
@@ -516,7 +934,7 @@ mod tests {
                     _ => Denied::OtherBoot(late, [7; 16]),
                 })
             };
-            let refused = rebind_with(&place.data(), ask).await;
+            let refused = rebind_with(&place.data(), no_link, ask).await;
             let why = refused.expect_err("there is no answer").to_string();
             (asked.into_inner(), why)
         };
@@ -567,7 +985,9 @@ mod tests {
         // So does the command, and asks for no other ID.
         let node = begin();
         let ask = async |_: &NodeSigner, _: RebindRequest| panic!("nothing is to be asked");
-        let rebound = rebind_with(&place.data(), ask).await.expect("done before");
+        let rebound = rebind_with(&place.data(), no_link, ask)
+            .await
+            .expect("done before");
         assert_eq!(rebound.replica, node.replica);
         assert_eq!(rebound.previous, node.replica - 1);
         assert_eq!(rebound.unused, Vec::<PathBuf>::new());
@@ -591,7 +1011,7 @@ mod tests {
             assert_eq!(request.generation, GenerationId([9; 16]));
             Err(Denied::Unknown("timed out".to_owned()))
         };
-        let refused = rebind_with(&place.data(), ask).await;
+        let refused = rebind_with(&place.data(), no_link, ask).await;
         refused.expect_err("there is no answer");
     }
 
@@ -609,7 +1029,7 @@ mod tests {
         let ask = async |_: &NodeSigner, _: RebindRequest| panic!("nothing is to be asked");
         let errors = [
             settle(&place.data(), &node).expect_err("not its own"),
-            rebind_with(&place.data(), ask)
+            rebind_with(&place.data(), no_link, ask)
                 .await
                 .expect_err("not its own"),
         ];

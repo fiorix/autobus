@@ -23,7 +23,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const BIN: &str = env!("CARGO_BIN_EXE_autobus");
 const QUEUE: &str = "orders";
@@ -963,6 +963,97 @@ fn a_node_does_not_go_on_from_a_snapshot_of_another_history() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// The same with a node that wants another member ID, and nothing of its own
+// registry is damaged.
+#[test]
+#[ignore = "needs real files under the target directory and free ports"]
+fn a_node_with_another_history_gets_no_new_member_id() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("node-parted-{}", std::process::id()));
+    let (first, client) = cluster(&dir);
+    let one = Node::start(&first);
+    let (second, url) = join(&dir, &client);
+    let through = Client {
+        server: url,
+        key: client.key.clone(),
+    };
+    let rebind = || {
+        let args = ["rebind-registry", "--seed", &client.server];
+        let out = local(&args, &[("--data", &second)]);
+        let why = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), why)
+    };
+    let two = Node::start(&second);
+    let known = through.look(1, &|node| node["up"] == true)["boot_slot"].clone();
+    let before = client.look(2, &|node| node["up"] == true);
+    one.stop_gracefully();
+    let earlier = copy(&first, &dir.join("earlier"));
+    let one = Node::start(&first);
+    through.look(1, &|node| node["up"] == true && node["boot_slot"] != known);
+    two.stop_gracefully();
+
+    // The cluster went on from what this node knows.
+    client.look(2, &|node| node["up"] == false);
+    let (is_done, why) = rebind();
+    assert!(is_done, "{why}");
+    let two = Node::start(&second);
+    let now = client.look(2, &|node| node["up"] == true);
+    assert_ne!(now["replica_id"], before["replica_id"]);
+    two.stop_gracefully();
+    one.kill();
+
+    // And here it did not, whether it is behind this node or has decided more.
+    let read = |out: Output| -> serde_json::Value {
+        serde_json::from_slice(&out.stdout).expect("one object")
+    };
+    let own = read(local(&["inspect"], &[("--data", &second)]));
+    let knows = own["registry"]["applied_slot"].as_u64().expect("a slot");
+    let one = Node::start(&earlier);
+    client.look(1, &|node| node["up"] == true);
+    let decided = || {
+        let info = read(client.run(&["info", "--json"]));
+        info["applied_slot"].as_u64().expect("a slot")
+    };
+    let refused = || {
+        let (is_done, why) = rebind();
+        assert!(!is_done);
+        let is_told = why.contains("two histories") && why.contains("in the guide");
+        assert!(is_told, "{why}");
+    };
+    let files = files_below(&second);
+    assert!(decided() < knows, "the copy is not behind");
+    refused();
+    while decided() <= knows {
+        let token = client.run(&["token", "create", "--ttl", "10m", "--uses", "1"]);
+        assert!(token.status.success(), "{token:?}");
+    }
+    refused();
+    assert_eq!(files_below(&second), files);
+    let now = client.look(2, &|_| true);
+    assert_eq!(now["replica_id"], before["replica_id"]);
+    one.stop_gracefully();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// How long every file below `dir` is, and when it was written to.
+fn files_below(dir: &Path) -> BTreeMap<PathBuf, (u64, SystemTime)> {
+    let mut files = BTreeMap::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(next) = dirs.pop() {
+        for entry in std::fs::read_dir(&next).expect("a directory") {
+            let path = entry.expect("an entry").path();
+            let meta = path.metadata().expect("it is there");
+            if meta.is_dir() {
+                dirs.push(path);
+            } else {
+                let written = meta.modified().expect("a time");
+                files.insert(path, (meta.len(), written));
+            }
+        }
+    }
+    files
+}
+
 // Runs one of the commands for a node that is stopped.
 fn local(args: &[&str], paths: &[(&str, &Path)]) -> Output {
     let mut command = Command::new(BIN);
@@ -1129,10 +1220,13 @@ fn a_node_that_lost_its_registry_goes_on_as_the_same_node() {
     // Not while it runs.
     rebind(false);
     two.stop_gracefully();
-    // Nobody answers there, so the node cannot know what became of it. As
-    // long as it has its registry, it runs like before.
+    // Nobody answers there. The node has its registry, so it has to compare
+    // that first, and runs like before.
     let nobody = format!("ws://127.0.0.1:{}", free_port());
-    rebind_at(&nobody, &second, false);
+    let why = |out: Output| String::from_utf8_lossy(&out.stderr).into_owned();
+    let refusal = why(rebind_at(&nobody, &second, false));
+    assert!(refusal.contains("cannot compare"), "{refusal}");
+    assert!(!second.join("rebind.json").exists());
     let two = Node::start(&second);
     look(&|node| node["up"] == true && node["replica_id"] == known["replica_id"]);
     two.stop_gracefully();
@@ -1141,9 +1235,11 @@ fn a_node_that_lost_its_registry_goes_on_as_the_same_node() {
     let before_rebind = copy("before-rebind");
     let lost = second.join("registry");
     std::fs::remove_dir_all(&lost).expect("removed");
-    let why = refused(&second);
-    assert!(why.contains("rebind-registry"), "{why}");
-    // This one has the same operation under way.
+    let refusal = refused(&second);
+    assert!(refusal.contains("rebind-registry"), "{refusal}");
+    // Without it there is nothing to compare, and the node cannot know what
+    // became of its request. This one has the same operation under way.
+    rebind_at(&nobody, &second, false);
     let twin = copy("twin");
     let rebound = rebind(true);
     let rebound: serde_json::Value = serde_json::from_slice(&rebound.stdout).expect("one object");
@@ -1188,7 +1284,6 @@ fn a_node_that_lost_its_registry_goes_on_as_the_same_node() {
     look(&|node| node["up"] == true && node["replica_id"] == now["replica_id"]);
     // A copy that asks for the same operation gets no answer to it, neither
     // while the node runs nor when it has stopped since.
-    let why = |out: std::process::Output| String::from_utf8_lossy(&out.stderr).into_owned();
     let refusal = why(rebind_at(&client.server, &twin, false));
     assert!(refusal.contains("runs elsewhere"), "{refusal}");
     two.stop_gracefully();
