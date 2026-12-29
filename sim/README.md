@@ -1,6 +1,6 @@
 # Autobus protocol simulator
 
-This Rust program explores [the protocol design](../design.md#deterministic-protocol-simulation) for one queue on one shard. Four storage nodes share a deterministic registry. Every event runs on a single thread with a virtual clock. The program has no external dependencies.
+This Rust program explores [the protocol design](../docs/design.md#deterministic-protocol-simulation) for one queue on one shard. Four storage nodes share a deterministic registry. Every event runs on a single thread with a virtual clock. The program has no external dependencies.
 
 ## Run
 
@@ -26,7 +26,7 @@ The handoff explores 7,920 schedules. It preserves order within each of three se
 
 Each fault seed starts with a successful publish, injects four rounds of faults and then restores communication and available stores. The final coordinator seals outstanding epochs, repairs any required ranges, rebuilds IDs and attempts another write and read. After a fresh ID succeeds it retries IDs 0, 1 and 2, the same set used during fault injection. Each retry must commit or return a valid duplicate. A stalled run fails this convergence check. The acknowledged count includes positions with a successful write-all reply. The accepted count also includes previously uncertain records retained by recovery. Both counts include positions subsequently covered by loss.
 
-[The checker](src/check.rs) keeps invocation, store, acknowledgement, acceptance and first-release history outside the simulated machines. After each event it checks [the six guarantees](../design.md#guarantees), per-replica read consistency and the release-checkpoint age bound within the model.
+[The checker](src/check.rs) keeps invocation, store, acknowledgement, acceptance and first-release history outside the simulated machines. After each event it checks [the six guarantees](../docs/design.md#guarantees), per-replica read consistency and the release-checkpoint age bound within the model.
 
 | Guarantee | Check |
 |---|---|
@@ -41,7 +41,7 @@ Each fault seed starts with a successful publish, injects four rounds of faults 
 
 ## Loss recovery
 
-- `StopSequencer(e)` delivers [evidence that the old sequencer has stopped](../design.md#sequencer-stop-before-loss). Before this event delayed replies can still advance commit. Lossy recovery waits for it. Successful lossless handoffs can still accept replies for stored records. Disaster recovery retires every prior sequencer, including those with retained history.
+- `StopSequencer(e)` delivers [evidence that the old sequencer has stopped](../docs/design.md#sequencer-stop-before-loss). Before this event delayed replies can still advance commit. Lossy recovery waits for it. Successful lossless handoffs can still accept replies for stored records. Disaster recovery retires every prior sequencer, including those with retained history.
 - `ForceEnd(e)` models an operator authorizing the currently unavailable ranges of that epoch. After a decision, `Loss(first, Some(last))` covers an inclusive range. `Loss(first, None)` is an unknown tail. A spare can retain only the repaired suffix while the original prefix is lost. Rebuild preserves the surviving IDs. When historical coverage stays incomplete, a full window after predecessor recovery and any later loss allows ID admission while reads still stall.
 - Replay seed `516433` to inspect an old storage reply arriving after loss recovery. Seed `839` adds loss to a recovered epoch while an earlier predecessor is unresolved. The checker requires a full ID wait after the final recovery.
 

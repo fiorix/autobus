@@ -77,7 +77,7 @@ main() {
             esac
             ;;
         *)
-            fail "there is no program for $system. Autobus ships for Linux, macOS, and FreeBSD (use install.ps1 on Windows). Any system can publish and read with a NATS client: https://github.com/fiorix/autobus/blob/main/guide.md"
+            fail "there is no program for $system. Autobus ships for Linux, macOS, and FreeBSD (use install.ps1 on Windows). Any system can publish and read with a NATS client: https://github.com/fiorix/autobus/blob/main/docs/guide.md"
             ;;
     esac
     has tar || fail "needs tar"

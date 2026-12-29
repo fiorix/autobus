@@ -1,6 +1,6 @@
 # Autobus design
 
-Architecture and protocol specification for Autobus, a persistent, replicated message log. Version 1 of the daemon follows this specification, with its files, messages and JSON names frozen; [Not in version 1](#not-in-version-1) lists what version 1 omits and [Deferred](#deferred) lists future work. See [Deterministic protocol simulation](#deterministic-protocol-simulation) for the protocol invariants checked by [sim/](sim/) and [References](#references) for upstream sources.
+Architecture and protocol specification for Autobus, a persistent, replicated message log. Version 1 of the daemon follows this specification, with its files, messages and JSON names frozen; [Not in version 1](#not-in-version-1) lists what version 1 omits and [Deferred](#deferred) lists future work. See [Deterministic protocol simulation](#deterministic-protocol-simulation) for the protocol invariants checked by [sim/](../sim/) and [References](#references) for upstream sources.
 
 ## Goals
 
@@ -1019,7 +1019,7 @@ Speed and behavior on spinning disks, XFS and btrfs are not measured yet. Neithe
 
 ## Deterministic protocol simulation
 
-The deterministic simulator in [sim/](sim/) models one shard, four storage nodes, R = 1 and R = 3, changes of R, and multiple consecutive handoffs against a deterministic registry. It models volatile buffers, durable journals, `Quiesced` transitions and disk IO errors separately, checks all six [guarantees](#guarantees) after each event, and keeps reproducible traces of failures.
+The deterministic simulator in [sim/](../sim/) models one shard, four storage nodes, R = 1 and R = 3, changes of R, and multiple consecutive handoffs against a deterministic registry. It models volatile buffers, durable journals, `Quiesced` transitions and disk IO errors separately, checks all six [guarantees](#guarantees) after each event, and keeps reproducible traces of failures.
 
 | Scenario | Required observation |
 |---|---|
