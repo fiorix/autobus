@@ -245,7 +245,10 @@ jobs:
             set -eu
             rustc --version
             cargo --version
-            cargo clippy -p autobus-core -p autobus-nats -p autobus --all-targets --locked -- -D warnings
+            # FreeBSD pkg ships rolling Rust ahead of rust-toolchain.toml, so
+            # skip -D warnings here; lint, cli-macos, and cli-windows enforce
+            # -D warnings on the pinned toolchain.
+            cargo clippy -p autobus-core -p autobus-nats -p autobus --all-targets --locked
             cargo check --release --tests -p autobus-core -p autobus-nats -p autobus --locked
             cargo test -p autobus-core -p autobus-nats -p autobus --locked --no-fail-fast
             scripts/package.sh
