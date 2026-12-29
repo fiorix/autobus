@@ -325,6 +325,7 @@ fn a_node_with_a_new_registry() {
         replica: 3,
         registry: "registry-3".into(),
         unused: vec!["registry-2".into()],
+        compared: None,
     };
     assert_eq!(
         rebound_json(&rebound),

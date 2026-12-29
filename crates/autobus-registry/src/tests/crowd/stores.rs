@@ -47,6 +47,9 @@ struct Held {
     synced: BTreeMap<u64, u64>,
     /// The floor that a copy of a disk still has it with.
     floors: BTreeMap<u64, u64>,
+    /// What was on the disk of a node, by node and offset, and is not on the
+    /// copy that it started with.
+    taken: BTreeSet<(u64, u64)>,
     /// What consumers can have got once it had an end and its copies. That
     /// can be more than was acknowledged.
     read: BTreeSet<u64>,
@@ -64,6 +67,14 @@ impl Held {
     /// Whether node `id` can read the record at `at`.
     fn is_good(&self, id: u64, at: Offset) -> bool {
         self.is_on(id, at) && !self.bad.contains_key(&(id, at.get()))
+    }
+
+    /// What is on the disk of node `id`.
+    fn on_disk(&self, id: u64) -> Vec<OffsetRange> {
+        let tail = self.tails.get(&id).map_or(0, |tail| *tail);
+        let stored = OffsetRange::after(Offset::ZERO, offset(tail));
+        let copied = self.repaired.get(&id).into_iter().flatten().copied();
+        union(stored.into_iter().chain(copied).collect())
     }
 
     /// What of `ranges` is not there, as far as the store of node `id` knows,
@@ -666,6 +677,7 @@ impl Stores {
                 bad: Vec::new(),
                 holes: Vec::new(),
             });
+            let before = held.on_disk(id);
             held.bad.retain(|(node, _), _| *node != id);
             held.bad.extend(was.bad.iter().map(|at| ((id, *at), None)));
             held.holes.retain(|(node, _)| *node != id);
@@ -673,6 +685,8 @@ impl Stores {
             held.tails.insert(id, was.tail);
             held.floors.insert(id, was.floor);
             held.repaired.insert(id, was.repaired);
+            let taken = without(&before, &held.on_disk(id));
+            held.taken.extend(offsets(&taken).map(|at| (id, at.get())));
             match was.is_dirty {
                 true => held.dirty.insert(id),
                 false => held.dirty.remove(&id),
@@ -1478,6 +1492,7 @@ impl Stores {
         self.cut_off.extend(cut_off);
         self.crowd.rig = recovered(&self.crowd.rig, &plan).0;
         self.check_given_up();
+        self.check_copies();
         let view = self.view();
         let epochs = view.shards.iter().flat_map(|shard| &shard.epochs);
         let is_undone = |epoch: &&Arc<EpochView>| {
@@ -1516,10 +1531,7 @@ impl Stores {
                 let holders = epoch.may_hold(one(at));
                 let is_left = holders.iter().any(|node| !self.is_gone(&view, *node));
                 let is_told = decision.losses.iter().any(|loss| loss.contains(at));
-                assert!(
-                    is_left || is_told || holders.is_empty(),
-                    "nobody tells of {at:?} of {epoch:?}"
-                );
+                assert!(is_left || is_told, "nobody tells of {at:?} of {epoch:?}");
             }
         }
     }
@@ -1564,8 +1576,12 @@ impl Stores {
         }
         self.end_all();
         self.check_ends();
+        // What waits for one more node goes on with those that were shut out.
         self.let_all_in();
+        self.end_all();
+        self.check_ends();
         self.tell_copies();
+        self.check_copies();
         self.give_up_bad_copies();
         self.check_records();
         self.compare_all();
@@ -1689,26 +1705,53 @@ impl Stores {
         }
     }
 
-    /// An operator declares lost what only bad copies are left of. The registry
-    /// does not do that by itself, not even in a disaster: a node can have
-    /// mended its copy and not said so yet. If none of the nodes is left that
-    /// had a copy, the disaster has to have told so, and nobody mends it here.
+    /// Whoever is on record with a record has it on its disk, unless its disk
+    /// was replaced by an older copy since.
+    fn check_copies(&self) {
+        let (view, none) = (self.view(), Held::default());
+        for epoch in view.shards.iter().flat_map(|shard| &shard.epochs) {
+            let held = self.held.get(&epoch.key).unwrap_or(&none);
+            for copy in epoch.copies() {
+                if self.is_gone(&view, copy.node) {
+                    continue;
+                }
+                let id = copy.node.0;
+                let missing = without(&[copy.range], &held.on_disk(id));
+                let is_taken = |at: &Offset| held.taken.contains(&(id, at.get()));
+                let missing = offsets(&missing).find(|at| !is_taken(at));
+                assert_eq!(
+                    missing, None,
+                    "node {id} never had it: {held:?} of {epoch:?}"
+                );
+            }
+        }
+    }
+
+    /// An operator declares lost what only bad copies are left of, or copies
+    /// that are gone with a disk. The registry does not do that by itself, not
+    /// even in a disaster: a node can have mended its copy and not said so yet.
+    /// If none of the nodes is left that had a copy, the disaster has to have
+    /// told so, and nobody mends it here.
     fn give_up_bad_copies(&mut self) {
         let view = self.view();
         for epoch in view.shards.iter().flat_map(|shard| &shard.epochs) {
-            if epoch.phase != Phase::Recovered {
+            let (Some(held), Some(decision)) = (self.held.get(&epoch.key), &epoch.decision) else {
                 continue;
-            }
-            let decision = epoch.decision.as_ref().expect("it has an end");
+            };
+            let mut bad = Vec::new();
             for at in (epoch.floor.get() + 1..=decision.end.get()).map(offset) {
                 let mut holders = epoch.may_hold(one(at));
-                holders.retain(|node| view.nodes[node].state.is_member());
-                let held = self.held.get(&epoch.key);
-                let is_good = |node: &NodeId| held.is_some_and(|held| held.is_good(node.0, at));
+                holders.retain(|node| !self.is_gone(&view, *node));
                 let is_told = decision.losses.iter().any(|loss| loss.contains(at));
+                let is_good = |node: &NodeId| held.is_good(node.0, at);
                 if is_told || holders.is_empty() || holders.iter().any(is_good) {
                     continue;
                 }
+                let good = (1..=NODES).find(|id| self.speaks(*id) && held.is_good(*id, at));
+                assert_eq!(good, None, "{at:?} is there: {held:?} of {epoch:?}");
+                bad.push(at);
+            }
+            for at in bad {
                 self.note("all copies that are left are bad");
                 let now = self.crowd.rig.epoch(epoch.key);
                 self.lose(&now, at);
@@ -1718,8 +1761,9 @@ impl Stores {
 
     /// Whatever was acknowledged or read in an epoch that is still on record is
     /// within its end, or told as lost. This holds also if it was read by an
-    /// end that a disaster has undone.
-    fn check_records(&self) {
+    /// end that a disaster has undone. And of all that is not told as lost
+    /// somebody has a good copy that is on record.
+    fn check_records(&mut self) {
         let view = self.view();
         for epoch in view.shards.iter().flat_map(|shard| &shard.epochs) {
             let (Some(held), Some(decision)) = (self.held.get(&epoch.key), &epoch.decision) else {
@@ -1730,26 +1774,26 @@ impl Stores {
             let member = epoch.replicas[0].node.0;
             let is_alone = epoch.replicas.len() == 1 && self.replaced == Some(member);
             let known = known.filter(|at| *at > epoch.floor.get() && !is_alone);
+            let is_told = |at: Offset| decision.losses.iter().any(|loss| loss.contains(at));
             for at in known.map(offset) {
-                let is_told = decision.losses.iter().any(|loss| loss.contains(at));
-                assert!(at <= decision.end || is_told, "{at:?} of {epoch:?}");
+                assert!(at <= decision.end || is_told(at), "{at:?} of {epoch:?}");
+            }
+            // Whoever reads goes by these once it is recovered.
+            let mut there = match epoch.phase {
+                Phase::Recovered => epoch.locations.clone(),
+                _ => epoch.copies(),
+            };
+            there.retain(|copy| !self.is_gone(&view, copy.node));
+            for at in (epoch.floor.get() + 1..=decision.end.get()).map(offset) {
+                let mut there = there.iter().filter(|copy| copy.range.contains(at));
+                let is_there = there.any(|copy| held.is_good(copy.node.0, at));
+                assert!(
+                    is_there || is_told(at),
+                    "no copy of {at:?}: {held:?} of {epoch:?}"
+                );
             }
             if epoch.phase != Phase::Recovered {
-                continue;
-            }
-            let there = epoch.locations.iter();
-            let there = there.filter(|copy| !self.is_gone(&view, copy.node));
-            for at in (epoch.floor.get() + 1..=decision.end.get()).map(offset) {
-                let is_told = decision.losses.iter().any(|loss| loss.contains(at));
-                let is_there = there.clone().any(|copy| copy.range.contains(at));
-                assert!(is_there || is_told, "no copy of {at:?} of {epoch:?}");
-                // And it is where somebody still has it, unless some of those
-                // are gone that had.
-                let is_left = self.destroyed.is_empty() && epoch.evidence.forced.is_empty();
-                let mut on_disk = there.clone().map(|copy| copy.node.0);
-                let is_on_disk = on_disk.any(|id| held.is_on(id, at));
-                let is_fine = is_on_disk || is_told || is_alone || !is_left;
-                assert!(is_fine, "{at:?} is on no disk: {held:?} of {epoch:?}");
+                self.note("an end that is short of nodes to the last");
             }
         }
     }
@@ -1872,6 +1916,7 @@ fn every_epoch_ends_whatever_was_going_on() {
         "a record without a copy",
         "all in place",
         "an end after a disaster is undone by the next one",
+        "an end that is short of nodes to the last",
         "an end that was read up to is undone",
         "an end without some members",
         "back to an earlier state",
@@ -1899,6 +1944,7 @@ fn every_epoch_ends_whatever_was_going_on() {
         "damage that was found after a word",
         "nobody is left with the records of a retired node",
         "nothing is lost",
+        "one that was shut out is let in at last",
     ];
     each_seed(60, &all, |seed| {
         let mut stores = Stores::new(seed);

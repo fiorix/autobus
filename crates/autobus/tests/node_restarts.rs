@@ -1006,7 +1006,7 @@ fn a_node_with_another_history_gets_no_new_member_id() {
         let args = ["rebind-registry", "--seed", &client.server];
         let out = local(&args, &[("--data", &second)]);
         let why = String::from_utf8_lossy(&out.stderr).into_owned();
-        (out.status.success(), why)
+        (out.status.success(), why, out.stdout)
     };
     let two = Node::start(&second);
     let known = through.look(1, &|node| node["up"] == true)["boot_slot"].clone();
@@ -1019,12 +1019,23 @@ fn a_node_with_another_history_gets_no_new_member_id() {
 
     // The cluster went on from what this node knows.
     client.look(2, &|node| node["up"] == false);
-    let (is_done, why) = rebind();
-    assert!(is_done, "{why}");
+    let (is_done, why, told) = rebind();
+    assert!(is_done && !why.contains("compared"), "{why}");
     let two = Node::start(&second);
     let now = client.look(2, &|node| node["up"] == true);
     assert_ne!(now["replica_id"], before["replica_id"]);
     two.stop_gracefully();
+
+    // Nobody can say anything of what cannot be read, so it says up to where
+    // it could.
+    let told: serde_json::Value = serde_json::from_slice(&told).expect("one object");
+    let log = Path::new(told["registry"].as_str().expect("a path")).join("log");
+    let whole = std::fs::read(&log).expect("a log");
+    std::fs::write(&log, &whole[..whole.len() / 2]).expect("written");
+    client.look(2, &|node| node["up"] == false);
+    let (is_done, why, _) = rebind();
+    let is_told = why.contains("only be read up to slot") && why.contains("is a voter");
+    assert!(is_done && is_told, "{why}");
     one.kill();
 
     // And here it did not, whether it is behind this node or has decided more.
@@ -1040,7 +1051,7 @@ fn a_node_with_another_history_gets_no_new_member_id() {
         info["applied_slot"].as_u64().expect("a slot")
     };
     let refused = || {
-        let (is_done, why) = rebind();
+        let (is_done, why, _) = rebind();
         assert!(!is_done);
         let is_told = why.contains("two histories") && why.contains("in the guide");
         assert!(is_told, "{why}");
@@ -1267,6 +1278,9 @@ fn a_node_that_lost_its_registry_goes_on_as_the_same_node() {
     rebind_at(&nobody, &second, false);
     let twin = copy("twin");
     let rebound = rebind(true);
+    let note = String::from_utf8_lossy(&rebound.stderr).into_owned();
+    let is_told = note.contains("nobody has compared") && note.contains("is a voter");
+    assert!(is_told, "{note}");
     let rebound: serde_json::Value = serde_json::from_slice(&rebound.stdout).expect("one object");
     assert_eq!(rebound["node"], 2);
     assert_eq!(rebound["previous_replica"], known["replica_id"]);

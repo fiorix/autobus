@@ -86,6 +86,22 @@ pub struct Rebound {
     /// Every other directory of a registry beside it, which nothing uses any
     /// more.
     pub unused: Vec<PathBuf>,
+    /// What of the old registry was compared with that of the cluster. `None`
+    /// if an earlier run got the member ID and was cut off after that, since
+    /// nobody noted it.
+    pub compared: Option<Compared>,
+}
+
+/// How much of the registry that a node had was compared with that of the
+/// cluster, before the node went on with the latter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Compared {
+    /// All of it.
+    Whole,
+    /// What comes through this slot. The rest cannot be read.
+    Through(Slot),
+    /// There is none of this node that can be read.
+    Nothing,
 }
 
 // The operation, from before it is asked for until the node has its answer.
@@ -348,7 +364,9 @@ async fn ask_seed(
     })?;
     match answer {
         JoinOutcome::Refused(JoinRefusal::Retry) => Err(Denied::Unknown(format!(
-            "{seed} cannot reach the registry now, or did not hear what became of it"
+            "{seed} cannot reach the registry now, did not hear what became of it, or is being \
+             drained, and its log says which. If it is being drained, name another node as the \
+             seed"
         ))),
         JoinOutcome::Refused(JoinRefusal::OtherBoot {
             last: Some((last, nonce)),
@@ -430,7 +448,7 @@ async fn rebind_with(
         Some(claim) if claim.is_through(&node) => {
             let previous = claim.file.previous;
             claim.end()?;
-            return Ok(rebound(&meta, &node, previous));
+            return Ok(rebound(&meta, &node, previous, None));
         }
         claim => claim,
     };
@@ -515,10 +533,17 @@ async fn rebind_with(
         return Err(refused("the seed gave it the member ID that it had"));
     }
     // The voters can have been set back since the first look.
-    if applied.is_some() {
-        let compared = given.snapshot.goes_on_from(&old, &given.genesis);
-        compared.map_err(|why| refused(&told(why)))?;
-    }
+    let compared = match applied {
+        Some(applied) => {
+            let same = given.snapshot.goes_on_from(&old, &given.genesis);
+            same.map_err(|why| refused(&told(why)))?;
+            match old.refusal {
+                None => Compared::Whole,
+                Some(_) => Compared::Through(applied),
+            }
+        }
+        None => Compared::Nothing,
+    };
 
     let itself = Admitted {
         cluster,
@@ -534,10 +559,10 @@ async fn rebind_with(
         joined.map_err(|error| error.to_string())
     })?;
     claim.end()?;
-    Ok(rebound(&meta, &node, previous))
+    Ok(rebound(&meta, &node, previous, Some(compared)))
 }
 
-fn rebound(meta: &Path, node: &NodeFile, previous: u32) -> Rebound {
+fn rebound(meta: &Path, node: &NodeFile, previous: u32, compared: Option<Compared>) -> Rebound {
     let registry = node.registry_dir(meta);
     let entries = fs::read_dir(meta).into_iter().flatten().flatten();
     let mut unused: Vec<PathBuf> = entries
@@ -554,6 +579,7 @@ fn rebound(meta: &Path, node: &NodeFile, previous: u32) -> Rebound {
         replica: node.replica,
         registry,
         unused,
+        compared,
     }
 }
 
@@ -991,6 +1017,7 @@ mod tests {
         assert_eq!(rebound.replica, node.replica);
         assert_eq!(rebound.previous, node.replica - 1);
         assert_eq!(rebound.unused, Vec::<PathBuf>::new());
+        assert_eq!(rebound.compared, None);
         assert_eq!(place.claim(), None);
         // One from before a recovery of the cluster is over as well, and the
         // next one is another.
