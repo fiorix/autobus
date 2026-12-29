@@ -217,6 +217,49 @@ fn a_reader_asks_again_and_gives_up_in_the_end() {
 }
 
 #[test]
+fn a_reader_takes_no_crumbs_for_ever() {
+    // What comes of `size` bytes, a part of `crumb` after the other.
+    let read = |size: usize, crumb: usize, mut pull: SnapshotPull| {
+        let bytes = Bytes::from(snapshot(9, size).to_bytes());
+        let sha256 = Sha256::digest(&bytes).into();
+        for sent in 0.. {
+            let ask = match pull.poll(at(0)) {
+                Ok(ask) => ask.expect("is due"),
+                Err(error) => return (sent, Err(error)),
+            };
+            let RegistryMessage::SnapshotRead { offset, .. } = ask else {
+                panic!("{ask:?}");
+            };
+            let from = offset as usize;
+            let part = RegistryMessage::SnapshotPart {
+                read: 5,
+                through: Slot(9),
+                total: bytes.len() as u64,
+                sha256,
+                offset,
+                bytes: bytes.slice(from..(from + crumb).min(bytes.len())),
+            };
+            match pull.receive(at(0), part) {
+                Ok(None) => {}
+                Ok(Some(_)) => return (sent + 1, Ok(())),
+                Err(error) => return (sent, Err(error)),
+            }
+        }
+        unreachable!("it ends");
+    };
+    let pull = || SnapshotPull::new(at(0), 5, Slot(7));
+    assert_eq!(read(PART, 1, pull()), (10, Err(PullError::Silent)));
+    // A few smaller ones are fine, and a last one of any size.
+    assert_eq!(read(11 * PART, PART, pull()), (12, Ok(())));
+    assert_eq!(read(2 * PART, PART / 8, pull()), (17, Ok(())));
+
+    let whole = snapshot(9, 3 * PART).to_bytes().len() as u64;
+    assert_eq!(read(3 * PART, PART, pull().at_most(whole)), (4, Ok(())));
+    let refused = read(3 * PART, PART, pull().at_most(whole - 1));
+    assert_eq!(refused, (0, Err(PullError::TooLarge)));
+}
+
+#[test]
 fn a_snapshot_is_offered_as_long_as_somebody_reads_it() {
     let mut offer = Offer::default();
     let read = |through, at_least, offset, max_bytes| Wanted {
