@@ -182,7 +182,9 @@ jobs:
       - run: cargo test -p autobus-core -p autobus-nats -p autobus --locked --no-fail-fast
       - run: ./scripts/package-windows.ps1 -Target ${{ matrix.target }}
       - name: The installer
-        run: ./scripts/test-install.ps1 target/dist/autobus-windows-${{ matrix.arch }}.zip
+        run: |
+          ./scripts/test-install.ps1 target/dist/autobus-windows-${{ matrix.arch }}.zip
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-install.ps1 target/dist/autobus-windows-${{ matrix.arch }}.zip
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: autobus-windows-${{ matrix.arch }}
