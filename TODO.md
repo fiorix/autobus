@@ -5,7 +5,7 @@ Where the code stands on 29 December 2026, and what is left. Correctness comes b
 ## Where it stands
 
 - Version 1 is code complete on Linux. Its files, messages and JSON names are frozen: a change needs a new format number, and clusters of version 1 have to go on.
-- The last full check passed on `961823b`: lints, 2,466 tests, 15 restarts of real nodes, and 12 runs of the scripts with real nodes. The 31 tests of the simulator in `sim/` pass as well.
+- The last full check passed on `961823b`: lints, 2,466 tests, 15 restarts of real nodes, and 12 runs of the scripts with real nodes. What changed since, up to `e0acb15`, passed the lints, all tests of the four crates that it touches, 16 restarts and the same 12 runs. The 31 tests of the simulator in `sim/` pass as well.
 - It has run with up to eight nodes on one machine, on x86_64 and on arm64 Linux, on ext4. It has not run in production.
 - There is no release yet. Whoever wants the program builds it from source.
 - Only Linux builds. `autobus-storage` has its file operations for Linux only, and the node and the command line depend on them.
