@@ -671,7 +671,7 @@ If records are damaged or gone, the command says so and ends with 1. They are be
 
 ### A read stops
 
-- `autobus read` says `read unavailable: no node gave ... of shard 17` and exits with 3: all nodes that have this record are down, or it is damaged on all of them. It can be a record of another queue of the shard. `autobus shard list --stalled` does not show that. Bring one of the nodes back. If the record is damaged, see [damaged records](#damaged-records). If the nodes are destroyed, see [records are lost for good](#records-are-lost-for-good).
+- `autobus read` says `read unavailable: no node gave ... of shard 17` and exits with 3: all nodes that have this record are down, or it is damaged on all of them. It can be a record of another queue of the shard. `autobus shard list --stalled` does not show that. Bring one of the nodes back: `autobus shard info 17` lists them under `copies`. If the record is damaged, see [damaged records](#damaged-records). If the nodes are destroyed, see step 3 of [records are lost for good](#records-are-lost-for-good). A node that was removed is still in the list, and is gone as well.
 - It ends without an error, although more has been published: the shard may be waiting for a node, see the next section.
 
 A queue always belongs to the same shard. `autobus queue info orders` tells which one.
@@ -736,7 +736,7 @@ autobus shard abandon-epoch 17 --generation 7504ecd60cb307b62da376925f233eb7 --e
 
 If the command warns and wants a `--confirm-abandon-risk`, one of the named nodes is up, has started again, or votes. Stop and look: that node may still have the records. Afterwards the shard takes no message IDs for one deduplication window.
 
-**3. What the list leaves out since other nodes may have it,** with the reason `needs_other_holders` or `needs_other_members`. The line names the nodes and the range. If one of these nodes is only down, bring it back first. If all of them are destroyed, give the range up by itself:
+**3. What the list leaves out since other nodes may have it,** with the reason `needs_other_holders` or `needs_other_members`. The line names the nodes and the range. If one of these nodes is only down, bring it back first. If all of them are destroyed or were removed, give the range up by itself:
 
 ```sh
 autobus shard info 17      # the epoch: its phase, and `version` in the line `decision`
@@ -791,7 +791,7 @@ If not more than half of the voters are up, all clients are turned away. **If yo
      --snapshot /var/lib/autobus/registry.snapshot --out /var/lib/autobus/recovery.bundle \
      --voters 3,4,5 --confirm-destroyed-voters 1,2
    ```
-   Name every node that is destroyed, also those that did not vote. Do not name one that is only off: what only that node has would be given up, and it would be kept out for good. The command lists the shards that lose something, and those that may.
+   Name every node that is destroyed, also those that did not vote. Those that you removed earlier count as destroyed by themselves. Do not name one that is only off: what only that node has would be given up, and it would be kept out for good. The command lists the shards that lose something, and those that may.
 4. Copy `recovery.bundle` to every node that is left, and install the same file on each, also on the one where you made it. Only the user `autobus` may read it, so give it to that user on the other machines: `sudo chown autobus /var/lib/autobus/recovery.bundle`.
    ```sh
    sudo -u autobus autobus local recover-cluster install --data /var/lib/autobus/data --bundle /var/lib/autobus/recovery.bundle
@@ -804,15 +804,65 @@ Every queue gets a `loss` gap with the reason `cluster_recovery`, even if nothin
 
 ### Two histories
 
-If most voters were set back to an old copy together, for instance by restoring their machines, the cluster forgets what it decided after that copy, and decides other things instead. **Never restore voters that way.** A node that still knows the old decisions cannot go on with the cluster. It says that it has another history, or that registry states differ, and serves nobody. Records that were acknowledged after the copy was made may be on such nodes only.
+If most voters were set back to an old copy together, for instance by restoring their machines, the cluster forgets what it decided after that copy, and decides other things instead. **Never restore voters that way.** A node that still knows the old decisions cannot go on with the cluster. It says that it has another history, or that registry states differ, and serves nobody. Records that were acknowledged after the copy was made may be on such nodes only, and older ones too, if the other nodes that had them are gone.
 
 The cluster in turn waits for such a node wherever it counts on what that node has. `autobus shard list --stalled` shows these shards with `decision` or `fence`. They refuse to take records, and new nodes do not change that.
 
-1. Stop the nodes that know the old decisions, and keep their directories until all of this is done.
-2. Read what they have. For that, make them a cluster of their own with steps 2 to 5 of [the part above](#most-voters-are-gone-for-good): name one of them as the voter, and the nodes of the real cluster as destroyed. The real cluster can run meanwhile, since neither lets the other in. **Do not let clients in there.** An admin key that has `read` as well can read all queues: `autobus --server wss://n4.example.com read orders`. What only the real cluster has shows up there as lost.
-3. When you have everything, stop them, and give them up in the real cluster. Block each of them with `autobus node block 4 --force`. Then do for the shards that wait what [records are lost for good](#records-are-lost-for-good) says, with its step 1 if it is one node, and with its step 3 if there are several. A shard that goes on waiting with `sequencer_stop` needs the `confirm-stop` from there. After that, `autobus node remove 4 --force` goes through.
-4. Let them join as [new nodes](#add-a-node), each with an empty directory.
-5. Publish again in the real cluster what is missing there.
+So get the records out first, and give the nodes up only then. **Delete nothing of theirs before the last step.**
+
+**1. Stop every node that knows the old decisions,** as soon as you can: until it notices, it may take over decisions of the real cluster on top of its own. Go by the logs, since `autobus node list` in the real cluster can still show such a node as up. Leave none out.
+
+**2. Make a cluster of its own from a copy of each of them,** one after the other, that nobody else reaches. Here it is node 4. Take a machine with room for its directory, copy that as a whole to `n4`, and give the copy to yourself with `sudo chown -R "$USER" n4`. The original stays as it is. Then look at the copy:
+
+```sh
+autobus local inspect --data ./n4
+```
+
+The lines that begin with `node 1:` and so on show all nodes that it knows. Name **all of them but itself** as destroyed, also others with the old history. That counts only in this copy. Name none that is not in the list, such as a node that joined the real cluster later: `prepare` refuses it.
+
+```sh
+autobus local snapshot-export --data ./n4 --out ./n4.snapshot
+autobus local recover-cluster prepare --data ./n4 --snapshot ./n4.snapshot --out ./n4.bundle \
+  --voters 4 --confirm-destroyed-voters 1,2,3,5
+autobus local recover-cluster install --data ./n4 --bundle ./n4.bundle
+autobus run --data ./n4 --listen 127.0.0.1:7504
+```
+
+It runs at an address that only this machine has. As soon as it answers, keep it from deleting old records, and tell it that address, both in a second terminal. The time that the node was off does not count for the retention.
+
+```sh
+export AUTOBUS_SERVER=ws://127.0.0.1:7504      # only in this terminal
+autobus config set --retention 3650d
+autobus node update 4 --advertise ws://127.0.0.1:7504
+```
+
+**3. Give it empty nodes until there are as many as there are copies.** With fewer it holds records back, and `autobus read` ends in front of them **without an error**. For three copies it takes two:
+
+```sh
+(umask 077 && autobus token create --ttl 1h --uses 2 > join.tok)
+autobus join --data ./e1 --seed ws://127.0.0.1:7504 --advertise ws://127.0.0.1:7505 \
+  --listen 127.0.0.1:7505 --token-file ./join.tok --run
+autobus join --data ./e2 --seed ws://127.0.0.1:7504 --advertise ws://127.0.0.1:7506 \
+  --listen 127.0.0.1:7506 --token-file ./join.tok --run       # in a terminal of its own, too
+```
+
+Wait until `autobus shard list --stalled` shows nothing but `id_hold`.
+
+**4. Read everything.** `autobus queue list` in this cluster names the queues: the real one may not know all of them. The admin key needs `read` as well. Keep the gaps, which go to stderr:
+
+```sh
+autobus read orders > n4.orders.txt 2> n4.orders.gaps
+```
+
+A queue has been read to its end only if the last gap has the reason `cluster_recovery`. The other gaps of the kind `loss` stand for records that this node does not have, such as those that only the real cluster has, or another of these nodes. There is one exception: the very last records before the voters were set back can count as lost although they are on its disk, since it does not know whether they were acknowledged. No command gives them back, so keep its old directory if that matters.
+
+Then stop this cluster and do the same with the next node. Several of them can give the same records.
+
+**5. Give the nodes up in the real cluster.** Use its address again from here on. Block each of them with `autobus node block 4 --force`. Then do for the shards that wait what [records are lost for good](#records-are-lost-for-good) says, with its step 1 if it is one node, and with its step 3 if there are several. A shard that goes on waiting with `sequencer_stop` needs the `confirm-stop` from there. After that, `autobus node remove 4 --force` goes through.
+
+**6. Let them join as [new nodes](#add-a-node),** each with an empty directory. Move the old one aside.
+
+**7. Publish again what is missing in the real cluster.** Read each queue there as well and compare the records themselves: in two histories the same cursor can stand for two different ones. Wait until `autobus shard list --stalled` shows nothing, since for one deduplication window the shards take no message IDs. When nothing is missing any more, you can delete the copies and the old directories.
 
 ### A node refuses to start
 
