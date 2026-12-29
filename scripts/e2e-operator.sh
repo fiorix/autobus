@@ -545,14 +545,23 @@ check_direct_node() {
     dtag=$4
     dport=$((BASE + dnode))
     dpayload="direct-${dtag}-n${dnode}"
-    "$BIN" -v --server "$(url "$dnode")" read "$dreadq" --limit 1 --fail-on-gap \
-        > /dev/null 2> "$DIR/direct.read.err" \
-        || fail "direct read $dreadq at node $dnode ($dtag) failed: $(cat "$DIR/direct.read.err")"
-    grep -q "ws://127.0.0.1:${dport}" "$DIR/direct.read.err" \
-        || fail "direct read ($dtag) did not connect to node $dnode: $(cat "$DIR/direct.read.err")"
-    if grep -q "retrying" "$DIR/direct.read.err"; then
-        fail "direct read ($dtag) at node $dnode retried/failed over: $(cat "$DIR/direct.read.err")"
-    fi
+    # A node that has just come back admits clients before all of its links stand.
+    # A read that needs another node is told to try again until then.
+    direct=""
+    for _ in $(seq 1 50); do
+        "$BIN" -v --server "$(url "$dnode")" read "$dreadq" --limit 1 --fail-on-gap \
+            > /dev/null 2> "$DIR/direct.read.err" \
+            || fail "direct read $dreadq at node $dnode ($dtag) failed: $(cat "$DIR/direct.read.err")"
+        grep -q "ws://127.0.0.1:${dport}" "$DIR/direct.read.err" \
+            || fail "direct read ($dtag) did not connect to node $dnode: $(cat "$DIR/direct.read.err")"
+        if ! grep -q "retrying" "$DIR/direct.read.err"; then
+            direct=yes
+            break
+        fi
+        sleep 0.1
+    done
+    [ -n "$direct" ] \
+        || fail "direct read ($dtag) at node $dnode still retries or fails over: $(cat "$DIR/direct.read.err")"
     "$BIN" -v --server "$(url "$dnode")" pub "$dpubq" "$dpayload" --id "$dpayload" --retry-timeout 15s \
         > /dev/null 2> "$DIR/direct.pub.err" \
         || fail "direct pub $dpubq at node $dnode ($dtag) failed: $(cat "$DIR/direct.pub.err")"
