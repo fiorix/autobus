@@ -244,7 +244,7 @@ stateDiagram-v2
 
 ## Building and testing
 
-Autobus needs Rust 1.95 or later and runs on Linux. Data directories on `tmpfs`, `overlayfs`, NFS, FUSE and `ext4` with `data=writeback` are refused.
+Autobus needs Rust 1.95 or later. Full cluster nodes (`init`, `join`, `run`, `local`) run on Linux, where data directories on `tmpfs`, `overlayfs`, NFS, FUSE and `ext4` with `data=writeback` are refused.
 
 ```sh
 cargo build --release --locked      # target/release/autobus
@@ -252,6 +252,15 @@ scripts/gate.sh                     # formatting, lints, all tests and those of 
 scripts/e2e-single-node.sh          # one real node
 scripts/e2e-three-nodes.sh          # three real nodes: join, vote, kill, recover
 ```
+
+On non-Linux platforms (such as Windows), `autobus` builds as the client and cluster admin CLI (`pub`, `read`, `info`, `config`, `cluster`, `node`, `shard`, `queue`, `token`, `key`):
+
+```sh
+cargo build --release --locked -p autobus
+cargo test -p autobus-core -p autobus-nats -p autobus --locked
+```
+
+On Windows, `powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1` packs the release zip and `install.ps1` installs it.
 
 The other `scripts/e2e-*.sh` run real nodes through operator commands, updates, expired certificates, damaged records, restored copies, old records that are deleted and the loss of most voters. What each of them needs stands at its top.
 

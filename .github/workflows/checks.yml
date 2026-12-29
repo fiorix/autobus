@@ -147,3 +147,39 @@ jobs:
           name: logs-${{ matrix.arch }}-${{ strategy.job-index }}
           path: target/e2e-logs
           retention-days: 7
+
+  # CLI-only platforms (client and cluster admin; nodes run on Linux).
+  # Other non-Linux targets (macOS, FreeBSD) build and test the same crate set:
+  # autobus-core, autobus-nats and autobus.
+  cli-windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-pc-windows-msvc
+            runner: windows-2022
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cli-windows-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: cargo clippy -p autobus-core -p autobus-nats -p autobus --all-targets --locked -- -D warnings
+      - run: cargo test -p autobus-core -p autobus-nats -p autobus --locked --no-fail-fast
+      - run: ./scripts/package-windows.ps1 -Target ${{ matrix.target }}
+      - name: The installer
+        run: ./scripts/test-install.ps1 target/dist/autobus-windows-${{ matrix.arch }}.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: autobus-windows-${{ matrix.arch }}
+          path: target/dist/*.zip
+          if-no-files-found: error
+          retention-days: 14
