@@ -1365,12 +1365,53 @@ impl Stores {
         self.apply(command).expect("all that may hold it are named");
     }
 
+    /// An operator takes a node out for good, once others have what it has.
+    fn retire(&mut self) {
+        let view = self.view();
+        let is_free = |id: &u64| {
+            let replica = view.nodes[&NodeId(*id)].replica;
+            self.speaks(*id) && self.is_member(*id) && !view.cluster.voters.contains(&replica)
+        };
+        let free: Vec<u64> = (1..=NODES).filter(is_free).collect();
+        if free.is_empty() {
+            return;
+        }
+        let (id, by) = (self.crowd.one_of(&free), self.admin());
+        let node = self.crowd.node(id);
+        if node.state == NodeState::Active {
+            self.apply(signed(by, drain(id, node.changed, true)))
+                .expect("it can go");
+        }
+        for _ in 0..4 {
+            for shard in &self.view().shards {
+                if let Some(epoch) = shard
+                    .current()
+                    .filter(|epoch| epoch.replica(NodeId(id)).is_some())
+                {
+                    self.reseat(epoch);
+                }
+            }
+            self.tick(MINUTE_MS);
+            self.end_all();
+        }
+        self.compare_all();
+        let expect = self.crowd.node(id).changed;
+        match self.apply(signed(by, remove(id, expect, true))) {
+            Ok(_) => self.note("a node was retired"),
+            // It votes by now, still has a seat, or has the last sure copy.
+            Err(_) => self.note("a node could not be retired"),
+        }
+    }
+
     /// Some nodes never come back, and the rest goes on in `generation`. If a
     /// state was saved, that is all that is left of the registry. A node that
     /// has started since, or whose store knows of a later slot, is kept out of
     /// the new generation.
     fn lose_nodes(&mut self, generation: u8) {
         self.begin_voters();
+        if self.below(4) == 0 {
+            self.retire();
+        }
         let mut destroyed = BTreeSet::new();
         if let Some((back, told)) = self.saved.take() {
             let (now, then) = (self.view(), back.view());
@@ -1396,6 +1437,25 @@ impl Stores {
                 destroyed.insert(id);
             }
         }
+        // Often it hits just those that a retired node had left its records to.
+        let view = self.view();
+        let is_removed = |node: &NodeId| view.nodes[node].state == NodeState::Removed;
+        let had_one = |epoch: &EpochView| {
+            let mut copies = epoch.copies().into_iter();
+            copies.any(|copy| is_removed(&copy.node))
+        };
+        if let Some(epoch) = self.some_epoch(had_one) {
+            let copies = epoch.copies().into_iter();
+            let others = copies
+                .map(|copy| copy.node)
+                .filter(|node| !is_removed(node));
+            let others: BTreeSet<u64> = others.map(|node| node.0).collect();
+            let is_left = |id: &u64| !others.contains(id) && !destroyed.contains(id);
+            if (1..=NODES).any(|id| is_left(&id) && self.is_member(id)) && self.below(2) == 0 {
+                destroyed.extend(others);
+                self.note("nobody is left with the records of a retired node");
+            }
+        }
         let is_left = |id: &u64| !destroyed.contains(id) && self.is_member(*id);
         let mut voters: Vec<u64> = (1..=NODES).filter(is_left).collect();
         self.crowd.random.shuffle(&mut voters);
@@ -1417,6 +1477,7 @@ impl Stores {
         let cut_off = of_this.map(|epoch| (epoch.key, epoch.phase == Phase::Open));
         self.cut_off.extend(cut_off);
         self.crowd.rig = recovered(&self.crowd.rig, &plan).0;
+        self.check_given_up();
         let view = self.view();
         let epochs = view.shards.iter().flat_map(|shard| &shard.epochs);
         let is_undone = |epoch: &&Arc<EpochView>| {
@@ -1433,6 +1494,33 @@ impl Stores {
                 true => "an end that was read up to is undone",
                 false => "an end after a disaster is undone by the next one",
             });
+        }
+    }
+
+    /// Whether `node` never gives a copy again, since it was destroyed in any
+    /// disaster or removed.
+    fn is_gone(&self, view: &RegistryView, node: NodeId) -> bool {
+        let is_removed = view.nodes[&node].state == NodeState::Removed;
+        is_removed || self.destroyed.contains(&node.0)
+    }
+
+    /// Every record whose holders are all gone is told as lost right after a
+    /// disaster. Asked at the end it may be trimmed already.
+    fn check_given_up(&self) {
+        let view = self.view();
+        for epoch in view.shards.iter().flat_map(|shard| &shard.epochs) {
+            let Some(decision) = &epoch.decision else {
+                continue;
+            };
+            for at in (epoch.floor.get() + 1..=decision.end.get()).map(offset) {
+                let holders = epoch.may_hold(one(at));
+                let is_left = holders.iter().any(|node| !self.is_gone(&view, *node));
+                let is_told = decision.losses.iter().any(|loss| loss.contains(at));
+                assert!(
+                    is_left || is_told || holders.is_empty(),
+                    "nobody tells of {at:?} of {epoch:?}"
+                );
+            }
         }
     }
 
@@ -1475,10 +1563,16 @@ impl Stores {
             }
         }
         self.end_all();
+        self.check_ends();
+        self.let_all_in();
         self.tell_copies();
+        self.give_up_bad_copies();
         self.check_records();
         self.compare_all();
+    }
 
+    /// Nothing waits, unless it is for more nodes to copy to.
+    fn check_ends(&mut self) {
         let running = (1..=NODES).filter(|id| self.speaks(*id)).count();
         let view = self.view();
         let waits = view.shards.iter().flat_map(|shard| shard.unresolved());
@@ -1493,6 +1587,20 @@ impl Stores {
         let has_one = |shard: &Arc<ShardView>| shard.current().is_some();
         assert!(view.shards.iter().all(has_one), "nobody writes: {view:?}");
         self.note("all in place");
+    }
+
+    /// Those that are blocked start as well, and can say what they have.
+    fn let_all_in(&mut self) {
+        let by = self.admin();
+        for id in 1..=NODES {
+            let node = self.crowd.node(id);
+            if node.state == NodeState::Blocked && !self.destroyed.contains(&id) {
+                self.apply(signed(by, unblock(id, node.changed)))
+                    .expect("let in");
+                self.boot(id);
+                self.note("one that was shut out is let in at last");
+            }
+        }
     }
 
     /// Whatever is still on its way gets there. Then every node that runs says
@@ -1581,6 +1689,33 @@ impl Stores {
         }
     }
 
+    /// An operator declares lost what only bad copies are left of. The registry
+    /// does not do that by itself, not even in a disaster: a node can have
+    /// mended its copy and not said so yet. If none of the nodes is left that
+    /// had a copy, the disaster has to have told so, and nobody mends it here.
+    fn give_up_bad_copies(&mut self) {
+        let view = self.view();
+        for epoch in view.shards.iter().flat_map(|shard| &shard.epochs) {
+            if epoch.phase != Phase::Recovered {
+                continue;
+            }
+            let decision = epoch.decision.as_ref().expect("it has an end");
+            for at in (epoch.floor.get() + 1..=decision.end.get()).map(offset) {
+                let mut holders = epoch.may_hold(one(at));
+                holders.retain(|node| view.nodes[node].state.is_member());
+                let held = self.held.get(&epoch.key);
+                let is_good = |node: &NodeId| held.is_some_and(|held| held.is_good(node.0, at));
+                let is_told = decision.losses.iter().any(|loss| loss.contains(at));
+                if is_told || holders.is_empty() || holders.iter().any(is_good) {
+                    continue;
+                }
+                self.note("all copies that are left are bad");
+                let now = self.crowd.rig.epoch(epoch.key);
+                self.lose(&now, at);
+            }
+        }
+    }
+
     /// Whatever was acknowledged or read in an epoch that is still on record is
     /// within its end, or told as lost. This holds also if it was read by an
     /// end that a disaster has undone.
@@ -1602,23 +1737,12 @@ impl Stores {
             if epoch.phase != Phase::Recovered {
                 continue;
             }
-            // A copy that was destroyed in any disaster is none.
             let there = epoch.locations.iter();
-            let there = there.filter(|copy| !self.destroyed.contains(&copy.node.0));
+            let there = there.filter(|copy| !self.is_gone(&view, copy.node));
             for at in (epoch.floor.get() + 1..=decision.end.get()).map(offset) {
                 let is_told = decision.losses.iter().any(|loss| loss.contains(at));
                 let is_there = there.clone().any(|copy| copy.range.contains(at));
-                // One that is shut out cannot say what it has. It does once it
-                // is let in, or an operator names it as gone.
-                let can_come_back = |node: &NodeId| {
-                    let is_blocked = view.nodes[node].state == NodeState::Blocked;
-                    is_blocked && !self.destroyed.contains(&node.0)
-                };
-                let is_open = epoch.may_hold(one(at)).iter().any(can_come_back);
-                assert!(
-                    is_there || is_told || is_open,
-                    "no copy of {at:?} of {epoch:?}"
-                );
+                assert!(is_there || is_told, "no copy of {at:?} of {epoch:?}");
                 // And it is where somebody still has it, unless some of those
                 // are gone that had.
                 let is_left = self.destroyed.is_empty() && epoch.evidence.forced.is_empty();
@@ -1773,9 +1897,10 @@ fn every_epoch_ends_whatever_was_going_on() {
         "all have crashed",
         "an older process had more",
         "damage that was found after a word",
+        "nobody is left with the records of a retired node",
         "nothing is lost",
     ];
-    each_seed(40, &all, |seed| {
+    each_seed(60, &all, |seed| {
         let mut stores = Stores::new(seed);
         for next in 0..stores.below(4) as u8 {
             (0..stores.below(220)).for_each(|_| stores.step());
