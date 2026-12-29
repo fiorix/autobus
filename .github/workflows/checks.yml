@@ -247,12 +247,16 @@ jobs:
             set -eu
             rustc --version
             cargo --version
-            # FreeBSD pkg ships rolling Rust ahead of rust-toolchain.toml, so
-            # skip -D warnings here; lint, cli-macos, and cli-windows enforce
-            # -D warnings on the pinned toolchain.
-            cargo clippy -p autobus-core -p autobus-nats -p autobus --all-targets --locked
-            cargo check --release --tests -p autobus-core -p autobus-nats -p autobus --locked
-            cargo test -p autobus-core -p autobus-nats -p autobus --locked --no-fail-fast
+            if [ "${{ matrix.arch }}" = x86_64 ]; then
+              # FreeBSD pkg ships rolling Rust ahead of rust-toolchain.toml, so
+              # skip -D warnings here; lint, cli-macos, and cli-windows enforce
+              # -D warnings on the pinned toolchain.
+              cargo clippy -p autobus-core -p autobus-nats -p autobus --all-targets --locked
+              cargo check --release --tests -p autobus-core -p autobus-nats -p autobus --locked
+              cargo test -p autobus-core -p autobus-nats -p autobus --locked --no-fail-fast
+            fi
+            # aarch64 runs under QEMU TCG emulation, so it builds, packages, and
+            # runs installer tests while x86_64 runs the full suite on KVM.
             scripts/package.sh
             scripts/test-install.sh "target/dist/autobus-freebsd-${{ matrix.arch }}.tar.gz"
             INSTALL_SH=bash scripts/test-install.sh "target/dist/autobus-freebsd-${{ matrix.arch }}.tar.gz"
