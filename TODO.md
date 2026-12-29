@@ -8,23 +8,25 @@ Where the code stands on 29 December 2026, and what is left. Correctness comes b
 - The last full check passed on `961823b`: lints, 2,466 tests, 15 restarts of real nodes, and 12 runs of the scripts with real nodes. What changed since, up to `e0acb15`, passed the lints, all tests of the four crates that it touches, 16 restarts and the same 12 runs. The 31 tests of the simulator in `sim/` pass as well.
 - It has run with up to eight nodes on one machine, on x86_64 and on arm64 Linux, on ext4. It has not run in production.
 - There is no release yet. Whoever wants the program builds it from source.
-- Only Linux builds. `autobus-storage` has its file operations for Linux only, and the node and the command line depend on them.
+- Full cluster nodes (`init`, `join`, `run`, `local`) and `autobus-storage` run on Linux only. Non-Linux platforms (Windows, macOS, FreeBSD) build the client and cluster admin CLI (`pub`, `read`, `info`, `config`, `cluster`, `node`, `shard`, `queue`, `token`, `key`).
 
-## Next: CI, releases and an installer for Linux
+## Next: CI, releases and installers
 
-The program is built for Linux only, x86_64 and aarch64. On every other system a NATS client library publishes and reads, as the guide shows for JavaScript and Go. The repository is private for now. So a build comes from GitHub with `gh run download` or, once there is a release, `gh release download`. `install.sh` works only once the repository is public.
+Full node binaries are built for Linux (`x86_64` and `aarch64`), and CLI-only binaries for Windows (`x86_64` and `aarch64`), macOS (`aarch64`), and FreeBSD (`x86_64` and `aarch64`). Any system can also publish and read with a NATS client library, as the guide shows for JavaScript and Go. The repository is private for now. So a build comes from GitHub with `gh run download` or, once there is a release, `gh release download`. The installers work only once the repository is public.
 
 - [x] The toolchain is pinned in `rust-toolchain.toml`.
 - [x] `.github/workflows/checks.yml`: format, lints, all tests, the simulator, the restarts of real nodes, the static builds against musl for both processors, the installer, and all scripts with real nodes on both processors. The scripts run the very program that a release has.
 - [x] `ci.yml` runs that for `main`, for the branch `ci` and for pull requests, `release.yml` for a tag before it publishes anything.
 - [x] `schedules.yml`: random schedules with new seeds each week. Each night would be better, but a private repository pays for the minutes.
 - [x] `install.sh`, with a test of its own in `scripts/test-install.sh`.
+- [x] `install.ps1` and `scripts/package-windows.ps1` for the Windows CLI, with `scripts/test-install.ps1` and `cli-windows` (`x86_64` and `aarch64`) in `.github/workflows/checks.yml`.
 - [x] All of it green at GitHub, on 28 December 2026. `release.yml` and `schedules.yml` have not run yet.
-- [ ] The first release: a tag `v0.1.0`, the version in `Cargo.toml`. The version 1 of this text is the one of the files and messages.
-- [ ] Make the repository public, some day. Then describe the install and the update with `install.sh` in `README.md` and `guide.md`.
+- [ ] Release `v0.2.0` with full Linux binaries (`x86_64`, `aarch64`) and CLI binaries for FreeBSD (`x86_64`, `aarch64`), macOS (`aarch64`), and Windows (`x86_64`, `aarch64`), with updated docs (`README.md`, `guide.md`, `TODO.md`). The version 1 of this text is the one of the files and messages.
+- [ ] Make the repository public, some day. Then describe installing and updating via `curl | sh` (`install.sh` for Linux, FreeBSD, and macOS) and `irm | iex` (`install.ps1` for Windows) in `README.md` and `guide.md`.
+- [ ] Make `autobus` installable via Homebrew (`brew`) for macOS (and Linux), WinGet (`winget`) for Windows, and `curl | sh` (`install.sh`) for Linux, FreeBSD, and any other Unix platform.
 - [ ] From the second release on, run `scripts/e2e-upgrade.sh` with the last release as the old program (`AUTOBUS_OLD`) and the new one as the new program (`AUTOBUS_NEW`). Data of every released version has to stay readable.
 
-Not planned: a node or the command line for macOS, Windows and FreeBSD. Each would need a storage backend first. The [design](design.md#platform-io-abstraction-and-linux-filesystems) has a table of what these would use.
+Not planned: running a cluster node or storage engine on macOS, Windows or FreeBSD. Each would need a storage backend first. The [design](design.md#platform-io-abstraction-and-linux-filesystems) has a table of what these would use. Those platforms ship the client and cluster admin CLI only.
 
 ## Testing that is left
 
