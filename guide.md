@@ -47,7 +47,7 @@ If records are lost, nobody passes over it in silence: readers get a gap of the 
 ### Machines
 
 - **Linux**, on ext4, XFS or btrfs for cluster nodes. A node refuses `tmpfs`, `overlayfs`, NFS, FUSE, and ext4 mounted with `data=writeback`. It does not refuse others, such as CIFS, CephFS or ZFS, but nobody has tried them. Do not use a file system that comes over the network. Autobus has been tested on ext4. Try XFS, btrfs and spinning disks with your own load first.
-- **Clients and operator machines:** the `autobus` client and admin CLI (`pub`, `read`, `info`, `config`, `cluster`, `node`, `shard`, `queue`, `token`, `key`) runs on Linux (`x86_64`, `aarch64`), macOS (`aarch64`), FreeBSD (`x86_64`, `aarch64`), and Windows (`x86_64`, `aarch64`). Any system can also publish and read with a NATS client library.
+- **Clients and operator machines:** the `autobus` client and admin CLI (`pub`, `read`, `info`, `config`, `cluster`, `node`, `shard`, `queue`, `token`, `key`) runs on Linux (`x86_64`, `aarch64`), macOS (`aarch64`), FreeBSD (`x86_64`, `aarch64`), and Windows (`x86_64`, `aarch64`). Install the latest release with `curl -fsSL https://raw.githubusercontent.com/fiorix/autobus/main/install.sh | sh` on Linux, macOS, or FreeBSD, or `irm https://raw.githubusercontent.com/fiorix/autobus/main/install.ps1 | iex` in PowerShell on Windows. Any system can also publish and read with a NATS client library.
 - **Memory:** 2 GiB for a node is a good start. The store alone can take 1.25 GiB under full load. Do not set a tight `MemoryMax=`: if the system kills a node for want of memory, that is a crash.
 - **Disk:** what is published in a second, times the retention, times the copies, divided by the number of nodes. An example: 1 MiB/s, kept for 72 hours, with three copies on four nodes, is about 190 GiB for each node. Plan for one node less, since the others take over what it would store: 253 GiB. If most of it goes into one queue, do not divide at all, since three nodes hold all of that queue.
   - Records stay somewhat longer than the retention, and go in whole files. Count a tenth and one hour more: 282 GiB.
@@ -102,8 +102,10 @@ This sets up four nodes, `n1.example.com` to `n4.example.com`, with three copies
 
 ### 1. On every machine: a user, a directory and the program
 
+Install the latest Linux release directly into `/usr/local/bin` with `install.sh` (or download a release archive manually and run `sudo install -m 755 autobus /usr/local/bin/autobus`):
+
 ```sh
-sudo install -m 755 autobus /usr/local/bin/autobus
+curl -fsSL https://raw.githubusercontent.com/fiorix/autobus/main/install.sh | sudo AUTOBUS_INSTALL_DIR=/usr/local/bin sh
 sudo useradd --system --home-dir /var/lib/autobus --shell /usr/sbin/nologin autobus
 sudo install -d -o autobus -g autobus -m 700 /var/lib/autobus /etc/autobus
 ```

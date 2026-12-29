@@ -7,7 +7,7 @@
 # autobus provides the client and cluster admin CLI; running a node requires
 # Linux.
 #
-#   AUTOBUS_VERSION       a release tag such as v0.1.0, otherwise the newest
+#   AUTOBUS_VERSION       a release tag such as v0.2.0, otherwise the newest
 #   AUTOBUS_INSTALL_DIR   where to put autobus.exe, otherwise %LOCALAPPDATA%\autobus\bin
 #   AUTOBUS_RELEASES_URL  where the releases are, otherwise at GitHub
 

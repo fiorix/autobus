@@ -2,7 +2,7 @@
 
 Autobus is a persistent, replicated, ordered message queue designed to ship as a single static binary. Clients connect over WebSocket using a NATS-compatible protocol, any node can accept publishes and reads, HTTPS reverse proxies own TLS, and consensus stays strictly off the data path.
 
-Status: version 1 is code complete on Linux and follows the [v8 specification](design.md). Its files, messages and JSON names are frozen: a change needs a new format number and a way for clusters of version 1 to go on. It has been tested with up to eight real nodes on one machine, and not yet in production, on separate machines or on spinning disks. [What the specification has and version 1 leaves out](design.md#not-in-version-1) is a short list.
+Status: version 1 follows [design.md](design.md) and its storage, wire and JSON formats are frozen: a change needs a new format number and a way for version 1 clusters to go on. Full cluster nodes run on Linux (`x86_64` and `aarch64`), and the client and cluster admin CLI runs on Linux, macOS (`aarch64`), FreeBSD (`x86_64` and `aarch64`), and Windows (`x86_64` and `aarch64`). It has been tested with up to eight real nodes on one machine, and not yet in production, on separate machines or on spinning disks. [What the design has and version 1 leaves out](design.md#not-in-version-1) is a short list.
 
 ## Why Autobus
 
@@ -12,6 +12,20 @@ Status: version 1 is code complete on Linux and follows the [v8 specification](d
 - **Explicit durability and loss semantics:** the sequencer acknowledges a publish after every replica reports storing it in memory. Replicas flush asynchronously. Unflushed data lost in a correlated crash is never silently skipped; readers receive an explicit `loss` gap, and expired data produces a `trimmed` gap.
 - **Damage is found early:** nodes read their files through in the background, and a node copies a damaged record from another one that still has it.
 - **WAN and proxy friendly:** nodes speak binary WebSocket behind standard HTTPS proxies (such as Caddy) and authenticate peers with pinned Ed25519 keys.
+
+## Install
+
+Linux (`x86_64`, `aarch64`) gets the full node and CLI binary; macOS (`aarch64`) and FreeBSD (`x86_64`, `aarch64`) get the client and cluster admin CLI. By default `install.sh` verifies `SHA256SUMS` and installs into `~/.local/bin` (override with `AUTOBUS_INSTALL_DIR` and `AUTOBUS_VERSION`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/fiorix/autobus/main/install.sh | sh
+```
+
+Windows (`x86_64`, `aarch64`) gets the client and cluster admin CLI. By default `install.ps1` verifies `SHA256SUMS` and installs into `%LOCALAPPDATA%\autobus\bin` (override with `AUTOBUS_INSTALL_DIR` and `AUTOBUS_VERSION`):
+
+```powershell
+irm https://raw.githubusercontent.com/fiorix/autobus/main/install.ps1 | iex
+```
 
 ## Single-node cluster (R = 1)
 
@@ -246,9 +260,11 @@ stateDiagram-v2
 
 Autobus needs Rust 1.95 or later. Full cluster nodes (`init`, `join`, `run`, `local`) run on Linux, where data directories on `tmpfs`, `overlayfs`, NFS, FUSE and `ext4` with `data=writeback` are refused.
 
+On Linux, build the full workspace and run the test gate and end-to-end node scripts:
+
 ```sh
-cargo build --release --locked      # target/release/autobus
-scripts/gate.sh                     # formatting, lints, all tests and those of the simulator
+cargo build --release --locked      # target/release/autobus (full node + CLI)
+scripts/gate.sh                     # formatting, lints, all workspace tests and simulator
 scripts/e2e-single-node.sh          # one real node
 scripts/e2e-three-nodes.sh          # three real nodes: join, vote, kill, recover
 ```
@@ -278,6 +294,6 @@ cargo run --release --locked --offline -- check 100000
 ## Documentation
 
 - [guide.md](guide.md): user guide. How to plan and set up a cluster, publish and read, look after it, and what to do when something goes wrong.
-- [design.md](design.md): full v8 architecture, protocol guarantees, storage layout, platform IO abstraction, CLI specification, validation plan and upstream references.
+- [design.md](design.md): architecture, protocol guarantees, storage layout, platform IO abstraction, CLI specification, deterministic simulation scenarios and upstream references.
 - [sim/README.md](sim/README.md): simulator architecture, oracle checks, model boundaries and replay instructions.
 - [LICENSE](LICENSE): Apache License 2.0.

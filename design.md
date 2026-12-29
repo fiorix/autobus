@@ -1,6 +1,6 @@
 # Autobus design
 
-V8 prototype specification for a persistent, replicated message log. The [sequencer stop rule](#sequencer-stop-before-loss) amends the frozen v8 loss protocol. The [validation plan](#validation) distinguishes protocol simulation from storage, client and cluster testing. Defaults are starting values for measurement. Version 1 of the daemon follows this specification, and [Not in version 1](#not-in-version-1) lists what it leaves out. Report counterexamples against this version and record proposed changes separately. See [References](#references) for source revisions and implementation constraints.
+Architecture and protocol specification for Autobus, a persistent, replicated message log. Version 1 of the daemon follows this specification, with its files, messages and JSON names frozen; [Not in version 1](#not-in-version-1) lists what version 1 omits and [Deferred](#deferred) lists future work. See [Deterministic protocol simulation](#deterministic-protocol-simulation) for the protocol invariants checked by [sim/](sim/) and [References](#references) for upstream sources.
 
 ## Goals
 
@@ -307,7 +307,7 @@ node1.example.com {
   1. Upgrade observer/storage binaries one at a time using graceful shutdown, then upgrade voters one at a time while preserving majority. Upgraded binaries advertise `binary_version` and `max_cluster_version` in `Boot`, but continue emitting only commands and formats valid for the active `cluster_version`. That covers every file and every message, not only the registry and the store: `node.json`, `rebind.json`, `recovery.json`, `starts`, the grants and what operators carry between nodes. Each of them names its format before anything else, and a binary that finds a format it does not know says so and changes nothing. What goes over a link follows the version that both ends agreed for that link, so a changed message needs its old and its new form side by side for as long as both versions can meet. A type that is in a message, in the registry and in the store at once counts up the numbers of all three when it changes.
   2. Once every non-removed, non-blocked node, up or down, advertises `max_cluster_version >= target`, an admin runs `autobus cluster upgrade-finalize` (`UpgradeFinalize`) to activate new registry commands and on-disk features cluster-wide. Blocked nodes are excluded because peer handshakes already refuse them and they cannot rejoin without `Unblock` and a compatible binary; block or remove a permanently dead node first if it will not return before retention expires. Maintain N and N+1 compatibility across wire protocol, journal, partition and snapshot formats.
   3. A binary that meets a registry entry, snapshot or `cluster_version` newer than it supports stops applying and exits with an error naming the version it needs. It never skips an entry. A voter does not propose `Boot` for a binary whose `max_cluster_version` is below the active `cluster_version`.
-- Pin the QuePaxa crate version per cluster. Mixed-version rolling upgrades require demonstrated wire, snapshot and persisted-state compatibility, or compatible wire and snapshot formats with one-at-a-time observer rebinds after demotion. If the [compatibility spike](#risks-and-pre-implementation-verifications) fails, there is no supported in-place crate upgrade. Keep the pinned crate until an explicit migration is tested. Disaster recovery is not an upgrade tool.
+- Pin the QuePaxa crate version per cluster. Mixed-version rolling upgrades require demonstrated wire, snapshot and persisted-state compatibility, or compatible wire and snapshot formats with one-at-a-time observer rebinds after demotion. Keep the pinned crate until an explicit migration is tested; disaster recovery is not an upgrade tool.
 
 ## Data model
 
@@ -394,7 +394,7 @@ If A reports a clean tail and commit of 100 and B and C last proved durable thro
 
 If A holds 101 and B and C hold 100, all clean, `SealClean` chooses 100. If A alone supplies a normal `Decided` at 101 before the others answer, retain 101 and repair it to R before release. Losing its only source stalls recovery until a verified copy returns or an explicit loss is recorded.
 
-This separation of recovery and release follows the [LogDevice recovery model](https://logdevice.io/docs/Recovery.html). The fixed membership, write-all rule and registry transitions are specific to autobus.
+This separation of recovery and release follows the [LogDevice recovery model](https://github.com/facebookarchive/LogDevice/blob/ce7726050edc49a1e15d9160e81c890736b779e2/docs/Recovery.md). The fixed membership, write-all rule and registry transitions are specific to autobus.
 
 ### Clean and dirty replicas
 
@@ -524,7 +524,7 @@ DATA/
 - Admission is by free slots only. A read that finds both taken, or whose deadline is over, gets `busy` at once and does not wait in the store. Version 1 does not watch the flush latency and has no thresholds.
 - Bound retries across replicas and respect the request deadline. A node that gets `busy` asks the next one that has the records. Export how many reads were turned away and why.
 
-The objective is a measured bound on write degradation under a specified workload. Disk scheduling, CPU and network contention remain shared. Measure it with the [storage benchmarks](#storage-benchmarks) on each supported medium.
+The objective is a measured bound on write degradation under a specified workload. Disk scheduling, CPU and network contention remain shared. Measure write throughput and tail latency under concurrent backfill on each supported filesystem and medium.
 
 ### Damaged records
 
@@ -725,7 +725,7 @@ The `autobus` binary runs the daemon and provides bootstrap, join, publish, read
 ### Global conventions
 
 - Write data and structured output to `stdout`. Send diagnostics, progress, raw-mode gap notices and errors to `stderr`.
-- For clients and admins, CLI flags override environment variables, which override the optional client profile at `$XDG_CONFIG_HOME/autobus/config.toml` or `--profile NAME`.
+- For clients and admins, CLI flags override `AUTOBUS_*` environment variables (client profiles via `--profile` and `$XDG_CONFIG_HOME/autobus/config.toml` are [not in version 1](#not-in-version-1)).
   - `--server URL[,URL...]` or `AUTOBUS_SERVER` supplies WebSocket endpoints. Discover others through `INFO.connect_urls` and fail over automatically.
   - `--key FILE` or `AUTOBUS_KEY` names the NKey seed file (0600).
   - `--ca FILE` or `AUTOBUS_CA` selects a custom CA bundle for outgoing `wss://` connections.
@@ -747,7 +747,7 @@ The `autobus` binary runs the daemon and provides bootstrap, join, publish, read
 
 ### Node lifecycle
 
-Separate one-shot provisioning (`init`, `join`) from steady-state daemon execution (`run`) so systemd units (`ExecStart=autobus run --data /var/lib/autobus`) stay idempotent, while also supporting single-command startup (`--run`, and later `run --init` / `run --join`) for containers and development.
+Separate one-shot provisioning (`init`, `join`) from steady-state daemon execution (`run`) so systemd units (`ExecStart=autobus run --data /var/lib/autobus`) stay idempotent, while supporting single-command startup via `init --run` and `join --run` for containers and development (`run --init` and `run --join` are [not in version 1](#not-in-version-1)).
 
 ```
 # Bootstrap a new cluster (writes DATA/ and bootstrap admin NKey and exits 0 unless --run)
@@ -764,7 +764,7 @@ autobus join --data DIR [--meta-dir META_DIR] --seed wss://n1.example.com --adve
   [--listen 127.0.0.1:7422] [--metrics-listen ADDR] \
   [--zone Z] [--roles storage,sequencer] [--ca FILE] [--allow-unsafe-fs] [--run]
 
-# Run an initialized node (--init and --join on an empty DIR for one-shot dev/container use are not in version 1)
+# Run an initialized node
 autobus run --data DIR [--meta-dir META_DIR] [--listen ADDR] [--metrics-listen ADDR] \
   [--max-pinned-partition-bytes SIZE] [--partition-size SIZE] [--partition-span DUR] \
   [--disk-check-percent PERCENT] [--ca FILE] [--allow-unsafe-fs] [-v]
@@ -943,7 +943,7 @@ Of the settings with scope node, an operator sets the listen addresses, the meta
 
 The cluster refuses timers that it could not work with: less than 1 s for `node_timeout`, `lag_reply_budget`, `recovery_takeover_timeout` and `fresh_dial_interval`, less than 100 ms for `store_timeout`, the heartbeat interval, `tick_interval` and `follow_interval`, a `max_tick_delta_ms` below the `tick_interval`, a heartbeat interval above a third of `node_timeout`, a `store_timeout` that is not below `node_timeout`, and any timer above 24 hours. `--force` does not pass over this. The retention, the deduplication window and the age of the write cap are not timers in this sense. A change of `follow_interval` counts for a node from its next start.
 
-A single node can run with `--replication 1` and one voter. For a fault-tolerant prototype start with three voters and four storage nodes, with roles overlapping. Verify placement has capacity for both normal operation and a failed member.
+A single node can run with `--replication 1` and one voter. For a fault-tolerant cluster start with three voters and four storage nodes, with roles overlapping. Verify placement has capacity for both normal operation and a failed member.
 
 ## Failure behavior
 
@@ -989,7 +989,7 @@ A single node can run with `--replication 1` and one voter. For a fault-tolerant
 
 ## Build
 
-- Rust, one binary. Primary production target is Linux statically linked against musl. Also build portable binaries for FreeBSD, macOS and Windows sharing the same storage engine and CLI.
+- Rust, one binary. Linux (`x86_64` and `aarch64`) builds the full cluster node, storage engine and CLI statically linked against musl via `scripts/package.sh`, and CI runs the end-to-end node test scripts against those release binaries. macOS (`aarch64`), FreeBSD (`x86_64` and `aarch64`), and Windows (`x86_64` and `aarch64`) ship the client and cluster admin CLI only (`pub`, `read`, `info`, `config`, `cluster`, `node`, `shard`, `queue`, `token`, `key`).
 - Use rustls for outgoing `wss://` connections. The listener speaks plain HTTP behind the proxy.
 - Use append-only files and local indexes over the platform IO abstraction. No RocksDB or other embedded storage engine.
 
@@ -1013,37 +1013,13 @@ These belong to the design and are not built.
 - Admission of cold reads that follows the flush latency. A read gets a free slot or `busy`.
 - Room on the bulk links and in the read slots that is kept for recovery and registry snapshots, with reads of old records by clients giving way first.
 - An alert for damaged records or for too many pinned files. Metrics show both, and the log shows damage.
-- The storage backends for FreeBSD, macOS and Windows. A node runs on Linux.
-- The static build against musl has not been tried. The daemon is built and tested against glibc.
+- The storage backends for FreeBSD, macOS and Windows. A node runs on Linux; those platforms ship the client and cluster admin CLI only.
 
 Speed and behavior on spinning disks, XFS and btrfs are not measured yet. Neither is a cluster whose nodes are on separate machines.
 
-## Risks and pre-implementation verifications
+## Deterministic protocol simulation
 
-Start with [deterministic simulation](#deterministic-protocol-simulation). Then verify these five `quepaxa 1.0.0-rc.3` contracts in an integration spike before writing the host loop. The tests in `spikes/quepaxa` do that, and a later version of the crate has to pass them first.
-
-1. Verify progress through `3 -> 2 -> 3` with one dead voter. Two-member configuration acceptance alone does not establish liveness. Test `3 -> 4 -> 3` with a caught-up observer as well.
-2. Measure the 64-slot activation delay with idle ticks, leader rotation and WAN latency. The crate fills the window with empty slots by itself. In virtual time and with its default timers that took 176 ms on links of 1 ms, and at most 6.4 s on links of 50 ms with a dead leader.
-3. That an observer started under a fresh replica id from a snapshot follows the log and can later be promoted (the rebind path).
-4. Drive `recover_new_cluster` from an observer snapshot using a fresh `Config.cluster_id`. Verify an outside observer actually follows new commits and can restart. Construction alone is insufficient.
-5. Whether two crate versions interoperate on the wire when their record formats differ. The previous release shares neither the wire version nor the record format, so run one crate version per cluster.
-
-### Remaining risks
-
-- Evaluate recovery after overlapping failures and delayed reports. Missing durable evidence can force a large repair even when the surviving copy is intact. Measure proof traffic, bytes read and copied and time to resume ID-bearing publishes.
-- Validate the age of release checkpoints through partitions, concurrent tick proposals, leadership changes and restart. Measure the registry work that they cost and the effect of a registry outage on retained disk space.
-- Measure index overhead under high queue cardinality, the peak working set while splitting a full buffer and physical space pinned by sparse unreleased writes.
-- The publish and read APIs target a subset of stock NATS client behavior. Exact `-ERR` handling (`Permissions Violation`), cursor handling and nested error parsing must be verified directly against `nats.go`, `nats.js` and the `nats` CLI.
-- Direct IO, unwritten-extent sync latency, btrfs `NODATACOW`/`ENOSPC` and read interference depend on filesystem and device. Measure before relying on it in production.
-- A full mesh through proxies can reconnect at once. Measure registry traffic, `behind` catch-up latency, recovery bandwidth and time to restore ID-bearing writes separately.
-
-## Validation
-
-Run the simulator first, then the QuePaxa spike, Linux storage benchmarks and client interoperability checks. Validate ordinary handoff before implementing offline recovery, rolling upgrades or additional platform backends. Model disaster recovery and the generation boundary in the simulator from the start.
-
-### Deterministic protocol simulation
-
-Start with one shard, four storage nodes, R = 3 and a deterministic registry. Add R = 1, changes of R and multiple consecutive handoffs. Model volatile buffers, durable journals, `Quiesced` transitions and disk IO errors separately. Check all six [guarantees](#guarantees) after each event. Keep reproducible traces of failures.
+The deterministic simulator in [sim/](sim/) models one shard, four storage nodes, R = 1 and R = 3, changes of R, and multiple consecutive handoffs against a deterministic registry. It models volatile buffers, durable journals, `Quiesced` transitions and disk IO errors separately, checks all six [guarantees](#guarantees) after each event, and keeps reproducible traces of failures.
 
 | Scenario | Required observation |
 |---|---|
@@ -1100,44 +1076,18 @@ Start with one shard, four storage nodes, R = 3 and a deterministic registry. Ad
 
 Check liveness separately once communication and adequate capacity return. After completed recovery, every acknowledged publish inside retention must be readable or covered by an explicit gap. An unresolved dependency is only a temporary explanation while recovery is outstanding.
 
-### Storage benchmarks
-
-Compare identical sustained publish workloads with no readers, live tailers, cold random backfill and concurrent recovery. Run on HDD (including `--meta-dir` on SSD) and SSD across ext4, XFS and btrfs (including default CoW and NODATACOW on btrfs) with varying queue cardinality (up to 100k queues), payload size and message ID rate, and with readers a few minutes behind the tail inside the open partition. Record index segment and chunk directory bytes per payload byte at each cardinality and flush interval. Include buffer saturation, slow sync, torn writes, single-sector chunk corruption, `meta.journal` checkpointing, `ENOSPC` handling and reserve hysteresis.
-
-Fill a 256 MiB write buffer with high-cardinality records. Verify every encoded block fits the 64 MiB segment limit and record peak index memory. Interrupt the write between header and payload, then during sync. An intact header must never resurrect a missing record.
-
-Run a low-rate trickle through 73 hourly rotations. Compare allocated blocks with useful data and extent rounding, including a filesystem without tail reclamation. A full 8 GiB per file would cost 584 GiB. Require demand allocation and measure peak headroom while extending.
-
-Put one 1 KiB unresolved record in each of 32 shared partitions filled to 8 GiB by healthy traffic. Distinguish the 32 KiB logical charge from 256 GiB of pinned payload. Repeat with partly filled files and a lower budget. Verify growth reservations, no double counting, continued healthy writes within available capacity, repair progress and reclamation after release and trim.
-
-Measure accepted throughput, publish p99 and p99.9, flush p99 and maximum, oldest unflushed age, replication backlog, memory by pool, cold read throughput, rejections and recovery duration. Define acceptable throughput and tail-latency changes against the no-reader baseline before tuning the read slots or adding thresholds. Report offered load and rejected work.
-
-### Client and CLI compatibility
-
-Test the stock `nats` CLI, Go and JavaScript clients over WebSocket alongside `autobus`. Exercise NKey login, discovery, reconnect, multiplexed requests, transient `-ERR` handling, synchronous and asynchronous publish, duplicate and nested error replies, reserved headers and partial frames. Round-trip full cursors for epoch 8192, offsets 1 through 4 and two generations with identical numeric sequences. Check stream separation, exact cursor strings, loss cursors and the recovery gap.
-
-Drop the first, middle or last response, a gap or EOB. Inject a late reply to an obsolete inbox. Check that no unverified batch changes stdout or the cursor file and that a retry replays the entire requested range. Test failure after stdout flush but before cursor replacement and document repeated output.
-
-Exercise `autobus init`, `join` (interrupted resume and immediate post-token join), `run` graceful shutdown and unsafe-fs refusal, `pub` single/stream/concurrency/ambiguous exit `5`, `read` with `--cursor-file` crash-resume and `--fail-on-gap`/`--skip-gap`, `node update` dial-back, `token create` retry idempotency, paginated list APIs, `config set` guardrails, last-admin-key guard + `local add-admin-key` node grant, `cluster upgrade-finalize`, a mismatched `--meta-dir` pair, `local rebind-registry` and `local inspect`/`recover-cluster prepare`/`install`.
-
-### Cluster integration
-
-Use the verified QuePaxa adapter in place of the deterministic registry. Exercise join retry, snapshots, voter replacement, storage-node rebind, positive duplicate probes, external fencing of a relocated original, asymmetric faults, expired certificates, admin revocation, idempotent relay, partitions, zone failures, disk stalls and Caddy reloads. Compare traces against simulation. Measure time to resume ordinary writes, released reads and ID-bearing publishes separately. Restart every node behind proxies that have marked all backends unhealthy. Verify peer catch-up before client readiness. Isolate the old sequencer during lossy recovery and delay its final storage reply across the stop handshake.
-
-Once ordinary recovery passes, exercise majority destruction with an observer ahead of a surviving voter, repeat installation after an interrupted bundle install, and bring back an offline node on both compatible and divergent histories. Test rolling upgrades including `UpgradeFinalize` (with and without a blocked dead node) and refusal by an old binary, plus `NodeGrant` crash-before-unlink replay protection after the key is revoked.
-
 ## References
 
 These references identify the upstream mechanisms this specification builds on and the interoperability targets for testing. A source revision identifies a comparison point. It does not certify compatibility.
 
 ### QuePaxa sources
 
-Autobus uses consensus to order registry changes. The proposed adapter targets [quepaxa 1.0.0-rc.3](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/README.md), an independent Rust implementation of the protocol described in [QuePaxa, SOSP 2023](https://doi.org/10.1145/3600006.3613150).
+Autobus uses consensus to order registry changes. The registry adapter uses [quepaxa 1.0.0-rc.3](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/README.md), an independent Rust implementation of the protocol described in [QuePaxa, SOSP 2023](https://doi.org/10.1145/3600006.3613150).
 
 - [Driving the replica](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/crates/quepaxa/docs/driving.md) describes the host loop. The host owns storage, clocks and networking and must persist dependent state before sending messages.
 - [Membership](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/crates/quepaxa/docs/membership.md) covers observers, promotion, delayed activation and retirement. Compare the voter set effective at a slot with the [registry rules](#quepaxa).
 - [Read barriers](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/crates/quepaxa/docs/reads.md) inform the freshness requirement for ingress. The [transport boundary](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/docs/transport.md) explains the frame classes mapped onto peer links.
-- [Configuration](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/crates/quepaxa/src/api/config.rs), [initialization](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/crates/quepaxa/src/replica/init.rs) and [snapshots](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/crates/quepaxa/src/replica/snapshot.rs) are the starting points for testing observer rebind and offline recovery. The [adapter checks](#risks-and-pre-implementation-verifications) require progress under failure as well as successful construction.
+- [Configuration](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/crates/quepaxa/src/api/config.rs), [initialization](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/crates/quepaxa/src/replica/init.rs) and [snapshots](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/crates/quepaxa/src/replica/snapshot.rs) are the upstream interfaces used for observer rebind and offline recovery.
 
 ### LogDevice sources
 
@@ -1145,8 +1095,8 @@ The archived LogDevice implementation is the basis for separating sequencing, re
 
 - [Consistency](https://github.com/facebookarchive/LogDevice/blob/ce7726050edc49a1e15d9160e81c890736b779e2/docs/consistency.md) and [write path](https://github.com/facebookarchive/LogDevice/blob/ce7726050edc49a1e15d9160e81c890736b779e2/docs/Write_path.md) explain the epoch store, sequencer, storage replies and release pointer.
 - [Recovery](https://github.com/facebookarchive/LogDevice/blob/ce7726050edc49a1e15d9160e81c890736b779e2/docs/Recovery.md), [replication](https://github.com/facebookarchive/LogDevice/blob/ce7726050edc49a1e15d9160e81c890736b779e2/docs/Replication.md) and [read path](https://github.com/facebookarchive/LogDevice/blob/ce7726050edc49a1e15d9160e81c890736b779e2/docs/ReadPath.md) describe sealing, reconciling incomplete appends and reporting gaps. Compare [Autobus epoch changes](#epoch-change) and [repair](#repair-and-release).
-- [LogsDB](https://github.com/facebookarchive/LogDevice/blob/ce7726050edc49a1e15d9160e81c890736b779e2/docs/LogsDB.md) describes time partitioning and dirty state for asynchronous durability. Autobus instead indexes append-only payload files and bounds memory for cold reads. [Storage benchmarks](#storage-benchmarks) specify how to measure the resulting interference.
-- [Rebuilding](https://github.com/facebookarchive/LogDevice/blob/ce7726050edc49a1e15d9160e81c890736b779e2/docs/Rebuilding.md) covers recovery of historical redundancy. Rebuilding an entire failed member remains outside the prototype.
+- [LogsDB](https://github.com/facebookarchive/LogDevice/blob/ce7726050edc49a1e15d9160e81c890736b779e2/docs/LogsDB.md) describes time partitioning and dirty state for asynchronous durability. Autobus instead indexes append-only payload files and bounds memory for cold reads.
+- [Rebuilding](https://github.com/facebookarchive/LogDevice/blob/ce7726050edc49a1e15d9160e81c890736b779e2/docs/Rebuilding.md) covers recovery of historical redundancy. Rebuilding an entire failed member remains [deferred](#deferred).
 
 ### NATS and JetStream sources
 
