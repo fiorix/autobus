@@ -550,10 +550,12 @@ fn an_admin_key_waits_beside_a_voter_that_does_not_run() {
     assert_eq!(absent.status.code(), Some(1), "{absent:?}");
     assert!(is_empty_or_absent(&data));
 
-    let meta_dir = meta.to_str().expect("a path");
+    let meta_dir = text(&meta);
     let admin = dir.join("admin");
     let made = init(&data, &admin, &["--meta-dir", meta_dir]);
     assert!(made.status.success(), "{made:?}");
+    let named = ["--meta-dir", meta_dir];
+    let with_json = [&named[..], &["--json"]].concat();
     let before = [listing(&data), listing(&meta)];
     // The seed of a key in its place, and somebody who is an admin anyway.
     let seed = NKeySeed::from_file(&admin).expect("the admin key");
@@ -561,7 +563,7 @@ fn an_admin_key_waits_beside_a_voter_that_does_not_run() {
         (seed.seed_string(), 2, "--pubkey"),
         (seed.public_key(), 1, "an admin already"),
     ] {
-        let refused = add_admin_key(&data, &key, &[]);
+        let refused = add_admin_key(&data, &key, &named);
         assert_eq!(refused.status.code(), Some(code), "{refused:?}");
         assert!(stderr(&refused).contains(why), "{refused:?}");
         assert!(!stderr(&refused).contains(&seed.seed_string()));
@@ -569,7 +571,7 @@ fn an_admin_key_waits_beside_a_voter_that_does_not_run() {
     }
     assert_eq!([listing(&data), listing(&meta)], before);
 
-    let added = add_admin_key(&data, &key, &["--json"]);
+    let added = add_admin_key(&data, &key, &with_json);
     assert_eq!(added.status.code(), Some(0), "{added:?}");
     let json: serde_json::Value = serde_json::from_slice(&added.stdout).expect("one object");
     assert_eq!(json["node"], 1);
@@ -580,7 +582,7 @@ fn an_admin_key_waits_beside_a_voter_that_does_not_run() {
     let mode = |path: &Path| fs::metadata(path).expect("there").mode() & 0o777;
     assert_eq!((mode(&file), mode(&meta.join("grants"))), (0o600, 0o700));
     // Once more is the same grant. Nothing else has changed.
-    let again = add_admin_key(&data, &key, &["--json"]);
+    let again = add_admin_key(&data, &key, &with_json);
     assert_eq!(again.stdout, added.stdout);
     fs::remove_dir_all(meta.join("grants")).expect("removed");
     assert_eq!([listing(&data), listing(&meta)], before);
@@ -589,8 +591,8 @@ fn an_admin_key_waits_beside_a_voter_that_does_not_run() {
     for _ in 0..6 {
         let both: Vec<_> = (0..2)
             .map(|_| {
-                let (data, key) = (data.clone(), key.clone());
-                std::thread::spawn(move || add_admin_key(&data, &key, &[]))
+                let (data, meta, key) = (data.clone(), meta.clone(), key.clone());
+                std::thread::spawn(move || add_admin_key(&data, &key, &["--meta-dir", text(&meta)]))
             })
             .collect();
         let both = both.into_iter().map(|run| run.join().expect("it ran"));
@@ -753,92 +755,149 @@ fn exported(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
     (data, snapshot)
 }
 
-// A copy of a data directory leads to the metadata of the original. Whoever
-// works on the copy must not change that.
-#[test]
-fn a_new_generation_changes_separate_metadata_only_if_it_is_named() {
-    let dir = scratch("separate");
-    let (data, meta) = (dir.join("data"), dir.join("meta"));
-    let meta_dir = meta.to_str().expect("a path");
-    let made = init(&data, &dir.join("admin"), &["--meta-dir", meta_dir]);
-    assert!(made.status.success(), "{}", stderr(&made));
-    let snapshot = dir.join("snapshot");
-    let written = export(&data, &snapshot, &[]);
-    assert!(written.status.success(), "{}", stderr(&written));
-    let copy = dir.join("copy");
-    let copied = Command::new("cp").arg("-a").args([&data, &copy]).status();
-    assert!(copied.expect("cp runs").success());
-    let other = dir.join("other");
-    fs::create_dir(&other).expect("a directory");
-    let other_dir = other.to_str().expect("a path");
+// A node with separate metadata, a copy of its data directory, and a directory
+// that has nothing to do with either. The copy leads to the metadata of the
+// original, and whoever works on it must not change that.
+struct Separate {
+    dir: PathBuf,
+    data: PathBuf,
+    meta: PathBuf,
+    copy: PathBuf,
+    other: PathBuf,
+}
 
-    // Not even a file to lock may appear, so there is none before.
-    let places = [&data, &meta, &copy, &other];
-    let state = || {
-        places.map(|place| {
-            let has_lock = place.join("lock").exists();
-            (listing(place), has_lock)
-        })
-    };
-    let refuses = |what: &str, command: &dyn Fn(&[&str]) -> Output| {
+impl Separate {
+    fn new(name: &str) -> Self {
+        let dir = scratch(name);
+        let [data, meta, copy, other] =
+            ["data", "meta", "copy", "other"].map(|name| dir.join(name));
+        let made = init(&data, &dir.join("admin"), &["--meta-dir", text(&meta)]);
+        assert!(made.status.success(), "{}", stderr(&made));
+        let copied = Command::new("cp").arg("-a").args([&data, &copy]).status();
+        assert!(copied.expect("cp runs").success());
+        fs::create_dir(&other).expect("a directory");
+        let meta = meta.canonicalize().expect("a path");
+        Self {
+            dir,
+            data,
+            meta,
+            copy,
+            other,
+        }
+    }
+
+    // Checks that `command` changes nothing in any of the places. Not even a
+    // file to lock may appear, so there is none before.
+    fn stays(&self, what: &str, command: impl FnOnce() -> Output) -> Output {
+        let places = [&self.data, &self.meta, &self.copy, &self.other];
+        let state = || places.map(|place| (listing(place), place.join("lock").exists()));
         for place in places {
             let _ = fs::remove_file(place.join("lock"));
         }
         let before = state();
-        let named = format!(
-            "add --meta-dir {}",
-            meta.canonicalize().expect("a path").display()
-        );
-        for (extra, why) in [
-            (&[][..], &*named),
-            (&["--force"], &named),
-            (&["--meta-dir", other_dir], "conflicts with"),
-            (&["--force", "--meta-dir", other_dir], "conflicts with"),
-        ] {
-            let output = command(extra);
-            assert_eq!(
-                output.status.code(),
-                Some(1),
-                "{what} {extra:?}: {output:?}"
-            );
-            assert!(output.stdout.is_empty(), "{what} {extra:?}: {output:?}");
-            let said = stderr(&output);
-            assert!(said.contains(why), "{what} {extra:?}: {said}");
-            assert!(state() == before, "{what} {extra:?} changed something");
-        }
-    };
-    let bundle = dir.join("bundle");
-    let voters = ["--voters", "1"];
-    for place in [&copy, &data] {
-        refuses("prepare", &|extra| {
-            prepare(place, &snapshot, &bundle, &[&voters, extra].concat())
-        });
-        assert!(!bundle.exists());
+        let output = command();
+        assert!(state() == before, "{what} changed something: {output:?}");
+        output
     }
 
-    // The node itself goes on once somebody has said that it is meant.
-    let named = ["--meta-dir", meta_dir];
-    let made = prepare(&data, &snapshot, &bundle, &[&voters[..], &named].concat());
-    assert!(made.status.success(), "{}", stderr(&made));
-    for place in [&copy, &data] {
-        refuses("install", &|extra| install(place, &bundle, extra));
+    // Checks that `command`, which is given the data directory and what to add,
+    // refuses the node and its copy, with each of `flags`, until somebody has
+    // named the metadata.
+    fn refuses(&self, what: &str, flags: &[&str], command: &dyn Fn(&Path, &[&str]) -> Output) {
+        let named = format!("add --meta-dir {}", self.meta.display());
+        let wrong = ["--meta-dir", text(&self.other)];
+        let flags = flags.iter().map(std::slice::from_ref);
+        for flag in flags.chain([&[][..]]) {
+            for (extra, why) in [(&[][..], &*named), (&wrong, "conflicts with")] {
+                for data in [&self.copy, &self.data] {
+                    let extra = [flag, extra].concat();
+                    let what = format!("{what} {extra:?} in {}", data.display());
+                    let output = self.stays(&what, || command(data, &extra));
+                    assert_eq!(output.status.code(), Some(1), "{what}: {output:?}");
+                    assert!(output.stdout.is_empty(), "{what}: {output:?}");
+                    assert!(stderr(&output).contains(why), "{what}: {output:?}");
+                }
+            }
+        }
     }
-    let installed = install(&data, &bundle, &named);
+}
+
+fn text(path: &Path) -> &str {
+    path.to_str().expect("a path")
+}
+
+#[test]
+fn a_new_generation_changes_separate_metadata_only_if_it_is_named() {
+    let node = Separate::new("separate");
+    let (dir, data) = (&node.dir, &node.data);
+    let snapshot = dir.join("snapshot");
+    let written = export(data, &snapshot, &[]);
+    assert!(written.status.success(), "{}", stderr(&written));
+    let bundle = dir.join("bundle");
+    let voters = ["--voters", "1"];
+    node.refuses("prepare", &["--force"], &|data, extra| {
+        prepare(data, &snapshot, &bundle, &[&voters, extra].concat())
+    });
+    assert!(!bundle.exists());
+
+    // The node itself goes on once somebody has said that it is meant.
+    let named = ["--meta-dir", text(&node.meta)];
+    let made = prepare(data, &snapshot, &bundle, &[voters, named].concat());
+    assert!(made.status.success(), "{}", stderr(&made));
+    node.refuses("install", &["--force"], &|data, extra| {
+        install(data, &bundle, extra)
+    });
+    let installed = install(data, &bundle, &named);
     assert!(installed.status.success(), "{}", stderr(&installed));
     let registry = PathBuf::from(told(&installed, "registry"));
-    assert_eq!(registry.parent(), meta.canonicalize().ok().as_deref());
+    assert_eq!(registry.parent(), Some(&*node.meta));
     assert_eq!(told(&installed, "generation"), told(&made, "generation"));
 
     // Without separate metadata there is none to name.
-    let (plain, snapshot) = exported(&dir, "plain");
+    let (plain, snapshot) = exported(dir, "plain");
     let before = listing(&plain);
     let bundle = dir.join("plain.bundle");
-    let args = [&voters[..], &["--meta-dir", other_dir]].concat();
+    let args = [voters, ["--meta-dir", text(&node.other)]].concat();
     let output = prepare(&plain, &snapshot, &bundle, &args);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(stderr(&output).contains("conflicts with"), "{output:?}");
     assert_eq!(listing(&plain), before);
-    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(dir);
+}
+
+// Whoever wants to get into a copy must not let the key into the cluster.
+#[test]
+fn an_admin_key_gets_into_separate_metadata_only_if_it_is_named() {
+    let node = Separate::new("separate-grant");
+    let key = NKeySeed::generate_user().public_key();
+    node.refuses("add-admin-key", &[], &|data, extra| {
+        add_admin_key(data, &key, extra)
+    });
+    let added = add_admin_key(&node.data, &key, &["--meta-dir", text(&node.meta)]);
+    assert!(added.status.success(), "{}", stderr(&added));
+    let file = PathBuf::from(told(&added, "file"));
+    assert_eq!(file.parent(), Some(&*node.meta.join("grants")));
+    let _ = fs::remove_dir_all(&node.dir);
+}
+
+// These two only read, and need nobody to name anything.
+#[test]
+fn a_look_at_separate_metadata_makes_no_file_there() {
+    let node = Separate::new("separate-look");
+    for data in [&node.data, &node.copy] {
+        let out = node.dir.join("snapshot");
+        let looks: [(&str, &dyn Fn() -> Output); 3] = [
+            ("inspect", &|| inspect(data, &[])),
+            ("inspect whole", &|| inspect(data, &["--verify-crc"])),
+            ("export", &|| export(data, &out, &[])),
+        ];
+        for (what, look) in looks {
+            let output = node.stays(what, look);
+            assert!(output.status.success(), "{what}: {output:?}");
+        }
+        fs::remove_file(&out).expect("the snapshot");
+    }
+    let _ = fs::remove_dir_all(&node.dir);
 }
 
 #[test]

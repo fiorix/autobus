@@ -26,10 +26,12 @@ use autobus_storage::{Config, StoreLock};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-use crate::daemon::{Error, failed, is_initialised, random, replace, sync_dir, write_private};
+use crate::daemon::{Error, failed, random, replace, sync_dir, write_private};
 use crate::format::from_json;
 use crate::identity::{NodeFile, read_signer};
-use crate::local::{Export, Itself, Registry, STRANGE, UNUSED, open_file, refusal_text, seal_file};
+use crate::local::{
+    Export, Itself, Registry, STRANGE, lock_to_change, open_file, refusal_text, seal_file,
+};
 use crate::starts;
 
 const BUNDLE_MAGIC: &[u8; 8] = b"ABNGEN01";
@@ -537,18 +539,6 @@ impl<'a> Source<'a> {
     }
 }
 
-// What somebody is told who may not know that the metadata in `meta` changes as
-// well. It names the danger first: whoever only does what the end says changes
-// the original of a copy.
-fn unnamed(data: &Path, meta: &Path) -> String {
-    let (data, meta) = (data.display(), meta.display());
-    format!(
-        "its metadata is in {meta}, and this changes it there. If {data} is a copy, that is still \
-         the metadata of the original node: copy what is in it into {data} as well, and then \
-         remove {data}/meta.ref. Only if you mean the node that uses it, add --meta-dir {meta}"
-    )
-}
-
 fn or_none(boot: Option<Incarnation>) -> String {
     boot.map_or_else(
         || "none".to_owned(),
@@ -565,20 +555,8 @@ struct Stopped {
 }
 
 impl Stopped {
-    // `meta` is the directory of the metadata, as far as somebody named it.
     fn open(data: &Path, meta: Option<&Path>, doing: &str) -> Result<Self, Error> {
-        if !is_initialised(data) {
-            return Err(failed(doing, data, UNUSED));
-        }
-        let refused = |error| failed(doing, data, error);
-        // Before the lock, which makes a file where there is none.
-        let separate = StoreLock::separate_meta(data, meta).map_err(refused)?;
-        if let (Some(separate), None) = (separate, meta) {
-            return Err(failed(doing, data, unnamed(data, &separate)));
-        }
-        // What nobody named is in `data`, or it is not opened.
-        let meta = meta.unwrap_or(data);
-        let lock = StoreLock::open(data, Some(meta), true).map_err(refused)?;
+        let lock = lock_to_change(data, meta).map_err(|error| failed(doing, data, error))?;
         let itself = Itself::read(lock.node_id(), lock.store_id(), lock.meta_dir());
         let store = lock.inspect(Config::default(), Look::Records);
         Ok(Self {

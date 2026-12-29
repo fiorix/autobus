@@ -1,7 +1,7 @@
 //! What can be done with a node that does not run. A look or an export changes
 //! nothing in its directories.
 
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use autobus_core::codec::{Decode, Encode};
@@ -147,6 +147,34 @@ impl Stopped {
         let whole = self.lock.check();
         whole.map_err(|error| failed("read", data, error))
     }
+}
+
+// Takes the lock on the node below `data`, which does not run, for a command
+// that changes it. `meta` is the directory of its metadata, as far as somebody
+// named it. If it is a separate one and nobody did, nothing is locked: they may
+// not know that it changes, and in a copy it is that of the original.
+pub(crate) fn lock_to_change(data: &Path, meta: Option<&Path>) -> io::Result<StoreLock> {
+    let refused = |why: String| Err(io::Error::new(ErrorKind::InvalidInput, why));
+    if !is_initialised(data) {
+        return refused(UNUSED.to_owned());
+    }
+    // Before the lock, which makes a file where there is none.
+    if let (Some(separate), None) = (StoreLock::separate_meta(data, meta)?, meta) {
+        return refused(unnamed(data, &separate));
+    }
+    // What nobody named is in `data`, or it is not opened.
+    StoreLock::open(data, Some(meta.unwrap_or(data)), true)
+}
+
+// It names the danger first: whoever only does what the end says changes the
+// original of a copy.
+fn unnamed(data: &Path, meta: &Path) -> String {
+    let (data, meta) = (data.display(), meta.display());
+    format!(
+        "its metadata is in {meta}, and this changes it there. If {data} is a copy, that is still \
+         the metadata of the original node: copy what is in it into {data} as well, and then \
+         remove {data}/meta.ref. Only if you mean the node that uses it, add --meta-dir {meta}"
+    )
 }
 
 /// Looks into the store and the registry below `data`. No node can start on
@@ -297,14 +325,12 @@ pub struct Granted {
 /// a cluster of which every admin key is lost.
 ///
 /// Only a voter is believed. Whether this node is one goes by the registry it
-/// has, which can be behind the cluster.
-pub fn add_admin_key(data: &Path, key: ClientKey) -> Result<Granted, Error> {
+/// has, which can be behind the cluster. `meta` has to name the directory of
+/// its metadata, if that is another one.
+pub fn add_admin_key(data: &Path, meta: Option<&Path>, key: ClientKey) -> Result<Granted, Error> {
     let refused = |why: String| failed("add an admin key to", data, why);
-    if !is_initialised(data) {
-        return Err(refused(UNUSED.to_owned()));
-    }
     // Nobody else writes one meanwhile, and the registry stays as it is read.
-    let lock = StoreLock::open(data, None, true).map_err(|error| {
+    let lock = lock_to_change(data, meta).map_err(|error| {
         refused(match error.kind() {
             ErrorKind::WouldBlock => "a node runs there, or somebody else changes it".to_owned(),
             _ => error.to_string(),
