@@ -810,13 +810,20 @@ The cluster in turn waits for such a node wherever it counts on what that node h
 
 So get the records out first, and give the nodes up only then. **Delete nothing of theirs before the last step.**
 
-**1. Stop every node that knows the old decisions,** as soon as you can: until it notices, it may take over decisions of the real cluster on top of its own. Go by the logs, since `autobus node list` in the real cluster can still show such a node as up. Leave none out.
+**1. Stop every node that knows the old decisions,** as soon as you can: until it notices, it may take over decisions of the real cluster on top of its own. Use `sudo systemctl disable --now autobus`, or it starts again with the machine. Go by the logs, since `autobus node list` in the real cluster can still show such a node as up. Leave none out.
 
-**2. Make a cluster of its own from a copy of each of them,** one after the other, that nobody else reaches. Here it is node 4. Take a machine with room for its directory, copy that as a whole to `n4`, and give the copy to yourself with `sudo chown -R "$USER" n4`. The original stays as it is. Then look at the copy:
+**2. Make a cluster of its own from a copy of each of them,** one after the other, that nobody else reaches. Here it is node 4. On a machine with room for it, copy its directory to `n4`, which must not exist yet. The original stays as it is:
 
 ```sh
+sudo cp -a /var/lib/autobus/data/. n4
+sudo cat n4/meta.ref; echo                 # "No such file" is good. Else it names the `--meta-dir` of the node
+sudo cp -a /var/lib/autobus/meta/. n4      # only then: all that is in there goes to `n4`, too
+sudo rm -f n4/meta.ref                     # always, or the copy writes to the original `--meta-dir`
+sudo chown -R "$USER" n4
 autobus local inspect --data ./n4
 ```
+
+**Go on only if the line `metadata:` ends with `/n4`.** Otherwise the next commands change the original.
 
 The lines that begin with `node 1:` and so on show all nodes that it knows. Name **all of them but itself** as destroyed, also others with the old history. That counts only in this copy. Name none that is not in the list, such as a node that joined the real cluster later: `prepare` refuses it.
 
@@ -825,18 +832,23 @@ autobus local snapshot-export --data ./n4 --out ./n4.snapshot
 autobus local recover-cluster prepare --data ./n4 --snapshot ./n4.snapshot --out ./n4.bundle \
   --voters 4 --confirm-destroyed-voters 1,2,3,5
 autobus local recover-cluster install --data ./n4 --bundle ./n4.bundle
-autobus run --data ./n4 --listen 127.0.0.1:7504
 ```
 
-It runs at an address that only this machine has. As soon as it answers, keep it from deleting old records, and tell it that address, both in a second terminal. The time that the node was off does not count for the retention.
+Once it runs, it deletes what has expired, and no read tells you of that. So have a second terminal wait for it before you start it. The key needs `admin` and `read`:
 
 ```sh
 export AUTOBUS_SERVER=ws://127.0.0.1:7504      # only in this terminal
-autobus config set --retention 3650d
+until autobus config set --retention 3650d; do sleep 0.2; done
 autobus node update 4 --advertise ws://127.0.0.1:7504
 ```
 
-**3. Give it empty nodes until there are as many as there are copies.** With fewer it holds records back, and `autobus read` ends in front of them **without an error**. For three copies it takes two:
+Now start it in the first one, at an address that only this machine has:
+
+```sh
+autobus run --data ./n4 --listen 127.0.0.1:7504 --metrics-listen 127.0.0.1:0
+```
+
+**3. Give it empty nodes until there are as many as there are copies.** With fewer it holds records back, and `autobus read` ends in front of them **without an error**. If `inspect` said `state=draining` for node 4, run `autobus node undrain 4` first, or nobody can join it. For three copies it takes two:
 
 ```sh
 (umask 077 && autobus token create --ttl 1h --uses 2 > join.tok)
@@ -848,21 +860,37 @@ autobus join --data ./e2 --seed ws://127.0.0.1:7504 --advertise ws://127.0.0.1:7
 
 Wait until `autobus shard list --stalled` shows nothing but `id_hold`.
 
-**4. Read everything.** `autobus queue list` in this cluster names the queues: the real one may not know all of them. The admin key needs `read` as well. Keep the gaps, which go to stderr:
+**4. Read everything.** `autobus queue list` in this cluster names the queues: the real one may not know all of them. Read each into a file. Without `--json`, headers, message IDs and times are lost:
 
 ```sh
-autobus read orders > n4.orders.txt 2> n4.orders.gaps
+autobus info | grep active_generation
+autobus read --json orders > n4.orders.jsonl && tail -n 1 n4.orders.jsonl
 ```
 
-A queue has been read to its end only if the last gap has the reason `cluster_recovery`. The other gaps of the kind `loss` stand for records that this node does not have, such as those that only the real cluster has, or another of these nodes. There is one exception: the very last records before the voters were set back can count as lost although they are on its disk, since it does not know whether they were acknowledged. No command gives them back, so keep its old directory if that matters.
+**You have all of a queue only if the last line is a gap with the reason `cluster_recovery`, and its `next_after` begins with this `active_generation`.** With another generation the gap is from an earlier disaster, and what comes after it is missing. If the command fails, see [a read stops](#a-read-stops). The other gaps of the kind `loss` stand for records that this node does not have, such as those that only the real cluster has, or another of these nodes. There is one exception: the very last records before the voters were set back can count as lost although they are on its disk, since it does not know whether they were acknowledged. No command gives them back, so keep its old directory if that matters.
 
-Then stop this cluster and do the same with the next node. Several of them can give the same records.
+Then stop this cluster, delete `e1` and `e2`, and do the same with the next node. Several of them can give the same records.
 
-**5. Give the nodes up in the real cluster.** Use its address again from here on. Block each of them with `autobus node block 4 --force`. Then do for the shards that wait what [records are lost for good](#records-are-lost-for-good) says, with its step 1 if it is one node, and with its step 3 if there are several. A shard that goes on waiting with `sequencer_stop` needs the `confirm-stop` from there. After that, `autobus node remove 4 --force` goes through.
+**5. Give the nodes up in the real cluster.** Use its address again from here on. If one of them votes there, let another node vote in its place first, as in [take a node out](#take-a-node-out). Block each of them with `autobus node block 4 --force`. Then do for the shards that wait what [records are lost for good](#records-are-lost-for-good) says: step 1 for each node, then step 2 for what it leaves out with `no_fence`, and step 3 for what several of them had. A shard that goes on waiting with `sequencer_stop` needs the `confirm-stop` from there. After that, `autobus node remove 4 --force` goes through.
 
-**6. Let them join as [new nodes](#add-a-node),** each with an empty directory. Move the old one aside.
+**6. Let them join as [new nodes](#add-a-node),** each with an empty directory. Move the old ones aside, that of `--meta-dir` too.
 
-**7. Publish again what is missing in the real cluster.** Read each queue there as well and compare the records themselves: in two histories the same cursor can stand for two different ones. Wait until `autobus shard list --stalled` shows nothing, since for one deduplication window the shards take no message IDs. When nothing is missing any more, you can delete the copies and the old directories.
+**7. Publish again what is missing in the real cluster.** Read each queue there in the same way, to `real.orders.jsonl`. Compare whole lines, since in two histories the same cursor can stand for two different records:
+
+```sh
+cat n4.orders.jsonl n5.orders.jsonl | grep '^{"type":"record"' | sort -t '"' -k 18,18 -k 12,12V | uniq \
+  | grep -vxFf real.orders.jsonl > missing.orders.jsonl       # in the order of their times
+```
+
+Take out what publishers have sent again meanwhile, and what is older than the retention. Wait until `autobus shard list --stalled` shows nothing, since for one deduplication window the shards take no message IDs. Then publish the rest with their IDs and headers:
+
+```sh
+jq -r '"printf %s \(.data_base64 // (.data | @base64)) | base64 -d | autobus pub --stdin " +
+  ([(.msg_id // empty | "--id=\(.)"), (.headers[]? | "--header=\(.[0])=\(.[1])"), "--", .subject]
+  | @sh)' missing.orders.jsonl | sh -e
+```
+
+It prints a cursor for each record and stops at the first one that fails. Then take as many lines out of the file as there are cursors, and run it again. When all are published, you can delete the copies and the old directories.
 
 ### A node refuses to start
 
