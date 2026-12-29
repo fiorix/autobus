@@ -42,6 +42,7 @@ Not planned: a node or the command line for macOS, Windows and FreeBSD. Each wou
 
 Small, and none of it loses records:
 
+- [ ] `autobus read` ends without a word in front of records that wait for an epoch to be recovered. `autobus queue list` and `autobus queue info` warn of them.
 - [ ] `autobus shard list --stalled` does not show a shard whose records are on no node that is up.
 - [ ] `autobus node unblock` has no `--dry-run`, though the API has one.
 - [ ] `autobus local inspect` ends with 0 if the registry in the directory is older than the store, though the node would not start on it. It ends with 1 for a damaged copy that nobody counts on.
@@ -55,6 +56,7 @@ Small, and none of it loses records:
 Larger:
 
 - [ ] `shard force-end --destroyed-node` takes one node, so the loss of several needs a command for each range. This changes a frozen request, so it needs a new form beside the old one.
+- [ ] No command reads the records of a node that does not run. It matters after most voters were set back to an old copy: the very last acknowledged records before that can count as lost, although they are on the disks of nodes that still know them (see [Two histories](guide.md#two-histories)).
 - [ ] What the design has and version 1 has not: see [Not in version 1](design.md#not-in-version-1).
 
 Later, since it is about speed: after a restart of all nodes with 65,536 shards, publishers wait for about two minutes, and much longer if all nodes were killed. The default is 256 shards.
