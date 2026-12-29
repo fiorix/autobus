@@ -368,6 +368,17 @@ impl StoreLock {
         Ok(guard)
     }
 
+    /// The metadata directory of the store in `data`, if it has a separate
+    /// one. Takes no lock and changes nothing.
+    ///
+    /// Fails as [`StoreLock::open`] does if `meta` names another directory
+    /// than the one that the store uses.
+    pub fn separate_meta(data: &Path, meta: Option<&Path>) -> io::Result<Option<PathBuf>> {
+        let data = canonical(data, false)?;
+        let meta = paired(&data, meta)?;
+        Ok((meta != data).then_some(meta))
+    }
+
     /// Locks a previously initialized store. An omitted metadata path is
     /// resolved from DATA/meta.ref. Check identity before registry use.
     pub fn open(data: &Path, meta: Option<&Path>, allow_unsafe_fs: bool) -> io::Result<Self> {

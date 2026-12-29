@@ -875,15 +875,15 @@ Offline commands run against `--data DIR` while the daemon is stopped. Acquire s
 ```
 autobus local inspect --data DIR [--verify-crc] [--json]
 autobus local snapshot-export --data DIR --out FILE [--force]
-autobus local recover-cluster prepare --data DIR --snapshot FILE --out BUNDLE \
+autobus local recover-cluster prepare --data DIR [--meta-dir DIR] --snapshot FILE --out BUNDLE \
   --voters NODE_ID[,NODE_ID...] [--confirm-destroyed-voters NODE_ID[,NODE_ID...]] [--force]
-autobus local recover-cluster install --data DIR --bundle BUNDLE [--force]
+autobus local recover-cluster install --data DIR [--meta-dir DIR] --bundle BUNDLE [--force]
 autobus local rebind-registry --data DIR --seed URL [--ca FILE]
 autobus local add-admin-key --data DIR --pubkey PUBKEY
 ```
 
 - `inspect` changes nothing. Without `--verify-crc` it reads the journal and the headers of the blocks and says that the records were not verified. With it, it reads everything a start reads and reports what a start would find.
-- Follow [disaster recovery](#disaster-recovery-for-voter-majority-loss) by running `prepare` once and `install` on each survivor with the same bundle.
+- Follow [disaster recovery](#disaster-recovery-for-voter-majority-loss) by running `prepare` once and `install` on each survivor with the same bundle. Both refuse a node with separate metadata until `--meta-dir` names the directory in use, also with `--force`: they change it, and the `meta.ref` in a copy of a data directory still names that of the original. Such a refusal takes no lock and writes nothing.
 - `rebind-registry` is the one `local` command that opens a connection, to the seed. See [Replica rebind](#replica-rebind).
 - `add-admin-key` runs on a voter. It writes a pending grant carrying a unique `grant_id`, signed by the node key. The key becomes active once when that voter next starts and its `NodeGrant` applies, after which the voter unlinks the grant file so a later restart can never resurrect a revoked key. The grant names the last registry slot that the voter had applied when the operator left the key. Apply refuses it if the key was changed later, so a grant on another voter or in a copy of the directory does not bring a revoked key back either. A refused grant is removed as well. It counts for one start.
 
