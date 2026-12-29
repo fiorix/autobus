@@ -1,6 +1,8 @@
 //! What the commands for a node that does not run print with `--json`.
 //! Scripts read these names, so none may change.
 
+#![cfg(target_os = "linux")]
+
 use std::path::Path;
 use std::process::Command;
 

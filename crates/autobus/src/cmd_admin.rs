@@ -1,7 +1,7 @@
 //! Admin CLI subcommands (`info`, `config`, `cluster`, `node`, `shard`, `token`, `key`).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -4445,8 +4445,9 @@ fn write_private_new_file(path: &Path, contents: &[u8]) -> Result<(), String> {
         return Err(format!("failed to write {}: {err}", path.display()));
     }
     drop(file);
+    #[cfg(unix)]
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-        && let Ok(dir) = File::open(parent)
+        && let Ok(dir) = fs::File::open(parent)
     {
         let _ = dir.sync_all();
     }

@@ -141,6 +141,10 @@ struct ShutdownSignals {
     sigint: Option<tokio::signal::unix::Signal>,
     #[cfg(unix)]
     sigterm: Option<tokio::signal::unix::Signal>,
+    #[cfg(windows)]
+    ctrl_c: Option<tokio::signal::windows::CtrlC>,
+    #[cfg(windows)]
+    ctrl_break: Option<tokio::signal::windows::CtrlBreak>,
 }
 
 impl ShutdownSignals {
@@ -153,7 +157,14 @@ impl ShutdownSignals {
                 sigterm: signal(SignalKind::terminate()).ok(),
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            Self {
+                ctrl_c: tokio::signal::windows::ctrl_c().ok(),
+                ctrl_break: tokio::signal::windows::ctrl_break().ok(),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             Self {}
         }
@@ -181,7 +192,28 @@ impl ShutdownSignals {
                 _ = term_fut => {}
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let c_fut = async {
+                if let Some(ref mut s) = self.ctrl_c {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let break_fut = async {
+                if let Some(ref mut s) = self.ctrl_break {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                _ = c_fut => {}
+                _ = break_fut => {}
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = tokio::signal::ctrl_c().await;
         }

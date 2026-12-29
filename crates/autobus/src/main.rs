@@ -1,8 +1,10 @@
-//! The `autobus` binary: the node (`init`, `run`) and client commands
-//! (`pub`, `read`).
+//! The `autobus` binary: client and cluster admin commands everywhere, plus
+//! node commands (`init`, `join`, `run`, `local`) on Linux.
 
 mod cmd_admin;
+#[cfg(target_os = "linux")]
 mod cmd_local;
+#[cfg(target_os = "linux")]
 mod cmd_node;
 mod cmd_pub;
 mod cmd_read;
@@ -46,6 +48,12 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
     version,
     about = "Persistent, replicated, ordered message queue"
 )]
+#[cfg_attr(
+    not(target_os = "linux"),
+    command(
+        after_help = "This build provides the client and cluster admin CLI. Running a node (`init`, `join`, `run`, `local`) requires Linux."
+    )
+)]
 struct Cli {
     #[command(flatten)]
     global: GlobalOpts,
@@ -88,14 +96,33 @@ pub struct GlobalOpts {
     pub verbose: bool,
 }
 
+#[cfg(not(target_os = "linux"))]
+#[derive(Args, Debug)]
+struct LinuxOnlyArgs {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+    _args: Vec<std::ffi::OsString>,
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Create a new cluster of one node in an empty data directory.
+    #[cfg(target_os = "linux")]
     Init(cmd_node::InitArgs),
+    #[cfg(not(target_os = "linux"))]
+    #[command(hide = true, disable_help_flag = true)]
+    Init(LinuxOnlyArgs),
     /// Make a node of an existing cluster in an empty data directory.
+    #[cfg(target_os = "linux")]
     Join(cmd_node::JoinArgs),
+    #[cfg(not(target_os = "linux"))]
+    #[command(hide = true, disable_help_flag = true)]
+    Join(LinuxOnlyArgs),
     /// Run an initialised node until it is told to stop.
+    #[cfg(target_os = "linux")]
     Run(cmd_node::RunArgs),
+    #[cfg(not(target_os = "linux"))]
+    #[command(hide = true, disable_help_flag = true)]
+    Run(LinuxOnlyArgs),
     /// Publish one record or stream delimited records to a queue.
     Pub(cmd_pub::PubArgs),
     /// Read records and gaps from a queue using verified batches.
@@ -117,7 +144,19 @@ enum Commands {
     /// Manage client NKeys.
     Key(cmd_admin::KeyArgs),
     /// Look into the directories of a node that does not run.
+    #[cfg(target_os = "linux")]
     Local(cmd_local::LocalArgs),
+    #[cfg(not(target_os = "linux"))]
+    #[command(hide = true, disable_help_flag = true)]
+    Local(LinuxOnlyArgs),
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_only(cmd: &str) -> u8 {
+    eprintln!(
+        "autobus: `{cmd}` is only supported on Linux; this binary provides the client and admin CLI"
+    );
+    EXIT_INVALID_ARG
 }
 
 /// Resolves `--timeout` / `AUTOBUS_TIMEOUT`, falling back to `default` when
@@ -183,6 +222,54 @@ pub fn build_client_config(global: &GlobalOpts) -> Result<ClientConfig, (u8, Str
     })
 }
 
+fn run_cli(cli: Cli) -> ExitCode {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    #[cfg(windows)]
+    builder.thread_stack_size(8 * 1024 * 1024);
+
+    let rt = match builder.build() {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("autobus: failed to start async runtime: {err}");
+            return ExitCode::from(EXIT_ERR);
+        }
+    };
+
+    let code = rt.block_on(async move {
+        match cli.command {
+            #[cfg(target_os = "linux")]
+            Commands::Init(args) => Box::pin(cmd_node::init(&cli.global, args)).await,
+            #[cfg(not(target_os = "linux"))]
+            Commands::Init(_) => linux_only("init"),
+            #[cfg(target_os = "linux")]
+            Commands::Join(args) => Box::pin(cmd_node::join(&cli.global, args)).await,
+            #[cfg(not(target_os = "linux"))]
+            Commands::Join(_) => linux_only("join"),
+            #[cfg(target_os = "linux")]
+            Commands::Run(args) => Box::pin(cmd_node::run(&cli.global, args)).await,
+            #[cfg(not(target_os = "linux"))]
+            Commands::Run(_) => linux_only("run"),
+            Commands::Pub(args) => Box::pin(cmd_pub::run(&cli.global, args)).await,
+            Commands::Read(args) => Box::pin(cmd_read::run(&cli.global, args)).await,
+            Commands::Info(args) => Box::pin(cmd_admin::run_info(&cli.global, args)).await,
+            Commands::Config(args) => Box::pin(cmd_admin::run_config(&cli.global, args)).await,
+            Commands::Cluster(args) => Box::pin(cmd_admin::run_cluster(&cli.global, args)).await,
+            Commands::Node(args) => Box::pin(cmd_admin::run_node(&cli.global, args)).await,
+            Commands::Shard(args) => Box::pin(cmd_admin::run_shard(&cli.global, args)).await,
+            Commands::Queue(args) => Box::pin(cmd_admin::run_queue(&cli.global, args)).await,
+            Commands::Token(args) => Box::pin(cmd_admin::run_token(&cli.global, args)).await,
+            Commands::Key(args) => Box::pin(cmd_admin::run_key(&cli.global, args)).await,
+            #[cfg(target_os = "linux")]
+            Commands::Local(args) => Box::pin(cmd_local::run(&cli.global, args)).await,
+            #[cfg(not(target_os = "linux"))]
+            Commands::Local(_) => linux_only("local"),
+        }
+    });
+    rt.shutdown_timeout(LAST_CALLS_WAIT);
+    ExitCode::from(code)
+}
+
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -197,35 +284,31 @@ fn main() -> ExitCode {
         }
     };
 
-    let rt = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
+    // Windows defaults the main thread stack to 1 MiB (vs 8 MiB on Linux),
+    // which large unoptimized async CLI futures can exceed.
+    #[cfg(windows)]
     {
-        Ok(rt) => rt,
-        Err(err) => {
-            eprintln!("autobus: failed to start async runtime: {err}");
-            return ExitCode::from(EXIT_ERR);
+        match std::thread::Builder::new()
+            .name("autobus-main".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || run_cli(cli))
+        {
+            Ok(handle) => match handle.join() {
+                Ok(code) => code,
+                Err(_) => {
+                    eprintln!("autobus: command thread panicked");
+                    ExitCode::from(EXIT_ERR)
+                }
+            },
+            Err(err) => {
+                eprintln!("autobus: failed to start command thread: {err}");
+                ExitCode::from(EXIT_ERR)
+            }
         }
-    };
+    }
 
-    let code = rt.block_on(async move {
-        match cli.command {
-            Commands::Init(args) => cmd_node::init(&cli.global, args).await,
-            Commands::Join(args) => cmd_node::join(&cli.global, args).await,
-            Commands::Run(args) => cmd_node::run(&cli.global, args).await,
-            Commands::Pub(args) => cmd_pub::run(&cli.global, args).await,
-            Commands::Read(args) => cmd_read::run(&cli.global, args).await,
-            Commands::Info(args) => cmd_admin::run_info(&cli.global, args).await,
-            Commands::Config(args) => cmd_admin::run_config(&cli.global, args).await,
-            Commands::Cluster(args) => cmd_admin::run_cluster(&cli.global, args).await,
-            Commands::Node(args) => cmd_admin::run_node(&cli.global, args).await,
-            Commands::Shard(args) => cmd_admin::run_shard(&cli.global, args).await,
-            Commands::Queue(args) => cmd_admin::run_queue(&cli.global, args).await,
-            Commands::Token(args) => cmd_admin::run_token(&cli.global, args).await,
-            Commands::Key(args) => cmd_admin::run_key(&cli.global, args).await,
-            Commands::Local(args) => cmd_local::run(&cli.global, args).await,
-        }
-    });
-    rt.shutdown_timeout(LAST_CALLS_WAIT);
-    ExitCode::from(code)
+    #[cfg(not(windows))]
+    {
+        run_cli(cli)
+    }
 }

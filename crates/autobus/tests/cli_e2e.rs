@@ -26,6 +26,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_autobus");
 // A port that is free and outside the system ephemeral range, so outgoing
 // connections do not claim it before or between node binds. Each call and
 // process starts in a disjoint slot in 20000..=32767.
+#[cfg(target_os = "linux")]
 fn free_port() -> u16 {
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicU16, Ordering};
@@ -3731,6 +3732,7 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
     task.await.expect("stopped");
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cli_shard_confirm_stop_against_real_node() {
     use std::io::{BufRead, BufReader};
@@ -6269,6 +6271,7 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
     task.await.expect("stopped");
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cli_shard_force_end_against_real_node() {
     use std::io::{BufRead, BufReader};
@@ -16001,4 +16004,47 @@ async fn cli_read_out_of_reach_prints_full_text_once_on_give_up() {
 
     handle.shutdown();
     task.await.expect("stopped");
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tokio::test]
+async fn non_linux_cli_hides_and_refuses_node_commands() {
+    let help = run_cli(&["--help"], None).await;
+    assert_eq!(help.status.code(), Some(0));
+    let help_stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_stdout.contains("pub") && help_stdout.contains("read") && help_stdout.contains("node"),
+        "expected client/admin commands in --help: {help_stdout}"
+    );
+    assert!(
+        help_stdout.contains("requires Linux"),
+        "expected Linux-only note in --help: {help_stdout}"
+    );
+    for hidden in ["  init ", "  join ", "  run ", "  local "] {
+        assert!(
+            !help_stdout.contains(hidden),
+            "node command {hidden:?} must be hidden from --help on non-Linux: {help_stdout}"
+        );
+    }
+
+    for args in [
+        &["init", "--data", "dir"][..],
+        &["join", "--data", "dir", "--seed", "ws://127.0.0.1:7422"][..],
+        &["run", "--data", "dir"][..],
+        &["local", "inspect", "--data", "dir"][..],
+        &["run", "--help"][..],
+    ] {
+        let out = run_cli(args, None).await;
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args={args:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("only supported on Linux"),
+            "args={args:?} stderr={stderr}"
+        );
+    }
 }
