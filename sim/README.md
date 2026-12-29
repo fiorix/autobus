@@ -1,6 +1,6 @@
 # Autobus protocol simulator
 
-This Rust program explores [the amended v8 design](../design.md#deterministic-protocol-simulation) for one queue on one shard. Four storage nodes share a deterministic registry. Every event runs on a single thread with a virtual clock. The program has no external dependencies.
+This Rust program explores [the protocol design](../design.md#deterministic-protocol-simulation) for one queue on one shard. Four storage nodes share a deterministic registry. Every event runs on a single thread with a virtual clock. The program has no external dependencies.
 
 ## Run
 

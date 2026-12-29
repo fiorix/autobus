@@ -9,7 +9,7 @@
 # admin CLI. A node that is running goes on with the program that it has until
 # it is started again.
 #
-#   AUTOBUS_VERSION       a release, such as v0.1.0, otherwise the newest
+#   AUTOBUS_VERSION       a release, such as v0.2.0, otherwise the newest
 #   AUTOBUS_INSTALL_DIR   where to put the program, otherwise ~/.local/bin
 #   AUTOBUS_RELEASES_URL  where the releases are, otherwise at GitHub
 set -eu
