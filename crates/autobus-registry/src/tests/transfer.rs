@@ -220,7 +220,7 @@ fn a_reader_asks_again_and_gives_up_in_the_end() {
 fn a_reader_takes_no_crumbs_for_ever() {
     // What comes of `size` bytes, a part of `crumb` after the other.
     let read = |size: usize, crumb: usize, mut pull: SnapshotPull| {
-        let bytes = Bytes::from(snapshot(9, size).to_bytes());
+        let bytes = snapshot(9, size).to_bytes();
         let sha256 = Sha256::digest(&bytes).into();
         for sent in 0.. {
             let ask = match pull.poll(at(0)) {
