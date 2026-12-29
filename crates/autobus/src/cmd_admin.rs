@@ -1,4 +1,4 @@
-//! Admin CLI subcommands (`info`, `config`, `cluster`, `node`, `shard`, `token`, `key`).
+//! Admin CLI subcommands (`info`, `config`, `cluster`, `node`, `shard`, `queue`, `token`, `key`).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};

@@ -1,6 +1,6 @@
-//! Regression and review coverage tests for `/_autobus/peer` links:
-//! - Blocker 1: mid-handshake Block, Superseded boot, and LocalBootChanged
-//! - Blocker 2: synchronous Blocked -> Active flip recovers outbound dialer
+//! Handshake, lifecycle, and backpressure tests for `/_autobus/peer` links:
+//! - Mid-handshake Block, Superseded boot, and LocalBootChanged rejection
+//! - Synchronous Blocked -> Active flip recovering the outbound dialer
 //! - Dialer-side negative handshake matrix (impostor key, wrong role, wrong
 //!   nonce, wrong node ID, wrong generation, stale boot, bad capabilities)
 //! - Acceptor transcript role/class/URL mismatch, handshake timeout, text/premature
@@ -228,11 +228,11 @@ where
     .expect("timed out waiting for binary frame")
 }
 
-/// Blocker 1: registry updates (Block, Superseded peer boot, LocalBootChanged)
+/// Registry updates (Block, Superseded peer boot, LocalBootChanged)
 /// applied while an inbound handshake is parked before ClientAuth must reject
 /// admission at registration time and never emit PeerEvent::Up.
 #[tokio::test]
-async fn blocker1_update_during_parked_handshake_blocks_supersedes_or_rejects_local_boot_change() {
+async fn update_during_parked_handshake_blocks_supersedes_or_rejects_local_boot_change() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let url1 = format!("ws://{}", listener.local_addr().expect("addr"));
     let peer_url = peer_endpoint_url(&url1).expect("peer url");
@@ -404,10 +404,10 @@ async fn blocker1_update_during_parked_handshake_blocks_supersedes_or_rejects_lo
     node.stop().await;
 }
 
-/// Blocker 2: synchronous Blocked -> Active flip with no await between the two
+/// Synchronous Blocked -> Active flip with no await between the two
 /// update calls must close the old link and redial a fresh outbound link.
 #[tokio::test]
-async fn blocker2_dialer_recovers_after_synchronous_block_and_unblock() {
+async fn dialer_recovers_after_synchronous_block_and_unblock() {
     let l1 = TcpListener::bind("127.0.0.1:0").await.expect("b1");
     let l2 = TcpListener::bind("127.0.0.1:0").await.expect("b2");
     let url1 = format!("ws://{}", l1.local_addr().expect("a1"));
@@ -468,9 +468,9 @@ async fn blocker2_dialer_recovers_after_synchronous_block_and_unblock() {
     n2.stop().await;
 }
 
-/// Missing Test 1 (+ Should-fix 10): dialer rejects every impostor acceptor
-/// variant without sending ClientAuth, never emits Up, keeps try_send
-/// Disconnected, and records HandshakeFailed / last_handshake_error.
+/// Dialer rejects every impostor acceptor variant without sending ClientAuth,
+/// never emits Up, keeps try_send Disconnected, and records HandshakeFailed /
+/// last_handshake_error.
 #[tokio::test]
 async fn dialer_rejects_impostor_acceptors_and_records_handshake_failures() {
     #[derive(Clone, Copy)]
@@ -690,7 +690,7 @@ async fn dialer_rejects_impostor_acceptors_and_records_handshake_failures() {
     }
 }
 
-/// Missing Tests 2 (integration), 6, 8, and Should-fix 4 & 5:
+/// Acceptor handshake edge cases, try_send isolation, and coalesced catch-up:
 /// - Wrong role/class/URL in ClientAuth -> BadSignature
 /// - try_send does NOT borrow an accepted link, while reply does
 /// - Silent handshake timeout, text first frame, premature PeerFrame before
@@ -1096,7 +1096,7 @@ async fn handshake_edges_refuted_boot_try_send_isolation_and_coalesced_catch_up(
         "concurrent handshakes must coalesce into one single-flight catch-up"
     );
 
-    // 10. Missing Test 6: try_send must NOT borrow an accepted inbound link;
+    // 10. try_send must NOT borrow an accepted inbound link;
     //     reply on that accepted Origin succeeds and delivers on the socket.
     let mut latest_origin = wait_for_up(&mut node.rx.control, NodeId(5), false).await;
     while let Ok(ev) = node.rx.control.try_recv() {
@@ -1134,7 +1134,7 @@ async fn handshake_edges_refuted_boot_try_send_isolation_and_coalesced_catch_up(
     node.stop().await;
 }
 
-/// Missing Tests 7 & Should-fix 8: live bidirectional registry-driven closes:
+/// Live bidirectional registry-driven closes:
 /// - Peer boot advanced -> Superseded on BOTH dialed and accepted links
 /// - Local boot changed -> LocalBootChanged + redial with new boot
 /// - Live peer URL change -> UrlChanged + reconnect at new listener
@@ -1300,7 +1300,8 @@ async fn live_registry_closes_cover_superseded_local_boot_url_change_and_removed
     n2b.stop().await;
 }
 
-/// Missing Tests 9, 11, 12, 13 & Should-fix 1, 2, 7:
+/// Connection limits, wire abuse, byte-bounded send queue, keepalive,
+/// backpressure, and server-only shutdown:
 /// - Peer connection limit (HTTP 503 when full, 101 after timeout)
 /// - Wire abuse on established link (text, empty, unknown tag, ChunkStart on Control)
 /// - Send queue byte bound + no replay on reconnect

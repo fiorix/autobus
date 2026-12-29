@@ -1,9 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# sim is the standalone protocol oracle; spikes are standalone experiments.
-# Each has its own lockfile.
-exclude = ["sim", "spikes"]
+# sim is the standalone protocol oracle and has its own lockfile.
+exclude = ["sim"]
 
 [workspace.package]
 version = "0.1.0"
