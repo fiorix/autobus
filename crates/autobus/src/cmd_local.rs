@@ -14,7 +14,7 @@ use autobus_nats::nkey::{decode_user_public_key, encode_user_public_key};
 use autobus_node::local::inspect::{
     Checked, DataFile, EpochOnRecord, Look, Repair, Report, Trouble,
 };
-use autobus_node::local::{self, Inspection, Preparation, Rebound};
+use autobus_node::local::{self, Compared, Inspection, Preparation, Rebound};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
@@ -242,7 +242,29 @@ async fn run_rebind(global: &GlobalOpts, args: RebindArgs) -> u8 {
     for dir in &rebound.unused {
         eprintln!("autobus: nothing uses {} any more", dir.display());
     }
+    if let Some(note) = rebound.compared.and_then(not_compared) {
+        eprintln!(
+            "autobus: {note}. That is only safe if {} is a voter",
+            args.seed
+        );
+    }
     EXIT_OK
+}
+
+// What nobody knows of the history that a node goes on with.
+fn not_compared(compared: Compared) -> Option<String> {
+    match compared {
+        Compared::Whole => None,
+        Compared::Through(slot) => Some(format!(
+            "the old registry could only be read up to slot {slot}, and nobody has compared the \
+             rest with the history of the cluster"
+        )),
+        Compared::Nothing => Some(
+            "the old registry could not be read, so nobody has compared its history with that of \
+             the cluster"
+                .to_owned(),
+        ),
+    }
 }
 
 fn run_prepare(global: &GlobalOpts, args: PrepareArgs) -> u8 {

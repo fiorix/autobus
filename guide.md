@@ -776,7 +776,7 @@ sudo systemctl start autobus
 
 It keeps its number, its key and its records, and gets the registry from another node. After a crash, wait until it counts as down. If the command is cut off, run it again.
 
-As far as the old registry can still be read, the command compares it with that of the other node first. If the two are of [two histories](#two-histories), it refuses and changes nothing. **Name a voter of the cluster with `--seed`:** another node that has the same old history would agree with this one.
+As far as the old registry can still be read, the command compares it with that of the other node first. If the two are of [two histories](#two-histories), it refuses and changes nothing. **Name a voter of the cluster with `--seed`:** another node that has the same old history would agree with this one. A node that is being drained cannot be the seed.
 
 If the node voted, run `autobus node demote` against another node, and wait until `autobus info` shows no `voter_change` before you begin. Promote it again when it is up.
 
