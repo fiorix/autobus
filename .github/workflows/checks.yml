@@ -235,7 +235,8 @@ jobs:
           arch: x86_64
           mem: 6144
           envs: "CARGO_INCREMENTAL CARGO_TERM_COLOR CARGO_PROFILE_DEV_DEBUG"
-          cache-after-prepare: true
+          # Keep cache-after-prepare off: compressing the prepared VM image in
+          # the background can exhaust ubuntu-24.04 root disk space and stall QEMU.
           prepare: |
             pkg install -y rust bash curl ca_root_nss python3
           run: |
