@@ -253,14 +253,14 @@ scripts/e2e-single-node.sh          # one real node
 scripts/e2e-three-nodes.sh          # three real nodes: join, vote, kill, recover
 ```
 
-On non-Linux platforms (such as Windows), `autobus` builds as the client and cluster admin CLI (`pub`, `read`, `info`, `config`, `cluster`, `node`, `shard`, `queue`, `token`, `key`):
+On macOS (`aarch64`), FreeBSD (`x86_64` and `aarch64`), and Windows (`x86_64` and `aarch64`), `autobus` builds as the client and cluster admin CLI (`pub`, `read`, `info`, `config`, `cluster`, `node`, `shard`, `queue`, `token`, `key`):
 
 ```sh
 cargo build --release --locked -p autobus
 cargo test -p autobus-core -p autobus-nats -p autobus --locked
 ```
 
-On Windows, `powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1` packs the release zip and `install.ps1` installs it.
+On Linux (`x86_64`, `aarch64`), macOS (`aarch64`), and FreeBSD (`x86_64`, `aarch64`), `scripts/package.sh` packs the release `.tar.gz` archive and `install.sh` installs it. On Windows (`x86_64`, `aarch64`), `powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1` packs the release `.zip` archive and `install.ps1` installs it.
 
 The other `scripts/e2e-*.sh` run real nodes through operator commands, updates, expired certificates, damaged records, restored copies, old records that are deleted and the loss of most voters. What each of them needs stands at its top.
 

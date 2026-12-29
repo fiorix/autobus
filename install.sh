@@ -4,8 +4,10 @@
 #   curl -fsSL https://raw.githubusercontent.com/fiorix/autobus/main/install.sh | sh
 #
 # It downloads the program of the newest release for this machine, compares it
-# with the checksum of the release, and puts it into ~/.local/bin. A node that
-# is running goes on with the program that it has until it is started again.
+# with the checksum of the release, and puts it into ~/.local/bin. Linux gets
+# the full node and CLI binary; macOS and FreeBSD get the client and cluster
+# admin CLI. A node that is running goes on with the program that it has until
+# it is started again.
 #
 #   AUTOBUS_VERSION       a release, such as v0.1.0, otherwise the newest
 #   AUTOBUS_INSTALL_DIR   where to put the program, otherwise ~/.local/bin
@@ -37,21 +39,46 @@ download() {
 
 checksum() {
     if has sha256sum; then
-        sha256sum "$1"
+        sha256sum "$1" | cut -d ' ' -f 1
     elif has shasum; then
-        shasum -a 256 "$1"
+        shasum -a 256 "$1" | cut -d ' ' -f 1
+    elif has sha256; then
+        sha256 -q "$1"
     else
-        fail "needs sha256sum or shasum to check the download"
-    fi | cut -d ' ' -f 1
+        fail "needs sha256sum, shasum, or sha256 to check the download"
+    fi
 }
 
 main() {
     system=$(uname -s)
-    [ "$system" = Linux ] || fail "there is no program for $system. Autobus runs on Linux. Any system can publish and read with a NATS client: https://github.com/fiorix/autobus/blob/main/guide.md"
-    case "$(uname -m)" in
-        x86_64 | amd64) processor=x86_64 ;;
-        aarch64 | arm64) processor=aarch64 ;;
-        *) fail "there is no program for the processor $(uname -m), only for x86_64 and aarch64" ;;
+    machine=$(uname -m)
+    case "$system" in
+        Linux)
+            os=linux
+            case "$machine" in
+                x86_64 | amd64) processor=x86_64 ;;
+                aarch64 | arm64) processor=aarch64 ;;
+                *) fail "there is no program for Linux on $machine, only for x86_64 and aarch64" ;;
+            esac
+            ;;
+        Darwin)
+            os=macos
+            case "$machine" in
+                aarch64 | arm64) processor=aarch64 ;;
+                *) fail "there is no program for macOS on $machine, only for Apple Silicon (aarch64)" ;;
+            esac
+            ;;
+        FreeBSD)
+            os=freebsd
+            case "$machine" in
+                x86_64 | amd64) processor=x86_64 ;;
+                aarch64 | arm64) processor=aarch64 ;;
+                *) fail "there is no program for FreeBSD on $machine, only for x86_64 and aarch64" ;;
+            esac
+            ;;
+        *)
+            fail "there is no program for $system. Autobus ships for Linux, macOS, and FreeBSD (use install.ps1 on Windows). Any system can publish and read with a NATS client: https://github.com/fiorix/autobus/blob/main/guide.md"
+            ;;
     esac
     has tar || fail "needs tar"
 
@@ -73,7 +100,7 @@ main() {
     trap 'rm -rf "$work"; [ -z "$new" ] || rm -f "$new"' EXIT
     trap 'exit 1' HUP INT TERM
 
-    archive=autobus-linux-$processor.tar.gz
+    archive=autobus-$os-$processor.tar.gz
     download "$from/$archive" "$work/$archive"
     download "$from/SHA256SUMS" "$work/SHA256SUMS"
     wanted=$(awk -v name="$archive" '$2 == name { print $1 }' "$work/SHA256SUMS")

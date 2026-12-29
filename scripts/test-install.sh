@@ -12,10 +12,10 @@ set -eu
 cd "$(dirname "$0")/.."
 ARCHIVE=${1:?names no archive}
 RUN=${INSTALL_SH:-sh}
+SYSTEM=$(uname -s)
 NAME=$(basename "$ARCHIVE")
 DIR=$(mktemp -d)
-mkdir -p target
-NODE=$(mktemp -d "$PWD/target/install.XXXXXX")
+NODE=""
 PORT=${AUTOBUS_E2E_PORT:-17950}
 PIDS=""
 
@@ -24,7 +24,8 @@ cleanup() {
         kill "$pid" 2> /dev/null || true
     done
     wait 2> /dev/null || true
-    rm -rf "$DIR" "$NODE"
+    rm -rf "$DIR"
+    [ -z "$NODE" ] || rm -rf "$NODE"
 }
 trap cleanup EXIT
 
@@ -34,11 +35,23 @@ fail() {
     exit 1
 }
 
+checksum() {
+    if command -v sha256sum > /dev/null 2>&1; then
+        sha256sum "$1" | cut -d ' ' -f 1
+    elif command -v shasum > /dev/null 2>&1; then
+        shasum -a 256 "$1" | cut -d ' ' -f 1
+    elif command -v sha256 > /dev/null 2>&1; then
+        sha256 -q "$1"
+    else
+        fail "needs sha256sum, shasum, or sha256"
+    fi
+}
+
 # Puts the archive $2 up as the release $1.
 release() {
     mkdir -p "$DIR/www/download/$1"
     cp "$2" "$DIR/www/download/$1/$NAME"
-    (cd "$DIR/www/download/$1" && sha256sum "$NAME" > SHA256SUMS)
+    printf '%s  %s\n' "$(checksum "$DIR/www/download/$1/$NAME")" "$NAME" > "$DIR/www/download/$1/SHA256SUMS"
 }
 
 # Installs into $DIR/home, with the variables that are named, and prints the
@@ -70,8 +83,16 @@ mkdir -p "$DIR/home" "$DIR/first" "$DIR/second"
 tar -xzf "$ARCHIVE" -C "$DIR/first"
 # Another program that does the same, to tell the two apart.
 cp "$DIR/first/autobus" "$DIR/first/LICENSE" "$DIR/second"
-echo "another" >> "$DIR/second/autobus"
-tar -czf "$DIR/second.tar.gz" -C "$DIR/second" autobus LICENSE
+if [ "$SYSTEM" = Darwin ]; then
+    # Appending trailing bytes invalidates Mach-O arm64 ad-hoc codesign.
+    codesign -f -s - -i autobus-test-v1.1.0 "$DIR/second/autobus" 2> /dev/null
+    if cmp -s "$DIR/first/autobus" "$DIR/second/autobus"; then
+        fail "second binary matches first after codesign"
+    fi
+else
+    echo "another" >> "$DIR/second/autobus"
+fi
+COPYFILE_DISABLE=1 tar -czf "$DIR/second.tar.gz" -C "$DIR/second" autobus LICENSE
 release v1.0.0 "$ARCHIVE"
 release v1.1.0 "$DIR/second.tar.gz"
 mkdir -p "$DIR/www/latest"
@@ -94,27 +115,41 @@ if grep -q "is not in PATH" "$DIR/out"; then
     fail "it misses the folder that is in PATH"
 fi
 
-echo "== an update while the old program runs"
-# A node refuses a folder on tmpfs, so not where the rest is.
-"$PROGRAM" init --run --data "$NODE/data" --replication 1 --listen "127.0.0.1:$((PORT + 1))" \
-    --advertise "ws://127.0.0.1:$((PORT + 1))" --admin-key-out "$NODE/admin.nk" > "$NODE/log" 2>&1 &
-PIDS="$PIDS $!"
-OLD=$!
-publishes() {
-    "$PROGRAM" --server "ws://127.0.0.1:$((PORT + 1))" --key "$NODE/admin.nk" pub orders "$1" > "$DIR/out" 2>&1
-}
-tries=0
-until [ -f "$NODE/admin.nk" ] && publishes before; do
-    tries=$((tries + 1))
-    [ "$tries" -lt 50 ] || fail "the node does not serve: $(cat "$NODE/log")"
-    sleep 0.2
-done
-rm "$DIR/www/latest/download"
-ln -s ../download/v1.1.0 "$DIR/www/latest/download"
-expect "$(install_with)" 0 "the update"
-is_installed "$DIR/second/autobus" "not the program of the update"
-kill -0 "$OLD" 2> /dev/null || fail "the node ended with the update"
-publishes after || fail "the node does not serve after the update"
+if [ "$SYSTEM" = Linux ]; then
+    echo "== an update while the old program runs"
+    # A node refuses a folder on tmpfs, so not where the rest is.
+    mkdir -p target
+    NODE=$(mktemp -d "$PWD/target/install.XXXXXX")
+    "$PROGRAM" init --run --data "$NODE/data" --replication 1 --listen "127.0.0.1:$((PORT + 1))" \
+        --advertise "ws://127.0.0.1:$((PORT + 1))" --admin-key-out "$NODE/admin.nk" > "$NODE/log" 2>&1 &
+    PIDS="$PIDS $!"
+    OLD=$!
+    publishes() {
+        "$PROGRAM" --server "ws://127.0.0.1:$((PORT + 1))" --key "$NODE/admin.nk" pub orders "$1" > "$DIR/out" 2>&1
+    }
+    tries=0
+    until [ -f "$NODE/admin.nk" ] && publishes before; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 50 ] || fail "the node does not serve: $(cat "$NODE/log")"
+        sleep 0.2
+    done
+    rm "$DIR/www/latest/download"
+    ln -s ../download/v1.1.0 "$DIR/www/latest/download"
+    expect "$(install_with)" 0 "the update"
+    is_installed "$DIR/second/autobus" "not the program of the update"
+    kill -0 "$OLD" 2> /dev/null || fail "the node ended with the update"
+    publishes after || fail "the node does not serve after the update"
+else
+    echo "== an update"
+    rm "$DIR/www/latest/download"
+    ln -s ../download/v1.1.0 "$DIR/www/latest/download"
+    expect "$(install_with)" 0 "the update"
+    is_installed "$DIR/second/autobus" "not the program of the update"
+    code=0
+    "$PROGRAM" init > "$DIR/out" 2>&1 || code=$?
+    expect "$code" 2 "init on non-Linux"
+    says "only supported on Linux"
+fi
 
 echo "== one release by its number"
 expect "$(install_with AUTOBUS_VERSION=v1.0.0)" 0 "an older release"
@@ -134,7 +169,7 @@ says "has no checksum"
 mkdir -p "$DIR/broken"
 printf '#!/bin/sh\nexit 1\n' > "$DIR/broken/autobus"
 chmod +x "$DIR/broken/autobus"
-tar -czf "$DIR/broken.tar.gz" -C "$DIR/broken" autobus
+COPYFILE_DISABLE=1 tar -czf "$DIR/broken.tar.gz" -C "$DIR/broken" autobus
 release v1.2.0 "$DIR/broken.tar.gz"
 expect "$(install_with AUTOBUS_VERSION=v1.2.0)" 1 "a program that does not run"
 says "does not run"
@@ -142,7 +177,7 @@ is_installed "$DIR/first/autobus" "the old program is gone"
 
 echo "== a machine that has no program"
 mkdir -p "$DIR/other"
-for other in "Darwin arm64" "Linux riscv64"; do
+for other in "OpenBSD amd64" "Darwin x86_64" "Linux riscv64" "FreeBSD riscv64"; do
     cat > "$DIR/other/uname" << END
 #!/bin/sh
 [ "\$1" = -s ] && echo ${other% *} || echo ${other#* }
