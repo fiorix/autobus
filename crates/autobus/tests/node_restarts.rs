@@ -815,13 +815,13 @@ fn join(dir: &Path, client: &Client) -> (PathBuf, String) {
     let token_file = dir.join("token");
     std::fs::write(&token_file, &token.stdout).expect("written");
     let data = dir.join("second");
-    let (joined, url) = ask_to_join(&data, client, &token_file);
+    let (joined, url) = ask_to_join(&data, client, &token_file, &[]);
     assert!(joined.status.success(), "{joined:?}");
     (data, url)
 }
 
 // What becomes of a node in `data` that asks to join, and its URL.
-fn ask_to_join(data: &Path, client: &Client, token: &Path) -> (Output, String) {
+fn ask_to_join(data: &Path, client: &Client, token: &Path, extra: &[&str]) -> (Output, String) {
     let address = format!("127.0.0.1:{}", free_port());
     let url = format!("ws://{address}");
     let joined = Command::new(BIN)
@@ -830,6 +830,7 @@ fn ask_to_join(data: &Path, client: &Client, token: &Path) -> (Output, String) {
         .arg(data)
         .arg("--token-file")
         .arg(token)
+        .args(extra)
         .output()
         .expect("join runs");
     (joined, url)
@@ -1455,7 +1456,7 @@ fn a_node_that_is_being_drained_lets_nobody_in_and_says_why() {
     let mut urls = Vec::new();
     for _ in 0..3 {
         let _ = std::fs::remove_dir_all(&third);
-        let (out, url) = ask_to_join(&third, &client, &token);
+        let (out, url) = ask_to_join(&third, &client, &token, &[]);
         assert!(!out.status.success(), "{out:?}");
         let told = String::from_utf8_lossy(&out.stderr);
         assert!(told.contains("is being drained"), "{told}");
@@ -1469,9 +1470,101 @@ fn a_node_that_is_being_drained_lets_nobody_in_and_says_why() {
     );
     admin(&["node", "undrain", "1"]);
     let _ = std::fs::remove_dir_all(&third);
-    let (out, _) = ask_to_join(&third, &client, &token);
+    let (out, _) = ask_to_join(&third, &client, &token, &[]);
     assert!(out.status.success(), "{out:?}");
     assert_eq!(one.said(NOBODY, 2).len(), 2);
+    one.stop_gracefully();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Every file below `dir`, with what is in it.
+fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    let mut todo = vec![dir.to_owned()];
+    while let Some(next) = todo.pop() {
+        for entry in std::fs::read_dir(&next).expect("readable") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                todo.push(path);
+            } else {
+                let whole = std::fs::read(&path).expect("readable");
+                found.insert(path, whole);
+            }
+        }
+    }
+    found
+}
+
+// The cluster gives a new ID for good, so a copy that leads to the metadata of
+// the original must not even ask for one.
+#[test]
+#[ignore = "needs real files under the target directory and free ports"]
+fn a_node_with_separate_metadata_is_rebound_only_if_that_is_named() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("node-separate-{}", std::process::id()));
+    let (first, client) = cluster(&dir);
+    let one = Node::start(&first);
+    client.look(1, &|node| node["up"] == true);
+    let token = client.run(&["token", "create", "--ttl", "10m", "--uses", "1"]);
+    assert!(token.status.success(), "{token:?}");
+    let token_file = dir.join("token");
+    std::fs::write(&token_file, &token.stdout).expect("written");
+    let [data, meta, second, other] =
+        ["second", "meta", "copy", "other"].map(|name| dir.join(name));
+    let text = |path: &Path| path.to_str().expect("a path").to_owned();
+    let named = ["--meta-dir", &text(&meta)];
+    let (joined, _) = ask_to_join(&data, &client, &token_file, &named);
+    assert!(joined.status.success(), "{joined:?}");
+    let two = Node::start(&data);
+    client.look(2, &|node| node["up"] == true);
+    two.stop_gracefully();
+    let before = client.look(2, &|node| node["up"] == false);
+    copy(&data, &second);
+    std::fs::create_dir(&other).expect("a directory");
+
+    let rebind = |data: &Path, seed: &str, extra: &[&str]| {
+        let args = ["rebind-registry", "--seed", seed];
+        local(&[&args, extra].concat(), &[("--data", data)])
+    };
+    // This one only takes note of who comes.
+    let nobody = TcpListener::bind("127.0.0.1:0").expect("a port");
+    nobody.set_nonblocking(true).expect("it does not wait");
+    let nobody_at = format!("ws://{}", nobody.local_addr().expect("an address"));
+    let places = [&data, &meta, &second, &other];
+    let must_name = format!(
+        "add --meta-dir {}",
+        meta.canonicalize().expect("a path").display()
+    );
+    let wrong = ["--meta-dir", &text(&other)];
+    for data in [&second, &data] {
+        for (extra, why) in [(&[][..], &*must_name), (&wrong, "conflicts with")] {
+            for seed in [&client.server, &nobody_at] {
+                // Not even a file to lock may appear.
+                for place in places {
+                    let _ = std::fs::remove_file(place.join("lock"));
+                }
+                let state = places.map(|place| files(place));
+                let out = rebind(data, seed, extra);
+                assert_eq!(out.status.code(), Some(1), "{extra:?}: {out:?}");
+                assert!(out.stdout.is_empty(), "{extra:?}: {out:?}");
+                let said = String::from_utf8_lossy(&out.stderr);
+                assert!(said.contains(why), "{extra:?}: {said}");
+                let is_same = places.map(|place| files(place)) == state;
+                assert!(is_same, "{extra:?} changed something: {said}");
+            }
+        }
+    }
+    let came = nobody.accept().expect_err("nobody was asked for anything");
+    assert_eq!(came.kind(), std::io::ErrorKind::WouldBlock);
+    let now = client.look(2, &|_| true);
+    assert_eq!(now["replica_id"], before["replica_id"]);
+
+    let out = rebind(&data, &client.server, &named);
+    assert!(out.status.success(), "{out:?}");
+    let two = Node::start(&data);
+    let now = client.look(2, &|node| node["up"] == true);
+    assert_ne!(now["replica_id"], before["replica_id"]);
+    two.stop_gracefully();
     one.stop_gracefully();
     let _ = std::fs::remove_dir_all(&dir);
 }

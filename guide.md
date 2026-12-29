@@ -764,6 +764,8 @@ sudo -u autobus autobus local add-admin-key --data /var/lib/autobus/data --pubke
 sudo systemctl start autobus
 ```
 
+If the node keeps its metadata in a separate directory, `add-admin-key` refuses until you add `--meta-dir` with that directory. The refusal names it.
+
 The new key counts as soon as the node says `the admin key ... that was left with this node is on record`, a moment after its start. It can do nothing but `admin`, and most commands need `read` as well. Let it have both, **and name `admin` again, or the key loses it**: `autobus key add UCT7...H7TE7 --perms admin,read,publish`. Then look at `autobus key list` and revoke the lost keys.
 
 ### The registry of a node is damaged
@@ -777,6 +779,8 @@ sudo systemctl start autobus
 ```
 
 It keeps its number, its key and its records, and gets the registry from another node. After a crash, wait until it counts as down. If the command is cut off, run it again.
+
+If the node keeps its metadata in a separate directory, `rebind-registry` refuses until you add `--meta-dir` with that directory. The refusal names it.
 
 As far as the old registry can still be read, the command compares it with that of the other node first. If the two are of [two histories](#two-histories), it refuses and changes nothing. **Name a voter of the cluster with `--seed`:** another node that has the same old history would agree with this one. A node that is being drained cannot be the seed.
 

@@ -20,17 +20,17 @@ use autobus_nats::peer::{
 use autobus_registry::{
     Admitted, Departure, Inspection, LocalRegistry, OpenError, SCHEMA_VERSION, Snapshot,
 };
+use autobus_storage::Config;
 use autobus_storage::inspect::Look;
-use autobus_storage::{Config, StoreLock};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use crate::daemon::{
-    Error, JOIN_WAIT, NotPulled, ca_bundle, failed, hex, is_initialised, pull, random, replace,
-    sync_dir, unhex,
+    Error, JOIN_WAIT, NotPulled, ca_bundle, failed, hex, pull, random, replace, sync_dir, unhex,
 };
 use crate::format::from_json;
 use crate::identity::{NodeFile, is_registry_name, read_node_file, read_signer};
+use crate::local::lock_to_change;
 use crate::starts;
 
 const REBIND_FILE: &str = "rebind.json";
@@ -257,14 +257,22 @@ pub(crate) fn settle(meta: &Path, node: &NodeFile) -> Result<(), Error> {
 /// from it. Otherwise the two are of two histories, and the records that the
 /// node holds are not all of the one that it would go on with. Then nothing is
 /// asked of the cluster, and nothing below `data` changes.
-pub async fn rebind(data: &Path, seed: &str, ca: Option<&Path>) -> Result<Rebound, Error> {
+///
+/// `meta` has to name the directory of its metadata, if that is another one.
+/// Until then nobody is asked for anything.
+pub async fn rebind(
+    data: &Path,
+    meta: Option<&Path>,
+    seed: &str,
+    ca: Option<&Path>,
+) -> Result<Rebound, Error> {
     let ca = ca_bundle(ca)?;
     let ca = ca.as_deref();
     let read = async |signer: &NodeSigner, reader, at_least, by| {
         read_seed(seed, ca, signer, reader, at_least, by).await
     };
     let ask = async |signer: &NodeSigner, request| ask_seed(seed, ca, signer, request).await;
-    rebind_with(data, read, ask).await
+    rebind_with(data, meta, read, ask).await
 }
 
 // Reads the registry of the seed over a link that has to stand by the time `by`.
@@ -500,15 +508,12 @@ fn refusal_text(refusal: JoinRefusal) -> String {
 // The same with whatever `read` and `ask` get from the cluster.
 async fn rebind_with(
     data: &Path,
+    meta: Option<&Path>,
     read: impl AsyncFn(&NodeSigner, RegistryReader, Slot, Instant) -> Result<Snapshot, Unread>,
     ask: impl AsyncFn(&NodeSigner, RebindRequest) -> Result<Given, Denied>,
 ) -> Result<Rebound, Error> {
     let refused = |why: &str| failed("rebind the registry in", data, why);
-    if !is_initialised(data) {
-        return Err(refused("not an initialised data directory"));
-    }
-    let lock = StoreLock::open(data, None, true);
-    let lock = lock.map_err(|error| failed("open the store in", data, error))?;
+    let lock = lock_to_change(data, meta).map_err(|error| refused(&error.to_string()))?;
     let meta = lock.meta_dir().to_path_buf();
     let mut node = read_node_file(&meta, lock.node_id(), &hex(&lock.store_id()))?;
     let claim = match Claim::find(&meta, &node)? {
@@ -663,6 +668,7 @@ mod tests {
     use autobus_core::id::GenerationId;
     use autobus_core::registry::{Applied, Command, RegistryClient, RegistryEvent};
     use autobus_registry::SCHEMA_VERSION;
+    use autobus_storage::StoreLock;
 
     use super::*;
     use crate::core::Start;
@@ -828,7 +834,7 @@ mod tests {
                 Err(Denied::No("the node votes".to_owned()))
             };
             let before = tree(&self.place.data());
-            let refused = rebind_with(&self.place.data(), read, ask).await;
+            let refused = rebind_with(&self.place.data(), None, read, ask).await;
             let why = refused.expect_err("it votes").to_string();
             assert_eq!(tree(&self.place.data()), before, "{why}");
             match is_asked.into_inner() {
@@ -897,7 +903,9 @@ mod tests {
                 Ok(other.clone())
             };
             let ask = async |_: &NodeSigner, _: RebindRequest| Err(Denied::No("asked".to_owned()));
-            let why = rebind_with(&data, read, ask).await.expect_err("it ends");
+            let why = rebind_with(&data, None, read, ask)
+                .await
+                .expect_err("it ends");
             let why = why.to_string();
             let is_told = why.contains("two histories");
             assert_eq!(is_told, known >= Some(Slot(2)), "{known:?}: {why}");
@@ -909,7 +917,9 @@ mod tests {
         fs::remove_dir_all(node.registry_dir(&data)).expect("removed");
         let read = async |_: &NodeSigner, _: RegistryReader, _, _| panic!("there is none");
         let ask = async |_: &NodeSigner, _: RebindRequest| Err(Denied::No("asked".to_owned()));
-        let why = rebind_with(&data, read, ask).await.expect_err("it ends");
+        let why = rebind_with(&data, None, read, ask)
+            .await
+            .expect_err("it ends");
         assert!(why.to_string().ends_with("asked"), "{why}");
     }
 
@@ -930,7 +940,9 @@ mod tests {
                 let whole = fs::read(&file).expect("a file");
                 let refuses = async |reason: &str, way_on: &str| {
                     let before = tree(&data);
-                    let why = rebind_with(&data, no_need, ask).await.expect_err("unread");
+                    let why = rebind_with(&data, None, no_need, ask)
+                        .await
+                        .expect_err("unread");
                     let why = why.to_string();
                     let is_told = why.contains(reason) && why.contains("Nothing has changed");
                     assert!(is_told && why.contains(way_on), "{name}: {why}");
@@ -1048,7 +1060,9 @@ mod tests {
             let before = tree(&data);
             for (unread, reason, way_on) in &cases {
                 let read = async |_: &NodeSigner, _: RegistryReader, _, _| Err(unread.clone());
-                let why = rebind_with(&data, read, ask).await.expect_err("no seed");
+                let why = rebind_with(&data, None, read, ask)
+                    .await
+                    .expect_err("no seed");
                 let why = why.to_string();
                 let is_told = why.contains(reason) && why.contains("Nothing has changed");
                 assert!(is_told && !why.contains("histories"), "{why}");
@@ -1075,7 +1089,9 @@ mod tests {
                 _ => Err(Unread::Failed("it does not answer any more".to_owned())),
             }
         };
-        let why = rebind_with(&data, read, ask).await.expect_err("no answer");
+        let why = rebind_with(&data, None, read, ask)
+            .await
+            .expect_err("no answer");
         let why = why.to_string();
         let is_told = why.contains("cannot compare") && why.contains("does not answer any more");
         assert!(is_told && !why.contains("only to"), "{why}");
@@ -1092,7 +1108,9 @@ mod tests {
                 _ => Err(Unread::Behind),
             }
         };
-        let why = rebind_with(&data, read, ask).await.expect_err("too slow");
+        let why = rebind_with(&data, None, read, ask)
+            .await
+            .expect_err("too slow");
         assert!(why.to_string().contains("cannot compare"), "{why}");
         assert_eq!(begin.elapsed(), COMPARE_WAIT);
     }
@@ -1132,7 +1150,7 @@ mod tests {
         let rebind = async |nonces: &[u8]| {
             let sent = branches.sent(nonces);
             let read = async |_: &NodeSigner, _: RegistryReader, _, _| Ok(sent.clone());
-            let why = rebind_with(&place.data(), read, ask).await;
+            let why = rebind_with(&place.data(), None, read, ask).await;
             assert_eq!(place.claim().as_ref(), Some(&claim.file));
             why.expect_err("no answer").to_string()
         };
@@ -1160,7 +1178,7 @@ mod tests {
                 snapshot,
             })
         };
-        let why = rebind_with(&data, read, ask).await;
+        let why = rebind_with(&data, None, read, ask).await;
         let why = why.expect_err("another history").to_string();
         assert!(why.contains("two histories"), "{why}");
         let mut after = tree(&data);
@@ -1181,7 +1199,7 @@ mod tests {
                 asked.borrow_mut().push(request.operation);
                 Err(denied.clone())
             };
-            let refused = rebind_with(&place.data(), no_need, ask).await;
+            let refused = rebind_with(&place.data(), None, no_need, ask).await;
             refused.expect_err("there is no answer").to_string()
         };
         // A no to the first question ends it, and the node runs as before.
@@ -1225,7 +1243,7 @@ mod tests {
                     _ => Denied::OtherBoot(late, [7; 16]),
                 })
             };
-            let refused = rebind_with(&place.data(), no_need, ask).await;
+            let refused = rebind_with(&place.data(), None, no_need, ask).await;
             let why = refused.expect_err("there is no answer").to_string();
             (asked.into_inner(), why)
         };
@@ -1276,7 +1294,7 @@ mod tests {
         // So does the command, and asks for no other ID.
         let node = begin();
         let ask = async |_: &NodeSigner, _: RebindRequest| panic!("nothing is to be asked");
-        let rebound = rebind_with(&place.data(), no_need, ask)
+        let rebound = rebind_with(&place.data(), None, no_need, ask)
             .await
             .expect("done before");
         assert_eq!(rebound.replica, node.replica);
@@ -1303,7 +1321,7 @@ mod tests {
             assert_eq!(request.generation, GenerationId([9; 16]));
             Err(Denied::Unknown("timed out".to_owned()))
         };
-        let refused = rebind_with(&place.data(), no_need, ask).await;
+        let refused = rebind_with(&place.data(), None, no_need, ask).await;
         refused.expect_err("there is no answer");
     }
 
@@ -1321,7 +1339,7 @@ mod tests {
         let ask = async |_: &NodeSigner, _: RebindRequest| panic!("nothing is to be asked");
         let errors = [
             settle(&place.data(), &node).expect_err("not its own"),
-            rebind_with(&place.data(), no_need, ask)
+            rebind_with(&place.data(), None, no_need, ask)
                 .await
                 .expect_err("not its own"),
         ];

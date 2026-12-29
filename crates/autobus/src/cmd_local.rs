@@ -94,6 +94,11 @@ struct GrantArgs {
     /// The data directory of the node.
     #[arg(long, value_name = "DIR")]
     data: PathBuf,
+    /// The metadata directory of the node, if it has a separate one. It has to
+    /// be named, since this command changes it, and a copy of a data directory
+    /// still leads to that of the original.
+    #[arg(long, value_name = "DIR")]
+    meta_dir: Option<PathBuf>,
     /// The public key of the new admin, as `autobus key gen` prints it.
     #[arg(long, value_name = "PUBKEY")]
     pubkey: String,
@@ -104,6 +109,11 @@ struct RebindArgs {
     /// The data directory of the node.
     #[arg(long, value_name = "DIR")]
     data: PathBuf,
+    /// The metadata directory of the node, if it has a separate one. It has to
+    /// be named, since this command changes it, and a copy of a data directory
+    /// still leads to that of the original.
+    #[arg(long, value_name = "DIR")]
+    meta_dir: Option<PathBuf>,
     /// The URL of another node of the cluster.
     #[arg(long, value_name = "URL")]
     seed: String,
@@ -177,7 +187,7 @@ fn run_grant(global: &GlobalOpts, args: GrantArgs) -> u8 {
             return EXIT_INVALID_ARG;
         }
     };
-    let granted = match local::add_admin_key(&args.data, key) {
+    let granted = match local::add_admin_key(&args.data, args.meta_dir.as_deref(), key) {
         Ok(granted) => granted,
         Err(error) => {
             eprintln!("autobus: local add-admin-key: {error}");
@@ -227,7 +237,8 @@ fn rebound_json(rebound: &Rebound) -> Value {
 }
 
 async fn run_rebind(global: &GlobalOpts, args: RebindArgs) -> u8 {
-    let rebound = local::rebind(&args.data, &args.seed, global.ca.as_deref());
+    let (meta, ca) = (args.meta_dir.as_deref(), global.ca.as_deref());
+    let rebound = local::rebind(&args.data, meta, &args.seed, ca);
     let rebound = match rebound.await {
         Ok(rebound) => rebound,
         Err(error) => {
