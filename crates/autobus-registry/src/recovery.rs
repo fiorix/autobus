@@ -1071,13 +1071,12 @@ impl EpochState {
         self.lose(&[range])
     }
 
-    /// Declares lost what only nodes in `destroyed` have on record. What
+    /// Declares lost what only nodes in `gone` have on record. What
     /// nobody has on record is left as it is, and an epoch without an end
     /// gets its losses with that.
-    pub(crate) fn give_up(&mut self, destroyed: &BTreeSet<NodeId>) -> Result<(), Rejected> {
+    pub(crate) fn give_up(&mut self, gone: &BTreeSet<NodeId>) -> Result<(), Rejected> {
         let copies = epoch_view(self).copies().into_iter();
-        let (theirs, others): (Vec<_>, Vec<_>) =
-            copies.partition(|copy| destroyed.contains(&copy.node));
+        let (theirs, others): (Vec<_>, Vec<_>) = copies.partition(|copy| gone.contains(&copy.node));
         let ranges = |copies: Vec<Location>| union(copies.iter().map(|copy| copy.range).collect());
         let only_theirs = without(&ranges(theirs), &ranges(others));
         let retained = self.retained();

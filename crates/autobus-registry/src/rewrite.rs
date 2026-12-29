@@ -36,7 +36,9 @@ pub struct Plan {
     pub voters: Vec<NodeId>,
     /// The nodes that never come back. They are blocked for good, and so are
     /// the last processes that ran there. No epoch waits for them, and what
-    /// only they have on record is lost. Any other node can take part again.
+    /// only they have on record is lost. A node that was removed gives no copy
+    /// either, and counts like them for that without being named. Any other
+    /// node can take part again.
     pub destroyed: BTreeSet<NodeId>,
 }
 
@@ -319,10 +321,15 @@ impl State {
         // What was accepted after the snapshot is lost, with its IDs, also in
         // a shard that seems to have been idle.
         let window_ms = self.cluster.max_dedup_window_ms;
-        let mut destroyed = self.cluster.destroyed();
-        destroyed.extend(&plan.destroyed);
+        // One that was removed never gives a copy again either, and an operator
+        // does not think of naming it.
+        let nodes = self.nodes.iter();
+        let removed = nodes.filter(|(_, node)| node.state == NodeState::Removed);
+        let mut gone: BTreeSet<NodeId> = removed.map(|(id, _)| *id).collect();
+        gone.extend(self.cluster.destroyed());
+        gone.extend(&plan.destroyed);
         for shard in self.shards.iter_mut() {
-            shard.go_on_in(generation, &opened, &destroyed)?;
+            shard.go_on_in(generation, &opened, &gone)?;
             shard.owe_id_hold(window_ms);
             shard.settle(slot);
         }
@@ -398,12 +405,13 @@ impl State {
 
 impl Shard {
     /// Leaves the generation before, in which nothing is open any more, for
-    /// `generation`. Those in `opened` were open until now.
+    /// `generation`. Those in `opened` were open until now, and the nodes in
+    /// `gone` never give a copy again.
     fn go_on_in(
         &mut self,
         generation: GenerationId,
         opened: &BTreeSet<EpochKey>,
-        destroyed: &BTreeSet<NodeId>,
+        gone: &BTreeSet<NodeId>,
     ) -> Result<(), RewriteError> {
         self.high_water = None;
         self.exclusions.clear();
@@ -420,7 +428,7 @@ impl Shard {
                 was_open: opened.contains(&epoch.key),
             });
             epoch.count_mark(marked.unwrap_or(Offset::ZERO));
-            let given_up = epoch.give_up(destroyed);
+            let given_up = epoch.give_up(gone);
             given_up.map_err(|_| RewriteError::Broken("an end has no version left"))?;
         }
         Ok(())

@@ -145,8 +145,8 @@ pub struct Prepared {
     /// The other nodes that nobody declared destroyed and that are not to vote.
     /// From each of them another new generation could be made.
     pub others: Vec<NodeId>,
-    /// The shards of which only destroyed nodes had some records. Those are
-    /// lost, and every reader is told where.
+    /// The shards of which only destroyed nodes had some records, or nodes that
+    /// were removed earlier. Those are lost, and every reader is told where.
     pub losing: Vec<ShardId>,
     /// The shards that may lose the last records of an epoch as well, because
     /// it has no end on record and a member of it is destroyed, or because the
