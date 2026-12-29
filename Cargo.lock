@@ -60,7 +60,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "autobus"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "autobus-core",
  "autobus-nats",
@@ -77,7 +77,7 @@ dependencies = [
 
 [[package]]
 name = "autobus-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "crc32c",
@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "autobus-nats"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "autobus-core",
  "autobus-registry",
@@ -111,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "autobus-node"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "autobus-core",
  "autobus-nats",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "autobus-registry"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "autobus-core",
  "bytes",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "autobus-replica"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "autobus-core",
  "autobus-registry",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "autobus-shard"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "autobus-core",
  "autobus-registry",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "autobus-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "autobus-core",
  "bytes",
