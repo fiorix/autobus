@@ -35,7 +35,7 @@ use autobus_nats::peer::{
 };
 use autobus_nats::{IngressHandle, NKeySeed, Server, ServerConfig};
 use autobus_registry::{
-    Admitted, LocalRegistry, OpenError, SCHEMA_VERSION, Snapshot, SnapshotPull, genesis,
+    Admitted, LocalRegistry, OpenError, PullError, SCHEMA_VERSION, Snapshot, SnapshotPull, genesis,
 };
 use autobus_shard::sequencer::Limits;
 use autobus_storage::{ProvisionLock, StoreLock};
@@ -89,6 +89,10 @@ const TEARDOWN_WAIT: Duration = Duration::from_secs(5);
 /// How long a joining node waits for its seed to admit it. The seed
 /// reaches the registry and dials back within this.
 pub(crate) const JOIN_WAIT: Duration = Duration::from_secs(30);
+/// The largest registry that a node takes from a seed, whose word is all that
+/// it has. An epoch takes about 500 bytes, so this is room for 130 of them in the
+/// history of each of 65,536 shards.
+const MAX_SNAPSHOT: u64 = 4 << 30;
 /// How long one message of the snapshot may take either way.
 const JOIN_STEP: Duration = Duration::from_secs(10);
 /// How many connections a joining node accepts while it waits for its
@@ -991,19 +995,48 @@ async fn admission(
     })
 }
 
-// Reads a snapshot of the registry that covers `through`, over the
-// connection the node was admitted on.
-pub(crate) async fn pull(mut link: JoinLink, through: Slot) -> Result<Snapshot, String> {
+/// Why there is no snapshot from a seed.
+#[derive(Debug)]
+pub(crate) enum NotPulled {
+    /// It has none that covers the slot that was asked for.
+    Gone,
+    Failed(String),
+}
+
+impl fmt::Display for NotPulled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Gone => PullError::Gone.fmt(f),
+            Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<PullError> for NotPulled {
+    fn from(error: PullError) -> Self {
+        match error {
+            PullError::Gone => Self::Gone,
+            error => Self::Failed(error.to_string()),
+        }
+    }
+}
+
+fn from_seed(now: MonoTime, through: Slot) -> SnapshotPull {
+    SnapshotPull::new(now, 1, through).at_most(MAX_SNAPSHOT)
+}
+
+/// Reads a snapshot of the registry that covers `through` over `link`. There is
+/// no limit for the whole of it, but one for each part: a large registry takes
+/// long over a slow line, and would keep the node out for good otherwise.
+pub(crate) async fn pull(mut link: JoinLink, through: Slot) -> Result<Snapshot, NotPulled> {
     let clock = SystemClock::start();
-    let mut pull = SnapshotPull::new(clock.now(), 1, through);
+    let mut pull = from_seed(clock.now(), through);
     loop {
-        let ask = pull
-            .poll(clock.now())
-            .map_err(|error| format!("{error:?}"))?;
+        let ask = pull.poll(clock.now())?;
         if let Some(ask) = ask {
             link.send(PeerMessage::Registry(ask), JOIN_STEP)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| NotPulled::Failed(error.to_string()))?;
         }
         let wait = pull
             .deadline()
@@ -1011,8 +1044,7 @@ pub(crate) async fn pull(mut link: JoinLink, through: Slot) -> Result<Snapshot, 
             .max(Duration::from_millis(1));
         match link.recv(wait).await {
             Ok(PeerMessage::Registry(answer)) => {
-                let taken = pull.receive(clock.now(), answer);
-                if let Some(snapshot) = taken.map_err(|error| format!("{error:?}"))? {
+                if let Some(snapshot) = pull.receive(clock.now(), answer)? {
                     return Ok(snapshot);
                 }
             }
@@ -1020,7 +1052,7 @@ pub(crate) async fn pull(mut link: JoinLink, through: Slot) -> Result<Snapshot, 
             Ok(_) => {}
             // No answer in time: the pull asks again, or gives up.
             Err(JoinError::Timeout) => {}
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(NotPulled::Failed(error.to_string())),
         }
     }
 }
@@ -1996,8 +2028,28 @@ enum Ended<C, E> {
 #[cfg(test)]
 mod tests {
     use autobus_core::registry::{ClusterView, VoterChange};
+    use autobus_core::wire::RegistryMessage;
+    use bytes::Bytes;
 
     use super::*;
+
+    #[test]
+    fn a_seed_cannot_send_more_than_any_registry_takes() {
+        let part = |total| RegistryMessage::SnapshotPart {
+            read: 1,
+            through: Slot(9),
+            total,
+            sha256: [7; 32],
+            offset: 0,
+            bytes: Bytes::from_static(&[1; 9]),
+        };
+        let announce = |total| {
+            let mut pull = from_seed(MonoTime::ZERO, Slot(7));
+            pull.receive(MonoTime::ZERO, part(total)).err()
+        };
+        assert_eq!(announce(4 << 30), None);
+        assert_eq!(announce((4 << 30) + 1), Some(PullError::TooLarge));
+    }
 
     #[test]
     fn a_registry_has_to_have_the_last_boot_of_the_store_in_its_history() {

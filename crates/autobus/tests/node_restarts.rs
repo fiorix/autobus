@@ -92,13 +92,14 @@ impl Node {
         }
     }
 
+    fn signal(&self, name: &str) {
+        let id = self.child.id().to_string();
+        let status = Command::new("kill").args([name, &id]).status();
+        assert!(status.expect("kill runs").success());
+    }
+
     fn stop_gracefully(mut self) {
-        let status = Command::new("kill")
-            .arg("-TERM")
-            .arg(self.child.id().to_string())
-            .status()
-            .expect("kill runs");
-        assert!(status.success());
+        self.signal("-TERM");
         let exit = self.child.wait().expect("the node exits");
         assert!(exit.success(), "a graceful stop exits cleanly: {exit:?}");
     }
@@ -1068,6 +1069,73 @@ fn a_node_with_another_history_gets_no_new_member_id() {
     let now = client.look(2, &|_| true);
     assert_eq!(now["replica_id"], before["replica_id"]);
     one.stop_gracefully();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// A seed can take a node for blocked that has long been let in again, and learn
+// that before it asks the cluster for the new ID. The histories of the two have
+// not been compared then.
+#[test]
+#[ignore = "needs real files under the target directory and free ports"]
+fn nobody_asks_a_seed_that_lags_for_a_new_member_id() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("node-lagging-seed-{}", std::process::id()));
+    let (first, client) = cluster(&dir);
+    let one = Node::start(&first);
+    let (second, _) = join(&dir, &client);
+    let two = Node::start(&second);
+    let before = client.look(2, &|node| node["up"] == true);
+    std::fs::create_dir(dir.join("more")).expect("a directory");
+    let (third, seed) = join(&dir.join("more"), &client);
+    let three = Node::start(&third);
+    client.look(3, &|node| node["up"] == true);
+    two.stop_gracefully();
+    client.look(2, &|node| node["up"] == false);
+
+    let admin = |args: &[&str]| {
+        let out = client.run(args);
+        assert!(out.status.success(), "{out:?}");
+    };
+    admin(&["node", "block", "2", "--force"]);
+    let through = Client {
+        server: seed.clone(),
+        key: client.key.clone(),
+    };
+    through.look(2, &|node| node["state"] == "blocked");
+    // The seed hears nothing of what comes now before the voter goes on.
+    three.signal("-STOP");
+    admin(&["node", "unblock", "2"]);
+    one.signal("-STOP");
+    three.signal("-CONT");
+    let rebind = Command::new(BIN)
+        .args(["local", "rebind-registry", "--seed", &seed, "--data"])
+        .arg(&second)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the command runs");
+    thread::sleep(Duration::from_secs(3));
+    one.signal("-CONT");
+    let refused = rebind.wait_with_output().expect("it ends");
+    let why = String::from_utf8_lossy(&refused.stderr).into_owned();
+    let is_told = why.contains("knows, node 2 is blocked") && why.contains("Run this again");
+    assert!(!refused.status.success() && is_told, "{why}");
+    assert!(!second.join("rebind.json").exists());
+
+    // Nobody is kept out for good by that.
+    through.look(2, &|node| node["state"] == "active");
+    let now = client.look(2, &|_| true);
+    assert_eq!(now["replica_id"], before["replica_id"]);
+    let out = local(
+        &["rebind-registry", "--seed", &seed],
+        &[("--data", &second)],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let two = Node::start(&second);
+    let now = client.look(2, &|node| node["up"] == true);
+    assert_ne!(now["replica_id"], before["replica_id"]);
+    for node in [two, three, one] {
+        node.stop_gracefully();
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
