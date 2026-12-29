@@ -914,6 +914,7 @@ The last line says why. The most common ones:
 |---|---|
 | size of a record | 1 MiB with its headers, which can have 16 KiB |
 | shards | 65,536, fixed at `init` |
+| the registry of a cluster that a node joins | 4 GiB. That is about 130 epochs on record for each of 65,536 shards, and far out of reach with the default of 256 |
 | copies | 1 or 3 |
 | client connections to a node | 1,024 |
 | requests under way on one connection | 256, or 16 MiB |

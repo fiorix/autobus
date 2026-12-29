@@ -57,6 +57,7 @@ Larger:
 
 - [ ] `shard force-end --destroyed-node` takes one node, so the loss of several needs a command for each range. This changes a frozen request, so it needs a new form beside the old one.
 - [ ] No command reads the records of a node that does not run. It matters after most voters were set back to an old copy: the very last acknowledged records before that can count as lost, although they are on the disks of nodes that still know them (see [Two histories](guide.md#two-histories)).
+- [ ] A seed that means harm can still make `join` and `rebind-registry` take 4 GiB of memory, and hold them for many hours by sending slowly. A shorter limit would cut off honest seeds over slow lines, so it needs one that goes by the speed.
 - [ ] What the design has and version 1 has not: see [Not in version 1](design.md#not-in-version-1).
 
 Later, since it is about speed: after a restart of all nodes with 65,536 shards, publishers wait for about two minutes, and much longer if all nodes were killed. The default is 256 shards.
