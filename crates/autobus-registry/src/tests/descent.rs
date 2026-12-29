@@ -1,9 +1,11 @@
 //! Which states are known to be of another history.
 
+use std::collections::BTreeSet;
+
 use autobus_core::id::Permissions;
 use bytes::Bytes;
 
-use super::durable::seat;
+use super::durable::{continue_run, create, proposals, seat};
 use super::inspect::{look_at, stopped};
 use super::moves::limits;
 use super::nodes::weight;
@@ -11,6 +13,8 @@ use super::retention::members;
 use super::rewrite::{plan, recovered};
 use super::voters::ids;
 use super::*;
+use crate::testing::disk::Memory;
+use crate::transfer::Snapshot;
 use crate::{Departure, Inspection, OpenError, Plan, descends};
 
 /// Why `older` is no earlier state of `newer`, if anything shows that.
@@ -387,4 +391,95 @@ fn a_node_that_was_away_is_compared_with_a_snapshot() {
         nothing,
         Err(Departure::Unreadable(OpenError::Missing))
     ));
+}
+
+/// What a registry sends that has decided `proposals`.
+fn sent(proposals: &[Proposal]) -> Snapshot {
+    let memory = Memory::default();
+    let mut engine = create(&memory, bootstrap(1, 2)).expect("created");
+    continue_run(&mut engine, proposals);
+    drop(engine);
+    let seen = look_at(memory.disk().after_restart());
+    seen.export().expect("it opens").sent()
+}
+
+/// The registry of the tests with another start in slot 6, and only as many
+/// slots as asked for.
+fn parted(slots: usize) -> Snapshot {
+    let mut decided = proposals();
+    let Command::Boot { nonce, .. } = &mut decided[5].commands[0] else {
+        panic!("slot 6 is a start");
+    };
+    *nonce = [0xee; 16];
+    sent(&decided[..slots])
+}
+
+fn is_another_start(told: &Result<(), Departure>) -> bool {
+    matches!(told, Err(Departure::Boot(NodeId(1))))
+}
+
+/// The end that cannot be read contradicts nothing, and hides nothing of what
+/// comes before it.
+#[test]
+fn what_is_left_of_a_damaged_registry_is_compared() {
+    let (disk, _) = stopped();
+    let genesis = seat(1).genesis;
+    let (same, parted) = (sent(&proposals()[..10]), parted(10));
+    assert_eq!((same.through(), parted.through()), (Slot(10), Slot(10)));
+    let log = disk.file("log").to_vec();
+    let mut ends = BTreeSet::new();
+    for len in 0..log.len() {
+        let seen = look_at(disk.with_file("log", &log[..len]));
+        assert!(seen.refusal.is_some(), "cut at {len}");
+        let end = seen.view.as_ref().expect("the checkpoint").applied;
+        let told = same.goes_on_from(&seen, &genesis);
+        assert!(told.is_ok(), "to {end:?}: {told:?}");
+        let told = parted.goes_on_from(&seen, &genesis);
+        assert_eq!(is_another_start(&told), end >= Slot(6), "{end:?}: {told:?}");
+        assert_eq!(told.is_ok(), end < Slot(6), "{end:?}: {told:?}");
+        ends.insert(end.0);
+    }
+    assert_eq!(ends, (4..=10).collect());
+}
+
+/// Voters that were set back are behind a node that was not. So is a node that
+/// has yet to hear of the last slots, and that one contradicts nothing.
+#[test]
+fn a_registry_that_is_behind_is_told_apart_from_one_that_only_lags() {
+    let (disk, _) = stopped();
+    let (seen, genesis) = (look_at(disk), seat(1).genesis);
+    let ahead = seen.view.as_ref().expect("a state").applied;
+    for slots in 1..11 {
+        let lags = sent(&proposals()[..slots]);
+        let told = lags.goes_on_from(&seen, &genesis);
+        let is_behind = |told: &Result<(), Departure>| {
+            let expected = (ahead, lags.through());
+            matches!(told, Err(Departure::Later { applied, through })
+                if (*applied, *through) == expected)
+        };
+        assert!(is_behind(&told), "at {slots}: {told:?}");
+        // Before they part the two are one.
+        let told = parted(slots).goes_on_from(&seen, &genesis);
+        let is_told = match slots {
+            ..6 => is_behind(&told),
+            _ => is_another_start(&told),
+        };
+        assert!(is_told, "at {slots}: {told:?}");
+    }
+}
+
+/// The answer to a node that asked for a new member ID can be lost. When it
+/// asks again, the others have that on record, and it does not.
+#[test]
+fn a_new_member_id_that_the_node_never_heard_of_contradicts_nothing() {
+    let mut rig = super::voters::rig(3, 5);
+    let before = rig.clone();
+    rig.down(4).expect("down");
+    let replica = ReplicaId(6);
+    assert_eq!(rig.rebind(4, 4, 7), Ok(Applied::Rebind { replica }));
+    for later in [0, 5] {
+        idle(&mut rig, later);
+        let told = departure(&before, &rig);
+        assert!(told.is_none(), "{told:?}");
+    }
 }

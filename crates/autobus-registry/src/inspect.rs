@@ -81,6 +81,15 @@ pub struct Export {
     pub bytes: Bytes,
 }
 
+#[cfg(any(test, feature = "testing"))]
+impl Export {
+    /// The same as another node would be sent it.
+    pub fn sent(&self) -> Snapshot {
+        let snapshot = Snapshot::from_bytes(self.state.through, &self.bytes);
+        snapshot.expect("what was exported decodes")
+    }
+}
+
 /// Looks into the registry in `dir`, which the caller has locked against a
 /// node that starts. `genesis` and `replica` are what the node keeps for
 /// [`LocalRegistry::open`](crate::LocalRegistry::open).

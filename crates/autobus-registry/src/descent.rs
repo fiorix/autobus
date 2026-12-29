@@ -18,6 +18,7 @@ use crate::inspect::Inspection;
 use crate::machine::Registry;
 use crate::rewrite::read;
 use crate::state::{Boot, Cluster, EpochState, Key, Node, Shard, State};
+use crate::transfer::Snapshot;
 
 /// Why a state is no earlier one of another.
 #[derive(Debug)]
@@ -96,6 +97,29 @@ pub fn descends(older: &Inspection, newer: &Bytes, genesis: &Genesis) -> Result<
     let held = held.ok_or(Departure::Unreadable(OpenError::Missing))?;
     let (newer, _) = read(newer, genesis).map_err(Departure::Unreadable)?;
     newer.comes_from(&held.registry)
+}
+
+impl Snapshot {
+    /// Whether this can go on from the registry in `older`, as [`descends`]
+    /// tells it. `genesis` is that of the node that sent the snapshot.
+    ///
+    /// If the end of `older` cannot be read, what comes before it is compared.
+    /// A contradiction there is a proof all the same.
+    ///
+    /// If `older` turns out to be the [later](Departure::Later) one, the two
+    /// change places, and any other error proves that they are of two
+    /// histories. If that is all, the sender may only be behind.
+    pub fn goes_on_from(&self, older: &Inspection, genesis: &Genesis) -> Result<(), Departure> {
+        let held = older.held.as_ref();
+        let held = &held
+            .ok_or(Departure::Unreadable(OpenError::Missing))?
+            .registry;
+        let (sent, _) = read(&self.to_bytes(), genesis).map_err(Departure::Unreadable)?;
+        match sent.comes_from(held) {
+            Err(later @ Departure::Later { .. }) => held.comes_from(&sent).and(Err(later)),
+            told => told,
+        }
+    }
 }
 
 /// The slots that both histories have, if they are one.
