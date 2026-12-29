@@ -778,6 +778,8 @@ It keeps its number, its key and its records, and gets the registry from another
 
 As far as the old registry can still be read, the command compares it with that of the other node first. If the two are of [two histories](#two-histories), it refuses and changes nothing. **Name a voter of the cluster with `--seed`:** another node that has the same old history would agree with this one. A node that is being drained cannot be the seed.
 
+The command also refuses if the old registry may be whole and it only cannot read it, for want of a permission or since it takes a newer version of autobus. If the disk has lost the files, move the directory that it names away, and run it again. Then nobody compares anything.
+
 If the node voted, run `autobus node demote` against another node, and wait until `autobus info` shows no `voter_change` before you begin. Promote it again when it is up.
 
 ### Most voters are gone for good

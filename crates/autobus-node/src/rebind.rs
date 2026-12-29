@@ -17,7 +17,9 @@ use autobus_core::wire::{JoinRefusal, RebindRequest, SeedRequest};
 use autobus_nats::peer::{
     HandshakeReject, JoinError, JoinOutcome, NodeSigner, RegistryReader, dial_join, dial_registry,
 };
-use autobus_registry::{Admitted, Departure, Inspection, LocalRegistry, Snapshot};
+use autobus_registry::{
+    Admitted, Departure, Inspection, LocalRegistry, OpenError, SCHEMA_VERSION, Snapshot,
+};
 use autobus_storage::inspect::Look;
 use autobus_storage::{Config, StoreLock};
 use serde::{Deserialize, Serialize};
@@ -41,6 +43,10 @@ const COMPARE_WAIT: Duration = Duration::from_secs(60);
 /// How often a seed is asked again that has not applied what the node has, a
 /// second apart. One that only lags behind is through long before that.
 const MAX_WAITS: u32 = 10;
+
+/// What to do about a registry that this binary cannot read. A later one reads
+/// whatever an earlier one wrote.
+const NEWER: &str = "Run this with a newer version of autobus";
 
 /// Why there is no registry of a seed to compare that of the node with.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -274,6 +280,7 @@ async fn read_seed(
     let link = dial_registry(seed, signer, reader, ca, wait).await;
     let link = link.map_err(|error| match error {
         JoinError::Rejected(why) => no_link(seed, reader.node, why),
+        JoinError::Timeout => Unread::Failed(format!("{seed} did not answer in time")),
         error => Unread::Failed(format!("{seed}: {error}")),
     })?;
     let sent = pull(link, at_least).await;
@@ -305,6 +312,31 @@ fn no_link(seed: &str, node: NodeId, why: HandshakeReject) -> Unread {
     }
 }
 
+// Why another run could read more of the registry in `dir` than there is in `old`,
+// and what it takes. Damage is no such reason, and neither is a layout that is no
+// longer read: this is the way out of both.
+fn has_more(old: &Inspection, dir: &Path) -> Option<String> {
+    let refusal = old.refusal.as_ref()?;
+    let is_later = match &refusal.error {
+        OpenError::Format { found, readable } => found > readable.end(),
+        OpenError::Unsupported { .. } => true,
+        _ => old.schema.is_some_and(|schema| schema > SCHEMA_VERSION),
+    };
+    let way_on = match refusal.error {
+        OpenError::Io(_) => format!(
+            "See that it can be read, and run this again. If the disk has lost it, move {} away \
+             first",
+            dir.display()
+        ),
+        _ if is_later => NEWER.to_owned(),
+        _ => return None,
+    };
+    Some(format!(
+        "cannot read its registry, which may be whole: {}. Nothing has changed. {way_on}",
+        crate::local::refusal_text(refusal)
+    ))
+}
+
 // Whether the cluster goes on from the registry in `old`, as far as that can
 // be read and the seed can tell. `read` asks the seed for its own, which has to
 // cover the slot that is named, over a link that stands by the time named.
@@ -327,7 +359,8 @@ async fn compare(
                  Run this again, or name another node"
             ),
             Unread::Behind => "cannot compare its registry with that of the seed, which has \
-                               none. Nothing has changed. Name another node"
+                               none to send now. Nothing has changed. Run this again, or name \
+                               another node"
                 .to_owned(),
         })
     };
@@ -499,6 +532,11 @@ async fn rebind_with(
     // An operation that is under way says nothing of whether this was done.
     let dir = node.registry_dir(&meta);
     let old = autobus_registry::inspect(&dir, &genesis, ReplicaId(node.replica));
+    // The cluster gives a new ID for good. So it is not asked as long as somebody
+    // can still find out that the two are of two histories.
+    if let Some(why) = has_more(&old, &dir) {
+        return Err(refused(&why));
+    }
     // One of another node or cluster says no more of this one than none does.
     let is_own = |view: &Arc<RegistryView>| {
         node.is_of(view) && old.node.is_none_or(|known| known == lock.node_id())
@@ -875,6 +913,82 @@ mod tests {
         assert!(why.to_string().ends_with("asked"), "{why}");
     }
 
+    // It can be whole, and hold what proves that the seed is of another history.
+    #[tokio::test]
+    async fn a_registry_that_only_this_run_cannot_read_is_not_given_up() {
+        let place = Scratch::with_a_node("rebind-unreadable");
+        let (data, dir) = (place.data(), place.node().registry_dir(&place.data()));
+        let named = dir.canonicalize().expect("a directory");
+        starts_with(&dir, &place.node(), &[1, 2, 3]);
+        let ask = async |_: &NodeSigner, _: RebindRequest| panic!("nothing is to be asked");
+        for is_under_way in [false, true] {
+            if is_under_way {
+                Claim::begin(&data, &place.node()).expect("written");
+            }
+            for name in ["log", "boundary", "snapshot"] {
+                let file = dir.join(name);
+                let whole = fs::read(&file).expect("a file");
+                let refuses = async |reason: &str, way_on: &str| {
+                    let before = tree(&data);
+                    let why = rebind_with(&data, no_need, ask).await.expect_err("unread");
+                    let why = why.to_string();
+                    let is_told = why.contains(reason) && why.contains("Nothing has changed");
+                    assert!(is_told && why.contains(way_on), "{name}: {why}");
+                    assert_eq!(tree(&data), before);
+                };
+                // As a later version would lay it out.
+                let mut other = whole.clone();
+                let format = other[8..12].try_into().expect("a number");
+                let format = u32::from_le_bytes(format) + 1;
+                other[8..12].copy_from_slice(&format.to_le_bytes());
+                other[12..16].copy_from_slice(&(!format).to_le_bytes());
+                fs::write(&file, other).expect("written");
+                refuses(&format!("files are in format {format}"), NEWER).await;
+                // Nobody can read a directory like a file.
+                fs::remove_file(&file).expect("removed");
+                fs::create_dir(&file).expect("created");
+                refuses("may be whole", &format!("move {} away", named.display())).await;
+                fs::remove_dir(&file).expect("removed");
+                fs::write(&file, whole).expect("written");
+            }
+        }
+    }
+
+    #[test]
+    fn only_damage_is_a_reason_to_go_on_without_the_rest_of_a_registry() {
+        let more = |schema, error| {
+            let mut old = Inspection::default();
+            old.schema = schema;
+            old.refusal = Some(autobus_registry::Refusal { error, place: None });
+            has_more(&old, Path::new("registry"))
+        };
+        let (now, later) = (Some(SCHEMA_VERSION), Some(SCHEMA_VERSION + 1));
+        let needed = SCHEMA_VERSION + 1;
+        let format = |found| {
+            let readable = 38..=38;
+            OpenError::Format { found, readable }
+        };
+        for (schema, error) in [
+            (now, OpenError::Unsupported { needed }),
+            (later, OpenError::Unsupported { needed }),
+            (later, OpenError::Corrupt("the log")),
+            (now, format(39)),
+            (None, format(41)),
+        ] {
+            let why = more(schema, error).expect("a newer version reads more");
+            assert!(why.ends_with(NEWER), "{why}");
+        }
+        assert_eq!(more(now, format(37)), None);
+        assert_eq!(more(None, format(1)), None);
+        assert_eq!(more(now, OpenError::Corrupt("the log")), None);
+        assert_eq!(more(None, OpenError::Corrupt("the log")), None);
+        assert_eq!(more(None, OpenError::Missing), None);
+        assert_eq!(
+            has_more(&Inspection::default(), Path::new("registry")),
+            None
+        );
+    }
+
     // What a seed says of the node may be long over, and it learns that before
     // it asks the cluster for a new ID. So nobody asks it for one.
     #[tokio::test]
@@ -886,7 +1000,7 @@ mod tests {
         let again = "Run this again, or name another node";
         let cases = [
             (Unread::Failed("timed out".to_owned()), "timed out", again),
-            (Unread::Behind, "which has none", "Name another node"),
+            (Unread::Behind, "which has none to send now", again),
             (
                 link(HandshakeReject::NodeBlocked),
                 "as far as ws://seed knows, node 1 is blocked",
@@ -999,7 +1113,8 @@ mod tests {
         let begin = Instant::now();
         let by = begin + Duration::from_secs(1);
         let read = read_seed(&seed, None, &signer, reader, Slot(3), by).await;
-        let is_told = matches!(&read, Err(Unread::Failed(why)) if why.starts_with(&seed));
+        let late = format!("{seed} did not answer in time");
+        let is_told = matches!(&read, Err(Unread::Failed(why)) if *why == late);
         assert!(is_told, "{:?}", read.err());
         assert!(begin.elapsed() < JOIN_WAIT / 2);
     }
