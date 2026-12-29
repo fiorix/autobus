@@ -18,8 +18,8 @@ use autobus_core::id::{
     ReplicaId, Roles, Slot,
 };
 use autobus_core::ingress::{
-    Backend, NotReady, Publish, PublishAck, PublishError, PublishInfo, ReadBatch, ReadError,
-    ReadRequest, ServerInfo,
+    AdminError, Backend, NotReady, Publish, PublishAck, PublishError, PublishInfo, ReadBatch,
+    ReadError, ReadRequest, ServerInfo,
 };
 use autobus_core::peer::{LinkClass, PeerId, PeerMessage};
 use autobus_core::queue::QueueName;
@@ -954,7 +954,8 @@ async fn admission(
                 }
                 JoinRefusal::Blocked => "this node's key is banned".to_owned(),
                 JoinRefusal::Retry => {
-                    "the seed cannot reach the registry now: ask again, here or at another node"
+                    "the seed cannot reach the registry now, or is being drained, and its log \
+                     says which: ask another node, or this one again later"
                         .to_owned()
                 }
                 JoinRefusal::Joined => {
@@ -1277,7 +1278,14 @@ pub async fn run(
     wire.bind(peer.clone());
     handle.set_dial(Box::new(peer.clone()));
     let (link_notices, mut link_noticed) = tokio::sync::mpsc::channel(LINK_NOTICES);
-    let desk = peers::Desk::new(handle.clone(), peer.clone(), cluster_id, consensus);
+    let desk = peers::Desk::new(
+        handle.clone(),
+        peer.clone(),
+        cluster_id,
+        consensus,
+        clock,
+        link_notices.clone(),
+    );
     let said = peers::Said {
         notices: link_notices,
         every_link: options.verbose,
@@ -1876,6 +1884,50 @@ pub enum Notice {
     KeyIgnored(String),
     /// Whom the node lets in from now on.
     Admits(Admits),
+    /// A node asked to come in through this one, which could not let it, and
+    /// told it to ask again. Said once for each kind of reason, whoever asks
+    /// and however often. It is said again after a node came in, or if none
+    /// ran into it for a while.
+    LetsNobodyIn {
+        /// The node that asked.
+        asker: Asker,
+        /// The reason. It lies with this node.
+        why: SeedFault,
+    },
+}
+
+/// A node that asks to come in through another one, by what it says of itself.
+/// None of it needs to be true.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Asker {
+    /// One that joins.
+    New {
+        /// The URL it asks to be known by, as it came.
+        url: String,
+    },
+    /// One of the cluster that lost its registry and asks for a new member ID.
+    Known(NodeId),
+}
+
+/// Why a node cannot let another one in.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SeedFault {
+    /// It is being drained. The registry takes a node only on the word of one
+    /// that stays.
+    Draining {
+        /// This node.
+        node: NodeId,
+    },
+    /// The registry did not take its word for another reason.
+    Refused(Rejected),
+    /// It could not ask the registry, or did not hear what became of it.
+    Registry(AdminError),
+    /// It did not get done in time.
+    Slow,
+    /// It is letting in as many as it can at once.
+    Busy,
+    /// What the registry holds of the node that asked changed meanwhile.
+    Changed,
 }
 
 /// Why a node counts as down.

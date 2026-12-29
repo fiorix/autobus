@@ -203,7 +203,7 @@ Snapshots preserve the format and cluster versions, generation order and discont
 6. The seed returns the `NodeId`, `quepaxa_replica_id`, original QuePaxa `Config` and a registry snapshot covering admission.
 7. The joiner persists them, and `join` ends there unless it has `--run`. The first `run` starts an observer from the snapshot, dials peers and requests `Boot`. It waits for apply before serving.
 
-Any node that is active or draining can be a seed. Admission is idempotent per public key. An interrupted join can resume with the same key, URL, zone and roles until the node has booted for the first time, and consumes no other use of a token. Becoming a voter is a separate admin action.
+Any node that is active and up can be a seed. One that is being drained does not stay, so the registry takes its word for no other node, neither for a new one nor for one that needs another replica ID. A seed that cannot let a node in for a reason of its own tells it to ask again, and says the reason once in its log. Admission is idempotent per public key. An interrupted join can resume with the same key, URL, zone and roles until the node has booted for the first time, and consumes no other use of a token. Becoming a voter is a separate admin action.
 
 ### Replica rebind
 

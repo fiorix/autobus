@@ -9,13 +9,14 @@
 //! through this one, which waits on the registry and on a connection to
 //! the newcomer and so runs beside the loop, never in it.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::mem::{Discriminant, discriminant};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use autobus_core::id::{ClusterId, Incarnation, NodeId, NodeKey, Paths, Roles};
-use autobus_core::ingress::Backend;
+use autobus_core::ingress::{AdminError, Backend};
 use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::{
     Applied, Genesis, NodeState, Rebind, RegistryView, Rejected, TokenView,
@@ -33,7 +34,7 @@ use autobus_registry::{Inbox, Outbox, token_hash};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::core::Probe;
-use crate::daemon::{Downtime, Notice};
+use crate::daemon::{Asker, Downtime, Notice, SeedFault};
 use crate::host::{Dial, Handle, LinkEvent, LinkEvents, Links, Reached, SystemClock};
 
 /// How long a probe of a node's address may take at most. A boot waits for
@@ -288,16 +289,21 @@ pub(crate) struct Desk {
     cluster: ClusterId,
     genesis: Genesis,
     permits: Arc<Semaphore>,
+    clock: SystemClock,
+    notices: mpsc::Sender<Notice>,
+    faults: Arc<Mutex<FaultLog>>,
 }
 
 impl Desk {
     /// The desk of a node of `cluster`, whose registry began with
-    /// `genesis`.
+    /// `genesis`. Why it lets nobody in goes to `notices`.
     pub(crate) fn new(
         handle: Handle,
         peer: PeerHandle,
         cluster: ClusterId,
         genesis: Genesis,
+        clock: SystemClock,
+        notices: mpsc::Sender<Notice>,
     ) -> Self {
         Self {
             handle,
@@ -305,14 +311,18 @@ impl Desk {
             cluster,
             genesis,
             permits: Arc::new(Semaphore::new(ADMISSIONS)),
+            clock,
+            notices,
+            faults: Arc::default(),
         }
     }
 
     // Takes one request. Its answer goes back on the connection it came
     // on, whenever it is ready.
     fn take(&self, link: u64, key: NodeKey, request: SeedRequest) {
+        let asker = asker(&request);
         let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
-            let busy = JoinAnswer::Refused(JoinRefusal::Retry);
+            let busy = self.settle(asker, Err(SeedFault::Busy));
             let _ = self.peer.answer_join(link, busy);
             return;
         };
@@ -320,7 +330,8 @@ impl Desk {
         tokio::spawn(async move {
             let answer = tokio::time::timeout(ADMIT_WAIT, desk.answer(key, request))
                 .await
-                .unwrap_or(JoinAnswer::Refused(JoinRefusal::Retry));
+                .unwrap_or(Err(SeedFault::Slow));
+            let answer = desk.settle(asker, answer);
             // The newcomer may have gone. It asks again under the same
             // key and is given the same identity.
             let _ = desk.peer.answer_join(link, answer);
@@ -328,7 +339,33 @@ impl Desk {
         });
     }
 
-    async fn answer(&self, key: NodeKey, request: SeedRequest) -> JoinAnswer {
+    // What is sent for `answer`. A fault of this node has no word of its own
+    // on the wire, so whoever asked only hears that it may ask again, and the
+    // log of this node has to say why.
+    fn settle(&self, asker: Asker, answer: Result<JoinAnswer, SeedFault>) -> JoinAnswer {
+        let mut faults = self.faults.lock().unwrap_or_else(PoisonError::into_inner);
+        match answer {
+            Ok(answer) => {
+                if matches!(answer, JoinAnswer::Admitted { .. }) {
+                    faults.clear();
+                }
+                answer
+            }
+            Err(why) => {
+                faults.tell(asker, why, self.clock.now(), |notice| {
+                    self.notices.try_send(notice).is_ok()
+                });
+                JoinAnswer::Refused(JoinRefusal::Retry)
+            }
+        }
+    }
+
+    // What the registry has against the word of this node.
+    fn fault(&self, why: Rejected) -> SeedFault {
+        seed_fault(why, self.handle.view().as_deref())
+    }
+
+    async fn answer(&self, key: NodeKey, request: SeedRequest) -> Result<JoinAnswer, SeedFault> {
         match request {
             SeedRequest::Join(request) => self.admit(key, request).await,
             SeedRequest::Rebind(request) => self.rebind(key, request).await,
@@ -337,14 +374,12 @@ impl Desk {
 
     // A node of the cluster has lost its registry and asks for a new member
     // ID. The registry has no key of whoever asks, so that is checked here.
-    async fn rebind(&self, key: NodeKey, request: RebindRequest) -> JoinAnswer {
-        let refused = JoinAnswer::Refused;
+    async fn rebind(&self, key: NodeKey, request: RebindRequest) -> Result<JoinAnswer, SeedFault> {
+        let refused = |refusal| Ok(JoinAnswer::Refused(refusal));
         if request.cluster != self.cluster {
             return refused(JoinRefusal::WrongCluster);
         }
-        let Ok(mut view) = self.handle.registry().await else {
-            return refused(JoinRefusal::Retry);
-        };
+        let mut view = self.registry().await?;
         if view.active_generation() != Some(request.generation) {
             return refused(JoinRefusal::OtherGeneration);
         }
@@ -369,13 +404,14 @@ impl Desk {
         if known.rebind != Some(made) {
             match self.handle.rebind(request.clone()).await {
                 Ok(Ok(Applied::Rebind { .. })) => {}
-                Ok(Err(why)) => return refused(no_new_id(why, &view, node)),
-                _ => return refused(JoinRefusal::Retry),
+                Ok(Ok(_)) => return Err(SeedFault::Changed),
+                Ok(Err(why)) => {
+                    let refusal = no_new_id(why, &view, node);
+                    return refused(refusal.map_err(|why| self.fault(why))?);
+                }
+                Err(error) => return Err(SeedFault::Registry(error)),
             }
-            let Ok(current) = self.handle.registry().await else {
-                return refused(JoinRefusal::Retry);
-            };
-            view = current;
+            view = self.registry().await?;
             match itself(&view) {
                 Some(node) => known = node,
                 None => return refused(JoinRefusal::Unknown),
@@ -385,7 +421,7 @@ impl Desk {
         // it is given again. But only until the node starts with it: from
         // then on whoever still asks is a copy.
         if known.rebind != Some(made) {
-            return refused(JoinRefusal::Retry);
+            return Err(SeedFault::Changed);
         }
         if !known.state.is_member() {
             return refused(JoinRefusal::Blocked);
@@ -397,27 +433,30 @@ impl Desk {
             return refused(JoinRefusal::StillRuns);
         }
         let replica = known.replica;
-        JoinAnswer::Admitted {
+        Ok(JoinAnswer::Admitted {
             node,
             replica,
             genesis: self.genesis.clone(),
             through: view.applied,
-        }
+        })
+    }
+
+    async fn registry(&self) -> Result<Arc<RegistryView>, SeedFault> {
+        let view = self.handle.registry().await;
+        view.map_err(|_| SeedFault::Registry(AdminError::NotReady))
     }
 
     // The link has proved `key`. Everything else is checked here, and
     // again by the registry when it applies the admission.
-    async fn admit(&self, key: NodeKey, request: JoinRequest) -> JoinAnswer {
-        let refused = JoinAnswer::Refused;
+    async fn admit(&self, key: NodeKey, request: JoinRequest) -> Result<JoinAnswer, SeedFault> {
+        let refused = |refusal| Ok(JoinAnswer::Refused(refusal));
         if request.cluster != self.cluster {
             return refused(JoinRefusal::WrongCluster);
         }
         // A token made a moment ago through another node must not be
         // refused for being unknown here: the view is proved current
         // first.
-        let Ok(view) = self.handle.registry().await else {
-            return refused(JoinRefusal::Retry);
-        };
+        let view = self.registry().await?;
         // The registry admits a new key only against a token that holds
         // this hash and this expiry, so the admission cannot spend a
         // token that was made later under the same name, also not one
@@ -465,37 +504,90 @@ impl Desk {
             // Refused for another reason, not proposed, or nobody knows:
             // the newcomer asks again, here or at another node, and an
             // admission that did apply answers it the same way.
-            _ => return refused(JoinRefusal::Retry),
+            Ok(Ok(_)) => return Err(SeedFault::Changed),
+            Ok(Err(why)) => return Err(self.fault(why)),
+            Err(error) => return Err(SeedFault::Registry(error)),
         };
         // The answer names a slot this node has applied, at or after the
         // admission, and the newcomer reads a snapshot that covers it.
         // The node may have booted meanwhile, through another attempt
         // under the same key that got further than this one.
-        let Ok(view) = self.handle.registry().await else {
-            return refused(JoinRefusal::Retry);
-        };
+        let view = self.registry().await?;
         match view.nodes.get(&node) {
             Some(known) if known.boot.is_some() => refused(JoinRefusal::Joined),
-            // Another attempt under the same key was admitted first, as
-            // something else. What the registry holds is what counts.
-            Some(known) if differs(known, &described).is_some() => {
-                refused(differs(known, &described).unwrap_or(JoinRefusal::Retry))
-            }
-            Some(_) => JoinAnswer::Admitted {
-                node,
-                replica,
-                genesis: self.genesis.clone(),
-                through: view.applied,
+            // Another attempt under the same key may have been admitted
+            // first, as something else. What the registry holds is what
+            // counts.
+            Some(known) => match differs(known, &described) {
+                Some(pinned) => refused(pinned),
+                None => Ok(JoinAnswer::Admitted {
+                    node,
+                    replica,
+                    genesis: self.genesis.clone(),
+                    through: view.applied,
+                }),
             },
-            None => refused(JoinRefusal::Retry),
+            None => Err(SeedFault::Changed),
         }
     }
 }
 
-// What `node` is told that gets no new member ID. `view` can be older than the
-// answer.
-fn no_new_id(why: Rejected, view: &RegistryView, node: NodeId) -> JoinRefusal {
-    match why {
+// Who sent `request`, as far as it says.
+fn asker(request: &SeedRequest) -> Asker {
+    match request {
+        SeedRequest::Join(request) => Asker::New {
+            url: request.url.clone(),
+        },
+        SeedRequest::Rebind(request) => Asker::Known(request.node),
+    }
+}
+
+// Why the registry did not take the word of the seed. `view` is what the seed
+// knows by now.
+fn seed_fault(why: Rejected, view: Option<&RegistryView>) -> SeedFault {
+    if let Rejected::NotReady { node } = why {
+        let seed = view.and_then(|view| view.nodes.get(&node));
+        if seed.is_some_and(|seed| seed.state == NodeState::Draining) {
+            return SeedFault::Draining { node };
+        }
+    }
+    SeedFault::Refused(why)
+}
+
+// When each kind of fault was last run into. Anybody who reaches this node can
+// ask, with or without a token and as often as they like, so neither the lines
+// nor what is kept here may grow with that.
+#[derive(Default)]
+struct FaultLog(HashMap<FaultKind, MonoTime>);
+
+type FaultKind = (Discriminant<SeedFault>, Option<Discriminant<Rejected>>);
+
+impl FaultLog {
+    // Says `why` to `say` unless nodes have run into the like of it all along.
+    // What `say` does not take is said the next time.
+    fn tell(&mut self, asker: Asker, why: SeedFault, now: MonoTime, say: impl Fn(Notice) -> bool) {
+        let rejected = match &why {
+            SeedFault::Refused(rejected) => Some(discriminant(rejected)),
+            _ => None,
+        };
+        let kind = (discriminant(&why), rejected);
+        let last = self.0.insert(kind, now);
+        let is_news = last.is_none_or(|last| now.saturating_since(last) >= QUIET);
+        if is_news && !say(Notice::LetsNobodyIn { asker, why }) {
+            self.0.remove(&kind);
+        }
+    }
+
+    // A node came in, so none of it holds any more.
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+// What `node` is told that gets no new member ID, or `why` again if that is
+// nothing against the node. `view` can be older than the answer.
+fn no_new_id(why: Rejected, view: &RegistryView, node: NodeId) -> Result<JoinRefusal, Rejected> {
+    Ok(match why {
         Rejected::Invalid => JoinRefusal::OtherGeneration,
         Rejected::UnknownNode => JoinRefusal::Unknown,
         Rejected::NodeIs { .. } => JoinRefusal::Blocked,
@@ -514,9 +606,9 @@ fn no_new_id(why: Rejected, view: &RegistryView, node: NodeId) -> JoinRefusal {
         Rejected::StillVotes => JoinRefusal::StillVotes,
         Rejected::StillRuns => JoinRefusal::StillRuns,
         Rejected::Rebound { replica, operation } => JoinRefusal::Rebound { replica, operation },
-        // Nothing against the node: this one cannot vouch for it now.
-        _ => JoinRefusal::Retry,
-    }
+        // This node cannot vouch for it now.
+        _ => return Err(why),
+    })
 }
 
 // Whether the registry would let a new node in with `token`. It decides, but
@@ -1364,6 +1456,61 @@ mod tests {
             ..good
         };
         assert!(!admits(&used, &[2; 32], Roles::STORAGE), "used or revoked");
+    }
+
+    #[test]
+    fn a_seed_that_is_being_drained_knows_why_its_word_does_not_count() {
+        let mut view = RegistryView::clone(&three_of_five());
+        let not_ready = |node| Rejected::NotReady { node: NodeId(node) };
+        let refused = SeedFault::Refused;
+        assert_eq!(seed_fault(not_ready(4), Some(&view)), refused(not_ready(4)));
+        let nodes = Arc::make_mut(&mut view.nodes);
+        nodes.get_mut(&NodeId(4)).expect("node 4").state = NodeState::Draining;
+        let draining = SeedFault::Draining { node: NodeId(4) };
+        assert_eq!(seed_fault(not_ready(4), Some(&view)), draining);
+        // Neither another node nor another refusal has to do with it.
+        for why in [not_ready(3), Rejected::Invalid] {
+            assert_eq!(seed_fault(why.clone(), Some(&view)), refused(why));
+        }
+        assert_eq!(seed_fault(not_ready(4), None), refused(not_ready(4)));
+    }
+
+    #[test]
+    fn a_seed_says_each_reason_once_however_often_it_is_asked() {
+        // How many lines there are when `node` asks at second `at`.
+        let ask = |log: &mut FaultLog, node, why: SeedFault, at: u64, is_heard: bool| {
+            let said = RefCell::new(0);
+            let at = MonoTime::from_nanos(at * 1_000_000_000);
+            log.tell(Asker::Known(NodeId(node)), why, at, |_| {
+                *said.borrow_mut() += u32::from(is_heard);
+                is_heard
+            });
+            said.into_inner()
+        };
+        let mut log = FaultLog::default();
+        let draining = || SeedFault::Draining { node: NodeId(1) };
+        // What nobody took is not said yet.
+        assert_eq!(ask(&mut log, 7, draining(), 0, false), 0);
+        assert_eq!(ask(&mut log, 7, draining(), 1, true), 1);
+        // For longer than a reason stays quiet, and whoever asks.
+        for at in 2..2_000 {
+            assert_eq!(ask(&mut log, at, draining(), at, true), 0, "{at}");
+        }
+        // Another reason is news, and the same with another number is not.
+        let later = |registry_ms| SeedFault::Refused(Rejected::RetryAfter { registry_ms });
+        let invalid = SeedFault::Refused(Rejected::Invalid);
+        assert_eq!(ask(&mut log, 7, invalid, 2_000, true), 1);
+        assert_eq!(ask(&mut log, 7, later(5), 2_000, true), 1);
+        assert_eq!(ask(&mut log, 7, later(6), 2_001, true), 0);
+        // After a while without it, it is.
+        let quiet = QUIET.as_secs();
+        let last = 1_999 + quiet - 1;
+        assert_eq!(ask(&mut log, 7, draining(), last, true), 0);
+        assert_eq!(ask(&mut log, 7, draining(), last + quiet, true), 1);
+        // Also as soon as a node came in.
+        assert_eq!(ask(&mut log, 7, draining(), last + quiet, true), 0);
+        log.clear();
+        assert_eq!(ask(&mut log, 7, draining(), last + quiet, true), 1);
     }
 
     #[test]

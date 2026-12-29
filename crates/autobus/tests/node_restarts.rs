@@ -21,7 +21,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -43,6 +43,8 @@ impl Rng {
 
 struct Node {
     child: Child,
+    // What it has printed so far.
+    said: Arc<Mutex<Vec<String>>>,
 }
 
 impl Node {
@@ -56,6 +58,8 @@ impl Node {
             .expect("the node starts");
         let stderr = child.stderr.take().expect("piped");
         let (ready, listening) = mpsc::channel();
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let heard = Arc::clone(&said);
         // The pipe is drained for as long as the node lives, so the node
         // never blocks on a full one.
         thread::spawn(move || {
@@ -65,12 +69,27 @@ impl Node {
                 } else {
                     eprintln!("node: {line}");
                 }
+                heard.lock().expect("lines").push(line);
             }
         });
         listening
             .recv_timeout(Duration::from_secs(20))
             .expect("the node listens");
-        Self { child }
+        Self { child, said }
+    }
+
+    // The lines with `words` in them, once there are as many as `count`.
+    fn said(&self, words: &str, count: usize) -> Vec<String> {
+        let started = Instant::now();
+        loop {
+            let mut lines = self.said.lock().expect("lines").clone();
+            lines.retain(|line| line.contains(words));
+            if lines.len() >= count {
+                return lines;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "{words}");
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 
     fn stop_gracefully(mut self) {
@@ -795,18 +814,24 @@ fn join(dir: &Path, client: &Client) -> (PathBuf, String) {
     let token_file = dir.join("token");
     std::fs::write(&token_file, &token.stdout).expect("written");
     let data = dir.join("second");
+    let (joined, url) = ask_to_join(&data, client, &token_file);
+    assert!(joined.status.success(), "{joined:?}");
+    (data, url)
+}
+
+// What becomes of a node in `data` that asks to join, and its URL.
+fn ask_to_join(data: &Path, client: &Client, token: &Path) -> (Output, String) {
     let address = format!("127.0.0.1:{}", free_port());
     let url = format!("ws://{address}");
     let joined = Command::new(BIN)
         .args(["join", "--seed", &client.server, "--advertise", &url])
         .args(["--listen", &address, "--data"])
-        .arg(&data)
+        .arg(data)
         .arg("--token-file")
-        .arg(&token_file)
+        .arg(token)
         .output()
         .expect("join runs");
-    assert!(joined.status.success(), "{joined:?}");
-    (data, url)
+    (joined, url)
 }
 
 fn copy(from: &Path, to: &Path) -> PathBuf {
@@ -1293,6 +1318,78 @@ fn a_node_that_lost_its_registry_goes_on_as_the_same_node() {
     // One from before that has its registry finds that its ID is retired.
     let refusal = refused(&before_rebind);
     assert!(refusal.contains("member ID"), "{refusal}");
+    one.stop_gracefully();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "needs real files under the target directory and free ports"]
+fn a_node_that_is_being_drained_lets_nobody_in_and_says_why() {
+    const NOBODY: &str = "could not let it in";
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("node-drained-seed-{}", std::process::id()));
+    let (first, client) = cluster(&dir);
+    let one = Node::start(&first);
+    let (second, _) = join(&dir, &client);
+    let two = Node::start(&second);
+    client.look(2, &|node| node["up"] == true);
+    two.stop_gracefully();
+    client.look(2, &|node| node["up"] == false);
+    std::fs::remove_dir_all(second.join("registry")).expect("removed");
+    let admin = |args: &[&str]| {
+        let out = client.run(args);
+        assert!(out.status.success(), "{out:?}");
+        out.stdout
+    };
+    let token = dir.join("another-token");
+    let made = admin(&["token", "create", "--ttl", "10m", "--uses", "1"]);
+    std::fs::write(&token, made).expect("written");
+    let rebind = || {
+        let args = ["rebind-registry", "--seed", &client.server];
+        local(&args, &[("--data", &second)])
+    };
+
+    // However often a node asks, there is one line.
+    admin(&["node", "drain", "1", "--force"]);
+    for _ in 0..3 {
+        let out = rebind();
+        assert!(!out.status.success(), "{out:?}");
+    }
+    let said = one.said(NOBODY, 1);
+    assert_eq!(said.len(), 1, "{said:?}");
+    let has = |line: &str, words: &[&str]| words.iter().all(|words| line.contains(words));
+    let why = ["being drained", "`autobus node undrain 1`"];
+    assert!(
+        has(&said[0], &why) && has(&said[0], &["node 2 asked"]),
+        "{said:?}"
+    );
+
+    // What the line names is a way out, and the next drain is another one.
+    admin(&["node", "undrain", "1"]);
+    let out = rebind();
+    assert!(out.status.success(), "{out:?}");
+    admin(&["node", "drain", "1", "--force"]);
+    let third = dir.join("third");
+    let mut urls = Vec::new();
+    for _ in 0..3 {
+        let _ = std::fs::remove_dir_all(&third);
+        let (out, url) = ask_to_join(&third, &client, &token);
+        assert!(!out.status.success(), "{out:?}");
+        let told = String::from_utf8_lossy(&out.stderr);
+        assert!(told.contains("is being drained"), "{told}");
+        urls.push(url);
+    }
+    let said = one.said(NOBODY, 2);
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(
+        has(&said[1], &why) && has(&said[1], &[&urls[0]]),
+        "{said:?}"
+    );
+    admin(&["node", "undrain", "1"]);
+    let _ = std::fs::remove_dir_all(&third);
+    let (out, _) = ask_to_join(&third, &client, &token);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(one.said(NOBODY, 2).len(), 2);
     one.stop_gracefully();
     let _ = std::fs::remove_dir_all(&dir);
 }
