@@ -488,6 +488,8 @@ autobus node list             # wait until TO_LEAVE of node 3 is 0
 
 After each change of the voters, wait until `autobus info` shows no `voter_change` any more, or the next command is refused.
 
+As long as a node is being drained, no node can `join` or run `rebind-registry` with it as the `--seed`. Name another node there. If there is none, run `autobus node undrain 3`, let the node in, and drain node 3 again.
+
 A drained node still holds old records, and others may need them. You have two ways:
 
 - **Wait.** Leave it running until its records have expired, and then run `autobus node remove 3`. The refusal says how long that takes.
