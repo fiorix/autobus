@@ -159,13 +159,18 @@ jobs:
           - arch: x86_64
             target: x86_64-pc-windows-msvc
             runner: windows-2022
+          - arch: aarch64
+            target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install
+      - run: |
+          rustup toolchain install
+          rustup target add ${{ matrix.target }}
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -173,6 +178,7 @@ jobs:
             target
           key: cli-windows-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - run: cargo clippy -p autobus-core -p autobus-nats -p autobus --all-targets --locked -- -D warnings
+      - run: cargo check --release --tests -p autobus-core -p autobus-nats -p autobus --locked
       - run: cargo test -p autobus-core -p autobus-nats -p autobus --locked --no-fail-fast
       - run: ./scripts/package-windows.ps1 -Target ${{ matrix.target }}
       - name: The installer
