@@ -313,10 +313,20 @@ fn run_prepare(global: &GlobalOpts, args: PrepareArgs) -> u8 {
              been decided than what is in it"
         );
     }
+    let removed = view.nodes.iter();
+    let removed = removed.filter(|(_, node)| node.state == NodeState::Removed);
+    let removed: Vec<NodeId> = removed.map(|(node, _)| *node).collect();
+    if !removed.is_empty() {
+        eprintln!(
+            "autobus: nodes that were removed earlier count as destroyed too, since none of them \
+             gives a copy any more: {}",
+            join(&removed)
+        );
+    }
     for (shards, what) in [
         (
             &prepared.losing,
-            "lose records that only destroyed nodes had",
+            "lose records that only destroyed or removed nodes had",
         ),
         (
             &prepared.doubtful,

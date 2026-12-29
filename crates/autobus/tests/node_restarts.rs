@@ -973,6 +973,47 @@ fn local(args: &[&str], paths: &[(&str, &Path)]) -> Output {
     command.output().expect("the command runs")
 }
 
+// Whoever recovers the cluster named only what is lost now, and has to see what
+// else counts as lost.
+#[test]
+#[ignore = "needs real files under the target directory and free ports"]
+fn a_new_generation_names_the_nodes_that_were_removed_before() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("node-removed-{}", std::process::id()));
+    let (first, client) = cluster(&dir);
+    let node = Node::start(&first);
+    join(&dir, &client);
+    let made = |name: &str| {
+        let (snapshot, bundle) = (dir.join(format!("{name}.snapshot")), dir.join(name));
+        let from = ("--data", &*first);
+        let exported = local(&["snapshot-export"], &[from, ("--out", &snapshot)]);
+        assert!(exported.status.success(), "{exported:?}");
+        let made = local(
+            &["recover-cluster", "prepare", "--voters", "1", "--force"],
+            &[from, ("--snapshot", &snapshot), ("--out", &bundle)],
+        );
+        let said = String::from_utf8_lossy(&made.stderr).into_owned();
+        assert!(made.status.success(), "{said}");
+        said
+    };
+    node.stop_gracefully();
+    let before = made("before");
+    assert!(!before.contains("removed earlier"), "{before}");
+
+    let node = Node::start(&first);
+    client.look(1, &|node| node["up"] == true);
+    for step in ["block", "remove"] {
+        let done = client.run(&["node", step, "2", "--force"]);
+        assert!(done.status.success(), "{done:?}");
+    }
+    node.stop_gracefully();
+    let after = made("after");
+    let line = after.lines().find(|line| line.contains("removed earlier"));
+    let line = line.unwrap_or_else(|| panic!("no word of node 2: {after}"));
+    assert!(line.ends_with(": 2"), "{line}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 #[ignore = "needs real files under the target directory and free ports"]
 fn a_node_that_knows_more_than_a_new_generation_keeps_out_of_it() {

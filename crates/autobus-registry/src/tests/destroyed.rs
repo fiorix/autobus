@@ -186,6 +186,44 @@ fn copies_that_go_one_disaster_after_another_are_lost_with_the_last() {
     assert_eq!((after.version, after.losses), (1, lost));
 }
 
+/// It is on record as a holder until the epoch is trimmed, and nobody names it
+/// as destroyed when the others go.
+#[test]
+fn copies_of_a_node_that_was_removed_count_for_nothing_after_a_disaster() {
+    let mut rig = Rig::new(3, 1, 6);
+    let key = rig.current();
+    let nodes = members(&rig, key);
+    let removed = *nodes.iter().max().expect("three");
+    rig.drain(removed, true).expect("drains");
+    rig.reseat(&[], 0).expect("reseat");
+    let answers: Vec<_> = nodes.iter().map(|node| (*node, tail(true, 9, 9))).collect();
+    let command = rig.decided(key, &answers);
+    rig.run(command).expect("decided");
+    let has = [range(1, 9)];
+    let copies = nodes.iter().map(|node| (*node, &has[..]));
+    let command = rig.recovered(key, &Vec::from_iter(copies));
+    rig.run(command).expect("recovered");
+    let left = self::others(&rig, &nodes);
+    let votes: Vec<u32> = left.iter().map(|id| *id as u32).collect();
+    rig.compare_all();
+    rig.hand_votes(&votes);
+    rig.remove(removed, true).expect("removed");
+    let others: Vec<u64> = nodes.iter().copied().filter(|id| *id != removed).collect();
+    let before = decision(&rig, key);
+
+    let one = begun(&rig, &plan(&left, &others[..1]));
+    assert_eq!(decision(&one, key), before);
+    let mut both = begun(&rig, &plan(&left, &others));
+    let after = decision(&both, key);
+    assert_eq!((after.version, after.end), (1, before.end));
+    assert_eq!(after.losses, [LossRange::bounded(range(1, 9))]);
+    // It was named by nobody, and stays what it was.
+    let view = both.view();
+    assert_eq!(view.nodes[&NodeId(removed)].state, NodeState::Removed);
+    assert!(!view.cluster.destroyed.contains(&NodeId(removed)));
+    both.boot(left[0]);
+}
+
 /// One member was shut out before it could say how far it had the epoch, and
 /// the others made their copies without it. Once these are destroyed, only that
 /// one can still have the records.

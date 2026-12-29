@@ -2859,6 +2859,89 @@ fn a_copy_that_was_never_on_record_does_not_fill_the_gap_after_a_disaster() {
     }
 }
 
+impl Cluster {
+    // Two records of which three nodes are on record with a copy, and one of
+    // these was removed after that. Returns it, and the two others.
+    fn with_one_removed() -> (Self, u64, BTreeSet<u64>) {
+        let (mut cluster, members) = Self::mortal(8, Settings::default()).and_records(2);
+        let gone = members.into_iter().max().expect("three members");
+        let drain = cluster.drain_of(gone, true);
+        cluster.admin(1, drain).expect("drains");
+        cluster.recovered_epoch();
+        {
+            let registry = &mut cluster.log.borrow_mut().registry;
+            registry.set_voters_hold_all(NodeId(1), true);
+        }
+        cluster.seconds(20);
+        let remove = Command::Remove {
+            by: ADMIN,
+            node: NodeId(gone),
+            expect: cluster.view().nodes[&NodeId(gone)].changed,
+            force: true,
+        };
+        cluster.admin(1, remove).expect("removed");
+        cluster.seconds(5);
+        let mut others = listed(&cluster.recovered_epoch(), 2);
+        assert!(others.remove(&gone) && others.len() == 2, "{others:?}");
+        (cluster, gone, others)
+    }
+}
+
+// Nobody thinks of naming the one that went long before.
+#[test]
+fn a_node_that_was_removed_keeps_no_loss_from_being_told_after_a_disaster() {
+    let (mut cluster, gone, others) = Cluster::with_one_removed();
+    let mut left: Vec<u64> = cluster.nodes().collect();
+    left.retain(|node| *node != gone && !others.contains(node));
+    let (off, mut seen) = (BTreeSet::from([gone]), BTreeMap::new());
+    cluster.strike(&others, &left, &off, false, &mut seen);
+    cluster.mend(&mut seen);
+    for node in left {
+        let read = cluster.read(node, "orders");
+        assert_eq!(read[0], "gap>1:2", "at {node}: {read:?}");
+    }
+}
+
+#[test]
+fn a_loss_can_be_declared_once_the_node_that_was_removed_is_named_as_well() {
+    let (mut cluster, gone, others) = Cluster::with_one_removed();
+    for node in &others {
+        cluster.crash(*node);
+    }
+    cluster.seconds(20);
+    let asked = cluster.running_nodes()[0];
+    let epoch = cluster.shown(asked);
+    cluster.admin(asked, stopped(&epoch)).expect("noted");
+    let mut lose = |named: &[u64]| {
+        let command = Command::ForceEnd {
+            request_id: [named.len() as u8; 16],
+            by: ADMIN,
+            key: epoch.key,
+            expect: ExpectedState {
+                phase: epoch.phase,
+                version: epoch.decision.as_ref().map(|decision| decision.version),
+            },
+            range: OffsetRange::new(just(1).first(), just(2).last()),
+            reviewed: None,
+            gone: cluster.boots(named),
+            answers: Vec::new(),
+            accept_loss: true,
+            reason: "all three are gone".to_owned(),
+        };
+        cluster.admin(asked, command)
+    };
+    let mut named = Vec::from_iter(others);
+    let missing = vec![NodeId(gone)];
+    let refused = Err(Rejected::IncompleteEvidence { missing });
+    assert_eq!(lose(&named), refused);
+    named.push(gone);
+    let ended = lose(&named);
+    assert!(matches!(ended, Ok(Applied::ForceEnd { .. })), "{ended:?}");
+    cluster.seconds(5);
+    let read = cluster.read(asked, "orders");
+    assert_eq!(read[0], "gap>1:2", "{read:?}");
+}
+
 #[test]
 fn a_member_that_comes_back_with_a_damaged_record_tells_of_the_others() {
     let (mut cluster, [.., away]) = Cluster::with_records(3);

@@ -248,6 +248,13 @@ fn check_anew(
     assert_eq!(is.change, None);
     let destroyed: BTreeSet<_> = was.destroyed.union(&plan.destroyed).copied().collect();
     assert_eq!(is.destroyed, destroyed);
+    // One that was removed gives no copy either, whether anybody named it.
+    let nodes = before.nodes.iter();
+    let removed = nodes.filter(|(_, node)| node.state == NodeState::Removed);
+    let gone: BTreeSet<_> = destroyed
+        .into_iter()
+        .chain(removed.map(|(id, _)| *id))
+        .collect();
     // What of keys and nodes is out of date an admin has to see first.
     assert!(is.admins_only && after.tokens.is_empty());
     assert_eq!(before.keys, after.keys);
@@ -305,7 +312,7 @@ fn check_anew(
                 for at in (was.floor.get() + 1..=now.end.get()).filter_map(Offset::new) {
                     let mut holders = copies.iter().filter(|copy| copy.range.contains(at));
                     let had = holders.clone().next().is_some();
-                    let is_gone = had && holders.all(|copy| destroyed.contains(&copy.node));
+                    let is_gone = had && holders.all(|copy| gone.contains(&copy.node));
                     let was_lost = lost(&then.losses, at);
                     assert_eq!(
                         lost(&now.losses, at),
