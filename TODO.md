@@ -18,7 +18,7 @@ Full node binaries are built for Linux (`x86_64` and `aarch64`), and CLI-only bi
 - [x] `.github/workflows/checks.yml`: format, lints, all tests, the simulator, the restarts of real nodes, the static builds against musl for both processors, the installer, and all scripts with real nodes on both processors. The scripts run the very program that a release has.
 - [x] `ci.yml` runs that for `main`, for the branch `ci` and for pull requests, `release.yml` for a tag before it publishes anything.
 - [x] `schedules.yml`: random schedules with new seeds each week. Each night would be better, but a private repository pays for the minutes.
-- [x] `install.sh`, with a test of its own in `scripts/test-install.sh`.
+- [x] `install.sh` and `scripts/package.sh` for Linux (full node and CLI), macOS (`aarch64` CLI), and FreeBSD (`x86_64` and `aarch64` CLI), with `scripts/test-install.sh`, `cli-macos`, and `cli-freebsd` in `.github/workflows/checks.yml`.
 - [x] `install.ps1` and `scripts/package-windows.ps1` for the Windows CLI, with `scripts/test-install.ps1` and `cli-windows` (`x86_64` and `aarch64`) in `.github/workflows/checks.yml`.
 - [x] All of it green at GitHub, on 28 December 2026. `release.yml` and `schedules.yml` have not run yet.
 - [ ] Release `v0.2.0` with full Linux binaries (`x86_64`, `aarch64`) and CLI binaries for FreeBSD (`x86_64`, `aarch64`), macOS (`aarch64`), and Windows (`x86_64`, `aarch64`), with updated docs (`README.md`, `guide.md`, `TODO.md`). The version 1 of this text is the one of the files and messages.

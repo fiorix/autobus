@@ -149,8 +149,8 @@ jobs:
           retention-days: 7
 
   # CLI-only platforms (client and cluster admin; nodes run on Linux).
-  # Other non-Linux targets (macOS, FreeBSD) build and test the same crate set:
-  # autobus-core, autobus-nats and autobus.
+  # Each builds and tests the same crate set: autobus-core, autobus-nats
+  # and autobus.
   cli-windows:
     strategy:
       fail-fast: false
@@ -187,5 +187,79 @@ jobs:
         with:
           name: autobus-windows-${{ matrix.arch }}
           path: target/dist/*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  cli-macos:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cli-macos-aarch64-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: cargo clippy -p autobus-core -p autobus-nats -p autobus --all-targets --locked -- -D warnings
+      - run: cargo check --release --tests -p autobus-core -p autobus-nats -p autobus --locked
+      - run: cargo test -p autobus-core -p autobus-nats -p autobus --locked --no-fail-fast
+      - run: scripts/package.sh
+      - name: The installer
+        run: |
+          scripts/test-install.sh target/dist/autobus-macos-aarch64.tar.gz
+          INSTALL_SH=bash scripts/test-install.sh target/dist/autobus-macos-aarch64.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: autobus-macos-aarch64
+          path: target/dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  cli-freebsd:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    # vmactions/freebsd-vm recommends ubuntu-24.04 for both x86_64 and aarch64.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build, test and package in FreeBSD
+        uses: vmactions/freebsd-vm@6039daf7922cbb2e6f15e364505b13e777a06c45 # v1.6.2
+        with:
+          release: "15"
+          arch: ${{ matrix.arch }}
+          mem: 6144
+          envs: "CARGO_INCREMENTAL CARGO_TERM_COLOR CARGO_PROFILE_DEV_DEBUG"
+          cache-after-prepare: true
+          prepare: |
+            pkg install -y rust bash curl ca_root_nss python3
+          run: |
+            set -eu
+            rustc --version
+            cargo --version
+            cargo clippy -p autobus-core -p autobus-nats -p autobus --all-targets --locked -- -D warnings
+            cargo check --release --tests -p autobus-core -p autobus-nats -p autobus --locked
+            cargo test -p autobus-core -p autobus-nats -p autobus --locked --no-fail-fast
+            scripts/package.sh
+            scripts/test-install.sh "target/dist/autobus-freebsd-${{ matrix.arch }}.tar.gz"
+            INSTALL_SH=bash scripts/test-install.sh "target/dist/autobus-freebsd-${{ matrix.arch }}.tar.gz"
+            # Keep only the packaged archives so rsync copyback stays small.
+            mv target/dist /tmp/autobus-dist
+            rm -rf target
+            mkdir -p target
+            mv /tmp/autobus-dist target/dist
+            rm -rf "target/dist/autobus-freebsd-${{ matrix.arch }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: autobus-freebsd-${{ matrix.arch }}
+          path: target/dist/*.tar.gz
           if-no-files-found: error
           retention-days: 14
