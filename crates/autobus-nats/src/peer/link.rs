@@ -880,9 +880,13 @@ pub struct JoinLink {
     inner: Box<JoinLinkInner>,
 }
 
+type SeedSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type SeedSink = futures_util::stream::SplitSink<SeedSocket, Message>;
+type SeedStream = futures_util::stream::SplitStream<SeedSocket>;
+
 struct JoinLinkInner {
-    ws_tx: futures_util::stream::SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
-    ws_rx: futures_util::stream::SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+    ws_tx: SeedSink,
+    ws_rx: SeedStream,
     decoder: FrameDecoder,
     next_stream_id: u32,
 }
@@ -894,6 +898,17 @@ impl fmt::Debug for JoinLink {
 }
 
 impl JoinLink {
+    fn new(ws_tx: SeedSink, ws_rx: SeedStream) -> Self {
+        Self {
+            inner: Box::new(JoinLinkInner {
+                ws_tx,
+                ws_rx,
+                decoder: FrameDecoder::new(LinkClass::Bulk),
+                next_stream_id: 1,
+            }),
+        }
+    }
+
     /// Sends one [`PeerMessage`] over the admitted join connection, chunking
     /// up to `MAX_CHUNKED` across `<= FRAME_BYTES` binary WebSocket frames.
     pub async fn send(&mut self, message: PeerMessage, timeout: Duration) -> Result<(), JoinError> {
@@ -992,19 +1007,19 @@ pub enum JoinOutcome {
     Refused(JoinRefusal),
 }
 
-pub(crate) async fn run_dial_join(
-    seed_url: &str,
-    signer: &NodeSigner,
-    request: SeedRequest,
-    tls_config: Arc<rustls::ClientConfig>,
-    timeout: Duration,
-) -> Result<JoinOutcome, JoinError> {
+fn seed_endpoint(seed_url: &str) -> Result<String, JoinError> {
     let ws_url = peer_endpoint_url(seed_url).map_err(JoinError::Config)?;
     if ws_url.len() > MAX_DIALED_URL_BYTES {
         return Err(JoinError::Config("seed URL exceeds maximum length".into()));
     }
-    let deadline = Instant::now() + timeout;
+    Ok(ws_url)
+}
 
+async fn connect_seed(
+    ws_url: &str,
+    tls_config: Arc<rustls::ClientConfig>,
+    deadline: Instant,
+) -> Result<SeedSocket, JoinError> {
     let mut ws_cfg = WebSocketConfig::default();
     ws_cfg.max_message_size = Some(FRAME_BYTES);
     ws_cfg.max_frame_size = Some(FRAME_BYTES);
@@ -1013,19 +1028,137 @@ pub(crate) async fn run_dial_join(
     if rem.is_zero() {
         return Err(JoinError::Timeout);
     }
-    let (ws, _) = tokio::time::timeout(
-        rem,
-        connect_async_tls_with_config(
-            &ws_url,
-            Some(ws_cfg),
-            true,
-            Some(Connector::Rustls(tls_config)),
-        ),
-    )
-    .await
-    .map_err(|_| JoinError::Timeout)?
-    .map_err(|e| JoinError::Transport(e.to_string()))?;
+    let connector = Some(Connector::Rustls(tls_config));
+    let connect = connect_async_tls_with_config(ws_url, Some(ws_cfg), true, connector);
+    let connected = tokio::time::timeout(rem, connect).await;
+    let (ws, _) = connected
+        .map_err(|_| JoinError::Timeout)?
+        .map_err(|e| JoinError::Transport(e.to_string()))?;
+    Ok(ws)
+}
 
+/// The node on whose behalf [`dial_registry`](super::dial_registry) reads. No
+/// process of it runs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RegistryReader {
+    /// The cluster that it belongs to.
+    pub cluster: ClusterId,
+    /// The recovery generation that it ran in last.
+    pub generation: GenerationId,
+    /// The node.
+    pub node: NodeId,
+    /// The last slot of the registry that it has applied.
+    pub applied: Slot,
+}
+
+pub(crate) async fn run_dial_registry(
+    seed_url: &str,
+    signer: &NodeSigner,
+    reader: RegistryReader,
+    tls_config: Arc<rustls::ClientConfig>,
+    timeout: Duration,
+) -> Result<JoinLink, JoinError> {
+    let ws_url = seed_endpoint(seed_url)?;
+    let deadline = Instant::now() + timeout;
+    let transport = |e: HandshakeError| JoinError::Transport(e.to_string());
+    let protocol = |why: String| JoinError::Protocol(why);
+
+    // The answer on a link names the node and not its key. The registry that
+    // the reader has can be too old to know either.
+    let probed = run_probe(seed_url, None, Arc::clone(&tls_config), timeout).await;
+    let probed = probed.map_err(|error| match error {
+        ProbeError::Config(why) => JoinError::Config(why),
+        ProbeError::Timeout => JoinError::Timeout,
+        ProbeError::BadSignature => JoinError::BadSignature,
+        error => JoinError::Transport(error.to_string()),
+    })?;
+    let seed = probed.peer.ok_or_else(|| {
+        protocol("the seed takes part in no cluster yet, so it has no registry".into())
+    })?;
+
+    let ws = connect_seed(&ws_url, tls_config, deadline).await?;
+    let (mut ws_tx, mut ws_rx) = ws.split();
+    let nonce = random_nonce_32().map_err(transport)?;
+    let hello = ClientHello {
+        min_version: WIRE_VERSION_MIN,
+        max_version: WIRE_VERSION_MAX,
+        capabilities: LOCAL_CAPABILITIES,
+        cluster_id: reader.cluster,
+        recovery_generation: reader.generation,
+        node: reader.node,
+        boot_slot: None,
+        nonce,
+        dialed_url: ws_url.clone(),
+        class: LinkClass::Bulk,
+        registry_slot: reader.applied,
+    };
+    send_binary_frame(&mut ws_tx, ConnectHello::Link(hello).to_bytes(), deadline)
+        .await
+        .map_err(map_handshake_to_join_err)?;
+    let answer = recv_handshake_frame(&mut ws_rx, deadline)
+        .await
+        .map_err(map_handshake_to_join_err)?;
+    let answer = match ServerHandshakeMsg::from_slice(&answer) {
+        Ok(ServerHandshakeMsg::Hello(answer)) => *answer,
+        Ok(ServerHandshakeMsg::Reject(reason)) => return Err(JoinError::Rejected(reason)),
+        Err(error) => return Err(protocol(format!("invalid server hello: {error}"))),
+    };
+    if answer.node != seed.node || answer.recovery_generation != reader.generation {
+        return Err(protocol("the seed answered as another node".into()));
+    }
+    if !(WIRE_VERSION_MIN..=WIRE_VERSION_MAX).contains(&answer.version)
+        || answer.capabilities & !LOCAL_CAPABILITIES != 0
+    {
+        return Err(protocol("the seed chose what was not offered".into()));
+    }
+
+    let transcript = |role| {
+        build_link_transcript(&TranscriptInput {
+            cluster_id: reader.cluster,
+            recovery_generation: reader.generation,
+            version: answer.version,
+            capabilities: answer.capabilities,
+            dialer_node: reader.node,
+            acceptor_node: answer.node,
+            dialer_boot: None,
+            acceptor_boot: answer.boot_slot,
+            dialer_nonce: &nonce,
+            acceptor_nonce: &answer.nonce,
+            dialed_url: &ws_url,
+            class: LinkClass::Bulk,
+            dialer_slot: reader.applied,
+            acceptor_slot: answer.registry_slot,
+            role,
+        })
+    };
+    let theirs = transcript(HandshakeRole::Acceptor);
+    verify_node_signature(probed.key, &theirs, &answer.signature)
+        .map_err(|_| JoinError::BadSignature)?;
+    let signature = signer.sign(&transcript(HandshakeRole::Dialer));
+    let signature = signature.map_err(|e| JoinError::Transport(e.to_string()))?;
+    send_binary_frame(&mut ws_tx, ClientAuth { signature }.to_bytes(), deadline)
+        .await
+        .map_err(map_handshake_to_join_err)?;
+    let ack = recv_handshake_frame(&mut ws_rx, deadline)
+        .await
+        .map_err(map_handshake_to_join_err)?;
+    match ServerAuthAck::from_slice(&ack) {
+        Ok(ServerAuthAck::Ok) => Ok(JoinLink::new(ws_tx, ws_rx)),
+        Ok(ServerAuthAck::Reject(reason)) => Err(JoinError::Rejected(reason)),
+        Err(error) => Err(protocol(format!("invalid answer: {error}"))),
+    }
+}
+
+pub(crate) async fn run_dial_join(
+    seed_url: &str,
+    signer: &NodeSigner,
+    request: SeedRequest,
+    tls_config: Arc<rustls::ClientConfig>,
+    timeout: Duration,
+) -> Result<JoinOutcome, JoinError> {
+    let ws_url = seed_endpoint(seed_url)?;
+    let deadline = Instant::now() + timeout;
+    let ws = connect_seed(&ws_url, tls_config, deadline).await?;
     let (mut ws_tx, mut ws_rx) = ws.split();
     let joiner_nonce = random_nonce_32().map_err(|e| JoinError::Transport(e.to_string()))?;
     let joiner_key = signer.node_key();
@@ -1126,14 +1259,7 @@ pub(crate) async fn run_dial_join(
             replica,
             genesis,
             through,
-            link: JoinLink {
-                inner: Box::new(JoinLinkInner {
-                    ws_tx,
-                    ws_rx,
-                    decoder: FrameDecoder::new(LinkClass::Bulk),
-                    next_stream_id: 1,
-                }),
-            },
+            link: JoinLink::new(ws_tx, ws_rx),
         }),
         JoinAnswer::Refused(refusal) => {
             let _ =

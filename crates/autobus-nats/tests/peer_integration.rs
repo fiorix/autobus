@@ -39,8 +39,8 @@ use autobus_nats::{
     Client, ClientConfig, ClientError, DisconnectReason, EdgeLimits, HandshakeError,
     HandshakeReject, IngressHandle, JoinError, JoinOutcome, NKeySeed, NodeSigner, PeerAcceptor,
     PeerCatchUp, PeerConfig, PeerEvent, PeerHandle, PeerLimits, PeerReceivers, PeerSendError,
-    ProbeError, ProbeResult, Server, ServerConfig, TokenCreateRequest, dial_join,
-    peer_endpoint_url, peer_transport, probe_peer, token_hash,
+    ProbeError, ProbeResult, RegistryReader, Server, ServerConfig, TokenCreateRequest, dial_join,
+    dial_registry, peer_endpoint_url, peer_transport, probe_peer, token_hash,
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -4466,6 +4466,160 @@ async fn rebind_seed_link_with_earlier_boot_and_existing_links_reads_snapshot() 
 
     link2.close().await;
     seed.stop().await;
+}
+
+#[tokio::test]
+async fn a_node_that_does_not_run_reads_a_registry_over_an_ordinary_link() {
+    let mut listeners = Vec::new();
+    for _ in 0..3 {
+        listeners.push(TcpListener::bind("127.0.0.1:0").await.expect("bind"));
+    }
+    let addrs: Vec<SocketAddr> = listeners
+        .iter()
+        .map(|listener| listener.local_addr().expect("address"))
+        .collect();
+    let proxy = TlsProxy::start(addrs[0]);
+    let seed_url = format!("wss://127.0.0.1:{}", proxy.addr.port());
+    let signers: Vec<NodeSigner> = (0..5).map(|_| NodeSigner::generate()).collect();
+    let states = [
+        NodeState::Active,
+        NodeState::Active,
+        NodeState::Draining,
+        NodeState::Blocked,
+        NodeState::Removed,
+    ];
+    let nodes = (1..)
+        .zip(&signers)
+        .zip(states)
+        .map(|((id, signer), state)| {
+            let url = match addrs.get(id as usize - 1) {
+                Some(addr) => format!("ws://{addr}"),
+                None => "ws://127.0.0.1:1".to_owned(),
+            };
+            let view = node_view(id, signer.node_key(), url, state, Some(Slot(id)));
+            (NodeId(id), view)
+        });
+    let mut nodes: BTreeMap<_, _> = nodes.collect();
+    let last_start = Incarnation {
+        generation: GEN,
+        node: NodeId(3),
+        boot_slot: Slot(3),
+    };
+    let drained = nodes.get_mut(&NodeId(3)).expect("node 3");
+    drained.banned.push(last_start);
+    let view = build_view(CLUSTER, GEN, Slot(15), nodes);
+    let running = |id: u64| {
+        let boot = Some(Slot(id));
+        let node = NodeId(id);
+        let signer = signers[id as usize - 1].clone();
+        PeerConfig::new(signer, Arc::clone(&view), PeerId { node, boot })
+    };
+    let mut listeners = listeners.into_iter();
+    let mut start = |cfg| {
+        spawn_peer_node(
+            listeners.next().expect("one each"),
+            StubBackend::new(CLUSTER, GEN),
+            EdgeLimits::default(),
+            cfg,
+        )
+    };
+    let mut seed = start(running(1)).await;
+    let other = start(running(2)).await;
+    let from_other = wait_for_up(&mut seed.rx.bulk, NodeId(2), false).await;
+
+    let reader = |id: u64| RegistryReader {
+        cluster: CLUSTER,
+        generation: GEN,
+        node: NodeId(id),
+        applied: Slot(500),
+    };
+    let dial = async |id: u64, reader| {
+        let signer = &signers[id as usize - 1];
+        let ca = Some(TEST_CA_PEM);
+        dial_registry(&seed_url, signer, reader, ca, Duration::from_secs(5)).await
+    };
+    // One that is drained and whose last start is banned reads as well, and so
+    // does one that runs somewhere. That one keeps its link.
+    for id in [3, 2] {
+        let mut link = dial(id, reader(id)).await.expect("it gets a link");
+        let origin = loop {
+            let origin = wait_for_up(&mut seed.rx.bulk, NodeId(id), false).await;
+            if origin.peer.boot.is_none() {
+                break origin;
+            }
+        };
+        let ask = PeerMessage::Registry(RegistryMessage::SnapshotRead {
+            read: 1,
+            through: None,
+            at_least: Slot(0),
+            offset: 0,
+            max_bytes: 1 << 20,
+        });
+        let wait = Duration::from_secs(5);
+        link.send(ask.clone(), wait).await.expect("asked");
+        assert_eq!(wait_for_message(&mut seed.rx.bulk).await, (origin, ask));
+        let part = PeerMessage::Registry(RegistryMessage::SnapshotPart {
+            read: 1,
+            through: Slot(15),
+            total: 300_000,
+            sha256: [7; 32],
+            offset: 0,
+            bytes: Bytes::from(vec![0x5a; 300_000]),
+        });
+        seed.peers.reply(origin, part.clone()).expect("answered");
+        assert_eq!(link.recv(wait).await, Ok(part));
+        link.close().await;
+    }
+    let to_other = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 9 });
+    let sent = seed.peers.reply(from_other, to_other);
+    sent.expect("the link of the process that runs stands");
+
+    // Everybody else hears why there is none.
+    let refused = async |id, reader| match dial(id, reader).await {
+        Err(JoinError::Rejected(why)) => why,
+        other => panic!("{other:?}"),
+    };
+    let why = refused(4, reader(4)).await;
+    assert_eq!(why, HandshakeReject::NodeBlocked);
+    let why = refused(5, reader(5)).await;
+    assert!(matches!(why, HandshakeReject::NodeRemoved { .. }), "{why}");
+    let why = refused(3, reader(77)).await;
+    assert_eq!(why, HandshakeReject::UnknownNode);
+    // The key is that of another node.
+    let why = refused(3, reader(2)).await;
+    assert_eq!(why, HandshakeReject::BadSignature);
+    let cluster = ClusterId([0xee; 16]);
+    let why = refused(
+        3,
+        RegistryReader {
+            cluster,
+            ..reader(3)
+        },
+    )
+    .await;
+    assert_eq!(why, HandshakeReject::ClusterMismatch);
+    let generation = GenerationId([0xee; 16]);
+    let earlier = RegistryReader {
+        generation,
+        ..reader(3)
+    };
+    let why = refused(3, earlier).await;
+    let is_other = matches!(why, HandshakeReject::GenerationMismatch { .. });
+    assert!(is_other, "{why}");
+
+    let untrusted = dial_registry(
+        &seed_url,
+        &signers[2],
+        reader(3),
+        None,
+        Duration::from_secs(5),
+    );
+    let untrusted = untrusted.await.expect_err("nobody knows its CA");
+    assert!(matches!(untrusted, JoinError::Transport(_)), "{untrusted}");
+
+    seed.stop().await;
+    other.stop().await;
+    drop(proxy);
 }
 
 #[tokio::test]

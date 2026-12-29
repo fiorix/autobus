@@ -79,8 +79,8 @@ pub use peer::{
     CatchUpFuture, DisconnectReason, HandshakeError, HandshakeReject, JoinError, JoinLink,
     JoinOutcome, MAX_DIALED_URL_BYTES, MAX_HANDSHAKE_FRAME_BYTES, NodeSigner, PeerAcceptor,
     PeerCatchUp, PeerConfig, PeerEvent, PeerHandle, PeerLimits, PeerReceivers, PeerSendError,
-    PeerTransportRunner, ProbeError, ProbeResult, dial_join, peer_endpoint_url, peer_transport,
-    probe_peer, verify_node_signature,
+    PeerTransportRunner, ProbeError, ProbeResult, RegistryReader, dial_join, dial_registry,
+    peer_endpoint_url, peer_transport, probe_peer, verify_node_signature,
 };
 pub use proto::{
     ClientOp, ClientParser, ConnectInfo, EdgeLimits, ProtoError, ServerOp, ServerParser,
