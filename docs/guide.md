@@ -153,6 +153,8 @@ nginx also needs enough `worker_connections`: two for each client, and about ten
 
 If the certificates come from a CA of your own, give every node and every client its file with `--ca` or `AUTOBUS_CA`.
 
+To reach a cluster over WireGuard without a system tunnel interface, give the client CLI a `wg-quick` file (`0600`) with `--wireguard` or `AUTOBUS_WIREGUARD`. Outgoing connections dial through the in-process tunnel and fail closed outside `AllowedIPs`.
+
 Without a proxy, nodes can use `ws://` addresses and listen on the network themselves with `--listen`. Nothing is encrypted then, so do that only in a network that you trust.
 
 ### 3. On every machine: a service

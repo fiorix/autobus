@@ -729,6 +729,7 @@ The `autobus` binary runs the daemon and provides bootstrap, join, publish, read
   - `--server URL[,URL...]` or `AUTOBUS_SERVER` supplies WebSocket endpoints. Discover others through `INFO.connect_urls` and fail over automatically.
   - `--key FILE` or `AUTOBUS_KEY` names the NKey seed file (0600).
   - `--ca FILE` or `AUTOBUS_CA` selects a custom CA bundle for outgoing `wss://` connections.
+  - `--wireguard FILE` or `AUTOBUS_WIREGUARD` dials outgoing client connections through an in-process WireGuard tunnel configured from a `wg-quick` file (`0600`), failing closed outside `AllowedIPs`.
   - `--timeout DUR` or `AUTOBUS_TIMEOUT` sets the request timeout, default 10 seconds. `queue list` and `shard force-end` for a range have 60. `node block` and `node remove` can have to wait for other nodes to compare their stores, by default 15 seconds in all. `--timeout` sets that too.
   - `--json` emits machine-readable JSON or streaming JSONL on `stdout`.
   - `-v` or `--verbose` writes connection, routing, retry and timing diagnostics to `stderr`.

@@ -1,6 +1,6 @@
 # Builds the Windows CLI binary as it is released, for the architecture of this
 # machine (or -Target), and packs it: target/dist/autobus-windows-<arch>.zip
-# holds autobus.exe and LICENSE. Debug symbols (.pdb), when produced, go into
+# holds autobus.exe, LICENSE and NOTICE. Debug symbols (.pdb), when produced, go into
 # an archive of their own beside it.
 param(
     [string]$Target
@@ -48,12 +48,13 @@ try {
 
     Copy-Item -Path $Bin -Destination (Join-Path $Work 'autobus.exe')
     Copy-Item -Path (Join-Path $Root 'LICENSE') -Destination (Join-Path $Work 'LICENSE')
+    Copy-Item -Path (Join-Path $Root 'NOTICE') -Destination (Join-Path $Work 'NOTICE')
 
     $Zip = Join-Path $Dist "$Name.zip"
     if (Test-Path $Zip) {
         Remove-Item -Force $Zip
     }
-    Compress-Archive -Path (Join-Path $Work 'autobus.exe'), (Join-Path $Work 'LICENSE') -DestinationPath $Zip
+    Compress-Archive -Path (Join-Path $Work 'autobus.exe'), (Join-Path $Work 'LICENSE'), (Join-Path $Work 'NOTICE') -DestinationPath $Zip
 
     $DebugZip = Join-Path $Dist "$Name-debug.zip"
     if (Test-Path $DebugZip) {

@@ -16050,3 +16050,85 @@ async fn non_linux_cli_hides_and_refuses_node_commands() {
         );
     }
 }
+
+#[tokio::test]
+async fn wireguard_flag_and_env_reject_missing_and_invalid_files_with_exit_2() {
+    let dir = tempdir().expect("tempdir");
+    let seed = NKeySeed::generate_user();
+    let key_path = write_seed_file(dir.path(), "wg-client.nk", &seed);
+    let key_str = key_path.to_str().expect("utf8");
+    let missing_wg = dir.path().join("missing-wg.conf");
+    let missing_wg_str = missing_wg.to_str().expect("utf8");
+
+    // 1. --wireguard with a missing file fails with exit code 2.
+    let out_flag = run_cli(
+        &[
+            "--server",
+            "ws://10.7.0.2:7422",
+            "--key",
+            key_str,
+            "--wireguard",
+            missing_wg_str,
+            "info",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        out_flag.status.code(),
+        Some(2),
+        "stderr={}",
+        String::from_utf8_lossy(&out_flag.stderr)
+    );
+    let flag_stderr = String::from_utf8_lossy(&out_flag.stderr);
+    assert!(
+        flag_stderr.contains("--wireguard"),
+        "expected --wireguard in stderr, got: {flag_stderr}"
+    );
+
+    // 2. AUTOBUS_WIREGUARD with an invalid wg-quick file fails with exit code 2
+    //    and never leaks file values.
+    let invalid_wg = dir.path().join("invalid-wg.conf");
+    fs::write(
+        &invalid_wg,
+        "[Interface]\nUnknownKey = super-secret-value\n",
+    )
+    .expect("write");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&invalid_wg, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+    }
+
+    let key_owned = key_str.to_owned();
+    let invalid_wg_owned = invalid_wg.to_str().expect("utf8").to_owned();
+    let out_env = tokio::task::spawn_blocking(move || {
+        Command::new(BIN)
+            .args(["info"])
+            .env("AUTOBUS_SERVER", "ws://10.7.0.2:7422")
+            .env("AUTOBUS_KEY", &key_owned)
+            .env("AUTOBUS_WIREGUARD", &invalid_wg_owned)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run autobus with AUTOBUS_WIREGUARD")
+    })
+    .await
+    .expect("join");
+    assert_eq!(
+        out_env.status.code(),
+        Some(2),
+        "stderr={}",
+        String::from_utf8_lossy(&out_env.stderr)
+    );
+    let env_stderr = String::from_utf8_lossy(&out_env.stderr);
+    assert!(
+        env_stderr.contains("--wireguard"),
+        "expected --wireguard in stderr, got: {env_stderr}"
+    );
+    assert!(
+        !env_stderr.contains("super-secret-value"),
+        "stderr must never leak config values: {env_stderr}"
+    );
+}

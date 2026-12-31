@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds the program as it is released, for this operating system and
 # processor (or an explicit Rust target triple argument), and packs it:
-# target/dist/autobus-<os>-<processor>.tar.gz has the program and the license.
+# target/dist/autobus-<os>-<processor>.tar.gz has the program, LICENSE and NOTICE.
 # What a debugger needs goes into an archive of its own beside it when the
 # platform tools are available.
 #
@@ -121,7 +121,7 @@ fi
 rm -rf "$WORK"
 rm -f "$DIST/$NAME.tar.gz" "$DIST/$NAME-debug.tar.gz"
 mkdir -p "$WORK"
-cp "target/$TARGET/release/autobus" LICENSE "$WORK"
+cp "target/$TARGET/release/autobus" LICENSE NOTICE "$WORK"
 
 case "$OS" in
     linux)
@@ -137,7 +137,7 @@ case "$OS" in
                 exit 1
             fi
             pack_tar "$DIST/$NAME-debug.tar.gz" autobus.debug
-            pack_tar "$DIST/$NAME.tar.gz" autobus LICENSE
+            pack_tar "$DIST/$NAME.tar.gz" autobus LICENSE NOTICE
         )
         ;;
     macos)
@@ -150,7 +150,7 @@ case "$OS" in
             strip -x autobus
             # Apple Silicon requires a valid signature after stripping.
             codesign -f -s - autobus
-            pack_tar "$DIST/$NAME.tar.gz" autobus LICENSE
+            pack_tar "$DIST/$NAME.tar.gz" autobus LICENSE NOTICE
         )
         ;;
     freebsd)
@@ -172,7 +172,7 @@ case "$OS" in
             elif command -v "$STRIP" > /dev/null 2>&1; then
                 "$STRIP" autobus
             fi
-            pack_tar "$DIST/$NAME.tar.gz" autobus LICENSE
+            pack_tar "$DIST/$NAME.tar.gz" autobus LICENSE NOTICE
         )
         ;;
 esac

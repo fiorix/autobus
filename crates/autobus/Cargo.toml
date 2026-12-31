@@ -13,18 +13,21 @@ autobus-core = { path = "../autobus-core" }
 autobus-nats = { path = "../autobus-nats" }
 base64 = "0.22"
 bytes = "1.12"
+chan-wireguard = { git = "https://github.com/hexcroft/chan.git", rev = "f38d5f1b6f9f4b9d034638d7f1db79a7d492e9b0" }
 clap = { version = "4", features = ["derive", "env"] }
 getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 autobus-node = { path = "../autobus-node" }
 
 [dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
 [lints]
 workspace = true

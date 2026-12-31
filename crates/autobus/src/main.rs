@@ -10,16 +10,19 @@ mod cmd_pub;
 mod cmd_read;
 mod cursor_file;
 mod duration;
+mod wireguard;
 
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
-use autobus_nats::{ClientConfig, NKeySeed};
+use autobus_nats::{ClientConfig, NKeySeed, StreamDialer};
 use clap::{Args, Parser, Subcommand};
 
 use crate::duration::parse_duration;
+use crate::wireguard::WireguardDialer;
 
 /// Exit code: success.
 pub const EXIT_OK: u8 = 0;
@@ -82,6 +85,10 @@ pub struct GlobalOpts {
     /// Custom PEM CA bundle for outgoing `wss://` connections.
     #[arg(long, global = true, env = "AUTOBUS_CA", value_name = "FILE")]
     pub ca: Option<PathBuf>,
+
+    /// Path to a WireGuard wg-quick configuration file (`0600`) for in-process tunneling.
+    #[arg(long, global = true, env = "AUTOBUS_WIREGUARD", value_name = "FILE")]
+    pub wireguard: Option<PathBuf>,
 
     /// Per-request timeout (e.g. `10s`; defaults to 10s, 15s for `node block`/`node remove` compare wait, or 60s for `queue list` and range `shard force-end`).
     #[arg(long, global = true, env = "AUTOBUS_TIMEOUT", value_name = "DUR")]
@@ -213,13 +220,20 @@ pub fn build_client_config(global: &GlobalOpts) -> Result<ClientConfig, (u8, Str
 
     let request_timeout = resolve_timeout(global, DEFAULT_REQUEST_TIMEOUT)?;
 
+    let dialer: Option<Arc<dyn StreamDialer>> = match &global.wireguard {
+        Some(path) => Some(Arc::new(
+            WireguardDialer::from_file(path).map_err(|e| (EXIT_INVALID_ARG, e))?,
+        )),
+        None => None,
+    };
+
     Ok(ClientConfig {
         servers,
         seed,
         ca_pem,
         request_timeout,
         verbose: global.verbose,
-        dialer: None,
+        dialer,
     })
 }
 
@@ -311,5 +325,79 @@ fn main() -> ExitCode {
     #[cfg(not(windows))]
     {
         run_cli(cli)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_global_wireguard_flag_before_and_after_subcommand() {
+        let cli_before =
+            Cli::try_parse_from(["autobus", "--wireguard", "/etc/autobus/wg0.conf", "info"])
+                .expect("parse --wireguard before subcommand");
+        assert_eq!(
+            cli_before.global.wireguard,
+            Some(PathBuf::from("/etc/autobus/wg0.conf"))
+        );
+
+        let cli_after = Cli::try_parse_from([
+            "autobus",
+            "pub",
+            "orders",
+            "hello",
+            "--wireguard",
+            "/etc/autobus/wg1.conf",
+        ])
+        .expect("parse --wireguard after subcommand");
+        assert_eq!(
+            cli_after.global.wireguard,
+            Some(PathBuf::from("/etc/autobus/wg1.conf"))
+        );
+    }
+
+    #[test]
+    fn build_client_config_rejects_missing_and_invalid_wireguard_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let seed = NKeySeed::generate_user();
+        let key_path = dir.path().join("client.nk");
+        fs::write(&key_path, format!("{}\n", seed.seed_string())).expect("write seed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+        }
+
+        let missing_opts = GlobalOpts {
+            server: vec!["ws://10.7.0.2:7422".into()],
+            key: Some(key_path.clone()),
+            ca: None,
+            wireguard: Some(dir.path().join("does-not-exist.conf")),
+            timeout: None,
+            json: false,
+            verbose: false,
+        };
+        let err = build_client_config(&missing_opts).expect_err("missing wg file must fail");
+        assert_eq!(err.0, EXIT_INVALID_ARG);
+
+        let invalid_wg = dir.path().join("bad-wg.conf");
+        fs::write(&invalid_wg, "[Interface]\nBogusKey = secret-token\n").expect("write bad wg");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&invalid_wg, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+        }
+        let invalid_opts = GlobalOpts {
+            wireguard: Some(invalid_wg),
+            ..missing_opts
+        };
+        let err = build_client_config(&invalid_opts).expect_err("invalid wg file must fail");
+        assert_eq!(err.0, EXIT_INVALID_ARG);
+        assert!(
+            !err.1.contains("secret-token"),
+            "error must not leak config values: {}",
+            err.1
+        );
     }
 }
