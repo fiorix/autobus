@@ -482,6 +482,7 @@ async fn client_connection_cap_does_not_starve_peer_endpoint() {
         ca_pem: None,
         request_timeout: Duration::from_secs(2),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("client 1 connects");
@@ -493,6 +494,7 @@ async fn client_connection_cap_does_not_starve_peer_endpoint() {
         ca_pem: None,
         request_timeout: Duration::from_secs(1),
         verbose: false,
+        dialer: None,
     })
     .await;
     assert!(client2.is_err(), "2nd client must hit client limit");
@@ -1992,6 +1994,7 @@ async fn token_create_api_proposes_hashed_command_and_enforces_admin_permission(
         ca_pem: None,
         request_timeout: Duration::from_secs(2),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("user connect");
@@ -2017,6 +2020,7 @@ async fn token_create_api_proposes_hashed_command_and_enforces_admin_permission(
         ca_pem: None,
         request_timeout: Duration::from_secs(2),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("admin connect");

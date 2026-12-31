@@ -58,8 +58,8 @@ pub use batch::{
     BatchVerifier, BatchVerifyError, VerifiedBatch, VerifiedGap, VerifiedItem, VerifiedRecord,
 };
 pub use client::{
-    Client, ClientConfig, ClientError, ClientPublish, DEFAULT_FORCE_END_RANGE_TIMEOUT,
-    DEFAULT_QUEUE_LIST_TIMEOUT,
+    AsyncStream, Client, ClientConfig, ClientError, ClientPublish, DEFAULT_FORCE_END_RANGE_TIMEOUT,
+    DEFAULT_QUEUE_LIST_TIMEOUT, DialFuture, StreamDialer,
 };
 pub use envelope::{
     ErrorBody, ErrorEnvelope, OldNodeInfo, PublishInfoResponse, PublishReply, ReadRequestPayload,

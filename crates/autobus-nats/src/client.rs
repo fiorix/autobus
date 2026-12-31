@@ -7,7 +7,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::future::Future;
 use std::io::Cursor as IoCursor;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,6 +20,7 @@ use autobus_core::queue::QueueName;
 use bytes::{Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use rustls::RootCertStore;
+use tokio::io::{AsyncRead, AsyncWrite};
 #[cfg(test)]
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
@@ -25,8 +28,11 @@ use tokio::time::Instant;
 #[cfg(test)]
 use tokio_tungstenite::MaybeTlsStream;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::{Connector, connect_async_tls_with_config};
+use tokio_tungstenite::{
+    Connector, WebSocketStream, client_async_tls_with_config, connect_async_tls_with_config,
+};
 
 use crate::admin::{
     ClusterAdmitClientsRequest, ClusterAdmitClientsResponse, ClusterCancelVotersRequest,
@@ -60,6 +66,26 @@ const MAX_KNOWN_SERVERS: usize = 64;
 const CLIENT_MAX_WS_BYTES: usize = 64 * 1024 * 1024;
 const CLIENT_WRITE_COALESCE_BYTES: usize = 64 * 1024;
 
+/// Bidirectional async byte stream returned by a custom [`StreamDialer`].
+pub trait AsyncStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+
+impl<T> AsyncStream for T where T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+
+/// Boxed future returned by [`StreamDialer::connect`].
+pub type DialFuture<'a> =
+    Pin<Box<dyn Future<Output = std::io::Result<Box<dyn AsyncStream>>> + Send + 'a>>;
+
+/// Custom transport dialer for [`Client`].
+///
+/// When configured on [`ClientConfig::dialer`], [`Client`] opens its
+/// underlying transport stream through this dialer instead of direct host
+/// TCP, then runs the WebSocket (and, for `wss://`, rustls TLS) handshake
+/// over that stream.
+pub trait StreamDialer: Send + Sync + fmt::Debug {
+    /// Opens an async stream to `host:port`.
+    fn connect<'a>(&'a self, host: &'a str, port: u16) -> DialFuture<'a>;
+}
+
 /// Configuration for [`Client`].
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
@@ -73,6 +99,16 @@ pub struct ClientConfig {
     pub request_timeout: Duration,
     /// Emit connection and failover diagnostics via `eprintln!` when true.
     pub verbose: bool,
+    /// Optional custom stream dialer (for example an in-process WireGuard tunnel).
+    pub dialer: Option<Arc<dyn StreamDialer>>,
+}
+
+impl ClientConfig {
+    /// Configures a custom [`StreamDialer`] for outgoing connections.
+    pub fn with_dialer(mut self, dialer: Arc<dyn StreamDialer>) -> Self {
+        self.dialer = Some(dialer);
+        self
+    }
 }
 
 /// Parameters for one client publish.
@@ -1171,44 +1207,81 @@ fn step_timeout(default: Duration, deadline: Option<Instant>) -> Result<Duration
     Ok(default.min(rem))
 }
 
-async fn dial_and_auth(
-    url: &str,
-    config: &ClientConfig,
-    tls_config: Arc<rustls::ClientConfig>,
-    known_servers: Arc<Mutex<Vec<String>>>,
-    deadline: Option<Instant>,
-) -> Result<ActiveConnection, ClientError> {
-    let scheme = if url.starts_with("wss://") {
-        "wss"
+fn parse_ws_host_port(url: &str) -> Result<(&'static str, String, u16), ClientError> {
+    let (scheme, default_port) = if url.starts_with("wss://") {
+        ("wss", 443)
     } else if url.starts_with("ws://") {
-        "ws"
+        ("ws", 80)
     } else {
         return Err(ClientError::Config(format!(
             "server URL must start with ws:// or wss://: {url}"
         )));
     };
 
-    let mut ws_cfg = WebSocketConfig::default();
-    ws_cfg.max_message_size = Some(CLIENT_MAX_WS_BYTES);
-    ws_cfg.max_frame_size = Some(CLIENT_MAX_WS_BYTES);
+    let uri: Uri = url
+        .parse()
+        .map_err(|e| ClientError::Config(format!("invalid server URL {url}: {e}")))?;
 
-    let dial_budget = step_timeout(config.request_timeout, deadline)?;
-    let (ws, _) = tokio::time::timeout(
-        dial_budget,
-        connect_async_tls_with_config(
-            url,
-            Some(ws_cfg),
-            // Disable Nagle's algorithm (TCP_NODELAY) so small back-to-back
-            // frames (such as UNSUB followed by the next SUB+PUB, or pipelined
-            // publishes) do not stall waiting for delayed ACKs (up to 40 ms on
-            // Linux).
-            true,
-            Some(Connector::Rustls(tls_config)),
-        ),
-    )
-    .await
-    .map_err(|_| ClientError::Timeout)?
-    .map_err(|e| match e {
+    let authority = uri
+        .authority()
+        .ok_or_else(|| ClientError::Config(format!("server URL missing host: {url}")))?;
+    let raw_host = authority.host();
+    if raw_host.is_empty() {
+        return Err(ClientError::Config(format!(
+            "server URL missing host: {url}"
+        )));
+    }
+
+    // Inspect the host+optional-port slice after any userinfo (`@`) so
+    // malformed or out-of-range ports (which `http::Uri::port_u16` collapses
+    // to `None`) are rejected instead of falling back to the default port.
+    let host_port = authority
+        .as_str()
+        .rsplit_once('@')
+        .map_or(authority.as_str(), |(_, rest)| rest);
+    let after_host = host_port
+        .strip_prefix(raw_host)
+        .ok_or_else(|| ClientError::Config(format!("invalid server URL authority: {url}")))?;
+
+    let port = if after_host.is_empty() {
+        default_port
+    } else if let Some(port_str) = after_host.strip_prefix(':') {
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ClientError::Config(format!(
+                "invalid port in server URL: {url}"
+            )));
+        }
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| ClientError::Config(format!("invalid port in server URL: {url}")))?;
+        if port == 0 {
+            return Err(ClientError::Config(format!(
+                "invalid port 0 in server URL: {url}"
+            )));
+        }
+        port
+    } else {
+        return Err(ClientError::Config(format!(
+            "invalid server URL authority: {url}"
+        )));
+    };
+
+    let host = if let Some(ipv6) = raw_host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        ipv6
+    } else {
+        raw_host
+    };
+    if host.is_empty() || host.contains(['[', ']']) {
+        return Err(ClientError::Config(format!(
+            "server URL missing host: {url}"
+        )));
+    }
+
+    Ok((scheme, host.to_owned(), port))
+}
+
+fn map_ws_error(e: tokio_tungstenite::tungstenite::Error) -> ClientError {
+    match e {
         tokio_tungstenite::tungstenite::Error::Http(resp)
             if resp.status()
                 == tokio_tungstenite::tungstenite::http::StatusCode::SERVICE_UNAVAILABLE =>
@@ -1228,11 +1301,99 @@ async fn dial_and_auth(
             ClientError::Protocol(format!("HTTP error: {}", resp.status()))
         }
         other => ClientError::Disconnected(other.to_string()),
-    })?;
+    }
+}
 
-    #[cfg(test)]
-    let tcp_nodelay = stream_nodelay(ws.get_ref()).unwrap_or(false);
+async fn dial_and_auth(
+    url: &str,
+    config: &ClientConfig,
+    tls_config: Arc<rustls::ClientConfig>,
+    known_servers: Arc<Mutex<Vec<String>>>,
+    deadline: Option<Instant>,
+) -> Result<ActiveConnection, ClientError> {
+    let (scheme, host, port) = parse_ws_host_port(url)?;
 
+    let mut ws_cfg = WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(CLIENT_MAX_WS_BYTES);
+    ws_cfg.max_frame_size = Some(CLIENT_MAX_WS_BYTES);
+
+    if let Some(ref dialer) = config.dialer {
+        let dial_budget = step_timeout(config.request_timeout, deadline)?;
+        let stream = tokio::time::timeout(dial_budget, dialer.connect(&host, port))
+            .await
+            .map_err(|_| ClientError::Timeout)?
+            .map_err(|e| ClientError::Disconnected(e.to_string()))?;
+
+        let hs_budget = step_timeout(config.request_timeout, deadline)?;
+        let (ws, _) = tokio::time::timeout(
+            hs_budget,
+            client_async_tls_with_config(
+                url,
+                stream,
+                Some(ws_cfg),
+                Some(Connector::Rustls(tls_config)),
+            ),
+        )
+        .await
+        .map_err(|_| ClientError::Timeout)?
+        .map_err(map_ws_error)?;
+
+        complete_ws_auth(
+            ws,
+            scheme,
+            config,
+            known_servers,
+            deadline,
+            #[cfg(test)]
+            false,
+        )
+        .await
+    } else {
+        let dial_budget = step_timeout(config.request_timeout, deadline)?;
+        let (ws, _) = tokio::time::timeout(
+            dial_budget,
+            connect_async_tls_with_config(
+                url,
+                Some(ws_cfg),
+                // Disable Nagle's algorithm (TCP_NODELAY) so small back-to-back
+                // frames (such as UNSUB followed by the next SUB+PUB, or pipelined
+                // publishes) do not stall waiting for delayed ACKs (up to 40 ms on
+                // Linux).
+                true,
+                Some(Connector::Rustls(tls_config)),
+            ),
+        )
+        .await
+        .map_err(|_| ClientError::Timeout)?
+        .map_err(map_ws_error)?;
+
+        #[cfg(test)]
+        let tcp_nodelay = stream_nodelay(ws.get_ref()).unwrap_or(false);
+
+        complete_ws_auth(
+            ws,
+            scheme,
+            config,
+            known_servers,
+            deadline,
+            #[cfg(test)]
+            tcp_nodelay,
+        )
+        .await
+    }
+}
+
+async fn complete_ws_auth<S>(
+    ws: WebSocketStream<S>,
+    scheme: &str,
+    config: &ClientConfig,
+    known_servers: Arc<Mutex<Vec<String>>>,
+    deadline: Option<Instant>,
+    #[cfg(test)] tcp_nodelay: bool,
+) -> Result<ActiveConnection, ClientError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (mut ws_tx, mut ws_rx) = ws.split();
     let mut parser = ServerParser::new(DEFAULT_CONTROL_LINE_LIMIT, 8 * 1024 * 1024);
 
@@ -1683,6 +1844,7 @@ mod tests {
             ca_pem: None,
             request_timeout: Duration::from_secs(5),
             verbose: false,
+            dialer: None,
         })
         .await
         .expect("client connect");
@@ -1694,6 +1856,438 @@ mod tests {
         );
         client.close().await;
         let _ = server_task.await;
+    }
+
+    #[test]
+    fn parse_ws_host_port_handles_valid_and_invalid_urls() {
+        assert_eq!(
+            parse_ws_host_port("ws://example.com").expect("ws default"),
+            ("ws", "example.com".to_owned(), 80)
+        );
+        assert_eq!(
+            parse_ws_host_port("wss://example.com").expect("wss default"),
+            ("wss", "example.com".to_owned(), 443)
+        );
+        assert_eq!(
+            parse_ws_host_port("ws://example.com:7422/nats").expect("ws explicit"),
+            ("ws", "example.com".to_owned(), 7422)
+        );
+        assert_eq!(
+            parse_ws_host_port("wss://example.com:8443").expect("wss explicit"),
+            ("wss", "example.com".to_owned(), 8443)
+        );
+        assert_eq!(
+            parse_ws_host_port("ws://127.0.0.1:4222").expect("ipv4"),
+            ("ws", "127.0.0.1".to_owned(), 4222)
+        );
+        assert_eq!(
+            parse_ws_host_port("ws://[::1]:7422").expect("ipv6 explicit"),
+            ("ws", "::1".to_owned(), 7422)
+        );
+        assert_eq!(
+            parse_ws_host_port("wss://[::1]").expect("ipv6 default"),
+            ("wss", "::1".to_owned(), 443)
+        );
+        assert_eq!(
+            parse_ws_host_port("wss://[2001:db8::1]:9443/ws").expect("ipv6 full"),
+            ("wss", "2001:db8::1".to_owned(), 9443)
+        );
+
+        for invalid in [
+            "http://example.com",
+            "https://example.com",
+            "example.com:7422",
+            "ws://",
+            "wss://",
+            "ws:///path",
+            "ws://:7422",
+            "ws://[]:7422",
+            "ws://example.com:0",
+            "ws://example.com:70000",
+            "ws://example.com:abc",
+            "ws://example.com:",
+            "ws://[::1]:",
+            "ws://[::1]:99999",
+        ] {
+            let err = parse_ws_host_port(invalid)
+                .expect_err(&format!("expected ClientError::Config for {invalid}"));
+            assert!(
+                matches!(err, ClientError::Config(_)),
+                "expected Config error for {invalid}, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_stream_dialer_connect_publish_read_flush_and_reconnect() {
+        use autobus_core::id::{Epoch, GenerationId, Offset};
+        use autobus_core::position::Position;
+        use autobus_core::record::{Record, RecordFields};
+
+        use crate::batch::VerifiedItem;
+        use crate::headers::{encode_eob_headers, encode_record_headers};
+        use crate::proto::{
+            ClientOp, ClientParser, WireServerInfo, encode_hmsg, encode_info, encode_msg,
+        };
+
+        #[derive(Debug)]
+        struct DuplexDialer {
+            accept_tx: mpsc::UnboundedSender<tokio::io::DuplexStream>,
+            calls: Arc<Mutex<Vec<(String, u16)>>>,
+        }
+
+        impl StreamDialer for DuplexDialer {
+            fn connect<'a>(&'a self, host: &'a str, port: u16) -> DialFuture<'a> {
+                let host = host.to_owned();
+                let accept_tx = self.accept_tx.clone();
+                let calls = Arc::clone(&self.calls);
+                Box::pin(async move {
+                    calls.lock().expect("calls lock").push((host, port));
+                    let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+                    accept_tx.send(server_end).map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::ConnectionRefused,
+                            "mock server closed",
+                        )
+                    })?;
+                    Ok(Box::new(client_end) as Box<dyn AsyncStream>)
+                })
+            }
+        }
+
+        let (accept_tx, mut accept_rx) = mpsc::unbounded_channel::<tokio::io::DuplexStream>();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let published: Arc<Mutex<Vec<Record>>> = Arc::new(Mutex::new(Vec::new()));
+        let published_srv = Arc::clone(&published);
+        let gen_id = GenerationId([0x11; 16]);
+        let next_offset = Arc::new(AtomicU64::new(1));
+        let next_offset_srv = Arc::clone(&next_offset);
+
+        let server_task = tokio::spawn(async move {
+            let mut conns = Vec::new();
+            while let Some(stream) = accept_rx.recv().await {
+                let published = Arc::clone(&published_srv);
+                let next_offset = Arc::clone(&next_offset_srv);
+                conns.push(tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(stream)
+                        .await
+                        .expect("ws accept");
+                    let info = WireServerInfo {
+                        server_id: "dialer-test".into(),
+                        server_name: "dialer-test".into(),
+                        version: "0.2.0".into(),
+                        proto: 1,
+                        max_payload: 1024 * 1024,
+                        headers: true,
+                        auth_required: true,
+                        nonce: Some("dialer-nonce".into()),
+                        connect_urls: Vec::new(),
+                        cluster: Some("22".repeat(16)),
+                    };
+                    ws.send(Message::Binary(encode_info(&info)))
+                        .await
+                        .expect("send info");
+
+                    let mut parser = ClientParser::new(64 * 1024, 1024 * 1024);
+                    let mut mux_sid = "1".to_owned();
+                    let mut read_sids: HashMap<String, String> = HashMap::new();
+
+                    while let Some(Ok(frame)) = ws.next().await {
+                        match frame {
+                            Message::Binary(data) => {
+                                parser.feed(&data);
+                                while let Some(op) = parser.next_op().expect("parse") {
+                                    match op {
+                                        ClientOp::Connect(_) | ClientOp::Unsub { .. } => {}
+                                        ClientOp::Sub { subject, sid, .. } => {
+                                            if subject.ends_with(".*") {
+                                                mux_sid = sid;
+                                            } else {
+                                                read_sids.insert(subject, sid);
+                                            }
+                                        }
+                                        ClientOp::Ping => {
+                                            if ws
+                                                .send(Message::Binary(encode_pong()))
+                                                .await
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
+                                        }
+                                        ClientOp::Pong => {}
+                                        ClientOp::Pub {
+                                            subject,
+                                            reply,
+                                            payload,
+                                        }
+                                        | ClientOp::Hpub {
+                                            subject,
+                                            reply,
+                                            payload,
+                                            ..
+                                        } => {
+                                            let Some(reply_to) = reply else {
+                                                continue;
+                                            };
+                                            if let Some(qname) =
+                                                subject.strip_prefix("$AB.API.READ.")
+                                            {
+                                                let sid = read_sids
+                                                    .get(&reply_to)
+                                                    .cloned()
+                                                    .unwrap_or_else(|| "r1".to_owned());
+                                                let recs: Vec<Record> = published
+                                                    .lock()
+                                                    .expect("pub lock")
+                                                    .iter()
+                                                    .filter(|r| r.queue().as_str() == qname)
+                                                    .cloned()
+                                                    .collect();
+                                                let mut wire = Vec::new();
+                                                let mut last_cursor = Cursor::At {
+                                                    generation: gen_id,
+                                                    epoch: Epoch::FIRST,
+                                                    offset: Offset::ZERO,
+                                                };
+                                                for rec in &recs {
+                                                    let hdrs = encode_record_headers(rec);
+                                                    wire.extend_from_slice(&encode_hmsg(
+                                                        &reply_to,
+                                                        &sid,
+                                                        None,
+                                                        &hdrs,
+                                                        rec.payload(),
+                                                    ));
+                                                    last_cursor = rec.position().cursor();
+                                                }
+                                                let eob =
+                                                    encode_eob_headers(last_cursor, recs.len());
+                                                wire.extend_from_slice(&encode_hmsg(
+                                                    &reply_to,
+                                                    &sid,
+                                                    None,
+                                                    &eob,
+                                                    &[],
+                                                ));
+                                                if ws
+                                                    .send(Message::Binary(Bytes::from(wire)))
+                                                    .await
+                                                    .is_err()
+                                                {
+                                                    return;
+                                                }
+                                            } else {
+                                                let off =
+                                                    next_offset.fetch_add(1, Ordering::Relaxed);
+                                                let pos = Position::new(
+                                                    gen_id,
+                                                    Epoch::FIRST,
+                                                    Offset::new(off).expect("offset"),
+                                                )
+                                                .expect("pos");
+                                                let q = QueueName::new(&subject).expect("queue");
+                                                let rec = Record::new(RecordFields {
+                                                    position: pos,
+                                                    queue: q,
+                                                    timestamp_ms: 1_700_000_000_000 + off,
+                                                    msg_id: None,
+                                                    headers: Bytes::new(),
+                                                    payload,
+                                                });
+                                                published.lock().expect("pub lock").push(rec);
+                                                let ack = PublishReply {
+                                                    stream: format!("shard-0-{gen_id}"),
+                                                    seq: pos.seq(),
+                                                    cursor: pos.cursor().to_string(),
+                                                    duplicate: false,
+                                                };
+                                                let body =
+                                                    serde_json::to_vec(&ack).expect("json ack");
+                                                let msg =
+                                                    encode_msg(&reply_to, &mux_sid, None, &body);
+                                                if ws.send(Message::Binary(msg)).await.is_err() {
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Message::Close(_) => return,
+                            _ => {}
+                        }
+                    }
+                }));
+            }
+            for task in conns {
+                let _ = task.await;
+            }
+        });
+
+        let dialer = Arc::new(DuplexDialer {
+            accept_tx,
+            calls: Arc::clone(&calls),
+        });
+        let seed = NKeySeed::generate_user();
+        let cfg = ClientConfig {
+            servers: vec!["ws://wg-peer.internal:7422".into()],
+            seed,
+            ca_pem: None,
+            request_timeout: Duration::from_secs(5),
+            verbose: false,
+            dialer: None,
+        }
+        .with_dialer(dialer);
+
+        let mut client = Client::connect(cfg).await.expect("connect via dialer");
+        assert_eq!(
+            calls.lock().expect("calls lock").as_slice(),
+            &[("wg-peer.internal".to_owned(), 7422)]
+        );
+        assert_eq!(client.cluster_id(), Some("22".repeat(16).as_str()));
+
+        client.flush().await.expect("flush");
+
+        let queue = QueueName::new("orders").expect("queue");
+        let ack = client
+            .publish(&ClientPublish {
+                queue: queue.clone(),
+                msg_id: None,
+                expected_generation: None,
+                min_dedup_ms: None,
+                headers: Vec::new(),
+                payload: Bytes::from_static(b"hello-via-dialer"),
+            })
+            .await
+            .expect("publish via dialer");
+        assert_eq!(
+            ack.seq,
+            Position::new(gen_id, Epoch::FIRST, Offset::new(1).unwrap())
+                .unwrap()
+                .seq()
+        );
+
+        let batch = client
+            .read_batch(
+                &queue,
+                &ReadRequestPayload {
+                    after: None,
+                    start_time: None,
+                    tail: None,
+                    batch: Some(10),
+                    max_bytes: Some(1024 * 1024),
+                    wait_ms: Some(0),
+                },
+                None,
+                10,
+                1024 * 1024,
+            )
+            .await
+            .expect("read_batch via dialer");
+        assert_eq!(batch.items.len(), 1);
+        match &batch.items[0] {
+            VerifiedItem::Record(rec) => {
+                assert_eq!(rec.payload.as_ref(), b"hello-via-dialer");
+            }
+            other => panic!("expected VerifiedItem::Record, got {other:?}"),
+        }
+
+        // Reconnect must also route through the custom dialer.
+        client.reconnect().await.expect("reconnect via dialer");
+        assert_eq!(
+            calls.lock().expect("calls lock").as_slice(),
+            &[
+                ("wg-peer.internal".to_owned(), 7422),
+                ("wg-peer.internal".to_owned(), 7422),
+            ]
+        );
+        client.flush().await.expect("flush after reconnect");
+        let ack2 = client
+            .publish(&ClientPublish {
+                queue,
+                msg_id: None,
+                expected_generation: None,
+                min_dedup_ms: None,
+                headers: Vec::new(),
+                payload: Bytes::from_static(b"after-reconnect"),
+            })
+            .await
+            .expect("publish after reconnect");
+        assert_eq!(
+            ack2.seq,
+            Position::new(gen_id, Epoch::FIRST, Offset::new(2).unwrap())
+                .unwrap()
+                .seq()
+        );
+
+        client.close().await;
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn custom_stream_dialer_error_and_timeout() {
+        #[derive(Debug)]
+        struct FailingDialer;
+
+        impl StreamDialer for FailingDialer {
+            fn connect<'a>(&'a self, _host: &'a str, _port: u16) -> DialFuture<'a> {
+                Box::pin(async {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "tunnel refused",
+                    ))
+                })
+            }
+        }
+
+        #[derive(Debug)]
+        struct HangingDialer;
+
+        impl StreamDialer for HangingDialer {
+            fn connect<'a>(&'a self, _host: &'a str, _port: u16) -> DialFuture<'a> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let seed = NKeySeed::generate_user();
+        let err = Client::connect(
+            ClientConfig {
+                servers: vec!["ws://tunnel.invalid:7422".into()],
+                seed: seed.clone(),
+                ca_pem: None,
+                request_timeout: Duration::from_secs(2),
+                verbose: false,
+                dialer: None,
+            }
+            .with_dialer(Arc::new(FailingDialer)),
+        )
+        .await
+        .err()
+        .expect("failing dialer must return error");
+        assert!(
+            matches!(err, ClientError::Disconnected(ref msg) if msg.contains("tunnel refused")),
+            "expected Disconnected(tunnel refused), got {err:?}"
+        );
+
+        let err = Client::connect(
+            ClientConfig {
+                servers: vec!["ws://tunnel.invalid:7422".into()],
+                seed,
+                ca_pem: None,
+                request_timeout: Duration::from_millis(50),
+                verbose: false,
+                dialer: None,
+            }
+            .with_dialer(Arc::new(HangingDialer)),
+        )
+        .await
+        .err()
+        .expect("hanging dialer must time out");
+        assert!(
+            matches!(err, ClientError::Timeout),
+            "expected Timeout, got {err:?}"
+        );
     }
 
     #[test]

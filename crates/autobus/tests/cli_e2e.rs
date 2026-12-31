@@ -7959,6 +7959,7 @@ async fn publish_only_key_uses_scoped_pub_info_rejects_stale_conditions_and_exit
         ca_pem: None,
         request_timeout: Duration::from_secs(3),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("pub-only connect");
@@ -13838,6 +13839,7 @@ async fn cli_read_and_follow_defaults_handle_max_payload_with_max_headers() {
         ca_pem: None,
         request_timeout: Duration::from_secs(5),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("connect");

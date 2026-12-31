@@ -1027,6 +1027,7 @@ async fn run_writer(conn_idx: usize, initial_client: Client, shared: WriterShare
                 ca_pem: shared.ca_pem.clone(),
                 request_timeout: shared.timeout,
                 verbose: false,
+                dialer: None,
             };
             let dial_deadline = (Instant::now() + shared.timeout).min(shared.measure_end);
             match Client::connect_with_deadline(cfg, Some(dial_deadline.into())).await {
@@ -1265,6 +1266,7 @@ impl SharedReaderClient {
             ca_pem: self.ca_pem.clone(),
             request_timeout: self.timeout,
             verbose: false,
+            dialer: None,
         };
         if let Ok(fresh) = Client::connect(cfg).await {
             let old = std::mem::replace(&mut *guard, fresh);
@@ -2415,6 +2417,7 @@ async fn run_load(mut cfg: Config) -> Result<Report, String> {
             ca_pem: cfg.ca_pem.clone(),
             request_timeout: timeout,
             verbose: false,
+            dialer: None,
         };
         dial_set.spawn(async move {
             let _permit = sem.acquire().await.expect("dial semaphore");
@@ -2449,6 +2452,7 @@ async fn run_load(mut cfg: Config) -> Result<Report, String> {
                 ca_pem: cfg.ca_pem.clone(),
                 request_timeout: timeout,
                 verbose: false,
+                dialer: None,
             })
             .await
             .map_err(|e| format!("follower connect failed: {e}"))?;
@@ -2497,6 +2501,7 @@ async fn run_load(mut cfg: Config) -> Result<Report, String> {
             ca_pem: cfg.ca_pem.clone(),
             request_timeout: timeout,
             verbose: false,
+            dialer: None,
         })
         .await
         .map_err(|e| format!("replay connect failed: {e}"))?;

@@ -166,6 +166,7 @@ async fn auth_permissions_and_non_fatal_err_keep_connection_open() {
         ca_pem: None,
         request_timeout: Duration::from_secs(2),
         verbose: false,
+        dialer: None,
     })
     .await;
     assert!(matches!(err, Err(ClientError::Auth(_))));
@@ -302,6 +303,7 @@ async fn publish_read_follow_gaps_errors_and_high_epoch_round_trip() {
         ca_pem: None,
         request_timeout: Duration::from_secs(3),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("connect");
@@ -577,6 +579,7 @@ async fn client_discovers_connect_urls_and_fails_over() {
         ca_pem: None,
         request_timeout: Duration::from_secs(2),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("connect node 1");
@@ -777,6 +780,7 @@ async fn client_read_batch_discards_dropped_reply_and_ignores_obsolete_inbox() {
         ca_pem: None,
         request_timeout: Duration::from_secs(2),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("connect");
@@ -953,6 +957,7 @@ async fn client_connects_over_wss_with_custom_ca_and_rejects_untrusted() {
         ca_pem: None,
         request_timeout: Duration::from_secs(2),
         verbose: false,
+        dialer: None,
     })
     .await;
     assert!(untrusted.is_err(), "expected untrusted TLS rejection");
@@ -964,6 +969,7 @@ async fn client_connects_over_wss_with_custom_ca_and_rejects_untrusted() {
         ca_pem: Some(TEST_CA_PEM.to_vec()),
         request_timeout: Duration::from_secs(3),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("wss connect with custom CA");
@@ -1267,6 +1273,7 @@ async fn edge_cuts_read_tail_to_wire_budget_and_adds_overhead_to_too_large() {
         ca_pem: None,
         request_timeout: Duration::from_secs(3),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("connect");
@@ -1600,6 +1607,7 @@ async fn max_subs_stale_connection_max_payload_and_reserved_hpub_without_reply()
         ca_pem: None,
         request_timeout: Duration::from_secs(2),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("connect");
@@ -1688,6 +1696,7 @@ async fn client_fails_over_after_close_during_auth_when_info_advertised_peer() {
         ca_pem: None,
         request_timeout: Duration::from_secs(2),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("must fail over to peer learned from INFO before auth close");
@@ -1923,6 +1932,7 @@ async fn revoke_key_barrier_enforces_permission_changes_across_pub_read_admin_an
         ca_pem: None,
         request_timeout: Duration::from_secs(2),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("reconnect with READ");
@@ -1954,6 +1964,7 @@ async fn revoke_key_barrier_enforces_permission_changes_across_pub_read_admin_an
         ca_pem: None,
         request_timeout: Duration::from_secs(2),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("read connect");
@@ -2010,6 +2021,7 @@ async fn revoke_key_barrier_enforces_permission_changes_across_pub_read_admin_an
             ca_pem: None,
             request_timeout: Duration::from_secs(2),
             verbose: false,
+            dialer: None,
         })
         .await,
         Err(ClientError::Auth(_))
@@ -2023,6 +2035,7 @@ async fn revoke_key_barrier_enforces_permission_changes_across_pub_read_admin_an
         ca_pem: None,
         request_timeout: Duration::from_secs(2),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("admin connect");
@@ -2046,6 +2059,7 @@ async fn revoke_key_barrier_enforces_permission_changes_across_pub_read_admin_an
         ca_pem: None,
         request_timeout: Duration::from_secs(2),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("reconnect demoted");
@@ -2081,6 +2095,7 @@ async fn revoke_key_barrier_enforces_permission_changes_across_pub_read_admin_an
         ca_pem: None,
         request_timeout: Duration::from_secs(2),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("reconnect gained");
@@ -2106,6 +2121,7 @@ async fn revoke_key_barrier_enforces_permission_changes_across_pub_read_admin_an
         ca_pem: None,
         request_timeout: Duration::from_secs(5),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("inflight pub connect");
@@ -2235,6 +2251,7 @@ async fn default_read_max_bytes_reads_and_follows_max_payload_and_max_headers_re
         ca_pem: None,
         request_timeout: Duration::from_secs(5),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("connect");
@@ -2347,6 +2364,7 @@ async fn default_read_max_bytes_reads_and_follows_max_payload_and_max_headers_re
         ca_pem: None,
         request_timeout: Duration::from_secs(5),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("connect follower");
@@ -2449,6 +2467,7 @@ async fn read_batch_coalesces_small_records_into_fewer_ws_frames() {
         ca_pem: None,
         request_timeout: Duration::from_secs(5),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("connect");

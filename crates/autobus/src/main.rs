@@ -219,6 +219,7 @@ pub fn build_client_config(global: &GlobalOpts) -> Result<ClientConfig, (u8, Str
         ca_pem,
         request_timeout,
         verbose: global.verbose,
+        dialer: None,
     })
 }
 

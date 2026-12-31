@@ -408,6 +408,7 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
         ca_pem: None,
         request_timeout: Duration::from_secs(3),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("read connect");
@@ -489,6 +490,7 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
         ca_pem: None,
         request_timeout: Duration::from_secs(3),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("pub connect");
@@ -747,6 +749,7 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
         ca_pem: None,
         request_timeout: Duration::from_secs(3),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("admin connect");
@@ -1097,6 +1100,7 @@ async fn shard_confirm_stop_api_enforces_permissions_validation_and_rejections()
             ca_pem: None,
             request_timeout: Duration::from_secs(3),
             verbose: false,
+            dialer: None,
         })
         .await
         .expect("connect")
@@ -1585,6 +1589,7 @@ async fn shard_info_and_list_evidence_redacts_operator_details_for_read_and_show
             ca_pem: None,
             request_timeout: Duration::from_secs(3),
             verbose: false,
+            dialer: None,
         })
         .await
         .expect("connect")
@@ -1790,6 +1795,7 @@ async fn shard_abandon_epoch_enforces_admin_flags_author_binding_idempotency_and
             ca_pem: None,
             request_timeout: Duration::from_secs(3),
             verbose: false,
+            dialer: None,
         })
         .await
         .expect("connect")
@@ -2441,6 +2447,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
             ca_pem: None,
             request_timeout: Duration::from_secs(3),
             verbose: false,
+            dialer: None,
         })
         .await
         .expect("connect")
@@ -3476,6 +3483,7 @@ async fn shard_force_end_plan_api_enforces_admin_dry_run_live_guard_and_exclusio
             ca_pem: None,
             request_timeout: Duration::from_secs(3),
             verbose: false,
+            dialer: None,
         })
         .await
         .expect("connect")
@@ -3717,6 +3725,7 @@ async fn ops_endpoints_enforce_permissions_expect_dry_run_concerns_and_all_setti
             ca_pem: None,
             request_timeout: Duration::from_secs(3),
             verbose: false,
+            dialer: None,
         })
         .await
         .expect("connect")
@@ -4527,6 +4536,7 @@ async fn block_unblock_remove_endpoints_enforce_permissions_expect_dry_run_conce
                 ca_pem: None,
                 request_timeout: Duration::from_secs(3),
                 verbose: false,
+                dialer: None,
             })
             .await
             .expect("connect")
@@ -5146,6 +5156,7 @@ async fn update_roles_keys_tokens_rebalance_and_multipage_lists_at_edge() {
         ca_pem: None,
         request_timeout: Duration::from_secs(3),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("admin connect");
@@ -5155,6 +5166,7 @@ async fn update_roles_keys_tokens_rebalance_and_multipage_lists_at_edge() {
         ca_pem: None,
         request_timeout: Duration::from_secs(3),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("read connect");
@@ -5816,6 +5828,7 @@ async fn update_roles_keys_tokens_rebalance_and_multipage_lists_at_edge() {
         ca_pem: None,
         request_timeout: Duration::from_secs(3),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("second admin connect");
@@ -6166,6 +6179,7 @@ async fn revoked_key_cannot_read_admin_lists_from_fresh_view() {
         ca_pem: None,
         request_timeout: Duration::from_secs(3),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("connect");
@@ -6357,6 +6371,7 @@ async fn fresh_view_permissions_govern_every_view_backed_api_subject() {
                 ca_pem: None,
                 request_timeout: Duration::from_secs(3),
                 verbose: false,
+                dialer: None,
             })
             .await
             .expect("connect")
@@ -6871,6 +6886,7 @@ async fn queue_info_and_list_edge_covers_pages_empty_middle_cutting_permissions_
         ca_pem: None,
         request_timeout: Duration::from_secs(5),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("read client");
@@ -6881,6 +6897,7 @@ async fn queue_info_and_list_edge_covers_pages_empty_middle_cutting_permissions_
         ca_pem: None,
         request_timeout: Duration::from_secs(5),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("pub client");
@@ -7301,6 +7318,7 @@ async fn queue_info_and_list_edge_covers_pages_empty_middle_cutting_permissions_
         ca_pem: None,
         request_timeout: Duration::from_secs(30),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("cancel client");
@@ -7355,6 +7373,7 @@ async fn config_set_explains_invalid_settings_without_blocking_the_registry() {
         ca_pem: None,
         request_timeout: Duration::from_secs(5),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("admin client");
@@ -7814,6 +7833,7 @@ async fn force_end_cut_off_epochs_and_non_member_declared_loss_end_to_end() {
         ca_pem: None,
         request_timeout: Duration::from_secs(5),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("admin client");
@@ -8121,6 +8141,7 @@ async fn admit_clients_admins_only_edge_behavior_and_node_destroyed_flag() {
         ca_pem: None,
         request_timeout: Duration::from_secs(3),
         verbose: false,
+        dialer: None,
     })
     .await
     .err()
@@ -8135,6 +8156,7 @@ async fn admit_clients_admins_only_edge_behavior_and_node_destroyed_flag() {
         ca_pem: None,
         request_timeout: Duration::from_secs(3),
         verbose: false,
+        dialer: None,
     })
     .await
     .err()
@@ -8152,6 +8174,7 @@ async fn admit_clients_admins_only_edge_behavior_and_node_destroyed_flag() {
         ca_pem: None,
         request_timeout: Duration::from_secs(5),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("admin connects during admins_only");
@@ -8238,6 +8261,7 @@ async fn admit_clients_admins_only_edge_behavior_and_node_destroyed_flag() {
         ca_pem: None,
         request_timeout: Duration::from_secs(5),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("non-admin connects after admit-clients");
@@ -8256,6 +8280,7 @@ async fn admit_clients_admins_only_edge_behavior_and_node_destroyed_flag() {
         ca_pem: None,
         request_timeout: Duration::from_secs(3),
         verbose: false,
+        dialer: None,
     })
     .await
     .err()
@@ -8386,6 +8411,7 @@ async fn cluster_upgrade_finalize_scenarios_and_node_list_binary_versions() {
         ca_pem: None,
         request_timeout: Duration::from_secs(5),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("admin connect");
@@ -8396,6 +8422,7 @@ async fn cluster_upgrade_finalize_scenarios_and_node_list_binary_versions() {
         ca_pem: None,
         request_timeout: Duration::from_secs(5),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("read connect");
@@ -8883,6 +8910,7 @@ async fn node_list_shard_info_and_uncompared_remove_block_refusals_at_edge() {
         ca_pem: None,
         request_timeout: Duration::from_secs(3),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("admin connect");
@@ -8892,6 +8920,7 @@ async fn node_list_shard_info_and_uncompared_remove_block_refusals_at_edge() {
         ca_pem: None,
         request_timeout: Duration::from_secs(3),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("read connect");
@@ -9346,6 +9375,7 @@ async fn shard_force_end_range_who_has_rules_one_to_four() {
         ca_pem: None,
         request_timeout: Duration::from_secs(3),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("admin connect");
@@ -10085,6 +10115,7 @@ async fn promote_and_demote_invalid_refusals_explain_why_against_real_registry()
         ca_pem: None,
         request_timeout: Duration::from_secs(3),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("connect 1-voter");
@@ -10186,6 +10217,7 @@ async fn promote_and_demote_invalid_refusals_explain_why_against_real_registry()
         ca_pem: None,
         request_timeout: Duration::from_secs(3),
         verbose: false,
+        dialer: None,
     })
     .await
     .expect("connect 3-voter");

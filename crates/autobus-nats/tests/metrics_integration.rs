@@ -136,6 +136,7 @@ fn client_cfg(url: &str, seed: NKeySeed) -> ClientConfig {
         ca_pem: None,
         request_timeout: Duration::from_secs(5),
         verbose: false,
+        dialer: None,
     }
 }
 
